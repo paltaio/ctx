@@ -1,6 +1,7 @@
 //! What ends a turn while its engine is silent: the parser's deadline, a
 //! wait for background work, the limit on silence and the turn ceiling,
-//! and what the turn's own transcript can change about them.
+//! and what the turn's own transcript can change about them. Then what
+//! cuts such a turn from outside, and what is kept of it.
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
@@ -9,10 +10,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ctx::engine::fake::transcript_rel;
+use ctx::engine::{Engine, SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
-use ctx::session::ManagerConfig;
-use ctx::store::Store;
-use ctx::wire::{AgentStatus, EngineDeathPolicy, Event, Policies, SessionState};
+use ctx::server::EventHub;
+use ctx::session::{ManagerConfig, SessionManager};
+use ctx::store::{AgentMeta, FsStore, Store};
+use ctx::wire::{
+    AgentStatus, Caps, Delivery, EngineDeathPolicy, Event, Policies, QuestionPolicy, SessionCreate,
+    SessionState,
+};
 use futures_util::future::join_all;
 use nix::sys::stat::Mode;
 use nix::unistd::mkfifo;
@@ -22,9 +29,15 @@ use serde_json::{Value, json};
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_FAILED, EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, rig_with,
-    session_line, sleep_line, text_line, usage_line, wait_state, wait_text, wait_until,
+    EXIT_FAILED, EXIT_OK, HoldingRig, RecordingRunner, Rig, ScriptEngine, create_spec, final_line,
+    holding_two_engine_rig, interrupts, lines, rig_with, seq_log, session_line, sleep_line,
+    spawn_spec, text_line, two_engine_spec, usage_line, usage_totals, wait_root_row, wait_state,
+    wait_text, wait_until,
 };
+#[path = "common/process.rs"]
+#[expect(dead_code, reason = "this binary counts nothing")]
+mod common_process;
+use common_process::{assert_gone, listed};
 
 /// The limit on silence in these tests.
 const STALL: Duration = Duration::from_millis(500);
@@ -524,4 +537,732 @@ async fn a_forged_wait_lasts_no_longer_than_the_turn_may() {
     wait_state(&rig.store, &sid, SessionState::Failed).await;
     let end = end(&rig, &sid).await;
     assert_eq!(end.death.as_deref(), Some("turn ran past 3s"));
+}
+
+/// A turn that gave its answer and waits for work in the background, after
+/// the lines it is given.
+fn parked(first: &[String]) -> String {
+    let mut script = vec![session_line("es1")];
+    script.extend_from_slice(first);
+    script.extend([
+        final_line("the answer"),
+        record("answer_waiting", json!(true)),
+        record("background_wait", json!(true)),
+        text_line("parked"),
+        sleep_line(30_000),
+    ]);
+    lines(&script)
+}
+
+fn done(text: &str) -> String {
+    lines(&[session_line("es1"), final_line(text), EXIT_OK.to_owned()])
+}
+
+/// The agent and the cost of each usage event.
+fn spent(events: &[Event]) -> Vec<(&str, f64)> {
+    let usage = events.iter().filter_map(|e| match e {
+        Event::Usage(u) => Some((u.agent_id.as_str(), u.cost_usd.unwrap())),
+        _ => None,
+    });
+    usage.collect()
+}
+
+fn root_row(store: &FsStore, sid: &str) -> AgentMeta {
+    store.read_meta(sid).unwrap().agents["a1"].clone()
+}
+
+/// What ends a parked turn from outside.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Cutter {
+    Interrupt,
+    Kill,
+    /// The session manager is dropped, and another one adopts the session.
+    Drop,
+}
+
+/// Drops the rig's session manager and starts another one over its state.
+fn next_manager(rig: Rig) -> Rig {
+    let manager = SessionManager::new(
+        Arc::clone(&rig.store) as Arc<dyn Store>,
+        Arc::new(EventHub::default()),
+        RecordingRunner::new(),
+        ManagerConfig {
+            state_dir: rig.state_dir().to_owned(),
+            ..ManagerConfig::default()
+        },
+    );
+    manager.register_engine(Arc::clone(&rig.engine) as Arc<dyn Engine>);
+    rig.with_manager(Arc::new(manager))
+}
+
+async fn send(manager: &SessionManager, sid: &str, text: &str) {
+    let sent = manager.send(sid, None, text, None, None, None, true, false);
+    sent.await.unwrap();
+}
+
+/// A session with a budget of one dollar.
+fn on_a_budget() -> SessionCreate {
+    let mut spec = create_spec("go");
+    spec.caps = Some(Caps {
+        max_budget_usd: Some(1.0),
+        ..Caps::default()
+    });
+    spec
+}
+
+#[tokio::test]
+async fn a_parked_turn_that_is_cut_leaves_no_process_and_a_usable_session() {
+    for cutter in [Cutter::Interrupt, Cutter::Kill, Cutter::Drop] {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        let pid = format!("#pid {}", pids.display());
+        let child = format!("#child {} ignore-term", pids.display());
+        let engine = ScriptEngine::new(&[parked(&[pid, child]), done("the next answer")]);
+        let mut rig = rig_of(engine, Duration::from_mins(1));
+        let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+        wait_text(&rig.store, &sid, "parked").await;
+        let processes = listed(&pids, 2).await;
+
+        let state = match cutter {
+            Cutter::Interrupt => {
+                rig.manager.interrupt(&sid, None).await.unwrap();
+                let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+                assert_eq!(interrupts(&events), ["a1"]);
+                SessionState::WaitingInput
+            }
+            Cutter::Kill => {
+                rig.manager.kill(&sid).await.unwrap();
+                SessionState::Killed
+            }
+            Cutter::Drop => {
+                rig = next_manager(rig);
+                SessionState::Running
+            }
+        };
+        assert_gone(&processes).await;
+        let meta = rig.store.read_meta(&sid).unwrap();
+        assert_eq!(meta.state, state, "{cutter:?}");
+        let row = &meta.agents["a1"];
+        let status = (cutter == Cutter::Kill).then_some(AgentStatus::Killed);
+        assert_eq!(row.status, status, "{cutter:?}");
+        assert_eq!(row.engine_sessions["fake"], "es1", "{cutter:?}");
+
+        match cutter {
+            Cutter::Interrupt => {}
+            Cutter::Kill => {
+                let sent = rig
+                    .manager
+                    .send(&sid, None, "on", None, None, None, true, false);
+                sent.await.unwrap_err();
+                assert_eq!(rig.engine.specs().len(), 1);
+                continue;
+            }
+            Cutter::Drop => {
+                rig.manager.adopt_session(&sid).await.unwrap();
+            }
+        }
+        send(&rig.manager, &sid, "on").await;
+        let end = end(&rig, &sid).await;
+        assert_eq!(end.result.as_deref(), Some("the next answer"), "{cutter:?}");
+        // The turn had reported nothing.
+        assert_eq!(end.costs, [], "{cutter:?}");
+        let specs = rig.engine.specs();
+        assert_eq!(specs.len(), 2, "{cutter:?}");
+        assert_eq!(specs[1].prompt, "on", "{cutter:?}");
+        assert_eq!(specs[1].engine_session.as_deref(), Some("es1"));
+    }
+}
+
+#[tokio::test]
+async fn what_an_interrupted_turn_spent_counts_against_the_budget() {
+    let engine = ScriptEngine::new(&[parked(&[usage_line(5.0)]), done("too much")]);
+    let rig = rig_of(engine, Duration::from_mins(1));
+    let sid = rig.manager.create_session(on_a_budget()).await.unwrap();
+    wait_text(&rig.store, &sid, "parked").await;
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+
+    send(&rig.manager, &sid, "on").await;
+    let events = wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::AgentFinished(_)))
+    })
+    .await;
+    assert_eq!(spent(&events), [("a1", 5.0)]);
+    assert!(events.iter().any(|e| matches!(e, Event::AgentFinished(f)
+            if f.status == AgentStatus::CapExceeded)));
+    assert_eq!(rig.engine.specs().len(), 1);
+}
+
+/// The engine reports the totals of its session, so the next turn needs
+/// those of the one that was cut to tell its own part.
+#[tokio::test]
+async fn the_turn_after_an_interrupted_one_counts_on_from_its_totals() {
+    let engine =
+        ScriptEngine::new(&[parked(&[usage_line(5.0)]), done("on")]).with_reported_totals();
+    let rig = rig_of(engine, Duration::from_mins(1));
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_text(&rig.store, &sid, "parked").await;
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    send(&rig.manager, &sid, "on").await;
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(spent(&events), [("a1", 5.0)]);
+    let specs = rig.engine.specs();
+    assert_eq!(specs[1].usage_baseline, Some(usage_totals(5.0)));
+}
+
+/// The ceiling of a turn that is to reach it, with time for the engine to
+/// start and write its lines on a busy host.
+const CEILING_S: u64 = 3;
+
+/// A rig whose next process is stopped only once the test allows it, and
+/// its session on a turn of at most `turn_max_s`.
+async fn held(
+    engine: &Arc<ScriptEngine>,
+    turn_max_s: u64,
+    result_schema: Option<Value>,
+) -> (HoldingRig, String) {
+    let beta = ScriptEngine::configured("beta", &[], &[]);
+    held_beside(engine, &beta, turn_max_s, result_schema).await
+}
+
+/// [`held`] with a script for the other engine.
+async fn held_beside(
+    engine: &Arc<ScriptEngine>,
+    beta: &Arc<ScriptEngine>,
+    turn_max_s: u64,
+    result_schema: Option<Value>,
+) -> (HoldingRig, String) {
+    let rig = holding_two_engine_rig(engine, beta);
+    rig.runner.hold_next_spawn();
+    let mut spec = two_engine_spec("go", "beta");
+    spec.result_schema = result_schema;
+    spec.caps = Some(Caps {
+        max_result_retries: 1,
+        ..Caps::default()
+    });
+    spec.policies = Some(Policies {
+        turn_max_s,
+        ..Policies::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    (rig, sid)
+}
+
+/// A rejected result fails the root while the process of its turn is being
+/// stopped, and a send opens it again before that turn reports.
+#[tokio::test]
+async fn a_turn_that_reports_after_the_next_one_started_counts_once() {
+    let next = || {
+        lines(&[
+            session_line("es1"),
+            usage_line(7.0),
+            text_line("on it"),
+            sleep_line(2000),
+            EXIT_OK.to_owned(),
+        ])
+    };
+    join_all([true, false].map(async |totals| {
+        let mut engine =
+            ScriptEngine::configured("alpha", &[], &[parked(&[usage_line(5.0)]), next()]);
+        if totals {
+            engine = engine.with_reported_totals();
+        }
+        let (rig, sid) = held(&engine, CEILING_S, Some(json!({"type": "object"}))).await;
+        rig.runner.terminating().await;
+        let rejected = rig.manager.submit_result(&sid, "a1", json!("no")).await;
+        rejected.unwrap_err();
+        send(&rig.manager, &sid, "on").await;
+        wait_text(&rig.store, &sid, "on it").await;
+        rig.runner.release();
+        let result = rig.manager.submit_result(&sid, "a1", json!({})).await;
+        result.unwrap();
+        wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+        // Totals of 7 include the 5 of the turn before.
+        let expected = if totals { 7.0 } else { 12.0 };
+        let costs = |events: &[Event]| spent(events).iter().map(|(_, cost)| cost).sum::<f64>();
+        wait_until(&rig.store, &sid, |events| costs(events) >= expected).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let events = common_fake::decode(&rig.store.events_after(&sid, 0).unwrap());
+        assert!((costs(&events) - expected).abs() < 1e-9, "{events:#?}");
+        let baseline = root_row(&rig.store, &sid).usage_baselines;
+        let cost = baseline.get("alpha").map(|b| b.totals.cost_usd.unwrap());
+        assert_eq!(cost, totals.then_some(7.0));
+    }))
+    .await;
+}
+
+/// The turn that is being stopped ran on the engine the session has left by
+/// the time it reports.
+#[tokio::test]
+async fn a_turn_that_reports_after_an_engine_switch_counts_for_its_own_engine() {
+    let first = parked(&[usage_line(5.0)]);
+    let next = lines(&[
+        session_line("es2"),
+        usage_line(7.0),
+        text_line("on beta"),
+        sleep_line(2000),
+        EXIT_OK.to_owned(),
+    ]);
+    let alpha = ScriptEngine::configured("alpha", &[], &[first]).with_reported_totals();
+    let beta = ScriptEngine::configured("beta", &[], &[next]).with_reported_totals();
+    let schema = Some(json!({"type": "object"}));
+    let (rig, sid) = held_beside(&alpha, &beta, CEILING_S, schema).await;
+    rig.runner.terminating().await;
+    let rejected = rig.manager.submit_result(&sid, "a1", json!("no")).await;
+    rejected.unwrap_err();
+    let model = Some("fake-2");
+    let sent = rig
+        .manager
+        .send(&sid, None, "on", model, None, Some("beta"), true, false);
+    sent.await.unwrap();
+    wait_text(&rig.store, &sid, "on beta").await;
+    rig.runner.release();
+    let result = rig.manager.submit_result(&sid, "a1", json!({})).await;
+    result.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let both = |events: &[Event]| spent(events).len() >= 2;
+    let events = wait_until(&rig.store, &sid, both).await;
+    let mut costs = spent(&events);
+    costs.sort_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(costs, [("a1", 5.0), ("a1", 7.0)]);
+    let row = wait_root_row(&rig.store, &sid, |row| row.spent_usd > 11.0).await;
+    assert!((row.spent_usd - 12.0).abs() < 1e-9);
+    let stored = ["alpha", "beta"].map(|engine| {
+        let baseline = &row.usage_baselines[engine];
+        (baseline.session.as_str(), baseline.totals.clone())
+    });
+    assert_eq!(
+        stored,
+        [("es1", usage_totals(5.0)), ("es2", usage_totals(7.0))]
+    );
+}
+
+/// The turn is killed while it is parked, and while it is already being
+/// stopped at its ceiling.
+#[tokio::test]
+async fn a_killed_session_logs_what_its_turn_spent_before_its_end() {
+    for turn_max_s in [60, CEILING_S] {
+        let engine = ScriptEngine::configured("alpha", &[], &[parked(&[usage_line(5.0)])]);
+        let (rig, sid) = held(&engine, turn_max_s, None).await;
+        wait_text(&rig.store, &sid, "parked").await;
+        if turn_max_s == CEILING_S {
+            rig.runner.terminating().await;
+            tokio::join!(async { rig.manager.kill(&sid).await.unwrap() }, async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                rig.runner.release();
+            });
+        } else {
+            // The process still runs when the kill answers.
+            let kill = tokio::time::timeout(Duration::from_secs(4), rig.manager.kill(&sid));
+            kill.await.unwrap().unwrap();
+            rig.runner.release();
+        }
+        // Whatever the turn still reports has come in by then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        rig.manager.session_state(&sid).await.unwrap();
+
+        let log = seq_log(&rig.store, &sid);
+        let usage: Vec<u64> = log
+            .iter()
+            .filter(|(_, e)| matches!(e, Event::Usage(u) if u.cost_usd == Some(5.0)))
+            .map(|(seq, _)| *seq)
+            .collect();
+        let killed = log
+            .iter()
+            .find(|(_, e)| matches!(e, Event::AgentFinished(f) if f.agent_id == "a1"));
+        assert_eq!(usage.len(), 1, "{log:#?}");
+        assert!(usage[0] < killed.unwrap().0);
+        std::assert_matches!(&log.last().unwrap().1, Event::SessionState(s)
+            if s.state == SessionState::Killed);
+        let row = root_row(&rig.store, &sid);
+        assert!((row.spent_usd - 5.0).abs() < 1e-9);
+        // The turn is no place to fork the session at.
+        assert_eq!((row.anchors.len(), row.unanchored), (0, usage));
+        assert_eq!(engine.specs().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_agent_keeps_what_its_turn_spent() {
+    let engine = ScriptEngine::new(&[parked(&[]), parked(&[usage_line(5.0)])]);
+    let rig = rig_of(engine, Duration::from_mins(1));
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_text(&rig.store, &sid, "parked").await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("help"))
+        .await
+        .unwrap();
+    let parked = |e: &Event| matches!(e, Event::AgentText(t) if t.agent_id == "a2");
+    wait_until(&rig.store, &sid, |events| events.iter().any(parked)).await;
+    rig.manager.stop_agent(&sid, "a1", "a2").await.unwrap();
+    let events = wait_until(&rig.store, &sid, |events| !spent(events).is_empty()).await;
+    assert_eq!(spent(&events), [("a2", 5.0)]);
+    let state = rig.manager.session_state(&sid).await.unwrap();
+    assert_eq!(state, SessionState::Running);
+    let row = rig.store.read_meta(&sid).unwrap().agents["a2"].clone();
+    assert!((row.spent_usd - 5.0).abs() < 1e-9);
+}
+
+/// Why the process of an answered turn is being stopped.
+#[derive(Debug, Clone, Copy)]
+enum Stopped {
+    Ceiling,
+    /// It outlives the turn its parser declared over.
+    Over,
+    /// It outlives its stream.
+    Eof,
+}
+
+/// The first turn gives its answer and is then stopped as the case says.
+/// Returns once that is under way, with a transcript of the engine session
+/// on disk.
+async fn stopping(case: Stopped, schema: Option<Value>) -> (HoldingRig, Arc<ScriptEngine>, String) {
+    let answer = |last: &[&str]| {
+        let mut script = vec![
+            "#ignore-term".to_owned(),
+            session_line("es1"),
+            usage_line(0.5),
+            final_line("the answer"),
+        ];
+        script.extend(last.iter().map(|line| (*line).to_owned()));
+        lines(&script)
+    };
+    let (first, turn_max_s) = match case {
+        Stopped::Ceiling => (parked(&[usage_line(0.5)]), CEILING_S),
+        Stopped::Over => {
+            let over = record("turn_over", json!(true));
+            (answer(&[EXIT_OK, &over, "#sleep 60000"]), 60)
+        }
+        Stopped::Eof => (answer(&[EXIT_OK, "#hang"]), 60),
+    };
+    let next = lines(&[session_line("es1"), EXIT_OK.to_owned()]);
+    let engine = ScriptEngine::configured("alpha", &[], &[first, next]);
+    let (rig, sid) = held(&engine, turn_max_s, schema).await;
+    let transcript = rig.store.engine_state_dir(&sid, "alpha").unwrap();
+    let transcript = transcript.join(transcript_rel("es1"));
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(transcript, "{}\n").unwrap();
+    rig.runner.terminating().await;
+    (rig, engine, sid)
+}
+
+/// The transcript of a stopped process can be torn, so a fork cannot start
+/// from it.
+fn assert_no_native_anchor(rig: &HoldingRig, sid: &str, case: Stopped) {
+    let anchors = root_row(&rig.store, sid).anchors;
+    let [anchor] = &anchors[..] else {
+        panic!("{case:?}: {anchors:?}");
+    };
+    assert_eq!(anchor.native_session, None, "{case:?}");
+    assert_eq!(anchor.path, None, "{case:?}");
+}
+
+#[tokio::test]
+async fn an_answered_turn_that_is_stopped_leaves_no_native_anchor() {
+    let cases = [Stopped::Ceiling, Stopped::Over, Stopped::Eof];
+    join_all(cases.map(async |case| {
+        let (rig, _, sid) = stopping(case, None).await;
+        rig.runner.release();
+        wait_state(&rig.store, &sid, SessionState::Completed).await;
+        assert_no_native_anchor(&rig, &sid, case);
+    }))
+    .await;
+}
+
+/// The interrupt is answered while the process is being stopped. The answer
+/// and its cost still count, and neither the end of the session nor the
+/// demand of a result follows.
+#[tokio::test]
+async fn an_interrupt_while_an_answered_turn_is_stopped_wins() {
+    let cases = [Stopped::Ceiling, Stopped::Over, Stopped::Eof];
+    let schemas = [None, Some(json!({"type": "object"}))];
+    let runs = cases.iter().flat_map(|case| {
+        let runs = schemas.iter().map(move |schema| (*case, schema.clone()));
+        runs.map(async |(case, schema)| interrupted_while_stopped(case, schema).await)
+    });
+    join_all(runs).await;
+}
+
+async fn interrupted_while_stopped(case: Stopped, schema: Option<Value>) {
+    let (rig, engine, sid) = stopping(case, schema.clone()).await;
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    rig.runner.release();
+
+    let events = wait_until(&rig.store, &sid, |events| {
+        let resting = |e: &Event| {
+            matches!(e, Event::SessionState(s) if s.state != SessionState::Created
+                && s.state != SessionState::Running)
+        };
+        events.iter().any(resting) || engine.specs().len() > 1
+    })
+    .await;
+    assert_eq!(interrupts(&events), ["a1"], "{case:?}, {schema:?}");
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    assert_eq!(spent(&events), [("a1", 0.5)]);
+    // Nor does the log tell of a turn that ended with its answer.
+    assert!(!events.iter().any(|e| matches!(e, Event::Log(_))));
+    assert_eq!(engine.specs().len(), 1);
+    assert_eq!(root_row(&rig.store, &sid).status, None);
+    assert_no_native_anchor(&rig, &sid, case);
+
+    if schema.is_none() {
+        // The next turn says nothing, so the answer is still the last.
+        send(&rig.manager, &sid, "on").await;
+        let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+        let result = events.iter().find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.as_str()),
+            _ => None,
+        });
+        assert_eq!(result, Some("the answer"));
+    }
+}
+
+fn position(events: &[Event], what: impl Fn(&Event) -> bool) -> usize {
+    let at = events.iter().position(what);
+    at.unwrap_or_else(|| panic!("not in {events:#?}"))
+}
+
+/// A client reads the log up to the terminal state.
+#[tokio::test]
+async fn what_the_end_of_a_session_cuts_is_logged_before_that_end() {
+    for rejected in [false, true] {
+        let root = lines(&[
+            usage_line(1.0),
+            text_line("root"),
+            sleep_line(4000),
+            EXIT_OK.to_owned(),
+        ]);
+        let engine = ScriptEngine::new(&[root, parked(&[usage_line(5.0)])]);
+        let rig = rig_of(engine, Duration::from_mins(1));
+        let mut spec = create_spec("go");
+        spec.result_schema = Some(json!({"type": "object"}));
+        spec.caps = Some(Caps {
+            max_result_retries: 1,
+            ..Caps::default()
+        });
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        wait_text(&rig.store, &sid, "root").await;
+        let (cut, state) = if rejected {
+            let result = rig.manager.submit_result(&sid, "a1", json!("no")).await;
+            result.unwrap_err();
+            (("a1", 1.0), SessionState::Failed)
+        } else {
+            let spawned = rig.manager.spawn_agent(&sid, "a1", spawn_spec("help"));
+            spawned.await.unwrap();
+            wait_text(&rig.store, &sid, "parked").await;
+            let result = rig.manager.submit_result(&sid, "a1", json!({})).await;
+            result.unwrap();
+            (("a2", 5.0), SessionState::Completed)
+        };
+        wait_state(&rig.store, &sid, state).await;
+        // Whatever comes late has come by then.
+        wait_until(&rig.store, &sid, |events| spent(events).contains(&cut)).await;
+        let events = common_fake::decode(&rig.store.events_after(&sid, 0).unwrap());
+        let usage = position(
+            &events,
+            |e| matches!(e, Event::Usage(u) if u.agent_id == cut.0),
+        );
+        let finished = position(
+            &events,
+            |e| matches!(e, Event::AgentFinished(f) if f.agent_id == cut.0),
+        );
+        let end = position(
+            &events,
+            |e| matches!(e, Event::SessionState(s) if s.state == state),
+        );
+        assert!(usage < finished && finished < end, "{events:#?}");
+        assert_eq!(spent(&events).iter().filter(|s| **s == cut).count(), 1);
+    }
+}
+
+/// The end of the session waits for a root turn whose process is being
+/// stopped. A question of the root expires meanwhile, and a child goes on.
+#[tokio::test]
+async fn nothing_else_is_lost_while_the_end_of_a_session_waits() {
+    let ask = json!({"id": "q", "prompt": "which?", "async": true});
+    let root = parked(&[usage_line(5.0), record("ask", ask)]);
+    let child = lines(&[
+        text_line("child started"),
+        sleep_line(500),
+        text_line("child went on"),
+        final_line("child done"),
+        EXIT_OK.to_owned(),
+    ]);
+    let engine = ScriptEngine::configured("alpha", &[], &[root, child]);
+    let rig = holding_two_engine_rig(&engine, &ScriptEngine::configured("beta", &[], &[]));
+    rig.runner.hold_next_spawn();
+    let mut spec = two_engine_spec("go", "beta");
+    spec.result_schema = Some(json!({"type": "object"}));
+    spec.caps = Some(Caps {
+        max_result_retries: 1,
+        ..Caps::default()
+    });
+    spec.policies = Some(Policies {
+        turn_max_s: CEILING_S,
+        question: Some(QuestionPolicy {
+            ttl_s: Some(CEILING_S + 1),
+            ..QuestionPolicy::default()
+        }),
+        ..Policies::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    rig.runner.terminating().await;
+    let mut help = spawn_spec("help");
+    help.engine = Some("alpha".to_owned());
+    rig.manager.spawn_agent(&sid, "a1", help).await.unwrap();
+    wait_text(&rig.store, &sid, "child started").await;
+    let (rejected, ()) = tokio::join!(rig.manager.submit_result(&sid, "a1", json!("no")), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        rig.runner.release();
+    });
+    rejected.unwrap_err();
+
+    let child_done = |e: &Event| {
+        matches!(e, Event::AgentFinished(f)
+            if f.agent_id == "a2" && f.status == AgentStatus::Completed)
+    };
+    let expired = |e: &Event| matches!(e, Event::QuestionExpired(_));
+    let events = wait_until(&rig.store, &sid, |events| {
+        events.iter().any(child_done) && events.iter().any(expired)
+    })
+    .await;
+    let failed = position(
+        &events,
+        |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed),
+    );
+    let went_on = |e: &Event| matches!(e, Event::AgentText(t) if t.text == "child went on");
+    position(&events, went_on);
+    let usage = position(&events, |e| matches!(e, Event::Usage(_)));
+    assert!(usage < failed, "{events:#?}");
+    assert_eq!(spent(&events), [("a1", 5.0)]);
+}
+
+/// A turn that is stopped at once, for a line over the cap.
+fn overlong(cost: f64) -> String {
+    lines(&[
+        session_line("es1"),
+        usage_line(cost),
+        "#endless stdout 17000000".to_owned(),
+        sleep_line(60_000),
+    ])
+}
+
+/// A child writes more than the wait for the root's turn sets aside, which
+/// ends the wait early.
+#[tokio::test]
+async fn a_flood_ends_the_wait_for_a_stopped_turn_and_loses_nothing() {
+    const LINES: usize = 400;
+    let mut child = vec![text_line("child started"), sleep_line(500)];
+    child.extend((0..LINES).map(|n| text_line(&format!("line {n}"))));
+    child.extend([final_line("child done"), EXIT_OK.to_owned()]);
+    let engine = ScriptEngine::configured("alpha", &[], &[overlong(5.0), lines(&child)]);
+    let (rig, sid) = held(&engine, 60, Some(json!({"type": "object"}))).await;
+    rig.runner.terminating().await;
+    let mut help = spawn_spec("help");
+    help.engine = Some("alpha".to_owned());
+    rig.manager.spawn_agent(&sid, "a1", help).await.unwrap();
+    wait_text(&rig.store, &sid, "child started").await;
+    let asked = Instant::now();
+    let rejected = rig.manager.submit_result(&sid, "a1", json!("no")).await;
+    rejected.unwrap_err();
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    let child_done = |e: &Event| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2");
+    let events = wait_until(&rig.store, &sid, |events| events.iter().any(child_done)).await;
+    assert_eq!(spent(&events), []);
+    rig.runner.release();
+    wait_until(&rig.store, &sid, |events| !spent(events).is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let events = common_fake::decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(spent(&events), [("a1", 5.0)]);
+    let written: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentText(t) if t.text.starts_with("line ") => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<String> = (0..LINES).map(|n| format!("line {n}")).collect();
+    assert_eq!(written, expected);
+}
+
+/// The child's process was already being stopped when the child was, so it
+/// reports only once that is done. What the root's own turn left is stored
+/// by then, so a daemon that dies in the wait does not lose it.
+#[tokio::test]
+async fn a_session_that_completes_waits_for_the_report_of_a_stopped_child() {
+    let root = lines(&[
+        text_line("root started"),
+        sleep_line(4000),
+        text_line("root ends"),
+        usage_line(1.0),
+        final_line("the answer"),
+        EXIT_OK.to_owned(),
+    ]);
+    let engine = ScriptEngine::configured("alpha", &[], &[root, overlong(5.0)]);
+    let rig = holding_two_engine_rig(&engine, &ScriptEngine::configured("beta", &[], &[]));
+    let spec = two_engine_spec("go", "beta");
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_text(&rig.store, &sid, "root started").await;
+    rig.runner.hold_next_spawn();
+    let mut help = spawn_spec("help");
+    help.engine = Some("alpha".to_owned());
+    rig.manager.spawn_agent(&sid, "a1", help).await.unwrap();
+    rig.runner.terminating().await;
+    rig.manager.stop_agent(&sid, "a1", "a2").await.unwrap();
+    wait_text(&rig.store, &sid, "root ends").await;
+    let row = wait_root_row(&rig.store, &sid, |row| row.spent_usd > 0.0).await;
+    assert_eq!(row.status, None, "stored only after the wait");
+    assert!((row.spent_usd - 1.0).abs() < 1e-9);
+    assert_eq!(row.anchors.len(), 1);
+    assert!(row.input_turn.unwrap().completed);
+    rig.runner.release();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(spent(&events), [("a1", 1.0), ("a2", 5.0)]);
+    let usage = position(
+        &events,
+        |e| matches!(e, Event::Usage(u) if u.agent_id == "a2"),
+    );
+    let completed = position(
+        &events,
+        |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed),
+    );
+    assert!(usage < completed);
+}
+
+/// Both arrive while the process is being stopped, whether the turn then
+/// completes or dies.
+#[tokio::test]
+async fn a_steer_and_a_send_at_the_ceiling_go_out_once_and_in_order() {
+    for answered in [true, false] {
+        let first = if answered {
+            parked(&[])
+        } else {
+            lines(&[session_line("es1"), sleep_line(30_000)])
+        };
+        let engine = ScriptEngine::configured("alpha", &[], &[first, done("one"), done("two")])
+            .with_steer_advert(SteerAdvert {
+                main: Some(SteerClass::Injected),
+                native: None,
+            });
+        let (rig, sid) = held(&engine, CEILING_S, None).await;
+        rig.runner.terminating().await;
+        let steered = rig.manager.steer(&sid, None, "the steer", false).await;
+        assert_eq!(steered.unwrap().delivery, Delivery::Injected);
+        send(&rig.manager, &sid, "the send").await;
+        rig.runner.release();
+        wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+        let prompts: Vec<String> = engine.specs().iter().map(|s| s.prompt.clone()).collect();
+        // A turn that died is continued first.
+        assert_eq!(prompts.len(), if answered { 2 } else { 3 }, "{prompts:?}");
+        assert_eq!(prompts.last().unwrap(), "the steer\n\nthe send");
+        let texts = prompts.concat();
+        assert_eq!(texts.matches("the steer").count(), 1, "{prompts:?}");
+        assert_eq!(texts.matches("the send").count(), 1, "{prompts:?}");
+    }
 }

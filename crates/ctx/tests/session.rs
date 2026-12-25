@@ -2134,6 +2134,26 @@ async fn an_interrupt_during_the_exit_wait_is_honored_promptly() {
     );
 }
 
+#[tokio::test]
+async fn an_interrupt_during_the_exit_wait_kills_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let (manager, killed) = hanging_manager(&store, false);
+    let sid = manager
+        .create_session(create_spec("interrupt the wait"))
+        .await
+        .unwrap();
+    wait_state(&store, &sid, SessionState::Running).await;
+    // The stream is over at once; give the turn a beat to reach the wait.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!killed.load(Ordering::SeqCst), "the grace has not run out");
+
+    manager.interrupt(&sid, None).await.unwrap();
+    let events = wait_state(&store, &sid, SessionState::WaitingInput).await;
+    assert_eq!(interrupts(&events), vec!["a1"]);
+    assert!(killed.load(Ordering::SeqCst), "the exec may still run");
+}
+
 /// A driver whose execs stream a completed fake turn, then never exit:
 /// `wait` pends forever, the way a sandbox exec's exit poll can outlive
 /// its stream.

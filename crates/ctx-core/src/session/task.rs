@@ -3,7 +3,7 @@
 //! turn-task messages.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::input::{self, SEPARATOR};
@@ -81,6 +81,15 @@ const ACK_READ_CAP: u64 = 4096;
 /// How long a turn process may outlive its stdout stream before it is
 /// terminated.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// How long the end of a session waits for the turns it cuts to report what
+/// they had spent. Longer than it takes to stop a process that ignores
+/// SIGTERM.
+const SPENT_WAIT: Duration = Duration::from_secs(5);
+
+/// How many messages of other turns and timers that wait may set aside.
+/// It ends when there are more.
+const DEFERRED_MAX: usize = 256;
 
 /// How often a turn's open transcript tails are polled for new lines.
 const TRANSCRIPT_POLL: Duration = Duration::from_millis(250);
@@ -487,8 +496,8 @@ enum TurnMsg {
         delivery: CarryDelivery,
     },
     /// An accepted `session.steer` inject found no parser channel; the
-    /// text requeues at the back of the agent's queue with the seq of
-    /// the steer's `agent.input` row.
+    /// text goes back to the agent's queue, in accept order, with the seq
+    /// of the steer's `agent.input` row.
     InjectRefused {
         agent: String,
         turn: u32,
@@ -521,6 +530,13 @@ enum TurnMsg {
     /// its answer races, and a deadline for a question already settled
     /// is a no-op.
     QuestionDeadline { id: String },
+    /// What the parser of a cancelled turn had collected, sent before the
+    /// process is gone. Only what the turn had spent counts.
+    Spent {
+        agent: String,
+        turn: u32,
+        outcome: TurnOutcome,
+    },
     /// The turn's process ended.
     Ended {
         agent: String,
@@ -531,6 +547,28 @@ enum TurnMsg {
     /// sleeper is not a turn task, so it carries no turn number; the
     /// retry slot settles its cancel races.
     RetryDue { agent: String },
+}
+
+impl TurnMsg {
+    /// The agent and the turn the message comes from; `None` for one of a
+    /// timer.
+    fn source(&self) -> Option<(&str, u32)> {
+        match self {
+            Self::Line { agent, turn, .. }
+            | Self::Session { agent, turn, .. }
+            | Self::Occupancy { agent, turn, .. }
+            | Self::Compacted { agent, turn, .. }
+            | Self::Steered { agent, turn, .. }
+            | Self::CarryDelivered { agent, turn, .. }
+            | Self::InjectRefused { agent, turn, .. }
+            | Self::Native { agent, turn, .. }
+            | Self::Questions { agent, turn, .. }
+            | Self::QuestionAnswered { agent, turn, .. }
+            | Self::Spent { agent, turn, .. }
+            | Self::Ended { agent, turn, .. } => Some((agent, *turn)),
+            Self::RetryDue { .. } | Self::QuestionDeadline { .. } => None,
+        }
+    }
 }
 
 /// A mid-turn control message from the session task to a running turn:
@@ -576,7 +614,12 @@ enum TurnCtl {
 enum TurnEnded {
     /// The stream reached EOF and the process exited, or the turn was
     /// ended with its answer.
-    Finished { outcome: TurnOutcome, exit_ok: bool },
+    Finished {
+        outcome: TurnOutcome,
+        exit_ok: bool,
+        /// Whether the process was terminated instead of exiting by itself.
+        terminated: bool,
+    },
     /// No output arrived within the stall timeout; the process was
     /// terminated.
     Stalled { outcome: TurnOutcome },
@@ -601,7 +644,7 @@ enum TurnEnded {
         detail: &'static str,
     },
     /// The turn was cancelled (kill or armed completion) and the process
-    /// terminated.
+    /// terminated. A [`TurnMsg::Spent`] came before it.
     Cancelled,
     /// No process ran: it could not be started, or the turn was cancelled
     /// before it was.
@@ -628,7 +671,7 @@ impl TurnEnded {
     fn completed(&self) -> bool {
         matches!(
             self,
-            Self::Finished { outcome, exit_ok: true } if outcome.end == Some(TurnEnd::Completed)
+            Self::Finished { outcome, exit_ok: true, .. } if outcome.end == Some(TurnEnd::Completed)
         )
     }
 }
@@ -679,7 +722,8 @@ struct Agent {
     /// other agent.
     anchors: Vec<ForkAnchor>,
     /// The seqs of the `usage` events past the newest anchor whose turns
-    /// never reached the engine: no fork may start at one of them.
+    /// never reached the engine or were cut without an anchor: no fork may
+    /// start at one of them.
     unanchored: Vec<u64>,
     /// Whether the current engine's next resume may owe a bridge:
     /// carry-renderable content may sit past that engine's mark. True
@@ -1019,6 +1063,13 @@ impl Agent {
         self.undelivered = 0;
         self.held = 0;
         self.repeat = None;
+    }
+
+    /// Puts an accepted input back into the queue, ahead of everything
+    /// accepted after it.
+    fn requeue(&mut self, input: QueuedInput) {
+        let later = self.queue.iter().position(|q| q.seq > input.seq);
+        self.queue.insert(later.unwrap_or(self.queue.len()), input);
     }
 
     /// Undoes what the latest turn recorded about its engine, for a turn
@@ -1520,6 +1571,14 @@ struct SessionTask {
     closed: bool,
     turns: JoinSet<()>,
     turn_tx: mpsc::Sender<TurnMsg>,
+    turn_rx: mpsc::Receiver<TurnMsg>,
+    /// Messages [`Self::settle_turns`] set aside, ahead of those still in
+    /// the channel.
+    deferred: VecDeque<TurnMsg>,
+    /// The turns that have not reported what they spent, with the engine
+    /// each one runs on. A turn leaves with its first report, and a later
+    /// one is ignored.
+    unsettled: HashMap<u32, String>,
 }
 
 /// The meta projection, session state, and turn number the task starts
@@ -1568,7 +1627,7 @@ pub(super) async fn run(seed: SessionSeed) {
         bridge,
         mut commands,
     } = seed;
-    let (turn_tx, mut turn_rx) = mpsc::channel(64);
+    let (turn_tx, turn_rx) = mpsc::channel(64);
     let (meta, state, next_turn) = start_meta(&start);
     let last_seq = initial_seq(&start, &store, &sid).await;
     let mut task = SessionTask {
@@ -1606,6 +1665,9 @@ pub(super) async fn run(seed: SessionSeed) {
         closed: false,
         turns: JoinSet::new(),
         turn_tx,
+        turn_rx,
+        deferred: VecDeque::new(),
+        unsettled: HashMap::new(),
     };
     // Derived before any command can read the policy: the create path
     // composes the proxy's policy right after the task spawns.
@@ -1621,12 +1683,16 @@ pub(super) async fn run(seed: SessionSeed) {
         }
     }
     loop {
+        if let Some(msg) = task.deferred.pop_front() {
+            task.handle_turn_msg(msg).await;
+            continue;
+        }
         tokio::select! {
             cmd = commands.recv() => match cmd {
                 Some(cmd) => task.handle_cmd(cmd).await,
                 None => break,
             },
-            Some(msg) = turn_rx.recv() => task.handle_turn_msg(msg).await,
+            Some(msg) = task.turn_rx.recv() => task.handle_turn_msg(msg).await,
         }
         if task.closed {
             break;
@@ -1638,7 +1704,7 @@ pub(super) async fn run(seed: SessionSeed) {
     task.cancel_all_turns();
     loop {
         tokio::select! {
-            Some(_) = turn_rx.recv() => {}
+            Some(_) = task.turn_rx.recv() => {}
             joined = task.turns.join_next() => {
                 if joined.is_none() {
                     break;
@@ -2134,7 +2200,7 @@ async fn feed_transcript(
 
 /// Polls every open transcript tail once, forwarding each node's new
 /// lines as a node-keyed events op. Returns the events of the turn's own
-/// new lines, or `None` when it has no new line.
+/// new lines, or `None` when no transcript has a new line.
 async fn poll_transcripts(
     agent: &str,
     turn: u32,
@@ -2144,7 +2210,9 @@ async fn poll_transcripts(
     tx: &mpsc::Sender<TurnMsg>,
 ) -> Result<(RawTurn, Option<Vec<Event>>), Option<&'static str>> {
     let mut ops = Vec::new();
-    for (key, lines) in tails.read_new().await {
+    let nodes = tails.read_new().await;
+    let fed = !nodes.is_empty();
+    for (key, lines) in nodes {
         let (returned, events) = feed_transcript(raw, &key, lines, parser).await?;
         raw = returned;
         if !events.is_empty() {
@@ -2165,7 +2233,7 @@ async fn poll_transcripts(
     }
     let own = tails.read_own().await;
     if own.is_empty() {
-        return Ok((raw, None));
+        return Ok((raw, fed.then(Vec::new)));
     }
     let (raw, events) = feed_transcript(raw, OWN_TRANSCRIPT_KEY, own, parser).await?;
     Ok((raw, Some(events)))
@@ -2203,10 +2271,12 @@ enum Stop {
 enum Exit {
     /// By itself, with success.
     Success,
-    /// With a failure, or in a way that could not be read.
+    /// By itself, with a failure.
     Failure,
     /// Terminated because it was still running.
     Terminated,
+    /// Terminated because waiting for it failed, which reads as a failure.
+    Unread,
 }
 
 /// Classifies the end of a turn. `answered` is whether the parser held a
@@ -2214,10 +2284,11 @@ enum Exit {
 /// at its ceiling or once it is over, unless the engine reported another
 /// end. At the ceiling a reported completion alone does not count: it can
 /// be that of a step, with the next one running. A process that was
-/// terminated reads as a success, so the parsed stream alone classifies
-/// the turn.
+/// terminated because it still ran reads as a success, so the parsed stream
+/// alone classifies the turn.
 fn classify(stop: Stop, answered: bool, mut outcome: TurnOutcome, exit: Exit) -> TurnEnded {
-    let exit_ok = exit != Exit::Failure;
+    let exit_ok = matches!(exit, Exit::Success | Exit::Terminated);
+    let terminated = matches!(exit, Exit::Terminated | Exit::Unread);
     let completed =
         answered && !matches!(outcome.end, Some(TurnEnd::Failed | TurnEnd::Interrupted));
     if completed && matches!(stop, Stop::Ceiling | Stop::Over) {
@@ -2234,9 +2305,14 @@ fn classify(stop: Stop, answered: bool, mut outcome: TurnOutcome, exit: Exit) ->
         // for that alone.
         Stop::Ceiling | Stop::Over => TurnEnded::Finished {
             exit_ok: exit_ok || answered || outcome.stopped_commands.is_some(),
+            terminated,
             outcome,
         },
-        Stop::Eof => TurnEnded::Finished { outcome, exit_ok },
+        Stop::Eof => TurnEnded::Finished {
+            outcome,
+            exit_ok,
+            terminated,
+        },
         Stop::Clock(detail) => TurnEnded::ParserClock { outcome, detail },
         Stop::LineTooLong(detail) => TurnEnded::LineTooLong { outcome, detail },
         Stop::Stalled => TurnEnded::Stalled { outcome },
@@ -2245,25 +2321,22 @@ fn classify(stop: Stop, answered: bool, mut outcome: TurnOutcome, exit: Exit) ->
 
 /// Waits for the process of a turn whose stream is over to exit, inside
 /// [`EXIT_GRACE`], and returns how it ended, or `None` when the turn was
-/// cancelled meanwhile. A cancel terminates the process, and so does the
-/// end of the grace. A failed wait says nothing about the process, so it
-/// is terminated too, and reads as a failure.
+/// cancelled meanwhile and the process may still run. The end of the grace
+/// terminates it. A failed wait says nothing about the process, so it is
+/// terminated too, and reads as a failure.
 async fn wait_for_exit(
     process: &mut dyn RunningProcess,
     token: &CancellationToken,
 ) -> Option<Exit> {
     tokio::select! {
         biased;
-        () = token.cancelled() => {
-            process.terminate().await;
-            None
-        }
+        () = token.cancelled() => None,
         exited = tokio::time::timeout(EXIT_GRACE, process.wait()) => match exited {
             Ok(Ok(true)) => Some(Exit::Success),
             Ok(Ok(false)) => Some(Exit::Failure),
             Ok(Err(_)) => {
                 process.terminate().await;
-                Some(Exit::Failure)
+                Some(Exit::Unread)
             }
             Err(_elapsed) => {
                 process.terminate().await;
@@ -2490,6 +2563,25 @@ async fn report_end(
         .await;
 }
 
+/// Ends a cancelled turn. What it had spent is reported without waiting
+/// for the process to go, which can take seconds.
+async fn end_cancelled(
+    parser: Box<dyn TurnParser>,
+    process: &mut dyn RunningProcess,
+    ctl: &mut mpsc::Receiver<TurnCtl>,
+    tx: &mpsc::Sender<TurnMsg>,
+    agent: &str,
+    turn: u32,
+) {
+    let spent = tx.send(TurnMsg::Spent {
+        agent: agent.to_owned(),
+        turn,
+        outcome: parser.finish(),
+    });
+    let _ = tokio::join!(spent, process.terminate());
+    report_end(ctl, tx, agent, turn, TurnEnded::Cancelled).await;
+}
+
 /// Ends a turn whose process never starts.
 async fn refuse_turn(mut job: TurnJob, detail: &str) {
     let detail = detail.to_owned();
@@ -2596,18 +2688,19 @@ async fn run_turn(job: TurnJob) {
             restart_stall = false;
         }
         let mut fault = None;
+        // Only a deadline that was already due goes on with the count: every
+        // other arm is a line, a control message or a wait.
+        let due_before = std::mem::take(&mut due_in_a_row);
         let given = tokio::select! {
             biased;
             () = token.cancelled() => {
-                process.terminate().await;
-                report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Cancelled).await;
+                end_cancelled(parser, process.as_mut(), &mut ctl, &tx, &agent, turn).await;
                 return;
             }
             _ = reach(ceiling) => {
                 break Stop::Ceiling;
             }
             msg = ctl.recv(), if ctl_open => {
-                due_in_a_row = 0;
                 let mut events = Vec::new();
                 match apply_ctl(msg, process.as_mut(), parser.as_mut(), cut).await {
                     CtlApplied::Handed(report) => {
@@ -2630,15 +2723,14 @@ async fn run_turn(job: TurnJob) {
                     // The session classifies the end through its
                     // backstop bookkeeping, terminated or steered alike.
                     CtlApplied::Terminate => {
-                        process.terminate().await;
-                        report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Cancelled).await;
+                        end_cancelled(parser, process.as_mut(), &mut ctl, &tx, &agent, turn).await;
                         return;
                     }
                 }
                 Ok((raw, events))
             }
             (at, ahead) = reach(parser.deadline()) => {
-                due_in_a_row = if ahead { 0 } else { due_in_a_row + 1 };
+                due_in_a_row = if ahead { 0 } else { due_before + 1 };
                 let mut events = Vec::new();
                 if due_in_a_row > DUE_DEADLINES {
                     fault = Some("the parser clock never got ahead of the time");
@@ -2678,7 +2770,6 @@ async fn run_turn(job: TurnJob) {
                     // status and the parsed outcome classify what happened.
                     Ok(None) | Err(_) => break Stop::Eof,
                 };
-                due_in_a_row = 0;
                 restart_stall = true;
                 feed_output(line, raw, parser.as_mut()).await
             }
@@ -2717,7 +2808,7 @@ async fn run_turn(job: TurnJob) {
     let answered = parser.answer_waiting();
     let exit = if matches!(stop, Stop::Eof | Stop::Over) {
         let Some(exit) = wait_for_exit(process.as_mut(), &token).await else {
-            report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Cancelled).await;
+            end_cancelled(parser, process.as_mut(), &mut ctl, &tx, &agent, turn).await;
             return;
         };
         exit
@@ -4524,6 +4615,7 @@ impl SessionTask {
             return Ok(());
         }
         let reason = reason.as_deref().unwrap_or("killed by caller");
+        self.settle_turns(|_| true).await;
         self.cancel_all_turns();
         self.pendings.clear();
         // The kill ends every reporting process, so open native nodes
@@ -4862,6 +4954,7 @@ impl SessionTask {
             .unwrap_or_default()
             .max_result_retries;
         if self.invalid_submits >= max {
+            self.settle_turns(|id| id == ROOT_AGENT).await;
             // Failing the root abandons its turn, so the turn task's end
             // report drops at the stale-turn guard and never orphans the
             // nodes it opened; orphan them here first.
@@ -5957,27 +6050,16 @@ impl SessionTask {
         // A message from any turn but the agent's current one is a
         // straggler of a turn cancelled out from under it; the agent
         // may have revived onto a new turn - or a rebound engine -
-        // since, so no arm below may process it. Dropping stragglers
-        // here is what keeps resolving `engine_sessions` through the
-        // agent's current `engine_name` safe: a stale engine session
-        // id can never file under a rebound engine's key.
-        match &msg {
-            TurnMsg::Line { agent, turn, .. }
-            | TurnMsg::Session { agent, turn, .. }
-            | TurnMsg::Occupancy { agent, turn, .. }
-            | TurnMsg::Compacted { agent, turn, .. }
-            | TurnMsg::Steered { agent, turn, .. }
-            | TurnMsg::CarryDelivered { agent, turn, .. }
-            | TurnMsg::InjectRefused { agent, turn, .. }
-            | TurnMsg::Native { agent, turn, .. }
-            | TurnMsg::Questions { agent, turn, .. }
-            | TurnMsg::QuestionAnswered { agent, turn, .. }
-            | TurnMsg::Ended { agent, turn, .. } => {
-                if self.agents.get(agent).is_none_or(|a| a.turn != Some(*turn)) {
-                    return;
-                }
-            }
-            TurnMsg::RetryDue { .. } | TurnMsg::QuestionDeadline { .. } => {}
+        // since, so no arm below may process it: only what the turn had
+        // spent is taken from it. Dropping stragglers here is what keeps
+        // resolving `engine_sessions` through the agent's current
+        // `engine_name` safe: a stale engine session id can never file
+        // under a rebound engine's key.
+        if let Some((agent, turn)) = msg.source()
+            && self.agents.get(agent).is_none_or(|a| a.turn != Some(turn))
+        {
+            self.settle(&msg).await;
+            return;
         }
         match msg {
             TurnMsg::Line { agent, events, .. } => {
@@ -6050,6 +6132,7 @@ impl SessionTask {
             TurnMsg::QuestionDeadline { id } => {
                 self.on_question_deadline(&id).await;
             }
+            TurnMsg::Spent { .. } => self.settle(&msg).await,
             TurnMsg::Ended { agent, ended, .. } => {
                 self.expire_native_questions(&agent).await;
                 self.on_turn_ended(&agent, ended).await;
@@ -6060,9 +6143,94 @@ impl SessionTask {
         }
     }
 
+    /// Records what a cut turn had spent, when the message is the first to
+    /// report that, and nothing else of its outcome: neither its text nor
+    /// its end. The `usage` event of a root turn is no place to fork at
+    /// until the turn's end is anchored.
+    async fn settle(&mut self, msg: &TurnMsg) {
+        let (id, turn, outcome) = match msg {
+            TurnMsg::Spent {
+                agent,
+                turn,
+                outcome,
+            } => (agent, turn, Some(outcome)),
+            TurnMsg::Ended { agent, turn, ended } => (agent, turn, ended.outcome()),
+            _ => return,
+        };
+        let engine = self.unsettled.remove(turn);
+        let (Some(engine), Some(outcome)) = (engine, outcome) else {
+            return;
+        };
+        if outcome.usage.is_none() && outcome.reported_totals.is_none() {
+            return;
+        }
+        // A later turn that now runs on the same engine session started from
+        // the same baseline, so the totals it reports cover this turn too.
+        // When it is cut before it reports any, the next turn that does
+        // covers both.
+        if outcome.reported_totals.is_some()
+            && self.agents.get(id).is_some_and(|agent| {
+                agent.turn.is_some_and(|current| current != *turn)
+                    && agent.engine_name == engine
+                    && agent.engine_sessions.get(&engine) == outcome.engine_session.as_ref()
+            })
+        {
+            return;
+        }
+        let usage = self.record_spent(id, &engine, outcome).await;
+        if id == ROOT_AGENT
+            && let Some(root) = self.agents.get_mut(id)
+        {
+            root.unanchored.extend(usage);
+        }
+        self.sync_meta().await;
+    }
+
+    /// Cancels the running turns of the agents `cut` picks, which the caller
+    /// is about to end, and records what they had spent, so that it is on
+    /// the log ahead of that end. Turns that were cut before and have not
+    /// reported yet count too.
+    ///
+    /// A cancelled turn reports at once, and one whose process was already
+    /// being stopped when that is done. What has not come within
+    /// [`SPENT_WAIT`] is recorded behind the end. A broken session records
+    /// nothing, so it does not wait. The other messages of the cut turns are
+    /// dropped, and those of anything else are handled after the caller.
+    async fn settle_turns(&mut self, cut: impl Fn(&str) -> bool) {
+        let mut turns: HashSet<u32> = self.unsettled.keys().copied().collect();
+        for (id, agent) in &self.agents {
+            if cut(id) {
+                if let Some(token) = &agent.running {
+                    token.cancel();
+                }
+            } else if let Some(turn) = agent.turn {
+                turns.remove(&turn);
+            }
+        }
+        let until = Instant::now() + SPENT_WAIT;
+        let mut earlier = std::mem::take(&mut self.deferred);
+        while !self.broken
+            && self.deferred.len() < DEFERRED_MAX
+            && turns.iter().any(|turn| self.unsettled.contains_key(turn))
+        {
+            let msg = match earlier.pop_front() {
+                Some(msg) => msg,
+                None => match timeout_at(until, self.turn_rx.recv()).await {
+                    Ok(Some(msg)) => msg,
+                    _ => break,
+                },
+            };
+            match msg.source() {
+                Some((_, turn)) if turns.contains(&turn) => self.settle(&msg).await,
+                _ => self.deferred.push_back(msg),
+            }
+        }
+        self.deferred.append(&mut earlier);
+    }
+
     /// Requeues a steer the running turn refused after it was answered
     /// injected. Its `agent.input` was recorded at accept, so the text
-    /// queues at the back carrying that row's seq - the turn that
+    /// queues in accept order carrying that row's seq - the turn that
     /// delivers it lists it - and the drain records no second input. The
     /// queue gets the text as it was recorded; the turn may have been
     /// handed a cut one.
@@ -6070,7 +6238,7 @@ impl SessionTask {
         if let Some(entry) = self.agents.get_mut(&agent) {
             let sent = entry.injected.iter().position(|q| q.seq == Some(seq));
             let whole = sent.map(|at| entry.injected.remove(at));
-            entry.queue.push_back(whole.unwrap_or(QueuedInput {
+            entry.requeue(whole.unwrap_or(QueuedInput {
                 text,
                 seq: Some(seq),
                 ..QueuedInput::default()
@@ -6684,6 +6852,10 @@ impl SessionTask {
             agent.ctl = None;
             agent.stall_hold = None;
             agent.turn_steer = None;
+            // The harvest below records what the turn spent.
+            if let Some(turn) = agent.turn {
+                self.unsettled.remove(&turn);
+            }
             let before = &agent.before_turn;
             (requested, before.session.is_some(), before.nudge)
         };
@@ -6735,7 +6907,19 @@ impl SessionTask {
             Some(outcome) => self.harvest(id, outcome).await,
             None => None,
         };
+        // The end of an answered turn whose process is being terminated is
+        // not settled yet, so an interrupt still wins over it.
+        let interrupted_in_time = interrupt_requested
+            && !backstop
+            && matches!(
+                ended,
+                TurnEnded::Finished {
+                    terminated: true,
+                    ..
+                }
+            );
         if ended.completed()
+            && !interrupted_in_time
             && let Some(stopped) = ended.outcome().and_then(|o| o.stopped_commands)
         {
             self.emit(Event::Log(Log {
@@ -6860,7 +7044,9 @@ impl SessionTask {
                 )
                 .await;
             }
-            TurnEnded::Finished { outcome, exit_ok } => {
+            TurnEnded::Finished {
+                outcome, exit_ok, ..
+            } => {
                 let rate = outcome.rate_limit;
                 let overload = outcome.overload;
                 match (exit_ok, outcome.end) {
@@ -6938,6 +7124,9 @@ impl SessionTask {
                                 .await;
                         }
                     }
+                    (true, Some(TurnEnd::Completed)) if interrupted_in_time => {
+                        self.on_operator_interrupt(id).await;
+                    }
                     (true, Some(TurnEnd::Completed)) => {
                         if let Some(agent) = self.agents.get_mut(id) {
                             if let Some(turn) = &mut agent.input_turn {
@@ -6997,8 +7186,7 @@ impl SessionTask {
             return;
         };
         for sent in std::mem::take(&mut agent.injected) {
-            let later = agent.queue.iter().position(|q| q.seq > sent.seq);
-            agent.queue.insert(later.unwrap_or(agent.queue.len()), sent);
+            agent.requeue(sent);
         }
         agent.undelivered = entries.len();
         agent.repeat = nudge.filter(|_| entries.is_empty());
@@ -7121,36 +7309,40 @@ impl SessionTask {
     }
 
     /// Records what a turn's stream reported: the engine session id, the
-    /// final text, usage (emitted and counted against the budget), and
-    /// the engine's reported session totals as the next turn's baseline.
-    /// Returns the seq of the usage event.
+    /// final text and what the turn spent. Returns the seq of the usage
+    /// event.
     async fn harvest(&mut self, id: &str, outcome: &TurnOutcome) -> Option<u64> {
-        let usage = {
-            let agent = self.agents.get_mut(id)?;
-            if let Some(session) = &outcome.engine_session {
-                agent
-                    .engine_sessions
-                    .insert(agent.engine_name.clone(), session.clone());
-            }
-            if let Some(text) = &outcome.final_text {
-                agent.last_text = Some(text.clone());
-            }
-            if let Some(usage) = &outcome.usage {
-                agent.spent_usd += usage.cost_usd.unwrap_or(0.0);
-            }
-            if let (Some(session), Some(totals)) =
-                (&outcome.engine_session, &outcome.reported_totals)
-            {
-                agent.usage_baselines.insert(
-                    agent.engine_name.clone(),
-                    UsageBaseline {
-                        session: session.clone(),
-                        totals: totals.clone(),
-                    },
-                );
-            }
-            outcome.usage.clone()?
-        };
+        let agent = self.agents.get_mut(id)?;
+        let engine = agent.engine_name.clone();
+        if let Some(session) = &outcome.engine_session {
+            agent
+                .engine_sessions
+                .insert(engine.clone(), session.clone());
+        }
+        if let Some(text) = &outcome.final_text {
+            agent.last_text = Some(text.clone());
+        }
+        self.record_spent(id, &engine, outcome).await
+    }
+
+    /// Records what a turn on `engine` spent: its cost against the budget,
+    /// the engine's session totals as the baseline, and the `usage` event,
+    /// whose seq it returns.
+    async fn record_spent(&mut self, id: &str, engine: &str, outcome: &TurnOutcome) -> Option<u64> {
+        let agent = self.agents.get_mut(id)?;
+        if let Some(usage) = &outcome.usage {
+            agent.spent_usd += usage.cost_usd.unwrap_or(0.0);
+        }
+        if let (Some(session), Some(totals)) = (&outcome.engine_session, &outcome.reported_totals) {
+            agent.usage_baselines.insert(
+                engine.to_owned(),
+                UsageBaseline {
+                    session: session.clone(),
+                    totals: totals.clone(),
+                },
+            );
+        }
+        let usage = outcome.usage.clone()?;
         self.emit(Event::Usage(Usage {
             agent_id: id.to_owned(),
             input_tokens: usage.input_tokens,
@@ -7168,9 +7360,9 @@ impl SessionTask {
     /// Every settle is a boundary except that of a turn whose input was
     /// never delivered, which the caller leaves out: a boundary there
     /// would put a consumed-but-undelivered input inside an inherited
-    /// prefix. Only a clean settle - the process exited ok, the engine
-    /// reported the turn completed, and nothing was stopped to end it -
-    /// may carry the native extension, and only when the adapter resolves
+    /// prefix. Only a clean settle - the process exited ok by itself, the
+    /// engine reported the turn completed, and nothing was stopped to end
+    /// it - may carry the native extension, and only when the adapter resolves
     /// a native transcript, which the engine of a stopped turn can leave
     /// torn. Any failure on that path degrades to a boundary-only anchor
     /// and never fails the settle.
@@ -7178,7 +7370,15 @@ impl SessionTask {
         if id != ROOT_AGENT {
             return;
         }
+        let by_itself = matches!(
+            ended,
+            TurnEnded::Finished {
+                terminated: false,
+                ..
+            }
+        );
         let clean = ended.completed()
+            && by_itself
             && ended
                 .outcome()
                 .is_some_and(|o| o.stopped_commands.is_none());
@@ -8001,6 +8201,7 @@ impl SessionTask {
         let (hold_tx, hold_rx) = watch::channel(false);
         if let Some(agent) = self.agents.get_mut(id) {
             agent.turn = Some(turn);
+            self.unsettled.insert(turn, agent.engine_name.clone());
             agent.running = Some(token.clone());
             agent.ctl = Some(ctl_tx);
             agent.stall_hold = Some(hold_tx);
@@ -8591,6 +8792,10 @@ impl SessionTask {
     /// agents already completed or failed stay answerable; those of the
     /// descendants killed here end with them.
     async fn complete(&mut self, armed: ArmedResult, reason: &str) {
+        // What the root's turn left is stored ahead of a wait that can take
+        // seconds.
+        self.sync_meta().await;
+        self.settle_turns(|_| true).await;
         // The teardown ends every reporting process, so open native
         // nodes close orphaned, never killed.
         self.orphan_all_native_nodes().await;

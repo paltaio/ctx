@@ -78,7 +78,7 @@ pub struct SessionSendOk {
     /// cancel was not already requested, or cancelled a pending retry.
     /// How the turn settled is on the log: a `turn.interrupted`, or the
     /// turn's normal end when its end report was already in flight, so a
-    /// turn that completed stays completed.
+    /// turn that completed by itself stays completed.
     pub interrupted: bool,
 }
 

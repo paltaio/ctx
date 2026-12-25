@@ -195,8 +195,8 @@ pub struct AgentMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_turn: Option<InputTurnMeta>,
     /// The seqs of the root's `usage` events past its newest anchor whose
-    /// turns never reached the engine. A fork does not take one for a
-    /// conversation boundary.
+    /// turns never reached the engine or were cut without an anchor. A fork
+    /// does not take one for a conversation boundary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unanchored: Vec<u64>,
 }

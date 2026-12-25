@@ -50,7 +50,7 @@ pub enum ForkError {
 /// Boundaries come from the root agent's stamped anchors; root `usage`
 /// events past the newest anchor (the whole log when no anchor exists)
 /// mark settled turn ends best-effort and resolve carry-only, except those
-/// the meta names as turns that never reached the engine.
+/// the meta lists as unanchored.
 ///
 /// # Errors
 ///

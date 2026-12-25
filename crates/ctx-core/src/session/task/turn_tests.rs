@@ -4,7 +4,7 @@
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
 use std::assert_matches;
-use std::io;
+use std::io::{self, Write as _};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use async_trait::async_trait;
@@ -28,6 +28,18 @@ struct MemoryProcess {
     stdin: mpsc::Sender<Vec<u8>>,
     /// How often its output was polled.
     polls: Arc<AtomicU32>,
+    leaves: Leaves,
+}
+
+/// What a process does once its stream is over.
+#[derive(Debug, Clone, Copy)]
+enum Leaves {
+    /// Exits with success.
+    Exits,
+    /// Its exit cannot be read.
+    Unread,
+    /// Stays until it is terminated.
+    Stays,
 }
 
 #[async_trait]
@@ -50,7 +62,11 @@ impl RunningProcess for MemoryProcess {
     }
 
     async fn wait(&mut self) -> io::Result<bool> {
-        Ok(true)
+        match self.leaves {
+            Leaves::Exits => Ok(true),
+            Leaves::Unread => Err(io::Error::other("no exit")),
+            Leaves::Stays => std::future::pending().await,
+        }
     }
 
     async fn terminate(&mut self) {}
@@ -92,13 +108,14 @@ fn steer(text: &str) -> TurnCtl {
     }
 }
 
-/// How a turn ended, how long it took, what its parser said, and the
-/// steers it sent back.
+/// How a turn ended, how long it took, what its parser said, the steers it
+/// sent back, and the nodes it opened.
 struct Ended {
     end: TurnEnded,
     after: Duration,
     said: Vec<String>,
     refused: Vec<String>,
+    opened: Vec<String>,
 }
 
 impl Turn {
@@ -130,6 +147,7 @@ impl Turn {
             lines: lines_rx,
             stdin: stdin_tx,
             polls: Arc::clone(&polls),
+            leaves: parser.leaves,
         };
         let (tx, messages) = mpsc::channel(64);
         let (ctl, ctl_rx) = mpsc::channel(8);
@@ -178,6 +196,7 @@ impl Turn {
     async fn ended(&mut self) -> Ended {
         let mut said = Vec::new();
         let mut refused = Vec::new();
+        let mut opened = Vec::new();
         let end = tokio::time::timeout(TURN_MAX * 2, async {
             loop {
                 match self.messages.recv().await.unwrap() {
@@ -188,6 +207,12 @@ impl Turn {
                         }));
                     }
                     TurnMsg::InjectRefused { text, .. } => refused.push(text),
+                    TurnMsg::Native { ops, .. } => {
+                        opened.extend(ops.into_iter().filter_map(|op| match op {
+                            NativeOp::Open { key, .. } => Some(key),
+                            _ => None,
+                        }));
+                    }
                     TurnMsg::Ended { ended, .. } => break ended,
                     _ => {}
                 }
@@ -199,6 +224,7 @@ impl Turn {
             after: self.started.elapsed(),
             said,
             refused,
+            opened,
         }
     }
 }
@@ -218,7 +244,7 @@ enum Reached {
     Creeps(u32),
 }
 
-/// A parser that obeys the words it is given in a line, a steer or its own
+/// A parser that obeys the words it is given in a line, a steer or a
 /// transcript, and reports each one, and each deadline, with the second it
 /// got it in.
 struct Script {
@@ -233,6 +259,9 @@ struct Script {
     end: Option<TurnEnd>,
     own: Option<String>,
     frames: Vec<String>,
+    nodes: Vec<NativeOp>,
+    /// What its process does at the end.
+    leaves: Leaves,
     /// Reports that wait for a call that returns events.
     said: Vec<Event>,
 }
@@ -250,6 +279,8 @@ impl Script {
             end: Some(TurnEnd::Completed),
             own: None,
             frames: Vec::new(),
+            nodes: Vec::new(),
+            leaves: Leaves::Exits,
             said: Vec::new(),
         }
     }
@@ -280,6 +311,20 @@ impl Script {
             "over" => self.over = true,
             "unfinished" => self.end = None,
             "own" => self.own = words.next().map(str::to_owned),
+            // A node under the path of its transcript.
+            "node" => {
+                let path = words.next().unwrap().to_owned();
+                self.nodes.push(NativeOp::Open {
+                    key: path.clone(),
+                    parent: None,
+                    name: None,
+                    model: None,
+                    phase_index: None,
+                    phase_title: None,
+                    transcript: Some(path),
+                    turn_live: true,
+                });
+            }
             "frame" => self.frames.push(words.next().unwrap().to_owned()),
             _ => {}
         }
@@ -293,8 +338,12 @@ impl TurnParser for Script {
     }
 
     fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
-        assert_eq!(key, OWN_TRANSCRIPT_KEY);
+        assert_matches!(key, OWN_TRANSCRIPT_KEY | "n.jsonl");
         self.feed_line(line)
+    }
+
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        std::mem::take(&mut self.nodes)
     }
 
     fn engine_session(&self) -> Option<String> {
@@ -449,6 +498,27 @@ async fn parser_deadline_contract() {
     assert_matches!(ended.end, TurnEnded::Stalled { .. });
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_transcript_line_ends_a_row_of_overdue_deadlines() {
+    for (names, file) in [("own t.jsonl", "t.jsonl"), ("node n.jsonl", "n.jsonl")] {
+        let mut turn = Turn::start(Script::new(Reached::Handles));
+        turn.hold.send(true).unwrap();
+        turn.line(names);
+        let path = turn.dir.path().join(file);
+        let mut file = std::fs::File::create(path).unwrap();
+        let write = async {
+            for _ in 0..40 {
+                tokio::time::sleep(SEC).await;
+                file.write_all(b"due 0\n").unwrap();
+            }
+        };
+        let (ended, ()) = tokio::join!(turn.ended(), write);
+        assert_matches!(ended.end, TurnEnded::Overran { .. }, "{names}");
+        let reached = ended.said.iter().filter(|s| s.starts_with("deadline"));
+        assert_eq!(reached.count(), 40, "{names}");
+    }
+}
+
 /// Set in the process that runs a test alone.
 const ALONE: &str = "CTX_TEST_ALONE";
 
@@ -530,6 +600,12 @@ async fn deadlines_and_transcript_lines_leave_the_stall_limit() {
     assert_matches!(ended.end, TurnEnded::Stalled { .. });
     assert_eq!(ended.after, STALL);
     assert_eq!(ended.said.len(), 6, "{:?}", ended.said);
+
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    turn.line("later 4 frame f");
+    let ended = turn.ended().await;
+    assert_eq!(turn.stdin.recv().await.unwrap(), b"f\n");
+    assert_eq!(ended.after, STALL);
 }
 
 /// Every control message, with the text a parser takes or refuses.
@@ -607,9 +683,9 @@ async fn a_wait_does_not_suspend_the_ceiling() {
 
 #[tokio::test(start_paused = true)]
 async fn everything_a_parser_is_given_can_send_frames_and_end_the_turn() {
-    for source in ["line", "steer", "transcript", "deadline"] {
+    for source in ["line", "steer", "t.jsonl", "n.jsonl", "deadline"] {
         let mut turn = Turn::start(Script::new(Reached::Handles));
-        let (lines, own) = (turn.lines.clone(), turn.dir.path().join("t.jsonl"));
+        let (lines, file) = (turn.lines.clone(), turn.dir.path().join(source));
         let ctl = turn.ctl.clone();
         let give = |text: &str| match source {
             "line" => lines.send(text.to_owned()).unwrap(),
@@ -617,9 +693,10 @@ async fn everything_a_parser_is_given_can_send_frames_and_end_the_turn() {
             // One whole second ahead of the call.
             "deadline" if text == "over" => lines.send("later 3 over".to_owned()).unwrap(),
             "deadline" => lines.send(format!("later 2 {text}")).unwrap(),
-            _ => std::fs::write(&own, format!("{text}\n")).unwrap(),
+            _ => std::fs::write(&file, format!("{text}\n")).unwrap(),
         };
         turn.line("own t.jsonl");
+        turn.line("node n.jsonl");
         tokio::time::sleep(SEC).await;
         give("frame f");
         assert_eq!(turn.stdin.recv().await.unwrap(), b"f\n", "{source}");
@@ -628,6 +705,41 @@ async fn everything_a_parser_is_given_can_send_frames_and_end_the_turn() {
         assert_matches!(ended.end, TurnEnded::Finished { .. }, "{source}");
         assert!(ended.after <= SEC * 3, "{source}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answered_turn_tells_whether_its_process_was_stopped() {
+    for (leaves, stopped) in [
+        (Leaves::Exits, false),
+        (Leaves::Unread, true),
+        (Leaves::Stays, true),
+    ] {
+        for over in [true, false] {
+            let mut parser = Script::new(Reached::Handles);
+            parser.leaves = leaves;
+            let mut turn = Turn::start(parser);
+            turn.line("answered");
+            if over {
+                turn.line("over");
+            } else {
+                turn.lines = mpsc::unbounded_channel().0;
+            }
+            let ended = turn.ended().await;
+            assert_matches!(
+                ended.end,
+                TurnEnded::Finished { terminated, .. } if terminated == stopped,
+                "{leaves:?}, over {over}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_line_of_a_node_can_open_another_node() {
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    turn.line("node n.jsonl");
+    tokio::time::sleep(SEC).await;
+    std::fs::write(turn.dir.path().join("n.jsonl"), "node m.jsonl\n").unwrap();
+    assert_eq!(turn.ended().await.opened, ["n.jsonl", "m.jsonl"]);
 }
 
 #[tokio::test(start_paused = true)]

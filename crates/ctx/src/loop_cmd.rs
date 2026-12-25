@@ -9,9 +9,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::config::{Config, LoopSessionConfig, SessionDefaults};
+use ctx::store::{Store, StoreError};
 use ctx::wire::{Caps, Event, Policies, SessionState};
 use ctx::{Ctx, Session, SessionSpec};
 use serde::Deserialize;
@@ -469,11 +471,23 @@ pub(crate) async fn drive(
             out,
             &json!({"event": "iteration.started", "iteration": iteration, "session": sess.id()}),
         );
-        let end = run_iteration(&sess, plan, input, out, &mut spent).await;
+        let mut seen = 0.0;
+        let end = run_iteration(&sess, plan, input, out, &mut seen).await;
         // The iteration's sandbox never outlives it.
         if let Err(e) = sess.kill().await {
             warn(out, &format!("session {} kill failed: {e}", sess.id()));
         }
+        spent += match logged_cost(ctx.store(), sess.id().to_owned()).await {
+            Ok(cost) => cost,
+            Err(e) => {
+                let id = sess.id();
+                warn(
+                    out,
+                    &format!("the cost of session {id} cannot be read, {seen} USD counted: {e}"),
+                );
+                seen
+            }
+        };
         let end = end?;
         if end.stopped {
             finished(out, "operator_stop", iteration);
@@ -519,6 +533,26 @@ pub(crate) async fn drive(
             return Ok(EXIT_STALLED);
         }
         prev_head = Some(head);
+    }
+}
+
+/// The cost of every agent of a session, read once its turns have ended.
+/// The kill logs what the running ones had spent, past the event the
+/// iteration ended at.
+async fn logged_cost(store: Arc<dyn Store>, sid: String) -> Result<f64, String> {
+    let read = move || {
+        let mut cost = 0.0;
+        store.scan_events(&sid, &mut |frame| {
+            if let Ok(Event::Usage(usage)) = Event::decode(&frame.r#type, &frame.data) {
+                cost += usage.cost_usd.unwrap_or(0.0);
+            }
+            true
+        })?;
+        Ok::<_, StoreError>(cost)
+    };
+    match tokio::task::spawn_blocking(read).await {
+        Ok(cost) => cost.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -579,13 +613,15 @@ fn question_timeout_end() -> IterationEnd {
 }
 
 /// Consumes one session's events until it completes or fails, relaying
-/// the stdio surface and applying operator commands as they arrive.
+/// the stdio surface and applying operator commands as they arrive. `seen`
+/// adds up the cost on the way, which counts only when the log cannot be
+/// read afterwards.
 async fn run_iteration(
     sess: &Session,
     plan: &Plan,
     input: &mut mpsc::UnboundedReceiver<String>,
     out: &mpsc::UnboundedSender<String>,
-    spent: &mut f64,
+    seen: &mut f64,
 ) -> Result<IterationEnd, String> {
     let mut events = sess.events();
     let mut raw: Option<Value> = None;
@@ -654,7 +690,7 @@ async fn run_iteration(
             Event::QuestionExpired(q) => {
                 pending.remove(&q.question_id);
             }
-            Event::Usage(usage) => *spent += usage.cost_usd.unwrap_or(0.0),
+            Event::Usage(usage) => *seen += usage.cost_usd.unwrap_or(0.0),
             Event::SessionResult(r) => {
                 // Latest wins, matching session.result semantics. A
                 // payload the loop schema validated but the driver
@@ -846,18 +882,21 @@ async fn git_head(workspace: &Path) -> Option<String> {
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 mod tests {
-    use std::sync::Arc;
     use std::time::Duration;
 
     use ctx::engine::Engine;
     use ctx::sandbox::SandboxDriver;
-    use ctx::wire::QuestionPolicy;
+    use ctx::store::FsStore;
+    use ctx::wire::{EngineDeathPolicy, QuestionPolicy};
     use tokio::task::JoinHandle;
 
     use super::*;
 
     use crate::common_driver::FakeDriver;
-    use crate::common_fake::{EXIT_OK, ScriptEngine, final_line, lines, long_turn, sleep_line};
+    use crate::common_fake::{
+        EXIT_OK, FaultStore, ScriptEngine, final_line, lines, long_turn, sleep_line, spawn_spec,
+        text_line, usage_line,
+    };
     use crate::common_helper::{call, request};
 
     fn args(pairs: &[&str]) -> Vec<String> {
@@ -1262,9 +1301,22 @@ mod tests {
     }
 
     async fn start(plan: Plan, scripts: &[String]) -> Loop {
-        let state = tempfile::tempdir().unwrap();
+        start_over(tempfile::tempdir().unwrap(), None, plan, scripts).await
+    }
+
+    /// Starts a loop over a state dir, with its own store when one is given.
+    async fn start_over(
+        state: tempfile::TempDir,
+        store: Option<Arc<FaultStore>>,
+        plan: Plan,
+        scripts: &[String],
+    ) -> Loop {
         let engine = ScriptEngine::new(scripts);
-        let ctx = Ctx::builder()
+        let mut builder = Ctx::builder();
+        if let Some(store) = store {
+            builder = builder.store(store);
+        }
+        let ctx = builder
             .config(Config {
                 state_dir: state.path().to_owned(),
                 ..Config::default()
@@ -1503,6 +1555,112 @@ mod tests {
         let last = next_event(&mut lp.output, "loop.finished").await;
         assert_eq!(last["cause"], "budget_cap");
         assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_CAPPED);
+    }
+
+    /// Starts a loop with a cap of 0.05 and returns it with its first
+    /// session, once a child of that session has spent 0.1 and still runs.
+    async fn over_the_cap(mut driver_plan: Plan, root_end: &[&str]) -> (Loop, String) {
+        driver_plan.max_budget_usd = Some(0.05);
+        driver_plan.max_iterations = Some(2);
+        let mut root = vec![sleep_line(4000)];
+        root.extend(root_end.iter().map(|line| (*line).to_owned()));
+        let child = lines(&[usage_line(0.1), text_line("spent"), sleep_line(30_000)]);
+        let mut lp = start(driver_plan, &[lines(&root), child]).await;
+        let started = next_event(&mut lp.output, "iteration.started").await;
+        let sid = started["session"].as_str().unwrap().to_owned();
+        // The first script is the root's, so its turn has to come first.
+        root_token(&lp.ctx, &sid).await;
+        while lp.engine.specs().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let manager = lp.ctx.manager();
+        manager
+            .spawn_agent(&sid, "a1", spawn_spec("help"))
+            .await
+            .unwrap();
+        let mut events = lp.ctx.session(&sid).await.unwrap().events();
+        while !matches!(events.next().await, Some(Event::AgentText(t)) if t.text == "spent") {}
+        (lp, sid)
+    }
+
+    async fn assert_budget_cap(mut lp: Loop, iterations: u64) {
+        let last = next_event(&mut lp.output, "loop.finished").await;
+        assert_eq!(last["cause"], "budget_cap");
+        assert_eq!(last["iterations"], iterations);
+        assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_CAPPED);
+    }
+
+    #[tokio::test]
+    async fn the_cost_of_an_iteration_counts_once_against_the_budget_cap() {
+        let workspace = git_workspace().await;
+        let mut driver_plan = plan(workspace.path());
+        driver_plan.max_budget_usd = Some(0.15);
+        driver_plan.max_iterations = Some(3);
+        let costly = lines(&[sleep_line(1500), usage_line(0.1), EXIT_OK.to_owned()]);
+        let mut lp = start(driver_plan, &[costly.clone(), costly.clone(), costly]).await;
+        for _ in 0..2 {
+            let started = next_event(&mut lp.output, "iteration.started").await;
+            let sid = started["session"].as_str().unwrap().to_owned();
+            // A new HEAD per iteration keeps the stall guard quiet.
+            let identity = ["-c", "user.email=loop@test", "-c", "user.name=loop"];
+            let commit = ["commit", "-q", "--allow-empty", "-m", "work"];
+            git(workspace.path(), &[&identity[..], &commit].concat())
+                .await
+                .unwrap();
+            submit(&lp.ctx, &sid, done(false)).await;
+        }
+        assert_budget_cap(lp, 2).await;
+    }
+
+    #[tokio::test]
+    async fn the_cost_of_a_child_cut_at_the_end_counts_against_the_budget_cap() {
+        let workspace = tempfile::tempdir().unwrap();
+        let end = [&final_line("done"), EXIT_OK];
+        let (lp, sid) = over_the_cap(plan(workspace.path()), &end).await;
+        submit(&lp.ctx, &sid, done(false)).await;
+        assert_budget_cap(lp, 1).await;
+    }
+
+    /// The child of a failed root runs until the loop kills the session.
+    #[tokio::test]
+    async fn the_cost_of_a_child_counts_against_the_budget_cap_after_a_rejected_result() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut driver_plan = plan(workspace.path());
+        driver_plan.caps.max_result_retries = 1;
+        let (lp, sid) = over_the_cap(driver_plan, &[EXIT_OK]).await;
+        let manager = lp.ctx.manager();
+        let rejected = manager.submit_result(&sid, "a1", json!("no")).await;
+        rejected.unwrap_err();
+        assert_budget_cap(lp, 1).await;
+    }
+
+    #[tokio::test]
+    async fn the_cost_of_a_child_counts_against_the_budget_cap_after_the_root_engine_died() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut driver_plan = plan(workspace.path());
+        driver_plan.policies.engine_death = Some(EngineDeathPolicy { resume_attempts: 0 });
+        let (lp, _) = over_the_cap(driver_plan, &["#exit 1"]).await;
+        assert_budget_cap(lp, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_log_that_cannot_be_read_again_keeps_the_cost_seen() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut driver_plan = plan(workspace.path());
+        driver_plan.max_budget_usd = Some(0.05);
+        driver_plan.max_iterations = Some(2);
+        let state = tempfile::tempdir().unwrap();
+        let store = FaultStore::new(Arc::new(FsStore::open(state.path()).unwrap()));
+        store.fail_next_scan();
+        let costly = lines(&[sleep_line(500), usage_line(0.1), EXIT_OK.to_owned()]);
+        let mut lp = start_over(state, Some(store), driver_plan, &[costly]).await;
+        let started = next_event(&mut lp.output, "iteration.started").await;
+        let sid = started["session"].as_str().unwrap().to_owned();
+        submit(&lp.ctx, &sid, done(false)).await;
+        let warning = next_event(&mut lp.output, "log").await;
+        let message = warning["message"].as_str().unwrap();
+        assert!(message.contains("cannot be read"), "{message}");
+        assert_budget_cap(lp, 1).await;
     }
 
     #[tokio::test]

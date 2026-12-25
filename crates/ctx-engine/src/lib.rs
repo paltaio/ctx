@@ -979,6 +979,10 @@ pub trait TurnParser: Send {
     ///
     /// Under [`OWN_TRANSCRIPT_KEY`] the line comes from
     /// [`TurnParser::own_transcript`].
+    ///
+    /// The sandbox can write every transcript. A line may add detail and
+    /// nodes, end a wait and move a deadline, so it can change when the turn
+    /// ends. It must never decide how the turn ends, its usage or its cost.
     fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
         let _ = (key, line);
         Vec::new()
@@ -1002,16 +1006,13 @@ pub trait TurnParser: Send {
     /// about 1 MiB, once the process of a turn that was not cancelled is
     /// gone. Those lines still add detail but no longer change when or how
     /// the turn ends.
-    ///
-    /// The sandbox can write the file. Its lines may add detail and nodes
-    /// and move a deadline, and must never decide the turn's end, usage or
-    /// cost.
     fn own_transcript(&self) -> Option<String> {
         None
     }
 
     /// When the parser wants [`TurnParser::on_deadline`] called, if at all.
-    /// Read again after everything the parser is given.
+    /// Read again after everything the parser is given. A deadline does not
+    /// suspend the caller's limit on silence.
     fn deadline(&self) -> Option<Instant> {
         None
     }
@@ -1020,7 +1021,7 @@ pub trait TurnParser: Send {
     /// returns the events that yields. It must clear the deadline or move
     /// it later. A deadline that is already due fires at once, at most 32
     /// times in a row; a parser that breaks either rule ends its turn as an
-    /// engine death.
+    /// engine death. Frames queued here do not restart the limit on silence.
     fn on_deadline(&mut self) -> Vec<Event> {
         Vec::new()
     }
@@ -1038,8 +1039,11 @@ pub trait TurnParser: Send {
     /// and at most background work is left. That includes a final answer
     /// with nothing left running. A turn that reaches its time limit
     /// or is declared over then counts as completed, with what
-    /// [`TurnParser::finish`] returns. False once the engine reported that
-    /// the turn failed or was interrupted; such an end stands.
+    /// [`TurnParser::finish`] returns, so the final text is filled before
+    /// this turns true. False once the engine reported that the turn failed
+    /// or was interrupted; such an end stands. Also false from an accepted
+    /// steer until the engine has answered it: a turn that completes does
+    /// not send the text again.
     fn answer_waiting(&self) -> bool {
         false
     }
@@ -1048,6 +1052,10 @@ pub trait TurnParser: Send {
     /// with a trailing newline; drained after every fed line, control
     /// message and deadline. Empty for engines whose turns take no
     /// mid-turn input.
+    ///
+    /// A frame can be lost without notice, when the process ends or the turn
+    /// is cut before it is read. Only a reply of the engine proves that it
+    /// arrived.
     fn take_stdin(&mut self) -> Vec<String> {
         Vec::new()
     }
@@ -1073,7 +1081,15 @@ pub trait TurnParser: Send {
         None
     }
 
-    /// Ends the turn at stream EOF and returns the collected metadata.
+    /// Ends the turn and returns the collected metadata, with the usage
+    /// reported so far, also before the engine's terminal signal. Called at
+    /// the end of the stream, once [`TurnParser::turn_over`] declares the
+    /// turn over, and also when the caller cuts the turn: at its time limit,
+    /// after a stall, on a fault of the parser's deadline, a line over the
+    /// cap or a failed raw log, and on a cancel. Of a cancelled turn only the
+    /// usage counts, and the reported totals together with the engine session
+    /// they belong to: totals without a session are not kept, and the next
+    /// turn would count them again.
     fn finish(self: Box<Self>) -> TurnOutcome;
 }
 

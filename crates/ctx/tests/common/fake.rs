@@ -939,6 +939,8 @@ impl RunningProcess for GatedProcess {
 pub(crate) struct HoldingRunner {
     inner: LocalProcessRunner,
     gate: Arc<Semaphore>,
+    /// Holds a permit for each terminate that has begun.
+    begun: Arc<Semaphore>,
     hold_next: AtomicBool,
 }
 
@@ -947,6 +949,7 @@ impl HoldingRunner {
         Arc::new(Self {
             inner: LocalProcessRunner::with_bin_dir(bin_dir()),
             gate: Arc::new(Semaphore::new(0)),
+            begun: Arc::new(Semaphore::new(0)),
             hold_next: AtomicBool::new(false),
         })
     }
@@ -954,6 +957,13 @@ impl HoldingRunner {
     /// Arms the hold for the next spawned process.
     pub(crate) fn hold_next_spawn(&self) {
         self.hold_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits until a held process is being terminated.
+    pub(crate) async fn terminating(&self) {
+        let begun = tokio::time::timeout(Duration::from_secs(10), self.begun.acquire());
+        let begun = begun.await.expect("nothing was terminated");
+        begun.unwrap().forget();
     }
 
     /// Lets one parked terminate proceed.
@@ -974,6 +984,7 @@ impl ProcessRunner for HoldingRunner {
             return Ok(Box::new(HoldingProcess {
                 inner: process,
                 gate: Arc::clone(&self.gate),
+                begun: Arc::clone(&self.begun),
             }));
         }
         Ok(process)
@@ -983,6 +994,7 @@ impl ProcessRunner for HoldingRunner {
 struct HoldingProcess {
     inner: Box<dyn RunningProcess>,
     gate: Arc<Semaphore>,
+    begun: Arc<Semaphore>,
 }
 
 #[async_trait]
@@ -1000,6 +1012,7 @@ impl RunningProcess for HoldingProcess {
     }
 
     async fn terminate(&mut self) {
+        self.begun.add_permits(1);
         self.gate.acquire().await.unwrap().forget();
         self.inner.terminate().await;
     }
