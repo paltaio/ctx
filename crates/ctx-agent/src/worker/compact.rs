@@ -13,21 +13,20 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Duration;
 
+use super::Worker;
 use super::conversation::{Conversation, Kind};
 use super::step::{Attempts, Resolved, encode, response_usage};
 use super::turn::End;
-use super::{Turn, Worker};
 use crate::prompt::{TOO_LARGE, summary_prompt};
 use crate::protocol::{
     AgentCompacted, CompactionTrigger, Elision, Event, ItemRange, Log, LogLevel, RateLimitAction,
-    Reason, ResFrame, RetryReason, SessionState, SessionStateChanged, TurnCause, TurnStarted,
-    UsageReport,
+    Reason, ResFrame, RetryReason, SessionState, TurnCause, TurnStarted, UsageReport,
 };
 use crate::provider::{
     Estimate, Failure, FailureKind, Messages, Projection, RequestInput, StepId, StepOutput,
     StepStop, ToolChoice, ceiling, compaction_text, request_overhead,
 };
-use crate::store::{Item, NewCompaction, StateRecord, StoreError, StoredPart, TailRecord, Totals};
+use crate::store::{Item, NewCompaction, StoreError, StoredPart, TailRecord};
 
 /// Tokens a summary request leaves free below the window.
 const SUMMARY_RESERVE: u64 = 8192;
@@ -649,31 +648,9 @@ impl Worker {
         id: String,
         instructions: Option<String>,
     ) -> Result<(), StoreError> {
-        let summary = self.session.summary();
-        let number = summary.turn() + 1;
-        let totals = summary.totals();
-        self.session.append_state(StateRecord {
-            at: String::new(),
-            state: SessionState::Running,
-            turn: number,
-            reason: None,
-            status: None,
-            usage: None,
-            totals: Totals {
-                turns: totals.turns.saturating_add(1),
-                usage: totals.usage,
-            },
-            compact: true,
-            wake: true,
-        })?;
-        self.turn = Some(Turn::new(number, self.limits.turn_max_s));
-        self.settle();
-        self.send_state();
+        let number = self.open_turn(true)?;
         self.reply(ResFrame::ok(id, None));
-        self.emit(&Event::SessionState(SessionStateChanged {
-            state: SessionState::Running,
-            reason: None,
-        }));
+        self.emit_state(SessionState::Running, None);
         self.emit(&Event::TurnStarted(TurnStarted {
             agent_id: self.sid.clone(),
             turn: number,

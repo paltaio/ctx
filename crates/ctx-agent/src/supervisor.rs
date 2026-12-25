@@ -127,11 +127,6 @@ fn cap(limit: u32) -> usize {
     usize::try_from(limit).unwrap_or(usize::MAX)
 }
 
-/// A count as the `u32` the wire carries.
-fn count(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
-}
-
 /// What the other threads send the hub.
 #[derive(Debug)]
 enum Msg {

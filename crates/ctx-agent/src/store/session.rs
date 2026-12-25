@@ -1167,14 +1167,10 @@ impl SupervisorSession<'_> {
         };
         let record = Record::State(StateRecord {
             at: now(),
-            state,
-            turn: summary.turn(),
             reason,
             status,
-            usage: None,
-            totals: summary.totals(),
-            compact: false,
             wake,
+            ..StateRecord::next(summary, state)
         });
         self.w.write(&record)?;
         Ok(true)

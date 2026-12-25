@@ -13,7 +13,6 @@ mod calls;
 mod compact;
 mod conversation;
 mod link;
-mod report;
 mod resume;
 mod step;
 mod turn;
@@ -34,21 +33,21 @@ use crate::config::Limits;
 use crate::input;
 use crate::internal::{
     self, EndForward, Init, InitConfig, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot,
-    SlotCause, ToolPgid, Wake,
+    SlotCause, State, ToolPgid, Wake,
 };
 use crate::log;
 use crate::protocol::{
     self, AgentModel, ContextUsage, Effort, ErrorCode, ErrorReason, Event, EventFrame, Frame,
     Origin, ProviderSpec, Reason, ReqFrame, ResFrame, SessionCompact, SessionSend, SessionSendOk,
-    SessionState, SessionStateChanged, SessionTarget, SessionUpdate, Stop, Thinking, TurnCause,
-    TurnFinished, TurnInterrupted, TurnStarted, Usage, WireError,
+    SessionState, SessionStateChanged, SessionTarget, SessionUpdate, Snapshot, Stop, Thinking,
+    TurnCause, TurnFinished, TurnInterrupted, TurnStarted, Usage, WireError,
 };
 use crate::provider::ToolDef;
 use crate::provider::http::AttemptEvent;
 use crate::provider::{Accounting, check_binding};
 use crate::store::{
     ConfigRecord, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput, SpillCaps,
-    StateDir, StateRecord, StoreError, Totals, UserRecord, WorkerSession,
+    StateDir, StateRecord, StoreError, UserRecord, WorkerSession,
 };
 use crate::tools::group::Groups;
 use crate::tools::{self, Backlog, Ledger, Spill, Window};
@@ -569,25 +568,11 @@ impl Worker {
         if let Some(turn) = &mut self.turn {
             turn.slot_wait = false;
         }
-        let summary = self.session.summary();
-        let record = StateRecord {
-            at: String::new(),
-            state: SessionState::Running,
-            turn: summary.turn(),
-            reason: None,
-            status: None,
-            usage: None,
-            totals: summary.totals(),
-            compact: false,
-            wake: true,
-        };
+        let record = StateRecord::next(self.session.summary(), SessionState::Running);
         self.session.append_state(record)?;
         self.settle();
         self.send_state();
-        self.emit(&Event::SessionState(SessionStateChanged {
-            state: SessionState::Running,
-            reason: None,
-        }));
+        self.emit_state(SessionState::Running, None);
         Ok(())
     }
 
@@ -770,11 +755,11 @@ impl Worker {
 
     fn on_attach(&mut self, id: String, data: Value) -> Flow {
         if self.decode::<SessionTarget>(&id, data).is_some() {
-            let snapshot = report::snapshot(
-                self.session.summary(),
-                self.inflight(),
-                self.pending_callbacks(),
-            );
+            let snapshot = Snapshot {
+                pending: self.pending_callbacks(),
+                inflight: self.inflight(),
+                ..self.session.summary().snapshot()
+            };
             self.reply_data(id, &snapshot);
         }
         Flow::Continue
@@ -797,24 +782,10 @@ impl Worker {
     /// Records `state` with the turn and totals of the last state record,
     /// reports it and announces it.
     fn change_state(&mut self, state: SessionState) -> Result<(), StoreError> {
-        let summary = self.session.summary();
-        let record = StateRecord {
-            at: String::new(),
-            state,
-            turn: summary.turn(),
-            reason: None,
-            status: None,
-            usage: None,
-            totals: summary.totals(),
-            compact: false,
-            wake: true,
-        };
+        let record = StateRecord::next(self.session.summary(), state);
         self.session.append_state(record)?;
         self.send_state();
-        self.emit(&Event::SessionState(SessionStateChanged {
-            state,
-            reason: None,
-        }));
+        self.emit_state(state, None);
         Ok(())
     }
 
@@ -857,15 +828,13 @@ impl Worker {
             }
             let usage = with_usage.then_some(usage);
             self.session.append_state(StateRecord {
-                at: String::new(),
-                state,
                 turn,
                 reason,
                 status: Some(status),
                 usage,
                 totals,
-                compact: false,
                 wake: !matches!(end, End::Killed { wake: false }),
+                ..StateRecord::next(self.session.summary(), state)
             })?;
             self.send_state();
             std::thread::sleep(turn_end_pause());
@@ -883,7 +852,7 @@ impl Worker {
             error: end.error(),
             usage,
         }));
-        self.emit(&Event::SessionState(SessionStateChanged { state, reason }));
+        self.emit_state(state, reason);
         Ok(())
     }
 
@@ -894,7 +863,6 @@ impl Worker {
             self.reply_busy(&held.id);
         }
         let summary = self.session.summary();
-        let number = summary.turn() + 1;
         let current = Binding {
             provider: summary.provider().clone(),
             model: summary.model().to_owned(),
@@ -922,28 +890,8 @@ impl Worker {
             })?;
             self.send_state();
         }
-        let totals = self.session.summary().totals();
-        self.session.append_state(StateRecord {
-            at: String::new(),
-            state: SessionState::Running,
-            turn: number,
-            reason: None,
-            status: None,
-            usage: None,
-            totals: Totals {
-                turns: totals.turns.saturating_add(1),
-                usage: totals.usage,
-            },
-            compact: false,
-            wake: true,
-        })?;
-        self.turn = Some(Turn::new(number, self.limits.turn_max_s));
-        self.settle();
-        self.send_state();
-        self.emit(&Event::SessionState(SessionStateChanged {
-            state: SessionState::Running,
-            reason: None,
-        }));
+        let number = self.open_turn(false)?;
+        self.emit_state(SessionState::Running, None);
         let pending: Vec<Queued> = self.session.pending_inputs().cloned().collect();
         let users = self.append_inputs(number, pending, direct)?;
         let cause = if !users.is_empty() && users.iter().all(|u| u.origin == Origin::Wake) {
@@ -953,6 +901,18 @@ impl Worker {
         };
         let inputs = users.iter().map(|u| u.id).collect();
         self.run_turn(number, cause, inputs, users, None)
+    }
+
+    /// Writes the `running` record that opens the next turn, whose number it
+    /// returns, and settles the grant.
+    fn open_turn(&mut self, compact: bool) -> Result<u64, StoreError> {
+        let record = StateRecord::turn_start(self.session.summary(), compact);
+        let number = record.turn;
+        self.session.append_state(record)?;
+        self.turn = Some(Turn::new(number, self.limits.turn_max_s));
+        self.settle();
+        self.send_state();
+        Ok(number)
     }
 
     /// Continues a turn the transcript shows in progress on the binding on
@@ -1181,8 +1141,7 @@ impl Worker {
         self.settle();
         log::error(format_args!("session {}: {err}", self.sid));
         self.stop_groups(true);
-        let pending = self.pending_callbacks().len();
-        let mut state = report::state(self.session.summary(), self.grants, self.context, pending);
+        let mut state = self.state();
         if let Some(mut turn) = self.turn.take() {
             turn.abandon();
             let end = End::failed(Reason::Storage, err.to_string());
@@ -1244,9 +1203,19 @@ impl Worker {
             .count()
     }
 
+    /// The full report of the session, with the context usage after the
+    /// last step and the callback calls awaiting a result.
+    fn state(&self) -> State {
+        State {
+            pending_callbacks: protocol::count(self.pending_callbacks().len()),
+            context: self.context,
+            grants: self.grants,
+            ..State::of(self.session.summary())
+        }
+    }
+
     fn send_state(&mut self) {
-        let pending = self.pending_callbacks().len();
-        let state = report::state(self.session.summary(), self.grants, self.context, pending);
+        let state = self.state();
         self.emit_internal(&state);
     }
 
@@ -1255,6 +1224,10 @@ impl Worker {
             Ok(frame) => self.out.send(&Frame::Event(frame)),
             Err(e) => log::error(format_args!("session {}: {e}", self.sid)),
         }
+    }
+
+    fn emit_state(&mut self, state: SessionState, reason: Option<Reason>) {
+        self.emit(&Event::SessionState(SessionStateChanged { state, reason }));
     }
 
     fn emit_internal<P: Payload>(&mut self, payload: &P) {

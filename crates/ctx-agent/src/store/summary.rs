@@ -9,7 +9,7 @@ use super::credentials::CredId;
 use super::record::{
     Header, ProviderRef, Record, ScanLine, StateRecord, StoredPart, Totals, first_text,
 };
-use crate::protocol::{Effort, Origin, Reason, SessionState};
+use crate::protocol::{Effort, Origin, Reason, SessionState, Snapshot, count};
 
 /// Scalar values of the first client text kept as a session's preview.
 const PREVIEW_CHARS: usize = 120;
@@ -313,6 +313,27 @@ impl Summary {
     /// The highest `child_turn` recorded as delivered, per child.
     pub fn delivered(&self) -> &BTreeMap<String, u64> {
         &self.delivered
+    }
+
+    /// The attach snapshot as the transcript shows the session.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            session: self.session().to_owned(),
+            seq: 0,
+            state: self.state(),
+            turn: self.turn(),
+            parent: self.header.parent.clone(),
+            provider: self.provider.name().to_owned(),
+            model: self.model.clone(),
+            effort: self.effort,
+            compaction: self.compaction,
+            last_item: self.last_item,
+            queued: count(self.pending.len()),
+            usage: self.totals().usage,
+            context: None,
+            pending: Vec::new(),
+            inflight: None,
+        }
     }
 
     /// Whether the transcript already records the wake-up of `child` for

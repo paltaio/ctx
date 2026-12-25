@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{CacheTtl, Compaction, Limits, Retry};
 use crate::protocol::{
     ContextUsage, EventFrame, InlineProvider, PROTO_VERSION, Reason, ReqFrame, SessionState,
-    TurnStatus,
+    TurnStatus, count,
 };
-use crate::store::Totals;
+use crate::store::{Summary, Totals};
 
 const PREFIX: &str = "internal.";
 
@@ -226,6 +226,27 @@ pub struct State {
     pub context: Option<ContextUsage>,
     /// Every grant the worker has received, `internal.init` included.
     pub grants: u64,
+}
+
+impl State {
+    /// The report of a session as its transcript stands, without a worker.
+    pub fn of(summary: &Summary) -> Self {
+        Self {
+            state: summary.state(),
+            reason: summary.reason(),
+            turn: summary.turn(),
+            queued: count(summary.pending().len()),
+            pending_callbacks: 0,
+            title: summary.title().map(str::to_owned),
+            preview: summary.preview().map(str::to_owned),
+            model: summary.model().to_owned(),
+            provider: summary.provider().name().to_owned(),
+            totals: summary.totals(),
+            last_item: summary.last_item(),
+            context: None,
+            grants: 0,
+        }
+    }
 }
 
 impl Payload for State {

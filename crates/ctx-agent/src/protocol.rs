@@ -270,6 +270,11 @@ pub(crate) fn is_yes(value: &bool) -> bool {
     *value
 }
 
+/// A count as the `u32` the wire carries.
+pub(crate) fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 /// The wire name of a unit enum value, such as a state or a reason.
 pub(crate) fn wire_name(value: &impl Serialize) -> String {
     match serde_json::to_value(value) {

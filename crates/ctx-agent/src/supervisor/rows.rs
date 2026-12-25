@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::conn::Conns;
-use super::{ConnId, WorkerId, count};
+use super::{ConnId, WorkerId};
 use crate::internal::{State, Wake};
 use crate::protocol::{
     ContextUsage, Origin, Reason, Request, SessionCompact, SessionRow, SessionState, Snapshot,
@@ -231,28 +231,7 @@ impl Row {
     pub(super) fn list_row(&self, children: u32, owned_elsewhere: bool) -> SessionRow {
         let summary = self.summary();
         let header = summary.header();
-        let view = match &self.live {
-            Some(live) => View {
-                turns: live.totals.turns,
-                queued: live.queued,
-                pending_callbacks: live.pending_callbacks,
-                title: live.title.clone(),
-                preview: live.preview.clone(),
-                model: live.model.clone(),
-                provider: live.provider.clone(),
-                last_item: live.last_item,
-            },
-            None => View {
-                turns: summary.totals().turns,
-                queued: count(summary.pending().len()),
-                pending_callbacks: 0,
-                title: summary.title().map(str::to_owned),
-                preview: summary.preview().map(str::to_owned),
-                model: summary.model().to_owned(),
-                provider: summary.provider().name().to_owned(),
-                last_item: summary.last_item(),
-            },
-        };
+        let live = self.live.clone().unwrap_or_else(|| State::of(summary));
         SessionRow {
             session: summary.session().to_owned(),
             parent: header.parent.clone(),
@@ -261,17 +240,17 @@ impl Row {
             state: self.state(),
             reason: self.reason(),
             scheduled: self.scheduled,
-            title: view.title,
-            preview: view.preview,
-            provider: view.provider,
-            model: view.model,
+            title: live.title,
+            preview: live.preview,
+            provider: live.provider,
+            model: live.model,
             cwd: header.cwd.display().to_string(),
             created: header.created.clone(),
             updated: summary.updated().to_owned(),
-            last_item: view.last_item,
-            turns: view.turns,
-            queued: view.queued,
-            pending_callbacks: view.pending_callbacks,
+            last_item: live.last_item,
+            turns: live.totals.turns,
+            queued: live.queued,
+            pending_callbacks: live.pending_callbacks,
             children,
             owned_elsewhere,
         }
@@ -279,36 +258,13 @@ impl Row {
 
     /// The attach snapshot of a session without a worker.
     pub(super) fn snapshot(&self) -> Snapshot {
-        let summary = self.summary();
         Snapshot {
-            session: summary.session().to_owned(),
             seq: self.seq,
             state: self.state(),
-            turn: summary.turn(),
-            parent: summary.header().parent.clone(),
-            provider: summary.provider().name().to_owned(),
-            model: summary.model().to_owned(),
-            effort: summary.effort(),
-            compaction: summary.compaction(),
-            last_item: summary.last_item(),
-            queued: count(summary.pending().len()),
-            usage: summary.totals().usage,
             context: self.context,
-            pending: Vec::new(),
-            inflight: None,
+            ..self.summary().snapshot()
         }
     }
-}
-
-struct View {
-    turns: u32,
-    queued: u32,
-    pending_callbacks: u32,
-    title: Option<String>,
-    preview: Option<String>,
-    model: String,
-    provider: String,
-    last_item: u64,
 }
 
 #[derive(Debug, Default)]

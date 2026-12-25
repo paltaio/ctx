@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::credentials::CredId;
+use super::summary::Summary;
 use crate::protocol::{
     CallbackTool, CompactionTrigger, Dialect, Effort, ItemRange, Origin, Reason, SessionState,
     Stop, TurnStatus, Usage,
@@ -208,6 +209,32 @@ pub struct StateRecord {
         skip_serializing_if = "crate::protocol::is_yes"
     )]
     pub wake: bool,
+}
+
+impl StateRecord {
+    /// A record of `state` with the turn and totals of the last one.
+    pub fn next(summary: &Summary, state: SessionState) -> Self {
+        Self {
+            at: String::new(),
+            state,
+            turn: summary.turn(),
+            reason: None,
+            status: None,
+            usage: None,
+            totals: summary.totals(),
+            compact: false,
+            wake: true,
+        }
+    }
+
+    /// The first record of the next turn.
+    pub fn turn_start(summary: &Summary, compact: bool) -> Self {
+        let mut record = Self::next(summary, SessionState::Running);
+        record.turn += 1;
+        record.totals.turns = record.totals.turns.saturating_add(1);
+        record.compact = compact;
+        record
+    }
 }
 
 /// The session's cumulative turn count and usage.
