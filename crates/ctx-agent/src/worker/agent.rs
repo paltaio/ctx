@@ -18,7 +18,7 @@ use crate::protocol::{
     self, CallbackTool, Effort, ErrorCode, ErrorReason, Frame, Origin, PROTO_VERSION, ProviderSpec,
     ReqFrame, ResFrame, SessionListOk, SessionRow, SystemMode, SystemPrompt, WireError,
 };
-use crate::store::{InputPart, QueuedInput, StoreError, read_turns};
+use crate::store::{InputPart, QueuedInput, StoreError, read_last_text};
 use crate::tools::{AgentCall, Outcome, SpawnArgs};
 
 /// The last assistant text `agent_status` returns keeps this many bytes,
@@ -311,12 +311,12 @@ impl Worker {
                 let Some(row) = rows.iter().find(|row| row.session == *id) else {
                     return Outcome::error(not_a_subagent(id));
                 };
-                let turns = read_turns(&self.state, id);
-                for line in turns.iter().flat_map(|t| &t.skipped) {
+                let read = read_last_text(&self.state, id);
+                for line in read.iter().flat_map(|(_, skipped)| skipped) {
                     log::warn(line);
                 }
-                let read = turns.as_ref().map(|t| t.last_text());
-                Outcome::ok(status_one(row, read))
+                let text = read.as_ref().map(|(text, _)| text.as_deref());
+                Outcome::ok(status_one(row, text))
             }
         }
     }

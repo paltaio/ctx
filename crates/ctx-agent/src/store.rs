@@ -40,8 +40,8 @@ pub use record::{
     StoredSystemMode, ToolResultRecord, Totals, UserRecord,
 };
 pub use segment::{
-    Fold, HistoryInfo, TurnBody, TurnEnd, TurnEnds, Turns, Unordered, read_history, read_turn_body,
-    read_turn_ends, read_turns,
+    Fold, HistoryInfo, TurnBody, TurnEnd, TurnEnds, Unordered, read_history, read_last_text,
+    read_turn_body, read_turn_ends,
 };
 pub use session::{
     Attachment, ClientInput, Created, InputPart, Loaded, NewCompaction, NewProvider, NewSession,

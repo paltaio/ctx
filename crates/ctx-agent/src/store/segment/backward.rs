@@ -1,10 +1,10 @@
 //! Reads of a session's last turns, backward from the readable end of its
-//! active segment, one block at a time: the answer a wake-up carries and
-//! the turn ends a reconciliation recovers. Each read parses every
-//! complete line it passes and stops at the first line before which
-//! nothing can change its answer.
+//! active segment, one block at a time: the last answer, the answer a
+//! wake-up carries and the turn ends a reconciliation recovers. Each read
+//! parses every complete line it passes and stops at the first line before
+//! which nothing can change its answer.
 //!
-//! Both reads rely on the order writers keep: a turn's records come after
+//! The reads rely on the order writers keep: a turn's records come after
 //! every record of the turns before it, so the first item or `state`
 //! record of an earlier turn ends what a read needs.
 
@@ -145,6 +145,28 @@ pub struct TurnBody {
     /// non-empty text.
     pub body: Option<String>,
     pub skipped: Vec<SkippedLine>,
+}
+
+struct LastText(Option<String>);
+
+impl Collect for LastText {
+    fn see(&mut self, seen: Seen) -> bool {
+        if let Seen::Assistant(item) = seen {
+            self.0 = item.text();
+        }
+        self.0.is_none()
+    }
+}
+
+/// Reads session `sid` backward from the end of its active segment,
+/// complete lines only, up to its last assistant item with non-empty
+/// text. Returns that text and the lines skipped on the way.
+pub fn read_last_text(
+    state: &StateDir,
+    sid: &str,
+) -> Result<(Option<String>, Vec<SkippedLine>), StoreError> {
+    let (last, skipped) = read_back(state, sid, || LastText(None))?;
+    Ok((last.0, skipped))
 }
 
 struct BodyRead {

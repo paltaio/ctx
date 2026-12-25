@@ -5,7 +5,7 @@
 mod backward;
 mod pages;
 
-pub use backward::{TurnBody, TurnEnds, read_turn_body, read_turn_ends};
+pub use backward::{TurnBody, TurnEnds, read_last_text, read_turn_body, read_turn_ends};
 
 #[cfg(test)]
 pub(super) use pages::reads;
@@ -579,21 +579,6 @@ pub(super) fn turn_end(record: &StateRecord) -> Option<TurnEnd> {
     })
 }
 
-/// The answer a session's active segment holds last.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Turns {
-    /// The text of the last assistant item that has some, any turn.
-    last_text: Option<String>,
-    pub skipped: Vec<SkippedLine>,
-}
-
-impl Turns {
-    /// The text of the last assistant item with non-empty text.
-    pub fn last_text(&self) -> Option<&str> {
-        self.last_text.as_deref()
-    }
-}
-
 /// An assistant item as the turn reads read it: its turn and the text of
 /// its parts.
 #[derive(Deserialize)]
@@ -647,39 +632,6 @@ fn read_stable<T>(
         return Ok(read);
     }
     once().map(|(_, read)| read)
-}
-
-/// Reads the last assistant text of a session's active segment, complete
-/// lines only. When a rotation replaced the active segment during the
-/// read, it is read once more.
-pub fn read_turns(state: &StateDir, sid: &str) -> Result<Turns, StoreError> {
-    let dir = state.session(sid)?;
-    read_stable(&dir, sid, |path, file| {
-        scan_turns(sid, path, &file).map_err(|source| StoreError::io(path, source))
-    })
-}
-
-fn scan_turns(sid: &str, path: &Path, file: &File) -> io::Result<Turns> {
-    let mut turns = Turns::default();
-    for_each_line(file, |number, _, line| {
-        let read = Probe::read(line).and_then(|probe| match probe.kind {
-            // A `state` record that does not parse is skipped, as the
-            // other readers of the segment skip it.
-            Kind::State => serde_json::from_slice::<StateRecord>(line).ok().map(drop),
-            Kind::Assistant => {
-                let item: AssistantText = serde_json::from_slice(line).ok()?;
-                if let Some(text) = item.text() {
-                    turns.last_text = Some(text);
-                }
-                Some(())
-            }
-            _ => Some(()),
-        });
-        if read.is_none() {
-            turns.skipped.push(skipped(sid, path, number));
-        }
-    })?;
-    Ok(turns)
 }
 
 /// What `session.history` reads besides the items.
