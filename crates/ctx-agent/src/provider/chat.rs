@@ -8,9 +8,9 @@ use serde::Serialize;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde_json::{Map, Value, json};
 
-use super::attachment::{Attachments, Rendered};
-use super::body::{self, Array, DataUrl, Entry, Pieces, Prefixed, Texts, With};
-use super::codec::{bearer_request, content_filter_stop, refusal_stop, tool_choice};
+use super::attachment::Attachments;
+use super::body::{self, Array, Attachment, DataUrl, Entry, Pieces, Prefixed, Texts, With};
+use super::codec::{bearer_request, content_filter_stop, event, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
     AssistantMessage, Emit, Endpoint, Part, Replay, RequestInput, ResultIds, Sent, StepId,
@@ -19,7 +19,6 @@ use super::message::{
 use super::response::Outcome;
 use super::retry::{Failure, FailureKind};
 use super::tokens::normalize_usage;
-use crate::base64;
 use crate::protocol::{CacheMode, Dialect, ReasoningEcho, RetryReason, SystemRole};
 use crate::store::{Native, NeutralPart, StoredPart};
 
@@ -303,7 +302,7 @@ struct ImageUrl<'a> {
 }
 
 /// A content part; an attachment is read when the part is written. Chat
-/// has no PDF block: a file is always text.
+/// has no PDF block, so a file is always text.
 struct ContentPart<'a> {
     part: Part<'a>,
     /// The part carries a cache breakpoint.
@@ -313,36 +312,24 @@ struct ContentPart<'a> {
 
 impl Serialize for ContentPart<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.part {
-            Part::Text { prefix, text } => {
-                TextPart::new(self.mark, prefix, text).serialize(serializer)
+        match Attachment::of(self.part, self.attachments) {
+            Attachment::Text { prefix, text } => {
+                TextPart::new(self.mark, prefix, &text).serialize(serializer)
             }
-            Part::Image { media_type, file } => match self.attachments.image(media_type, file) {
-                Rendered::Native(bytes) => {
-                    let data = base64::encode(&bytes);
-                    drop(bytes);
-                    ImagePart {
-                        cache_control: self.mark.then_some(EPHEMERAL),
-                        image_url: ImageUrl {
-                            url: DataUrl {
-                                media_type,
-                                base64: &data,
-                            },
-                        },
-                        r#type: "image_url",
-                    }
-                    .serialize(serializer)
-                }
-                Rendered::Text(text) => TextPart::new(self.mark, "", &text).serialize(serializer),
-            },
-            Part::File {
-                name,
-                media_type,
-                file,
-            } => {
-                let text = self.attachments.file_text(name, media_type, file);
-                TextPart::new(self.mark, "", &text).serialize(serializer)
+            Attachment::Image { media_type, data }
+            | Attachment::File {
+                media_type, data, ..
+            } => ImagePart {
+                cache_control: self.mark.then_some(EPHEMERAL),
+                image_url: ImageUrl {
+                    url: DataUrl {
+                        media_type,
+                        base64: &data,
+                    },
+                },
+                r#type: "image_url",
             }
+            .serialize(serializer),
         }
     }
 }
@@ -606,29 +593,24 @@ impl Stream {
             self.done = true;
             return Ok(());
         }
-        let chunk: Value = serde_json::from_str(data)
-            .map_err(|_| Failure::network("the stream sent an event that is not JSON"))?;
+        let chunk = event(data)?;
         if chunk.get("error").is_some_and(|e| !e.is_null()) {
             return Err(Failure::from_error_body(&chunk));
         }
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
             self.usage = Some(usage.clone());
         }
-        let Some(choice) = chunk
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| {
-                choices
-                    .iter()
-                    .find(|c| c.get("index").and_then(Value::as_u64).unwrap_or(0) == 0)
-            })
-        else {
+        let Some(choice) = chunk["choices"].as_array().and_then(|choices| {
+            choices
+                .iter()
+                .find(|c| c["index"].as_u64().unwrap_or(0) == 0)
+        }) else {
             return Ok(());
         };
         if let Some(delta) = choice.get("delta") {
             self.delta(delta, out);
         }
-        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        if let Some(reason) = choice["finish_reason"].as_str() {
             self.finish_reason = Some(reason.to_owned());
         }
         Ok(())
@@ -678,16 +660,16 @@ impl Stream {
                 _ => {}
             }
         }
-        if let Some(text) = delta.get("content").and_then(Value::as_str)
+        if let Some(text) = delta["content"].as_str()
             && !text.is_empty()
         {
             self.text.push_str(text);
             out.push(Emit::Text(text.to_owned()));
         }
-        if let Some(refusal) = delta.get("refusal").and_then(Value::as_str) {
+        if let Some(refusal) = delta["refusal"].as_str() {
             self.refusal.push_str(refusal);
         }
-        if let Some(fragments) = delta.get("tool_calls").and_then(Value::as_array) {
+        if let Some(fragments) = delta["tool_calls"].as_array() {
             for fragment in fragments {
                 self.fragment(fragment);
             }
@@ -711,7 +693,7 @@ impl Stream {
     /// its `index`, else of its `id`; a fragment with neither opens a call
     /// when it names a function and otherwise continues the last call.
     fn fragment(&mut self, fragment: &Value) {
-        let index = fragment.get("index").and_then(Value::as_u64);
+        let index = fragment["index"].as_u64();
         let id = non_empty(fragment.get("id"));
         let name = non_empty(fragment.pointer("/function/name"));
         let found = match (index, id) {
@@ -875,12 +857,12 @@ fn non_empty(value: Option<&Value>) -> Option<&str> {
 
 /// The readable text of a `reasoning_details` entry.
 fn readable(entry: &Value) -> Option<&str> {
-    let field = match entry.get("type").and_then(Value::as_str)? {
+    let field = match entry["type"].as_str()? {
         "reasoning.text" => "text",
         "reasoning.summary" => "summary",
         _ => return None,
     };
-    entry.get(field).and_then(Value::as_str)
+    entry[field].as_str()
 }
 
 #[cfg(test)]

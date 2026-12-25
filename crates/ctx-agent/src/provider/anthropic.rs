@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::attachment::Attachments;
 use super::body::{self, Array, Attachment, Entry, TextBlock, With};
+use super::codec::{event, json_request};
 use super::http::HttpRequest;
 use super::message::{
     Emit, Endpoint, Messages, Part, Replay, RequestInput, ResultIds, Sent, StepOutput, StepStop,
@@ -72,10 +73,7 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
         value: conversation,
     });
 
-    let mut headers = vec![
-        ("content-type".to_owned(), "application/json".to_owned()),
-        ("anthropic-version".to_owned(), VERSION.to_owned()),
-    ];
+    let mut headers = vec![("anthropic-version".to_owned(), VERSION.to_owned())];
     if let Some(key) = &provider.api_key {
         let key = key.expose();
         let auth = provider.auth.unwrap_or(Auth::XApiKey);
@@ -89,15 +87,7 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     if input.caps.binding {
         headers.push(("anthropic-beta".to_owned(), BINDING_BETA.to_owned()));
     }
-    for (name, value) in &provider.headers {
-        headers.retain(|(set, _)| !set.eq_ignore_ascii_case(name));
-        headers.push((name.clone(), value.clone()));
-    }
-    HttpRequest {
-        url: format!("{}/v1/messages", provider.base_url.trim_end_matches('/')),
-        headers,
-        body,
-    }
+    json_request(provider, "/v1/messages", headers, body)
 }
 
 /// The `tools` array of a request offering `tools`.
@@ -222,7 +212,7 @@ fn assistant_content(replay: Replay<'_>) -> Option<AssistantContent<'_>> {
 /// Whether a content block is a thinking block.
 fn is_thinking(block: &Value) -> bool {
     matches!(
-        block.get("type").and_then(Value::as_str),
+        block["type"].as_str(),
         Some("thinking" | "redacted_thinking")
     )
 }
@@ -388,13 +378,8 @@ pub struct Stream {
 impl Stream {
     /// Reads one event's data; what it shows clients goes to `out`.
     pub fn event(&mut self, data: &str, out: &mut Vec<Emit>) -> Result<(), Failure> {
-        let event: Value = serde_json::from_str(data)
-            .map_err(|_| Failure::network("the stream sent an event that is not JSON"))?;
-        match event
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-        {
+        let event = event(data)?;
+        match event["type"].as_str().unwrap_or_default() {
             "message_start" => {
                 if let Some(usage) = event.pointer("/message/usage") {
                     self.add_usage(usage);
@@ -466,25 +451,19 @@ impl Stream {
     }
 
     fn block(&mut self, event: &Value) -> Option<&mut Block> {
-        let index = event.get("index").and_then(Value::as_u64)?;
+        let index = event["index"].as_u64()?;
         self.blocks.iter_mut().find(|b| b.index == index)
     }
 
     fn start_block(&mut self, event: &Value, out: &mut Vec<Emit>) {
         let (Some(index), Some(start)) = (
-            event.get("index").and_then(Value::as_u64),
+            event["index"].as_u64(),
             event.get("content_block").filter(|b| b.is_object()),
         ) else {
             return;
         };
-        let field = |name: &str| {
-            start
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
-        let (kind, text) = match start.get("type").and_then(Value::as_str) {
+        let field = |name: &str| start[name].as_str().unwrap_or_default().to_owned();
+        let (kind, text) = match start["type"].as_str() {
             Some("text") => (Kind::Text, field("text")),
             Some("thinking") => (Kind::Thinking, field("thinking")),
             Some("redacted_thinking") => (Kind::Redacted, String::new()),
@@ -517,8 +496,8 @@ impl Stream {
         let Some(block) = self.block(event) else {
             return;
         };
-        let field = |name: &str| delta.get(name).and_then(Value::as_str).unwrap_or_default();
-        match delta.get("type").and_then(Value::as_str) {
+        let field = |name: &str| delta[name].as_str().unwrap_or_default();
+        match delta["type"].as_str() {
             Some("text_delta") => {
                 let text = field("text");
                 block.text.push_str(text);
@@ -579,8 +558,7 @@ impl Stream {
                         Ok(map) => Value::Object(map),
                         Err(invalid) => invalid,
                     };
-                    let id =
-                        |name: &str| value.get(name).and_then(Value::as_str).unwrap_or_default();
+                    let id = |name: &str| value[name].as_str().unwrap_or_default();
                     parts.push(NeutralPart::ToolCall {
                         call_id: id("id").to_owned(),
                         name: id("name").to_owned(),

@@ -15,6 +15,7 @@ use super::{ConnIds, ConnectOut, Msg};
 use crate::config::Connect;
 use crate::log;
 use crate::protocol::{AgentHello, Event, EventFrame, Frame, PROTO_VERSION};
+use crate::provider::replace_headers;
 use crate::transport::{Dialer, Settings, dial};
 
 /// A connection up this long resets the backoff.
@@ -47,10 +48,7 @@ fn request_headers(id: &str, extra: &BTreeMap<String, String>) -> Vec<(String, S
         ),
         ("X-Ctx-Agent-Id".to_owned(), id.to_owned()),
     ];
-    for (name, value) in extra {
-        headers.retain(|(set, _)| !set.eq_ignore_ascii_case(name));
-        headers.push((name.clone(), value.clone()));
-    }
+    replace_headers(&mut headers, extra);
     headers
 }
 

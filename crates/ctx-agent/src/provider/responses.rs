@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::attachment::Attachments;
 use super::body::{self, Array, Attachment, DataUrl, TextBlock, Texts};
-use super::codec::{bearer_request, content_filter_stop, refusal_stop, tool_choice};
+use super::codec::{bearer_request, content_filter_stop, event, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
     Emit, Endpoint, Messages, Part, Replay, RequestInput, ResultIds, Sent, StepId, StepOutput,
@@ -155,10 +155,9 @@ impl Serialize for Items<'_> {
 }
 
 fn replayable(item: &Value) -> bool {
-    item.get("type").and_then(Value::as_str) != Some("reasoning")
-        || item
-            .get("encrypted_content")
-            .and_then(Value::as_str)
+    item["type"].as_str() != Some("reasoning")
+        || item["encrypted_content"]
+            .as_str()
             .is_some_and(|content| !content.is_empty())
 }
 
@@ -316,7 +315,7 @@ enum Kind {
 
 impl Kind {
     fn of(item: &Value) -> Self {
-        match item.get("type").and_then(Value::as_str) {
+        match item["type"].as_str() {
             Some("message") => Self::Message,
             Some("reasoning") => Self::Reasoning,
             Some("function_call") => Self::Call,
@@ -404,19 +403,11 @@ impl Stream {
         if data.trim() == "[DONE]" {
             return Ok(());
         }
-        let event: Value = serde_json::from_str(data)
-            .map_err(|_| Failure::network("the stream sent an event that is not JSON"))?;
-        let index = event.get("output_index").and_then(Value::as_u64);
-        let delta = event
-            .get("delta")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let at = |name: &str| event.get(name).and_then(Value::as_u64).unwrap_or(0);
-        match event
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-        {
+        let event = event(data)?;
+        let index = event["output_index"].as_u64();
+        let delta = event["delta"].as_str().unwrap_or_default();
+        let at = |name: &str| event[name].as_u64().unwrap_or(0);
+        match event["type"].as_str().unwrap_or_default() {
             "response.output_item.added" => {
                 if let (Some(index), Some(item)) = (index, object_item(&event)) {
                     self.added(index, item, out);
@@ -510,7 +501,7 @@ impl Stream {
         match kind {
             Kind::Message => {
                 for part in entries(item, "content") {
-                    if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                    if part["type"].as_str() == Some("output_text") {
                         self.show_text(text_of(part), out);
                     }
                 }
@@ -743,9 +734,8 @@ fn cut_at_length(output: &[(&Item, Option<Value>)]) -> Vec<bool> {
 /// A done call the output limit cut: one that did not complete, or the
 /// last call when its arguments do not parse.
 fn is_cut(call: &Value, last: bool) -> bool {
-    let unfinished = call
-        .get("status")
-        .and_then(Value::as_str)
+    let unfinished = call["status"]
+        .as_str()
         .is_some_and(|status| status != "completed");
     unfinished || (last && parse_arguments(text_of_field(call, "arguments")).is_err())
 }
@@ -775,10 +765,7 @@ fn error_event(event: &Value) -> Value {
 }
 
 fn entries<'a>(item: &'a Value, field: &str) -> impl Iterator<Item = &'a Value> {
-    item.get(field)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    item[field].as_array().into_iter().flatten()
 }
 
 fn text_of(entry: &Value) -> &str {
@@ -786,13 +773,13 @@ fn text_of(entry: &Value) -> &str {
 }
 
 fn text_of_field<'a>(value: &'a Value, field: &str) -> &'a str {
-    value.get(field).and_then(Value::as_str).unwrap_or_default()
+    value[field].as_str().unwrap_or_default()
 }
 
 /// A message's text: its `output_text` parts in order.
 fn message_text(item: &Value) -> String {
     entries(item, "content")
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+        .filter(|part| part["type"].as_str() == Some("output_text"))
         .map(text_of)
         .collect()
 }
@@ -800,7 +787,7 @@ fn message_text(item: &Value) -> String {
 /// A message's refusal parts in order.
 fn refusal_text(item: &Value) -> String {
     entries(item, "content")
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("refusal"))
+        .filter(|part| part["type"].as_str() == Some("refusal"))
         .map(|part| text_of_field(part, "refusal"))
         .collect()
 }

@@ -28,6 +28,7 @@ mod fake_tests;
 pub(crate) mod test_support;
 
 pub use capability::{BindingError, CapabilitySet, CapabilitySource, WINDOW_MARGIN, check_binding};
+pub(crate) use codec::replace_headers;
 pub use effort::{RequestFields, request_fields, sent_max_tokens};
 pub use message::{
     AssistantMessage, CLEARED_RESULT, Emit, Endpoint, Message, Messages, Replay, RequestInput,
