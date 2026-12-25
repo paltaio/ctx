@@ -139,8 +139,7 @@ fn a_callback_call_waits_without_a_slot_and_the_next_call_runs_after_the_grant()
 }
 
 /// The pending call as an attach shows it, and answers that leave it
-/// pending: one to an unknown call, one with a file part, one to another
-/// session.
+/// pending: one to an unknown call and one with a file part.
 fn check_pending_and_refusals(worker: &mut Worker, sid: &str) {
     let snapshot = worker.snapshot("w1", sid);
     assert_eq!(snapshot["state"], "waiting_input");
@@ -171,8 +170,6 @@ fn check_pending_and_refusals(worker: &mut Worker, sid: &str) {
         error["message"],
         "content part 1: a tool result takes text and image parts"
     );
-    let error = worker.refused("w4", "s-other", "c1", json!({"result": "x"}));
-    assert_eq!(error["code"], "not_found");
     assert_eq!(worker.snapshot("w5", sid)["pending"][0]["call_id"], "c1");
 }
 

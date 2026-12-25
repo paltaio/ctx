@@ -661,14 +661,6 @@ fn a_granted_send_runs_now_and_one_without_a_grant_asks_for_a_slot() {
         .find(|f| f["type"] == "internal.state" && f["data"]["title"] == "Two turns")
         .expect("a report after the meta record");
     assert_eq!(state["data"]["title"], "Two turns");
-    worker.request(
-        "w4",
-        "session.attach",
-        &json!({"session": "s0000000000000000000a"}),
-    );
-    let (res, _) = worker.until("not found", is_res("w4"));
-    assert_eq!(res["error"]["code"], "not_found");
-
     worker.request("w5", "internal.shutdown", &json!({"reason": "idle"}));
     worker.ok("w5");
     assert!(worker.wait_exit().success());
@@ -889,22 +881,15 @@ fn client_sends_over_the_queue_cap_are_refused() {
 }
 
 #[test]
-fn refused_interrupts_leave_the_turn_to_complete() {
+fn a_refused_interrupt_leaves_the_turn_to_complete() {
     let setup = setup(Some("go"));
     let fake = FakeProvider::start([held(Duration::from_secs(1))]);
     let mut worker = spawn(&setup);
     worker.init(&init_for(&setup, &fake));
     worker.streaming();
     worker.request("w1", "session.interrupt", &json!({}));
-    worker.request(
-        "w2",
-        "session.interrupt",
-        &json!({"session": "s0000000000000000000a"}),
-    );
     let (res, _) = worker.until("the invalid interrupt", is_res("w1"));
     assert_eq!(res["error"]["code"], "invalid");
-    let (res, _) = worker.until("the misaddressed interrupt", is_res("w2"));
-    assert_eq!(res["error"]["code"], "not_found");
     let (finished, _) = worker.until("turn end", is_event("turn.finished"));
     assert_eq!(finished["data"]["status"], "completed");
     assert_eq!(setup.last_state()["status"], "completed");

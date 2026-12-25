@@ -609,9 +609,6 @@ impl Worker {
         let Some(send) = self.decode::<SessionSend>(&id, data) else {
             return Ok(self.lapsed(grant));
         };
-        if self.wrong_session(&id, &send.session) {
-            return Ok(self.lapsed(grant));
-        }
         let switches = send.changes_binding();
         let parts = match input::decode(send.input) {
             Ok(parts) => parts,
@@ -700,9 +697,6 @@ impl Worker {
         let Some(compact) = self.decode::<SessionCompact>(&id, data) else {
             return Ok(self.lapsed(grant));
         };
-        if self.wrong_session(&id, &compact.session) {
-            return Ok(self.lapsed(grant));
-        }
         if self.turn.is_some() || self.has_pending() || self.held_compact.is_some() {
             self.reply_busy(&id);
             return Ok(self.lapsed(grant));
@@ -725,10 +719,7 @@ impl Worker {
     }
 
     fn on_interrupt(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
-        let Some(target) = self.decode::<SessionTarget>(&id, data) else {
-            return Ok(Flow::Continue);
-        };
-        if self.wrong_session(&id, &target.session) {
+        if self.decode::<SessionTarget>(&id, data).is_none() {
             return Ok(Flow::Continue);
         }
         if self.turn.is_some() {
@@ -745,9 +736,6 @@ impl Worker {
         let Some(target) = self.decode::<EndForward>(&id, data) else {
             return Ok(Flow::Continue);
         };
-        if self.wrong_session(&id, &target.session) {
-            return Ok(Flow::Continue);
-        }
         if let Some(held) = self.held_compact.take() {
             let message = format!("session {} has ended", self.sid);
             self.reply_error(
@@ -770,9 +758,6 @@ impl Worker {
         let Some(update) = self.decode::<SessionUpdate>(&id, data) else {
             return Ok(Flow::Continue);
         };
-        if self.wrong_session(&id, &update.session) {
-            return Ok(Flow::Continue);
-        }
         self.session.append_meta(Meta {
             at: String::new(),
             title: update.title,
@@ -784,10 +769,7 @@ impl Worker {
     }
 
     fn on_attach(&mut self, id: String, data: Value) -> Flow {
-        let Some(target) = self.decode::<SessionTarget>(&id, data) else {
-            return Flow::Continue;
-        };
-        if !self.wrong_session(&id, &target.session) {
+        if self.decode::<SessionTarget>(&id, data).is_some() {
             let snapshot = report::snapshot(
                 self.session.summary(),
                 self.inflight(),
@@ -1312,15 +1294,5 @@ impl Worker {
                 None
             }
         }
-    }
-
-    /// Answers `not_found` for a request about another session.
-    fn wrong_session(&mut self, id: &str, session: &str) -> bool {
-        if session == self.sid {
-            return false;
-        }
-        let message = format!("no session {session} in this worker");
-        self.reply_error(id, ErrorCode::NotFound, None, message);
-        true
     }
 }

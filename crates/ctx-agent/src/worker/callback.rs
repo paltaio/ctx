@@ -151,9 +151,6 @@ impl Worker {
         let Some(answer) = self.decode::<ToolResult>(&id, data) else {
             return Ok(Flow::Continue);
         };
-        if self.wrong_session(&id, &answer.session) {
-            return Ok(Flow::Continue);
-        }
         let call_id = answer.call_id;
         let Some(name) = self
             .callback()
