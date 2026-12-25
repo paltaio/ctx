@@ -260,8 +260,9 @@ pub trait ExecHandle: Send {
     /// Returns an error when reading the stream fails.
     async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError>;
 
-    /// Writes more bytes to an interactive exec's stdin. The write only
-    /// queues, so a slow process never blocks the caller's reads.
+    /// Writes more bytes to an interactive exec's stdin. The write queues,
+    /// and waits only while the queue is full. Cancel-safe: a write that
+    /// did not finish sends nothing.
     ///
     /// # Errors
     ///

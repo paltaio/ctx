@@ -1,0 +1,738 @@
+//! The turn loop over an in-memory process and a scripted parser, under
+//! paused time.
+
+#![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
+
+use std::assert_matches;
+use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use async_trait::async_trait;
+use tokio::time::Instant;
+
+use super::*;
+use crate::store::FsStore;
+
+const SEC: Duration = Duration::from_secs(1);
+
+/// The stall limit of every turn here, unless a test sets its own.
+const STALL: Duration = Duration::from_secs(10);
+
+/// The ceiling of every turn here, unless a test sets its own.
+const TURN_MAX: Duration = Duration::from_secs(100);
+
+/// A process that writes the lines a test sends it and queues what it is
+/// sent on stdin.
+struct MemoryProcess {
+    lines: mpsc::UnboundedReceiver<String>,
+    stdin: mpsc::Sender<Vec<u8>>,
+    /// How often its output was polled.
+    polls: Arc<AtomicU32>,
+}
+
+#[async_trait]
+impl RunningProcess for MemoryProcess {
+    async fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError> {
+        let line = std::future::poll_fn(|cx| {
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            self.lines.poll_recv(cx)
+        })
+        .await;
+        Ok(line.map(|text| OutputLine {
+            stream: ExecStream::Stdout,
+            text,
+        }))
+    }
+
+    async fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let sent = self.stdin.send(bytes.to_vec()).await;
+        sent.map_err(io::Error::other)
+    }
+
+    async fn wait(&mut self) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    async fn terminate(&mut self) {}
+}
+
+/// Hands out its process once.
+struct MemoryRunner(Mutex<Option<MemoryProcess>>);
+
+#[async_trait]
+impl ProcessRunner for MemoryRunner {
+    async fn spawn(
+        &self,
+        _sid: &str,
+        _spec: &ExecSpec,
+    ) -> Result<Box<dyn RunningProcess>, ProcessError> {
+        let process = self.0.lock().unwrap().take();
+        Ok(Box::new(process.unwrap()))
+    }
+}
+
+/// One turn under test and the ends a test drives it by.
+struct Turn {
+    started: Instant,
+    lines: mpsc::UnboundedSender<String>,
+    polls: Arc<AtomicU32>,
+    stdin: mpsc::Receiver<Vec<u8>>,
+    ctl: mpsc::Sender<TurnCtl>,
+    token: CancellationToken,
+    messages: mpsc::Receiver<TurnMsg>,
+    hold: watch::Sender<bool>,
+    dir: tempfile::TempDir,
+}
+
+fn steer(text: &str) -> TurnCtl {
+    let text = text.to_owned();
+    TurnCtl::Inject { text, seq: 7 }
+}
+
+/// How a turn ended, how long it took, what its parser said, and the
+/// steers it sent back.
+struct Ended {
+    end: TurnEnded,
+    after: Duration,
+    said: Vec<String>,
+    refused: Vec<String>,
+}
+
+impl Turn {
+    fn start(parser: Script) -> Self {
+        Self::prepare(parser, |_| {})
+    }
+
+    /// Starts a turn once its engine-state dir was filled.
+    fn prepare(parser: Script, fill: impl FnOnce(&Path)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fill(dir.path());
+        let store = FsStore::open(dir.path()).unwrap();
+        let config =
+            serde_json::json!({"engine": "e", "model": "m", "prompt": "p", "profiles": {}});
+        let meta = SessionMeta {
+            config: serde_json::from_value(config).unwrap(),
+            state: SessionState::Running,
+            agents: BTreeMap::new(),
+            pins: BTreeMap::new(),
+            kit: None,
+            owner: None,
+            lineage: None,
+        };
+        store.create_session("s", &meta).unwrap();
+        let polls = Arc::new(AtomicU32::new(0));
+        let (lines, lines_rx) = mpsc::unbounded_channel();
+        let (stdin_tx, stdin) = mpsc::channel(1);
+        let process = MemoryProcess {
+            lines: lines_rx,
+            stdin: stdin_tx,
+            polls: Arc::clone(&polls),
+        };
+        let (tx, messages) = mpsc::channel(64);
+        let (ctl, ctl_rx) = mpsc::channel(8);
+        let (hold, stall_hold) = watch::channel(false);
+        let token = CancellationToken::new();
+        tokio::spawn(run_turn(TurnJob {
+            sid: "s".to_owned(),
+            agent: "a1".to_owned(),
+            turn: 1,
+            exec: ExecSpec::HostTask,
+            files: TurnFiles::None,
+            runner: Arc::new(MemoryRunner(Mutex::new(Some(process)))),
+            parser: Box::new(parser),
+            carry: false,
+            raw: store.create_raw_turn("s", "t").unwrap(),
+            tails: TranscriptTails::new(Some(dir.path().to_owned())),
+            stall: STALL,
+            stall_hold,
+            turn_max: TURN_MAX,
+            token: token.clone(),
+            tx,
+            ctl: ctl_rx,
+        }));
+        Self {
+            started: Instant::now(),
+            lines,
+            polls,
+            stdin,
+            ctl,
+            token,
+            messages,
+            hold,
+            dir,
+        }
+    }
+
+    fn line(&self, text: &str) {
+        self.lines.send(text.to_owned()).unwrap();
+    }
+
+    fn steer(&self, text: &str) {
+        self.ctl.try_send(steer(text)).unwrap();
+    }
+
+    /// Waits for the end of the turn, for at most twice its ceiling.
+    async fn ended(&mut self) -> Ended {
+        let mut said = Vec::new();
+        let mut refused = Vec::new();
+        let end = tokio::time::timeout(TURN_MAX * 2, async {
+            loop {
+                match self.messages.recv().await.unwrap() {
+                    TurnMsg::Line { events, .. } => {
+                        said.extend(events.into_iter().map(|event| match event {
+                            Event::Log(log) => log.message,
+                            event => panic!("{event:?}"),
+                        }));
+                    }
+                    TurnMsg::InjectRefused { text, .. } => refused.push(text),
+                    TurnMsg::Ended { ended, .. } => break ended,
+                    _ => {}
+                }
+            }
+        });
+        let end = end.await.expect("the turn should have ended");
+        Ended {
+            end,
+            after: self.started.elapsed(),
+            said,
+            refused,
+        }
+    }
+}
+
+/// What a [`Script`] does with a deadline it reached.
+#[derive(Clone, Copy)]
+enum Reached {
+    /// Drops everything due and keeps the rest.
+    Handles,
+    /// Drops the first deadline only.
+    HandlesOne,
+    /// Leaves the deadline as it is.
+    Stays,
+    /// Moves it a millisecond back.
+    GoesBack,
+    /// Moves it a millisecond on, that many times, and then drops it.
+    Creeps(u32),
+}
+
+/// A parser that obeys the words it is given in a line, a steer or its own
+/// transcript, and reports each one, and each deadline, with the second it
+/// got it in.
+struct Script {
+    started: Instant,
+    reached: Reached,
+    deadlines: Vec<Instant>,
+    /// What the next deadline has the parser obey.
+    then: Option<String>,
+    waits: bool,
+    answered: bool,
+    over: bool,
+    end: Option<TurnEnd>,
+    own: Option<String>,
+    frames: Vec<String>,
+    /// Reports that wait for a call that returns events.
+    said: Vec<Event>,
+}
+
+impl Script {
+    fn new(reached: Reached) -> Self {
+        Self {
+            started: Instant::now(),
+            reached,
+            deadlines: Vec::new(),
+            then: None,
+            waits: false,
+            answered: false,
+            over: false,
+            end: Some(TurnEnd::Completed),
+            own: None,
+            frames: Vec::new(),
+            said: Vec::new(),
+        }
+    }
+
+    fn say(&mut self, what: &str) {
+        self.said.push(Event::Log(Log {
+            level: "info".to_owned(),
+            message: format!("{what} at {}", self.started.elapsed().as_secs()),
+        }));
+    }
+
+    fn obey(&mut self, words: &str) {
+        self.say(words);
+        let mut words = words.split(' ');
+        match words.next().unwrap() {
+            "due" => {
+                let seconds = words.map(|word| word.parse().unwrap());
+                self.deadlines = seconds.map(|s| self.started + SEC * s).collect();
+            }
+            "later" => {
+                let second = words.next().unwrap().parse().unwrap();
+                self.deadlines = vec![self.started + SEC * second];
+                self.then = Some(words.collect::<Vec<_>>().join(" "));
+            }
+            "wait" => self.waits = true,
+            "waited" => self.waits = false,
+            "answered" => self.answered = true,
+            "over" => self.over = true,
+            "unfinished" => self.end = None,
+            "own" => self.own = words.next().map(str::to_owned),
+            "frame" => self.frames.push(words.next().unwrap().to_owned()),
+            _ => {}
+        }
+    }
+}
+
+impl TurnParser for Script {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        self.obey(line);
+        std::mem::take(&mut self.said)
+    }
+
+    fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
+        assert_eq!(key, OWN_TRANSCRIPT_KEY);
+        self.feed_line(line)
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        None
+    }
+
+    fn steer(&mut self, _step: u64, message: &str) -> bool {
+        self.steer_text(message)
+    }
+
+    fn steer_text(&mut self, text: &str) -> bool {
+        let taken = text != "refused";
+        if taken {
+            self.obey(text);
+        }
+        taken
+    }
+
+    fn steer_native_text(&mut self, _key: &str, text: &str) -> bool {
+        self.steer_text(text)
+    }
+
+    fn answer_question(&mut self, id: &str, _answers: &Value) -> bool {
+        self.steer_text(id)
+    }
+
+    fn expire_question(&mut self, id: &str) -> bool {
+        self.steer_text(id)
+    }
+
+    fn interrupt(&mut self) -> bool {
+        true
+    }
+
+    fn own_transcript(&self) -> Option<String> {
+        self.own.clone()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadlines.iter().min().copied()
+    }
+
+    fn on_deadline(&mut self) -> Vec<Event> {
+        self.say("deadline");
+        self.deadlines.sort();
+        let now = Instant::now();
+        let milli = Duration::from_millis(1);
+        match &mut self.reached {
+            Reached::Handles => {
+                self.deadlines.retain(|at| *at > now);
+                // A wait ends with its deadline.
+                self.waits = false;
+            }
+            Reached::HandlesOne | Reached::Creeps(0) => {
+                self.deadlines.remove(0);
+            }
+            Reached::Stays => {}
+            Reached::GoesBack => self.deadlines[0] -= milli,
+            Reached::Creeps(left) => {
+                *left -= 1;
+                self.deadlines[0] += milli;
+            }
+        }
+        if let Some(then) = self.then.take() {
+            self.obey(&then);
+        }
+        std::mem::take(&mut self.said)
+    }
+
+    fn background_wait(&self) -> bool {
+        self.waits
+    }
+
+    fn answer_waiting(&self) -> bool {
+        self.answered
+    }
+
+    fn turn_over(&self) -> bool {
+        self.over
+    }
+
+    fn take_stdin(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.frames)
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        TurnOutcome {
+            end: self.end,
+            ..TurnOutcome::default()
+        }
+    }
+}
+
+/// Runs a turn that gets each line at its second, and then ends by itself.
+async fn play(reached: Reached, lines: &[(u32, &str)]) -> Ended {
+    let mut turn = Turn::start(Script::new(reached));
+    for (second, line) in lines {
+        tokio::time::sleep_until(turn.started + SEC * *second).await;
+        turn.line(line);
+    }
+    turn.ended().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn parser_deadline_contract() {
+    use Reached::{Creeps, GoesBack, Handles, HandlesOne, Stays};
+
+    // Reached as due, moved later, moved earlier, cleared.
+    let ended = play(Handles, &[(0, "due 5")]).await;
+    assert_eq!(ended.said, ["due 5 at 0", "deadline at 5"]);
+    let ended = play(Handles, &[(0, "due 5"), (3, "due 9")]).await;
+    assert_eq!(ended.said, ["due 5 at 0", "due 9 at 3", "deadline at 9"]);
+    let ended = play(Handles, &[(0, "due 9"), (3, "due 4")]).await;
+    assert_eq!(ended.said, ["due 9 at 0", "due 4 at 3", "deadline at 4"]);
+    let ended = play(Handles, &[(0, "due 5"), (3, "due")]).await;
+    assert_eq!(ended.said, ["due 5 at 0", "due at 3"]);
+
+    // Two overdue at once, handled together or one after the other.
+    let ended = play(Handles, &[(3, "due 1 2 7")]).await;
+    assert_eq!(
+        ended.said,
+        ["due 1 2 7 at 3", "deadline at 3", "deadline at 7"]
+    );
+    let ended = play(HandlesOne, &[(3, "due 1 2")]).await;
+    assert_eq!(
+        ended.said,
+        ["due 1 2 at 3", "deadline at 3", "deadline at 3"]
+    );
+
+    // One that does not move later ends the turn.
+    for reached in [Stays, GoesBack] {
+        let ended = play(reached, &[(0, "due 5")]).await;
+        assert_eq!(ended.said, ["due 5 at 0", "deadline at 5"]);
+        assert_eq!(ended.after, SEC * 5);
+        assert_matches!(
+            ended.end,
+            TurnEnded::ParserClock { detail, .. } if detail.contains("parser clock"));
+    }
+
+    // 32 in a row may be overdue, and any number may be waited for.
+    let ended = play(Creeps(31), &[(3, "due 1")]).await;
+    assert_eq!(ended.said.len(), 1 + 32);
+    assert_matches!(ended.end, TurnEnded::Stalled { .. });
+    let ended = play(Creeps(32), &[(3, "due 1")]).await;
+    assert_eq!(ended.said.len(), 1 + 32);
+    assert_eq!(ended.after, SEC * 3);
+    assert_matches!(
+        ended.end,
+        TurnEnded::ParserClock { detail, .. } if detail.contains("parser clock"));
+    let ended = play(Creeps(500), &[(1, "due 1")]).await;
+    assert_eq!(ended.said.len(), 1 + 501);
+    assert_matches!(ended.end, TurnEnded::Stalled { .. });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parser_clock_fault_is_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let writer = Arc::new(std::fs::File::create(&log).unwrap());
+    let subscriber = tracing_subscriber::fmt().with_writer(writer).finish();
+    let _logged = tracing::subscriber::set_default(subscriber);
+    play(Reached::Stays, &[(0, "due 5")]).await;
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches("ERROR").count(), 1, "{log}");
+    assert!(log.contains("parser clock"), "{log}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parser_deadline_comes_after_control_messages_and_before_output() {
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    tokio::time::sleep(SEC * 3).await;
+    turn.line("line");
+    turn.steer("due 1");
+    turn.steer("steer");
+    let ended = turn.ended().await;
+    assert_eq!(
+        ended.said,
+        ["due 1 at 3", "steer at 3", "deadline at 3", "line at 3"]
+    );
+
+    // A cancel and the ceiling come first.
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    tokio::time::sleep(SEC * 3).await;
+    turn.steer("due 1");
+    turn.token.cancel();
+    let ended = turn.ended().await;
+    assert_eq!(ended.said, [""; 0]);
+    assert_matches!(ended.end, TurnEnded::Cancelled);
+
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    turn.hold.send(true).unwrap();
+    turn.line("due 100");
+    let ended = turn.ended().await;
+    assert_eq!(ended.said, ["due 100 at 0"]);
+    assert_eq!(ended.after, TURN_MAX);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_parser_without_a_deadline_adds_no_wakeup() {
+    // A held turn that gets nothing wakes only at its ceiling.
+    for (line, wakeups) in [("nothing", 0), ("due 50", 1)] {
+        let mut turn = Turn::start(Script::new(Reached::Handles));
+        turn.hold.send(true).unwrap();
+        turn.line(line);
+        tokio::time::sleep(SEC).await;
+        let before = turn.polls.load(Ordering::Relaxed);
+        let ended = turn.ended().await;
+        assert_eq!(ended.after, TURN_MAX);
+        assert_eq!(turn.polls.load(Ordering::Relaxed) - before, wakeups);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadlines_and_transcript_lines_leave_the_stall_limit() {
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    turn.line("own t.jsonl");
+    turn.line("due 4 6 8");
+    tokio::time::sleep(SEC * 2).await;
+    std::fs::write(turn.dir.path().join("t.jsonl"), "one\n").unwrap();
+    let ended = turn.ended().await;
+    assert_matches!(ended.end, TurnEnded::Stalled { .. });
+    assert_eq!(ended.after, STALL);
+    assert_eq!(ended.said.len(), 6, "{:?}", ended.said);
+}
+
+/// Every control message, with the text a parser takes or refuses.
+fn controls(text: &str) -> Vec<TurnCtl> {
+    let (id, key) = (text.to_owned(), "n".to_owned());
+    vec![
+        steer(text),
+        TurnCtl::Steer {
+            step: 1,
+            message: id.clone(),
+        },
+        TurnCtl::InjectNative {
+            key,
+            text: id.clone(),
+        },
+        TurnCtl::AnswerQuestion {
+            id: id.clone(),
+            answers: Value::Null,
+        },
+        TurnCtl::ExpireQuestion { id },
+    ]
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_engine_is_handed_restarts_the_stall_limit() {
+    let mut handed = controls("taken");
+    handed.push(TurnCtl::Interrupt);
+    for (number, ctl) in handed.into_iter().enumerate() {
+        let mut turn = Turn::start(Script::new(Reached::Handles));
+        tokio::time::sleep(SEC * 9).await;
+        turn.ctl.try_send(ctl).unwrap();
+        // Past the limit counted from the start.
+        tokio::time::sleep(SEC * 9).await;
+        // A turn that has ended takes no line.
+        let _ = turn.lines.send("late".to_owned());
+        let ended = turn.ended().await;
+        assert_eq!(ended.after, SEC * 18 + STALL, "message {number}");
+    }
+    for (number, ctl) in controls("refused").into_iter().enumerate() {
+        let mut turn = Turn::start(Script::new(Reached::Handles));
+        tokio::time::sleep(SEC * 9).await;
+        turn.ctl.try_send(ctl).unwrap();
+        let ended = turn.ended().await;
+        assert_eq!(ended.after, STALL, "message {number}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn output_and_the_end_of_a_hold_restart_the_stall_limit() {
+    let ended = play(Reached::Handles, &[(0, "one"), (7, "two")]).await;
+    assert_eq!(ended.after, SEC * 7 + STALL);
+
+    // A wait suspends it, and its end, here by a deadline, restarts it.
+    let ended = play(Reached::Handles, &[(0, "due 40"), (3, "wait")]).await;
+    assert_matches!(ended.end, TurnEnded::Stalled { .. });
+    assert_eq!(ended.after, SEC * 40 + STALL);
+
+    // So does an approval, and the turn stays held while either lasts.
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    turn.line("due 40");
+    turn.line("wait");
+    turn.hold.send(true).unwrap();
+    tokio::time::sleep(SEC * 60).await;
+    turn.hold.send(false).unwrap();
+    let ended = turn.ended().await;
+    assert_matches!(ended.end, TurnEnded::Stalled { .. });
+    assert_eq!(ended.after, SEC * 60 + STALL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_does_not_suspend_the_ceiling() {
+    let ended = play(Reached::Handles, &[(0, "wait")]).await;
+    assert_eq!(ended.after, TURN_MAX);
+}
+
+#[tokio::test(start_paused = true)]
+async fn everything_a_parser_is_given_can_send_frames_and_end_the_turn() {
+    for source in ["line", "steer", "transcript", "deadline"] {
+        let mut turn = Turn::start(Script::new(Reached::Handles));
+        let (lines, own) = (turn.lines.clone(), turn.dir.path().join("t.jsonl"));
+        let ctl = turn.ctl.clone();
+        let give = |text: &str| match source {
+            "line" => lines.send(text.to_owned()).unwrap(),
+            "steer" => ctl.try_send(steer(text)).unwrap(),
+            // One whole second ahead of the call.
+            "deadline" if text == "over" => lines.send("later 3 over".to_owned()).unwrap(),
+            "deadline" => lines.send(format!("later 2 {text}")).unwrap(),
+            _ => std::fs::write(&own, format!("{text}\n")).unwrap(),
+        };
+        turn.line("own t.jsonl");
+        tokio::time::sleep(SEC).await;
+        give("frame f");
+        assert_eq!(turn.stdin.recv().await.unwrap(), b"f\n", "{source}");
+        give("over");
+        let ended = turn.ended().await;
+        assert_matches!(ended.end, TurnEnded::Finished { .. }, "{source}");
+        assert!(ended.after <= SEC * 3, "{source}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_stdin_queue_holds_up_neither_a_cancel_nor_the_ceiling() {
+    for cancel in [true, false] {
+        for steer in [true, false] {
+            let mut turn = Turn::start(Script::new(Reached::Handles));
+            // The queue takes one frame, and nothing reads it.
+            turn.line("frame one");
+            tokio::time::sleep(SEC).await;
+            if steer {
+                turn.steer("frame two");
+            } else {
+                turn.line("frame two");
+            }
+            tokio::time::sleep(SEC).await;
+            if cancel {
+                turn.token.cancel();
+            }
+            let ended = turn.ended().await;
+            if cancel {
+                assert_matches!(ended.end, TurnEnded::Cancelled);
+                assert_eq!(ended.after, SEC * 2);
+            } else {
+                assert_matches!(ended.end, TurnEnded::Overran { .. });
+                assert_eq!(ended.after, TURN_MAX);
+            }
+            // The steer was not delivered, so it goes back.
+            assert_eq!(
+                ended.refused,
+                if steer { vec!["frame two"] } else { vec![] }
+            );
+            assert_eq!(turn.stdin.recv().await.unwrap(), b"one\n");
+            assert_eq!(turn.stdin.recv().await, None);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_steer_after_stdin_closed_goes_back() {
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    turn.stdin.close();
+    turn.steer("frame lost");
+    assert_eq!(turn.ended().await.refused, ["frame lost"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn output_that_arrives_at_the_stall_limit_counts() {
+    let mut turn = Turn::start(Script::new(Reached::Handles));
+    turn.line("frame one");
+    // The queue is full, so this holds the turn up until the test reads.
+    turn.line("later 5 frame two");
+    tokio::time::sleep_until(turn.started + STALL).await;
+    turn.line("last");
+    assert_eq!(turn.stdin.try_recv().unwrap(), b"one\n");
+    let ended = turn.ended().await;
+    assert_eq!(ended.after, STALL * 2, "{:?}", ended.said);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_turn_reads_only_its_own_transcript_lines() {
+    let mut parser = Script::new(Reached::Handles);
+    parser.own = Some("t.jsonl".to_owned());
+    let mut turn = Turn::prepare(parser, |dir| {
+        std::fs::write(dir.join("t.jsonl"), "old\nolder\n").unwrap();
+    });
+    tokio::time::sleep(SEC).await;
+    let own = turn.dir.path().join("t.jsonl");
+    std::fs::write(own, "old\nolder\nnew\n").unwrap();
+    assert_eq!(turn.ended().await.said, ["new at 1"]);
+}
+
+/// What the last read finds is passed on, and changes nothing about an end
+/// that has been decided.
+#[tokio::test(start_paused = true)]
+async fn the_own_transcript_is_read_once_more_at_the_end_of_a_turn() {
+    const HINTS: &str = "answered\nwait\ndue 200\n";
+    let milli = Duration::from_millis(1);
+    for name in ["over", "eof", "clock", "cancel", "stall", "ceiling"] {
+        let mut turn = Turn::start(Script::new(Reached::Stays));
+        turn.line("unfinished");
+        turn.hold.send(name == "ceiling").unwrap();
+        // Polls come every 250 ms from here on. None comes between the
+        // write and the end.
+        let opened = match name {
+            "ceiling" => milli * 99_760,
+            _ => SEC,
+        };
+        tokio::time::sleep(opened).await;
+        turn.line("own t.jsonl");
+        tokio::time::sleep(milli * 200).await;
+        if name == "stall" {
+            turn.line("again");
+            tokio::time::sleep(milli * 9_950).await;
+        }
+        let written = turn.started.elapsed();
+        std::fs::write(turn.dir.path().join("t.jsonl"), HINTS).unwrap();
+        match name {
+            "over" => turn.line("over"),
+            "eof" => turn.lines = mpsc::unbounded_channel().0,
+            "clock" => turn.line("due 0"),
+            "cancel" => turn.token.cancel(),
+            _ => {}
+        }
+        let ended = turn.ended().await;
+        let hints = ended.said.iter().any(|said| said.starts_with("wait"));
+        assert_eq!(hints, name != "cancel", "{name}: {:?}", ended.said);
+        assert!(
+            ended.after <= written + milli * 50,
+            "{name}: {:?}",
+            ended.after
+        );
+        match name {
+            "over" | "eof" => {
+                assert_matches!(ended.end, TurnEnded::Finished { outcome, .. } if outcome.end.is_none());
+            }
+            "clock" => assert_matches!(ended.end, TurnEnded::ParserClock { .. }),
+            "cancel" => assert_matches!(ended.end, TurnEnded::Cancelled),
+            "stall" => assert_matches!(ended.end, TurnEnded::Stalled { .. }),
+            _ => assert_matches!(ended.end, TurnEnded::Overran { .. }),
+        }
+    }
+}

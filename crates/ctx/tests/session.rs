@@ -24,11 +24,13 @@ use ctx::session::{
     ManagerConfig, PendingKind, PendingResolution, SandboxProcessRunner, SessionError,
     SessionManager, SpawnSpec,
 };
-use ctx::store::{AgentMeta, FsStore, SessionMeta, Store};
+use ctx::store::{AgentMeta, ForkAnchor, FsStore, SessionMeta, Store};
 use ctx::wire::{
     AgentStatus, Caps, EgressSpec, EngineDeathPolicy, ErrorCode, Event, Policies, QuestionPolicy,
     RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionState,
 };
+use nix::sys::stat::Mode;
+use nix::unistd::mkfifo;
 use serde_json::json;
 
 #[path = "common/fake.rs"]
@@ -1956,6 +1958,75 @@ async fn a_turn_past_turn_max_s_is_engine_death() {
         AgentStatus::Failed,
         "the second overrun exhausts the resume attempts"
     );
+}
+
+/// Runs a turn that reports its answer and completion, then plays `ends`,
+/// with a native transcript in place. Returns how many info lines it
+/// logged and its anchor.
+async fn end_answered_turn(ends: &[String]) -> (usize, ForkAnchor) {
+    let mut spec = create_spec("answer, then end");
+    spec.policies = turn_max_policy(2, 0);
+    let mut script = vec![
+        session_line("es1"),
+        sleep_line(500),
+        usage_line(0.01),
+        final_line("the answer"),
+        EXIT_OK.to_owned(),
+    ];
+    script.extend_from_slice(ends);
+    let rig = rig(&[lines(&script)]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let state = rig.store.engine_state_dir(&sid, "fake").unwrap();
+    std::fs::create_dir_all(state.join("transcripts")).unwrap();
+    std::fs::write(state.join("transcripts/es1.jsonl"), "{}\n").unwrap();
+
+    let events = wait_until(&rig.store, &sid, |events| !finishes(events).is_empty()).await;
+    assert_eq!(finishes(&events)[0].1, AgentStatus::Completed, "{ends:?}");
+    assert!(!events.iter().any(|e| matches!(e, Event::EngineDied(_))));
+    let usage = events.iter().filter(|e| matches!(e, Event::Usage(_)));
+    assert_eq!(usage.count(), 1, "{ends:?}");
+    let infos = events
+        .iter()
+        .filter(|e| matches!(e, Event::Log(l) if l.level == "info"));
+    let row = wait_root_row(&rig.store, &sid, |row| !row.anchors.is_empty()).await;
+    (infos.count(), row.anchors[0].clone())
+}
+
+#[tokio::test]
+async fn a_turn_stopped_with_its_answer_completes_and_stamps_a_boundary_only_anchor() {
+    let waiting = json!({"answer_waiting": true}).to_string();
+    let over = json!({"turn_over": true}).to_string();
+    let stopped = json!({"stopped_commands": 1}).to_string();
+    let linger = sleep_line(30_000);
+    let ceiling = [waiting.clone(), linger.clone()];
+    let commands = [stopped, over.clone()];
+    let past_the_exit_grace = [waiting, over, linger];
+    let ends = tokio::join!(
+        end_answered_turn(&ceiling),
+        end_answered_turn(&commands),
+        end_answered_turn(&past_the_exit_grace),
+    );
+    for (name, (infos, anchor)) in [
+        ("at turn_max_s", ends.0),
+        ("with commands left", ends.1),
+        ("past the exit grace", ends.2),
+    ] {
+        assert_eq!(infos, 1, "{name}");
+        assert_eq!(anchor.native_session, None, "{name}");
+        assert_eq!(anchor.path, None, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_answered_turn_whose_process_exits_by_itself_stamps_a_native_anchor() {
+    let ends = [
+        json!({"answer_waiting": true}).to_string(),
+        json!({"turn_over": true}).to_string(),
+    ];
+    let (infos, anchor) = end_answered_turn(&ends).await;
+    assert_eq!(infos, 0);
+    assert_eq!(anchor.native_session.as_deref(), Some("es1"));
+    assert!(anchor.path.is_some());
 }
 
 #[tokio::test]
@@ -4781,12 +4852,14 @@ async fn an_async_answer_sent_as_the_turn_ends_is_requeued() {
 
 #[tokio::test]
 async fn a_completion_ends_a_killed_childs_async_question_and_keeps_the_roots() {
+    // The root turn waits here until its result has been submitted.
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate");
+    mkfifo(&gate, Mode::S_IRWXU).unwrap();
     let rig = common_fake::rig(&[
         lines(&[
             async_ask_line("nq-root", "Pick a color"),
-            sleep_line(1500),
-            final_line("submitted"),
-            EXIT_OK.to_owned(),
+            format!("#replay {}", gate.display()),
         ]),
         lines(&[
             async_ask_line("nq-child", "Pick a color"),
@@ -4813,6 +4886,10 @@ async fn a_completion_ends_a_killed_childs_async_question_and_keeps_the_roots() 
     .await;
     rig.manager
         .submit_result(&sid, "a1", json!({}))
+        .await
+        .unwrap();
+    let rest = lines(&[final_line("submitted"), EXIT_OK.to_owned()]);
+    tokio::task::spawn_blocking(move || std::fs::write(gate, rest).unwrap())
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;

@@ -19,6 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use ctx_image::cache::BinaryCache;
@@ -675,6 +676,10 @@ pub struct Compaction {
     pub trigger: Option<String>,
 }
 
+/// The key [`TurnParser::feed_transcript_line`] gets for a line of the
+/// turn's own transcript. No native node's transcript is read under it.
+pub const OWN_TRANSCRIPT_KEY: &str = "@turn";
+
 /// A stateful normalizer for one turn's engine output stream.
 ///
 /// The caller reads the engine process's stdout and stderr line by line,
@@ -812,15 +817,78 @@ pub trait TurnParser: Send {
     /// node stays at its lifecycle floor - and never fail the turn. The
     /// default consumes nothing, for engines with no per-node
     /// transcript sources.
+    ///
+    /// Under [`OWN_TRANSCRIPT_KEY`] the line comes from
+    /// [`TurnParser::own_transcript`].
     fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
         let _ = (key, line);
         Vec::new()
     }
 
+    /// The engine's own transcript of the running turn: a path relative to
+    /// the session's engine-state dir. Its lines reach
+    /// [`TurnParser::feed_transcript_line`] under [`OWN_TRANSCRIPT_KEY`].
+    ///
+    /// A path returned before the first line is read from where the file
+    /// ended when the process started, and a later one from the start of
+    /// the file, so a resumed turn names its path at once. Another file
+    /// under the path, or one now shorter than what was read, is read from
+    /// its start, so lines can repeat, those of earlier turns included. A
+    /// file rewritten in place to at least that length goes unnoticed and is
+    /// read on from the old position. Any line can therefore be a fragment,
+    /// as can the first after an earlier process left one torn.
+    ///
+    /// The file is polled, so a deadline can fire up to 250 ms after a line
+    /// that would have moved it was written. It is read a last time, up to
+    /// about 1 MiB, once the process of a turn that was not cancelled is
+    /// gone. Those lines still add detail but no longer change when or how
+    /// the turn ends.
+    ///
+    /// The sandbox can write the file. Its lines may add detail and nodes
+    /// and move a deadline, and must never decide the turn's end, usage or
+    /// cost.
+    fn own_transcript(&self) -> Option<String> {
+        None
+    }
+
+    /// When the parser wants [`TurnParser::on_deadline`] called, if at all.
+    /// Read again after everything the parser is given.
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
+
+    /// Handles everything due once [`TurnParser::deadline`] is reached and
+    /// returns the events that yields. It must clear the deadline or move
+    /// it later. A deadline that is already due fires at once, at most 32
+    /// times in a row; a parser that breaks either rule ends its turn as an
+    /// engine death.
+    fn on_deadline(&mut self) -> Vec<Event> {
+        Vec::new()
+    }
+
+    /// True while the engine is silent because it waits for work in the
+    /// background. The caller then suspends its limit on silence, and
+    /// restarts it in full once this turns false. The limit on the whole
+    /// turn keeps running.
+    fn background_wait(&self) -> bool {
+        false
+    }
+
+    /// True while the engine holds the turn open although its answer is
+    /// complete, no model call or tool of the root agent is known to run,
+    /// and at most background work is left. That includes a final answer
+    /// with nothing left running. A turn that reaches its time limit
+    /// or is declared over then counts as completed, with what
+    /// [`TurnParser::finish`] returns. False once the engine reported that
+    /// the turn failed or was interrupted; such an end stands.
+    fn answer_waiting(&self) -> bool {
+        false
+    }
+
     /// Frames the engine process must receive on stdin, each written
-    /// with a trailing newline; drained after every fed line and after
-    /// [`TurnParser::steer`] and [`TurnParser::interrupt`]. Empty for
-    /// engines whose turns take no mid-turn input.
+    /// with a trailing newline; drained after every fed line, control
+    /// message and deadline. Empty for engines whose turns take no
+    /// mid-turn input.
     fn take_stdin(&mut self) -> Vec<String> {
         Vec::new()
     }
@@ -860,7 +928,10 @@ pub struct TurnOutcome {
     /// The assistant's final message text.
     pub final_text: Option<String>,
     /// How the engine classified the turn's end; `None` when the stream
-    /// ended without one, which callers treat as engine death.
+    /// ended without one, which callers treat as engine death. `Completed`
+    /// is provisional while the stream runs: engines report it for a step
+    /// or a round and then go on, so a turn cut at its time limit completes
+    /// by [`TurnParser::answer_waiting`] alone.
     pub end: Option<TurnEnd>,
     /// A rate-limit signal seen during the turn. When the turn then fails
     /// or dies, the session applies its rate-limit policy instead of the
@@ -882,6 +953,12 @@ pub struct TurnOutcome {
     /// engine session; `usage` stays the per-turn figure. `None` when
     /// the stream carried no settlement.
     pub reported_totals: Option<TurnUsage>,
+    /// How many commands still ran when the turn ended with its answer, and
+    /// so are stopped with it; `None` when nothing was stopped. A turn the
+    /// parser declares over with a count here ignores the exit status of the
+    /// process. Any count, 0 included, marks the turn as cut short, and the
+    /// session then does not anchor a fork to the native transcript.
+    pub stopped_commands: Option<u32>,
 }
 
 /// An adapter-detected rate limit on the turn's engine and profile.

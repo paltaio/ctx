@@ -98,7 +98,9 @@ pub trait RunningProcess: Send {
     /// text is dropped, and another error when reading the streams fails.
     async fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError>;
 
-    /// Writes bytes to an interactive process's stdin.
+    /// Writes bytes to an interactive process's stdin. The write queues,
+    /// and waits only while the queue is full. Cancel-safe: a write that
+    /// did not finish sends nothing.
     ///
     /// # Errors
     ///

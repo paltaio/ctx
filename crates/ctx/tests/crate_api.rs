@@ -16,7 +16,7 @@ use ctx::engine::{ExecSpec, now_unix_ms};
 use ctx::harness::AnswerError;
 use ctx::image::cache::FetchError;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
-use ctx::session::SessionError;
+use ctx::session::{IdleReaper, ReaperConfig, SessionError};
 use ctx::store::{FsStore, SessionMeta, Store};
 use ctx::wire::{DenialKind, ErrorCode, Event, Log, SessionState, ToolSpec};
 use ctx::{Ctx, CtxError, EventStream, SessionSpec};
@@ -1825,4 +1825,74 @@ async fn engine_usage_answers_through_the_registered_adapter() {
         ),
         "unexpected error {err:?}"
     );
+}
+
+/// Runs a scene, then a day with the clock running ahead whenever nothing
+/// else is to do, and returns how often timers woke the runtime in it, with
+/// wakeups less than 100 ms apart counted once. The timer wheel also wakes
+/// it on the way to a timer that is far ahead, so the number only means
+/// something beside that of another scene. Timers that fire together share
+/// a wakeup, so the number of tasks alive at the end comes with it.
+fn idle_day<T>(scene: impl AsyncFnOnce() -> T) -> (usize, usize) {
+    let wakeups = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&wakeups);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_unpark(move || seen.lock().unwrap().push(tokio::time::Instant::now()))
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let _running = scene().await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_hours(24)).await;
+        let mut seen = wakeups.lock().unwrap().clone();
+        seen.retain(|at| *at > started);
+        seen.dedup_by(|at, last| *at - *last < Duration::from_millis(100));
+        let tasks = tokio::runtime::Handle::current().metrics();
+        (seen.len(), tasks.num_alive_tasks())
+    })
+}
+
+#[test]
+fn idle_daemon_adds_no_timers() {
+    // The usage poll.
+    let (known, _) = idle_day(async || {
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(Duration::from_mins(5)).await;
+            }
+        });
+    });
+    let (daemon, tasks) = idle_day(async || {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = Arc::new(FakeDriver::new());
+        let ctx = build_ctx(dir.path(), &driver).await;
+        // The reaper's own wakeups would hide others.
+        assert_eq!(ReaperConfig::default().poll, Duration::from_secs(30));
+        let config = ReaperConfig {
+            poll: Duration::from_hours(48),
+            ..ReaperConfig::default()
+        };
+        // Timers from here on are out of step with the usage poll.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let reaper = IdleReaper::spawn(ctx.manager(), ctx.registry(), config);
+        let session = ctx.create_session(spec("one turn")).await.unwrap();
+        let mut events = session.events();
+        wait_event(&mut events, |event| match event {
+            Event::SessionState(s) if s.state == SessionState::Completed => Some(()),
+            _ => None,
+        })
+        .await;
+        (dir, ctx, reaper, session, events)
+    });
+    // An hourly timer would add at least 24. The wheel's share depends a
+    // little on when each timer started.
+    assert!(
+        known > 288 && daemon.abs_diff(known) < 10,
+        "{daemon} wakeups, {known} known"
+    );
+    // The usage poll, the reaper, the session, its helper socket and its
+    // egress proxy.
+    assert_eq!(tasks, 5);
 }

@@ -350,6 +350,32 @@ async fn lines_unread_at_close_backfill_before_the_node_finishes() {
 }
 
 #[tokio::test]
+async fn a_silent_turn_with_an_open_transcript_stalls() {
+    let engine = ScriptEngine::new(&[lines(&[
+        native_open(json!({"key": "n1", "name": "silent", "transcript": "tails/n1.jsonl"})),
+        sleep_line(30_000),
+    ])]);
+    let config = ManagerConfig {
+        stall_timeout: Duration::from_millis(600),
+        ..ManagerConfig::default()
+    };
+    let rig = rig_with(engine, config, HarnessConfig::default());
+    let mut spec = create_spec("go quiet");
+    spec.policies = Some(Policies {
+        engine_death: Some(EngineDeathPolicy { resume_attempts: 0 }),
+        ..Policies::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::EngineDied(d) if d.detail.contains("no output for"))),
+        "got {events:#?}"
+    );
+}
+
+#[tokio::test]
 async fn an_absent_transcript_leaves_the_node_at_the_lifecycle_floor() {
     let rig = rig(&[lines(&[
         native_open(json!({"key": "n1", "name": "floored", "transcript": "tails/never.jsonl"})),

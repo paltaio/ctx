@@ -725,8 +725,9 @@ pub struct Policies {
     /// without it carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carry_output: Option<CarryOutput>,
-    /// The wall-clock ceiling on one engine invocation, in seconds; a turn
-    /// running past it is cut and routed through engine-death handling.
+    /// The wall-clock ceiling on one engine invocation, in seconds. A turn
+    /// running past it is cut: with its answer complete it counts as
+    /// completed, otherwise it goes through engine-death handling.
     #[serde(default = "default_turn_max_s")]
     pub turn_max_s: u64,
     /// The most seconds one agent may spend in rate-limit waits under the

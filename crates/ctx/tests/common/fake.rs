@@ -716,6 +716,30 @@ impl TurnParser for SteerRecordingParser {
         self.inner.feed_transcript_line(key, line)
     }
 
+    fn own_transcript(&self) -> Option<String> {
+        self.inner.own_transcript()
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.inner.deadline()
+    }
+
+    fn on_deadline(&mut self) -> Vec<ctx::wire::Event> {
+        self.inner.on_deadline()
+    }
+
+    fn background_wait(&self) -> bool {
+        self.inner.background_wait()
+    }
+
+    fn answer_waiting(&self) -> bool {
+        self.inner.answer_waiting()
+    }
+
+    fn turn_over(&self) -> bool {
+        self.inner.turn_over()
+    }
+
     fn finish(self: Box<Self>) -> TurnOutcome {
         let mut outcome = Box::new(self.inner).finish();
         if self.reports_totals {

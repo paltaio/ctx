@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::runner::{OutputLine, ProcessError, ProcessRunner, RunningProcess};
@@ -30,9 +31,9 @@ use crate::store::{
     SessionMeta, Store, StoreError, UsageBaseline,
 };
 use ctx_engine::{
-    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, OverloadSignal,
-    PermissionHook, ProfileAuth, RateLimitSignal, SessionFile, SteerAdvert, SteerClass, TurnCarry,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec, now_unix_ms, rfc3339_utc,
+    Compaction, Engine, ExecSpec, NativeEnd, NativeOp, NativeQuestion, OWN_TRANSCRIPT_KEY,
+    OverloadSignal, PermissionHook, ProfileAuth, RateLimitSignal, SessionFile, SteerAdvert,
+    SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, now_unix_ms, rfc3339_utc,
 };
 use ctx_image::{GUARD_DIR, SANDBOX_PATH};
 use ctx_sandbox::{ExecStream, hostwrite};
@@ -84,6 +85,10 @@ const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 /// How often a turn's open transcript tails are polled for new lines.
 const TRANSCRIPT_POLL: Duration = Duration::from_millis(250);
+
+/// How many parser deadlines in a row may be due already when the turn
+/// loop comes to wait for them.
+const DUE_DEADLINES: u32 = 32;
 
 /// How much longer than the approval window the ask mode's permission
 /// hook may run, so the shim always answers before the engine's own
@@ -515,14 +520,23 @@ enum TurnCtl {
 }
 
 /// How a turn's process run concluded.
+#[derive(Debug)]
 enum TurnEnded {
-    /// The stream reached EOF and the process exited.
+    /// The stream reached EOF and the process exited, or the turn was
+    /// ended with its answer.
     Finished { outcome: TurnOutcome, exit_ok: bool },
     /// No output arrived within the stall timeout; the process was
     /// terminated.
     Stalled { outcome: TurnOutcome },
-    /// The invocation ran past `turn_max_s`; the process was terminated.
+    /// The invocation ran past `turn_max_s` without an answer; the process
+    /// was terminated.
     Overran { outcome: TurnOutcome },
+    /// The parser broke the rules of its own deadline, and the process was
+    /// terminated.
+    ParserClock {
+        outcome: TurnOutcome,
+        detail: &'static str,
+    },
     /// The process wrote a line over the cap and was terminated; the
     /// detail names the stream and the cap.
     LineTooLong {
@@ -1581,21 +1595,15 @@ async fn announce(
     true
 }
 
-/// Persists one output line, announces any newly seen engine session or
-/// occupancy, and forwards the line's parsed events - stdout through the
-/// parser's line feed, stderr through its stderr feed. Returns the raw
-/// handle to keep streaming, or `Err` when the turn must bail: carrying
-/// how the turn ended (a raw-log failure), or `None` when the session
-/// task is gone and nothing can be reported.
-async fn forward_line(
-    agent: &str,
-    turn: u32,
+/// Persists one output line and parses it, stdout through the parser's
+/// line feed and stderr through its stderr feed. Returns the raw handle
+/// to keep streaming beside the line's events, or `Err` when the turn must
+/// bail, as [`forward_events`] does.
+async fn feed_output(
     line: OutputLine,
     mut raw: RawTurn,
     parser: &mut dyn TurnParser,
-    feed: &mut FeedState,
-    tx: &mpsc::Sender<TurnMsg>,
-) -> Result<RawTurn, Option<TurnEnded>> {
+) -> Result<(RawTurn, Vec<Event>), Option<TurnEnded>> {
     // The raw log gets the line before the parser does, so the verbatim
     // stream - stderr included - is complete whatever normalization
     // drops.
@@ -1613,6 +1621,24 @@ async fn forward_line(
         ExecStream::Stdout => parser.feed_line(&line.text),
         ExecStream::Stderr => parser.feed_stderr_line(&line.text),
     };
+    Ok((raw, events))
+}
+
+/// Forwards everything the parser holds after it was given a line, a
+/// control message or a deadline: any newly seen engine session or
+/// occupancy, native-node operations, questions, compactions, and the
+/// events it returned. `Err` when the turn must bail: carrying how the
+/// turn ended (a raw-log failure), or `None` when the session task is gone
+/// and nothing can be reported.
+async fn forward_events(
+    agent: &str,
+    turn: u32,
+    events: Vec<Event>,
+    raw: RawTurn,
+    parser: &mut dyn TurnParser,
+    feed: &mut FeedState,
+    tx: &mpsc::Sender<TurnMsg>,
+) -> Result<RawTurn, Option<TurnEnded>> {
     // The carry's delivery report precedes everything its line yields.
     if let Some(delivery) = parser.take_carry_delivery()
         && tx
@@ -1638,6 +1664,9 @@ async fn forward_line(
     .await
     {
         return Err(None);
+    }
+    if let Some(rel) = parser.own_transcript() {
+        feed.tails.open_own(&rel);
     }
     // Node opens precede the line's events, so nothing referencing a
     // node can outrun its `agent.started`.
@@ -1741,7 +1770,7 @@ async fn splice_transcripts(
     Ok((raw, spliced))
 }
 
-/// Raw-logs one node's tailed transcript lines, then normalizes them
+/// Raw-logs tailed transcript lines read under one key, then normalizes them
 /// through the parser's transcript feed; raw persistence precedes
 /// parsing, the stdout rule.
 async fn feed_transcript(
@@ -1771,7 +1800,8 @@ async fn feed_transcript(
 }
 
 /// Polls every open transcript tail once, forwarding each node's new
-/// lines as a node-keyed events op.
+/// lines as a node-keyed events op. Returns the events of the turn's own
+/// new lines, or `None` when it has no new line.
 async fn poll_transcripts(
     agent: &str,
     turn: u32,
@@ -1779,7 +1809,7 @@ async fn poll_transcripts(
     parser: &mut dyn TurnParser,
     tails: &mut TranscriptTails,
     tx: &mpsc::Sender<TurnMsg>,
-) -> Result<RawTurn, Option<TurnEnded>> {
+) -> Result<(RawTurn, Option<Vec<Event>>), Option<TurnEnded>> {
     let mut ops = Vec::new();
     for (key, lines) in tails.read_new().await {
         let (returned, events) = feed_transcript(raw, &key, lines, parser).await?;
@@ -1800,41 +1830,113 @@ async fn poll_transcripts(
     {
         return Err(None);
     }
-    Ok(raw)
+    let own = tails.read_own().await;
+    if own.is_empty() {
+        return Ok((raw, None));
+    }
+    let (raw, events) = feed_transcript(raw, OWN_TRANSCRIPT_KEY, own, parser).await?;
+    Ok((raw, Some(events)))
 }
 
-/// Ends a turn whose stdout stream is over: waits for the process exit
-/// inside [`EXIT_GRACE`], observing the turn's cancel token throughout.
-/// A cancel terminates the process, and a process that outlives the
-/// grace is terminated and reads as a success, so the parsed stream
-/// alone classifies the turn. A failed wait says nothing about the
-/// process, so it is terminated too, and reads as a failure.
-async fn end_after_eof(
+/// Waits for an instant, and forever without one. Returns the instant and
+/// whether it was still ahead. One that has passed is answered at once,
+/// while a timer would first let the arms after it run.
+async fn reach(at: Option<Instant>) -> (Instant, bool) {
+    let Some(at) = at else {
+        return std::future::pending().await;
+    };
+    let ahead = at > Instant::now();
+    if ahead {
+        sleep_until(at).await;
+    }
+    (at, ahead)
+}
+
+/// Why the turn loop stopped reading output. A cancelled turn ends at once
+/// instead.
+enum Stop {
+    Ceiling,
+    /// The parser broke the rules of its own deadline.
+    Clock(&'static str),
+    LineTooLong(String),
+    Eof,
+    /// The parser declared the turn over.
+    Over,
+    Stalled,
+}
+
+/// How the process of a turn ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    /// By itself, with success.
+    Success,
+    /// With a failure, or in a way that could not be read.
+    Failure,
+    /// Terminated because it was still running.
+    Terminated,
+}
+
+/// Classifies the end of a turn. `answered` is whether the parser held a
+/// complete answer when the loop stopped. Such a turn counts as completed
+/// at its ceiling or once it is over, unless the engine reported another
+/// end. At the ceiling a reported completion alone does not count: it can
+/// be that of a step, with the next one running. A process that was
+/// terminated reads as a success, so the parsed stream alone classifies
+/// the turn.
+fn classify(stop: Stop, answered: bool, mut outcome: TurnOutcome, exit: Exit) -> TurnEnded {
+    let exit_ok = exit != Exit::Failure;
+    let completed =
+        answered && !matches!(outcome.end, Some(TurnEnd::Failed | TurnEnd::Interrupted));
+    if completed && matches!(stop, Stop::Ceiling | Stop::Over) {
+        outcome.end = Some(TurnEnd::Completed);
+        // The native transcript can be torn unless the process exited by
+        // itself, and a count keeps it out of the fork anchor.
+        if exit != Exit::Success {
+            outcome.stopped_commands.get_or_insert(0);
+        }
+    }
+    match stop {
+        Stop::Ceiling if !completed => TurnEnded::Overran { outcome },
+        // A process that is stopped while it waits for commands can fail
+        // for that alone.
+        Stop::Ceiling | Stop::Over => TurnEnded::Finished {
+            exit_ok: exit_ok || answered || outcome.stopped_commands.is_some(),
+            outcome,
+        },
+        Stop::Eof => TurnEnded::Finished { outcome, exit_ok },
+        Stop::Clock(detail) => TurnEnded::ParserClock { outcome, detail },
+        Stop::LineTooLong(detail) => TurnEnded::LineTooLong { outcome, detail },
+        Stop::Stalled => TurnEnded::Stalled { outcome },
+    }
+}
+
+/// Waits for the process of a turn whose stream is over to exit, inside
+/// [`EXIT_GRACE`], and returns how it ended, or `None` when the turn was
+/// cancelled meanwhile. A cancel terminates the process, and so does the
+/// end of the grace. A failed wait says nothing about the process, so it
+/// is terminated too, and reads as a failure.
+async fn wait_for_exit(
     process: &mut dyn RunningProcess,
     token: &CancellationToken,
-    parser: Box<dyn TurnParser>,
-) -> TurnEnded {
-    let exit_ok = tokio::select! {
+) -> Option<Exit> {
+    tokio::select! {
         biased;
         () = token.cancelled() => {
             process.terminate().await;
-            return TurnEnded::Cancelled;
+            None
         }
         exited = tokio::time::timeout(EXIT_GRACE, process.wait()) => match exited {
-            Ok(Ok(success)) => success,
+            Ok(Ok(true)) => Some(Exit::Success),
+            Ok(Ok(false)) => Some(Exit::Failure),
             Ok(Err(_)) => {
                 process.terminate().await;
-                false
+                Some(Exit::Failure)
             }
             Err(_elapsed) => {
                 process.terminate().await;
-                true
+                Some(Exit::Terminated)
             }
         },
-    };
-    TurnEnded::Finished {
-        outcome: parser.finish(),
-        exit_ok,
     }
 }
 
@@ -1887,26 +1989,59 @@ struct TurnJob {
     ctl: mpsc::Receiver<TurnCtl>,
 }
 
+/// What cuts a turn short whatever its process does.
+#[derive(Clone, Copy)]
+struct Cut<'a> {
+    token: &'a CancellationToken,
+    /// The turn's ceiling, `None` when it is too far ahead to be reached.
+    ceiling: Option<Instant>,
+}
+
+/// What became of a parser's stdin frames.
+#[derive(PartialEq, Eq)]
+enum Written {
+    All,
+    /// A write failed: the process is going away.
+    Failed,
+    /// The turn was cut before the process took them all.
+    Cut,
+}
+
 /// Writes the parser's pending stdin frames to the turn process, each
-/// line-terminated; false when a write fails, which on a driven turn
-/// means the process is going away.
-async fn write_frames(process: &mut dyn RunningProcess, parser: &mut dyn TurnParser) -> bool {
+/// line-terminated. A process that does not read its stdin holds a write up
+/// only until the turn is cut, and the frames left are then dropped. Until
+/// then the turn reads no output and runs neither the parser's deadlines
+/// nor the limit on silence; a cancel and the ceiling still work.
+async fn write_frames(
+    process: &mut dyn RunningProcess,
+    parser: &mut dyn TurnParser,
+    cut: Cut<'_>,
+) -> Written {
     for frame in parser.take_stdin() {
         let mut bytes = frame.into_bytes();
         bytes.push(b'\n');
-        if process.write_stdin(&bytes).await.is_err() {
-            return false;
+        let written = tokio::select! {
+            biased;
+            written = process.write_stdin(&bytes) => written,
+            () = cut.token.cancelled() => return Written::Cut,
+            _ = reach(cut.ceiling) => return Written::Cut,
+        };
+        if written.is_err() {
+            return Written::Failed;
         }
     }
-    true
+    Written::All
 }
 
 /// What one applied control message means for the turn loop.
 enum CtlApplied {
-    /// Keep streaming.
-    Streaming,
-    /// The parser had no channel for an accepted inject; the session
-    /// requeues the text at the target's next turn boundary.
+    /// The engine was handed something, and gets the whole stall limit to
+    /// react to it.
+    Handed,
+    /// Nothing reached the engine; keep streaming.
+    Dropped,
+    /// An accepted inject did not reach the engine; the session requeues
+    /// the text at the target's next turn boundary.
     InjectRefused { text: String, seq: u64 },
     /// The control channel closed; stop polling it.
     Closed,
@@ -1922,51 +2057,31 @@ async fn apply_ctl(
     msg: Option<TurnCtl>,
     process: &mut dyn RunningProcess,
     parser: &mut dyn TurnParser,
+    cut: Cut<'_>,
 ) -> CtlApplied {
-    match msg {
-        Some(TurnCtl::Steer { step, message }) => {
-            if parser.steer(step, &message) {
-                write_frames(process, parser).await;
-            }
-            CtlApplied::Streaming
-        }
-        Some(TurnCtl::Inject { text, seq }) => {
-            if parser.steer_text(&text) {
-                write_frames(process, parser).await;
-                CtlApplied::Streaming
-            } else {
-                CtlApplied::InjectRefused { text, seq }
-            }
-        }
-        Some(TurnCtl::InjectNative { key, text }) => {
-            if parser.steer_native_text(&key, &text) {
-                write_frames(process, parser).await;
-            }
-            CtlApplied::Streaming
-        }
+    let taken = match &msg {
+        Some(TurnCtl::Steer { step, message }) => parser.steer(*step, message),
+        Some(TurnCtl::Inject { text, .. }) => parser.steer_text(text),
+        Some(TurnCtl::InjectNative { key, text }) => parser.steer_native_text(key, text),
         // A resolution the parser no longer has a question for drops:
         // the engine closed the request first, and a late answer
         // targets a dead id.
-        Some(TurnCtl::AnswerQuestion { id, answers }) => {
-            if parser.answer_question(&id, &answers) {
-                write_frames(process, parser).await;
-            }
-            CtlApplied::Streaming
-        }
-        Some(TurnCtl::ExpireQuestion { id }) => {
-            if parser.expire_question(&id) {
-                write_frames(process, parser).await;
-            }
-            CtlApplied::Streaming
-        }
-        Some(TurnCtl::Interrupt) => {
-            if parser.interrupt() && write_frames(process, parser).await {
-                CtlApplied::Streaming
-            } else {
-                CtlApplied::Terminate
-            }
-        }
-        None => CtlApplied::Closed,
+        Some(TurnCtl::AnswerQuestion { id, answers }) => parser.answer_question(id, answers),
+        Some(TurnCtl::ExpireQuestion { id }) => parser.expire_question(id),
+        Some(TurnCtl::Interrupt) => parser.interrupt(),
+        None => return CtlApplied::Closed,
+    };
+    let written = if taken {
+        write_frames(process, parser, cut).await
+    } else {
+        Written::Failed
+    };
+    match (msg, written) {
+        (_, Written::All) => CtlApplied::Handed,
+        // The text's frame is the last one, so it was not sent.
+        (Some(TurnCtl::Inject { text, seq }), _) => CtlApplied::InjectRefused { text, seq },
+        (Some(TurnCtl::Interrupt), Written::Failed) => CtlApplied::Terminate,
+        _ => CtlApplied::Dropped,
     }
 }
 
@@ -2040,12 +2155,12 @@ async fn report_end(
 }
 
 /// Drives one engine process: streams its output lines, persists each
-/// raw line before parsing it, forwards normalized events, polls the
-/// open transcript tails, and reports how the turn ended. Cancellation
-/// and stalls terminate the process; mid-turn control messages hand
-/// ladder steps and the backstop interrupt to the parser, and a parser
-/// that reports the turn over is shut down through the stdin-closing
-/// exit wait.
+/// raw line before parsing it, forwards normalized events, runs the
+/// parser's deadlines, polls the open transcript tails, and reports how
+/// the turn ended. Cancellation, stalls and the ceiling terminate the
+/// process; mid-turn control messages hand ladder steps and the backstop
+/// interrupt to the parser, and a parser that reports the turn over is
+/// shut down through the stdin-closing exit wait.
 #[expect(
     clippy::too_many_lines,
     reason = "one select loop; splitting scatters its exit paths"
@@ -2061,7 +2176,7 @@ async fn run_turn(job: TurnJob) {
         mut parser,
         carry,
         mut raw,
-        tails,
+        mut tails,
         stall,
         mut stall_hold,
         turn_max,
@@ -2076,6 +2191,10 @@ async fn run_turn(job: TurnJob) {
     if let Err(detail) = materialize_turn_files(files).await {
         report_end(&mut ctl, &tx, &agent, turn, TurnEnded::NotRun { detail }).await;
         return;
+    }
+    // What the file already holds is not this turn's.
+    if let Some(rel) = parser.own_transcript() {
+        tails.open_own_at_end(&rel).await;
     }
     let mut process = match spawn_process(&sid, &exec, runner.as_ref(), &token).await {
         Ok(process) => process,
@@ -2115,25 +2234,40 @@ async fn run_turn(job: TurnJob) {
     tail_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // The wall-clock ceiling on this invocation, anchored now and ticking
     // through the whole streaming phase regardless of line activity.
-    let deadline = tokio::time::Instant::now() + turn_max;
-    loop {
-        let held = *stall_hold.borrow_and_update();
-        let next = tokio::select! {
+    let ceiling = Instant::now().checked_add(turn_max);
+    let cut = Cut {
+        token: &token,
+        ceiling,
+    };
+    // When silence ends the turn. Output, what the engine is handed and the
+    // end of a hold restart it; the other arms leave it alone.
+    let mut stall_at = None;
+    let mut restart_stall = true;
+    let mut due_in_a_row = 0;
+    let stop = loop {
+        if *stall_hold.borrow() || parser.background_wait() {
+            stall_at = None;
+            restart_stall = true;
+        } else if restart_stall {
+            stall_at = Instant::now().checked_add(stall);
+            restart_stall = false;
+        }
+        let mut fault = None;
+        let given = tokio::select! {
             biased;
             () = token.cancelled() => {
                 process.terminate().await;
                 report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Cancelled).await;
                 return;
             }
-            () = tokio::time::sleep_until(deadline) => {
-                process.terminate().await;
-                let outcome = parser.finish();
-                report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Overran { outcome }).await;
-                return;
+            _ = reach(ceiling) => {
+                break Stop::Ceiling;
             }
             msg = ctl.recv(), if ctl_open => {
-                match apply_ctl(msg, process.as_mut(), parser.as_mut()).await {
-                    CtlApplied::Streaming => {}
+                due_in_a_row = 0;
+                match apply_ctl(msg, process.as_mut(), parser.as_mut(), cut).await {
+                    CtlApplied::Handed => restart_stall = true,
+                    CtlApplied::Dropped => {}
                     // Sent before any end report on the same channel, so
                     // the session requeues the text while the turn is
                     // still its current one.
@@ -2154,74 +2288,66 @@ async fn run_turn(job: TurnJob) {
                         return;
                     }
                 }
-                continue;
+                Ok((raw, Vec::new()))
             }
-            // A hold change restarts the loop, so the stall timer below
-            // re-arms in full; a dropped sender means the turn is no
-            // longer current and its cancel is on the way.
-            changed = stall_hold.changed(), if hold_open => {
-                if changed.is_err() {
-                    hold_open = false;
+            (at, ahead) = reach(parser.deadline()) => {
+                due_in_a_row = if ahead { 0 } else { due_in_a_row + 1 };
+                let mut events = Vec::new();
+                if due_in_a_row > DUE_DEADLINES {
+                    fault = Some("the parser clock never got ahead of the time");
+                } else {
+                    events = parser.on_deadline();
+                    if parser.deadline().is_some_and(|next| next <= at) {
+                        fault = Some("the parser clock did not move past a deadline it reached");
+                    }
                 }
+                Ok((raw, events))
+            }
+            // A dropped sender means the turn is no longer current and its
+            // cancel is on the way.
+            changed = stall_hold.changed(), if hold_open => {
+                hold_open = changed.is_ok();
+                restart_stall = true;
                 continue;
             }
             _ = tail_poll.tick(), if feed.tails.active() => {
-                match poll_transcripts(
-                    &agent,
-                    turn,
-                    raw,
-                    parser.as_mut(),
-                    &mut feed.tails,
-                    &tx,
-                )
-                .await
-                {
-                    Ok(returned) => raw = returned,
-                    Err(bail) => {
-                        process.terminate().await;
-                        if let Some(end) = bail {
-                            report_end(&mut ctl, &tx, &agent, turn, end).await;
-                        }
-                        return;
+                let tails = &mut feed.tails;
+                match poll_transcripts(&agent, turn, raw, parser.as_mut(), tails, &tx).await {
+                    Ok((returned, None)) => {
+                        raw = returned;
+                        continue;
                     }
+                    Ok((raw, Some(events))) => Ok((raw, events)),
+                    Err(bail) => Err(bail),
                 }
-                continue;
             }
-            next = async {
-                if held {
-                    Some(process.next_line().await)
-                } else {
-                    tokio::time::timeout(stall, process.next_line()).await.ok()
-                }
-            } => next,
-        };
-        let line = match next {
-            None => {
-                process.terminate().await;
-                let outcome = parser.finish();
-                report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Stalled { outcome }).await;
-                return;
-            }
-            Some(Ok(Some(line))) => line,
-            Some(Err(e @ ProcessError::LineTooLong { .. })) => {
-                process.terminate().await;
-                let ended = TurnEnded::LineTooLong {
-                    outcome: parser.finish(),
-                    detail: e.to_string(),
+            next = process.next_line() => {
+                let line = match next {
+                    Ok(Some(line)) => line,
+                    Err(e @ ProcessError::LineTooLong { .. }) => {
+                        break Stop::LineTooLong(e.to_string());
+                    }
+                    // EOF and read errors both end the stream; the exit
+                    // status and the parsed outcome classify what happened.
+                    Ok(None) | Err(_) => break Stop::Eof,
                 };
-                report_end(&mut ctl, &tx, &agent, turn, ended).await;
-                return;
+                due_in_a_row = 0;
+                restart_stall = true;
+                feed_output(line, raw, parser.as_mut()).await
             }
-            // EOF and read errors both end the stream; the exit status
-            // and the parsed outcome classify what happened.
-            Some(Ok(None) | Err(_)) => {
-                let end = end_after_eof(process.as_mut(), &token, parser).await;
-                report_end(&mut ctl, &tx, &agent, turn, end).await;
-                return;
+            // Last, so output that has already arrived counts.
+            _ = reach(stall_at) => {
+                break Stop::Stalled;
             }
         };
-        match forward_line(&agent, turn, line, raw, parser.as_mut(), &mut feed, &tx).await {
-            Ok(returned) => raw = returned,
+        let forwarded = match given {
+            Ok((raw, events)) => {
+                forward_events(&agent, turn, events, raw, parser.as_mut(), &mut feed, &tx).await
+            }
+            Err(bail) => Err(bail),
+        };
+        raw = match forwarded {
+            Ok(raw) => raw,
             Err(bail) => {
                 process.terminate().await;
                 if let Some(end) = bail {
@@ -2229,17 +2355,38 @@ async fn run_turn(job: TurnJob) {
                 }
                 return;
             }
+        };
+        if let Some(detail) = fault {
+            tracing::error!(sid, agent, turn, detail, "a parser broke its deadline");
+            break Stop::Clock(detail);
         }
-        write_frames(process.as_mut(), parser.as_mut()).await;
+        write_frames(process.as_mut(), parser.as_mut(), cut).await;
         if parser.turn_over() {
-            // The terminal signal arrived but the process will not end
-            // its stream on its own; the exit wait closes stdin, and a
-            // process that still lingers is terminated.
-            let end = end_after_eof(process.as_mut(), &token, parser).await;
-            report_end(&mut ctl, &tx, &agent, turn, end).await;
-            return;
+            break Stop::Over;
         }
+    };
+    let answered = parser.answer_waiting();
+    let exit = if matches!(stop, Stop::Eof | Stop::Over) {
+        let Some(exit) = wait_for_exit(process.as_mut(), &token).await else {
+            report_end(&mut ctl, &tx, &agent, turn, TurnEnded::Cancelled).await;
+            return;
+        };
+        exit
+    } else {
+        process.terminate().await;
+        Exit::Terminated
+    };
+    // The process is gone, so its transcript has its last lines. How the
+    // turn ends is settled, and they only add detail.
+    let own = feed.tails.read_own().await;
+    if !own.is_empty()
+        && let Ok((raw, events)) =
+            feed_transcript(raw, OWN_TRANSCRIPT_KEY, own, parser.as_mut()).await
+    {
+        let _ = forward_events(&agent, turn, events, raw, parser.as_mut(), &mut feed, &tx).await;
     }
+    let end = classify(stop, answered, parser.finish(), exit);
+    report_end(&mut ctl, &tx, &agent, turn, end).await;
 }
 
 impl SessionTask {
@@ -6006,6 +6153,7 @@ impl SessionTask {
             TurnEnded::Stalled { .. } => "stalled",
             TurnEnded::Overran { .. } => "overran",
             TurnEnded::LineTooLong { .. } => "line-too-long",
+            TurnEnded::ParserClock { .. } => "parser-clock",
             TurnEnded::Cancelled => "cancelled",
             TurnEnded::NotRun { .. } => "not-run",
         };
@@ -6063,8 +6211,25 @@ impl SessionTask {
             TurnEnded::Finished { outcome, .. }
             | TurnEnded::Stalled { outcome }
             | TurnEnded::Overran { outcome }
-            | TurnEnded::LineTooLong { outcome, .. } => self.harvest(id, outcome).await,
+            | TurnEnded::LineTooLong { outcome, .. }
+            | TurnEnded::ParserClock { outcome, .. } => self.harvest(id, outcome).await,
             TurnEnded::Cancelled | TurnEnded::NotRun { .. } => {}
+        }
+        if let TurnEnded::Finished {
+            outcome,
+            exit_ok: true,
+        } = &ended
+            && outcome.end == Some(TurnEnd::Completed)
+            && let Some(stopped) = outcome.stopped_commands
+        {
+            self.emit(Event::Log(Log {
+                level: "info".to_owned(),
+                message: format!(
+                    "agent {id}: the turn ended with its answer; commands stopped with it: \
+                     {stopped}"
+                ),
+            }))
+            .await;
         }
         // A replay the turn never delivered leaves the conversation the
         // turn opened without the agent's history; dropping it makes the
@@ -6114,6 +6279,17 @@ impl SessionTask {
                 self.on_turn_death(
                     id,
                     detail,
+                    outcome.rate_limit,
+                    outcome.overload,
+                    false,
+                    interrupt_requested && !backstop,
+                )
+                .await;
+            }
+            TurnEnded::ParserClock { outcome, detail } => {
+                self.on_turn_death(
+                    id,
+                    detail.to_owned(),
                     outcome.rate_limit,
                     outcome.overload,
                     false,
@@ -6381,11 +6557,12 @@ impl SessionTask {
     /// Every settle is a boundary except a turn that never ran: its
     /// input was never delivered, and a boundary there would put a
     /// consumed-but-undelivered input inside an inherited prefix. Only
-    /// a clean settle - the process exited ok and the engine reported
-    /// the turn completed - may carry the native extension, and only
-    /// when the adapter resolves a native transcript; any failure on
-    /// that path degrades to a boundary-only anchor and never fails the
-    /// settle.
+    /// a clean settle - the process exited ok, the engine reported the
+    /// turn completed, and nothing was stopped to end it - may carry the
+    /// native extension, and only when the adapter resolves a native
+    /// transcript, which the engine of a stopped turn can leave torn. Any
+    /// failure on that path degrades to a boundary-only anchor and never
+    /// fails the settle.
     async fn stamp_fork_anchor(&mut self, id: &str, ended: &TurnEnded) {
         if id != ROOT_AGENT || matches!(ended, TurnEnded::NotRun { .. }) {
             return;
@@ -6394,6 +6571,7 @@ impl SessionTask {
             ended,
             TurnEnded::Finished { outcome, exit_ok: true }
                 if outcome.end == Some(TurnEnd::Completed)
+                    && outcome.stopped_commands.is_none()
         );
         let Some(agent) = self.agents.get(id) else {
             return;
@@ -8105,6 +8283,9 @@ impl SessionTask {
         }
     }
 }
+
+#[cfg(test)]
+mod turn_tests;
 
 #[cfg(test)]
 mod tests {

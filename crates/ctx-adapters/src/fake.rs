@@ -43,6 +43,18 @@
 //!   to the node keyed `<k>` when named; the resolution comes back
 //!   through the parser's question seams, except for an async question,
 //!   which the parser keeps no record of.
+//! - `{"deadline": {"ms": <n>, "then": [<record>, ...]}}` sets the
+//!   parser's deadline that far ahead, in place of any earlier one. It is
+//!   cleared when it is reached, and the records are then read as lines.
+//!   `{"deadline": null}` clears it.
+//! - `{"background_wait": <bool>}` and `{"answer_waiting": <bool>}` set
+//!   what the parser reports under those names.
+//! - `{"stopped_commands": <n>}` records how many commands end with the
+//!   turn.
+//! - `{"turn_over": true}` declares the turn over with the stream open.
+//! - `{"own_transcript": "<relpath>"}` names the turn's own transcript. Its
+//!   lines normalize as those of a node do, and the native-node, `ask` and
+//!   `background_wait` records work in it too.
 //!
 //! Anything else - unknown event types, unknown records, unparseable
 //! lines - degrades to a `log` event and never fails the turn.
@@ -64,14 +76,16 @@
 //! the declared [`API_KEY_ENV`] key.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::Value;
+use serde_json::{Map, Value};
+use tokio::time::Instant;
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     LoginCtx, LoginFlow, LoginPromptDetail, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
-    Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded,
+    OWN_TRANSCRIPT_KEY, Profile, Sandbox, TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded,
     remove_credentials_file,
 };
 use ctx_wire::wire::{Event, QuestionOption, QuestionSpec};
@@ -439,16 +453,44 @@ pub struct FakeParser {
     questions: Vec<NativeQuestion>,
     /// Surfaced question ids still awaiting a resolution.
     asked: Vec<String>,
+    /// The deadline and the records it plays.
+    deadline: Option<(Instant, Vec<Value>)>,
+    background_wait: bool,
+    answer_waiting: bool,
+    turn_over: bool,
+    own_transcript: Option<String>,
 }
 
 impl FakeParser {
+    /// Handles the records about when and how the turn ends; false for any
+    /// other record.
+    fn turn_line(&mut self, record: &Map<String, Value>) -> bool {
+        let flag = |name: &str| record.get(name).and_then(Value::as_bool);
+        if let Some(waits) = flag("background_wait") {
+            self.background_wait = waits;
+        } else if let Some(waits) = flag("answer_waiting") {
+            self.answer_waiting = waits;
+        } else if let Some(over) = flag("turn_over") {
+            self.turn_over = over;
+        } else if let Some(deadline) = record.get("deadline") {
+            self.deadline = deadline.get("ms").and_then(Value::as_u64).map(|ms| {
+                let then = deadline.get("then").and_then(Value::as_array);
+                let at = Instant::now() + Duration::from_millis(ms);
+                (at, then.cloned().unwrap_or_default())
+            });
+        } else if let Some(count) = record.get("stopped_commands").and_then(Value::as_u64) {
+            self.outcome.stopped_commands = u32::try_from(count).ok();
+        } else if let Some(path) = record.get("own_transcript").and_then(Value::as_str) {
+            self.own_transcript = Some(path.to_owned());
+        } else {
+            return false;
+        }
+        true
+    }
+
     /// Handles the native-op and question records; `None` for any
     /// other record.
-    fn native_line(
-        &mut self,
-        record: &serde_json::Map<String, Value>,
-        line: &str,
-    ) -> Option<Vec<Event>> {
+    fn native_line(&mut self, record: &Map<String, Value>, line: &str) -> Option<Vec<Event>> {
         let op = if let Some(open) = record.get("native_open") {
             native_open(open)
         } else if let Some(update) = record.get("native_update") {
@@ -538,6 +580,9 @@ impl TurnParser for FakeParser {
         if let Some(events) = self.native_line(&record, line) {
             return events;
         }
+        if self.turn_line(&record) {
+            return Vec::new();
+        }
         if let Some(signal) = record.get("rate_limit") {
             self.outcome.rate_limit = Some(ctx_engine::RateLimitSignal {
                 reset_unix: signal.get("reset_unix").and_then(Value::as_i64),
@@ -590,10 +635,47 @@ impl TurnParser for FakeParser {
         known
     }
 
-    fn feed_transcript_line(&mut self, _key: &str, line: &str) -> Vec<Event> {
+    fn own_transcript(&self) -> Option<String> {
+        self.own_transcript.clone()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.deadline.as_ref().map(|(at, _)| *at)
+    }
+
+    fn on_deadline(&mut self) -> Vec<Event> {
+        let Some((_, records)) = self.deadline.take() else {
+            return Vec::new();
+        };
+        let lines = records.iter().map(Value::to_string);
+        lines.flat_map(|line| self.feed_line(&line)).collect()
+    }
+
+    fn background_wait(&self) -> bool {
+        self.background_wait
+    }
+
+    fn answer_waiting(&self) -> bool {
+        self.answer_waiting
+    }
+
+    fn turn_over(&self) -> bool {
+        self.turn_over
+    }
+
+    fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
             return Vec::new();
         };
+        if key == OWN_TRANSCRIPT_KEY {
+            if let Some(waits) = record.get("background_wait").and_then(Value::as_bool) {
+                self.background_wait = waits;
+                return Vec::new();
+            }
+            if let Some(events) = self.native_line(&record, line) {
+                return events;
+            }
+        }
         if let Some(text) = record.get("input").and_then(Value::as_str) {
             return vec![Event::AgentInput(ctx_wire::wire::AgentInput {
                 agent_id: String::new(),
