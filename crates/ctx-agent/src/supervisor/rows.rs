@@ -2,7 +2,7 @@
 //! start and kept current by worker reports and the supervisor's own
 //! writes.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::conn::Conns;
@@ -100,7 +100,7 @@ pub(super) struct Row {
     pub(super) context: Option<ContextUsage>,
     /// The last `seq` stamped on an event of the session.
     pub(super) seq: u64,
-    pub(super) subscribers: BTreeSet<ConnId>,
+    pub(super) subscribers: HashSet<ConnId>,
     pub(super) worker: Option<WorkerId>,
     /// Waits in the run queue.
     pub(super) scheduled: bool,
@@ -136,7 +136,7 @@ impl Row {
             live: None,
             context: None,
             seq: 0,
-            subscribers: BTreeSet::new(),
+            subscribers: HashSet::new(),
             worker: None,
             scheduled: false,
             parked: VecDeque::new(),

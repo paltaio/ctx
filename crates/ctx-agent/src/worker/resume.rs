@@ -1,6 +1,6 @@
 //! What a worker started to resume finds open in its transcript.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use crate::protocol::{SessionState, Stop, Usage};
 use crate::store::{NeutralPart, Record};
@@ -39,7 +39,7 @@ pub(super) struct OpenTurn {
 /// continued; any other turn is when it has an item on disk or inputs to
 /// take back. A turn whose only input was the request that carried its
 /// grant has nothing on disk to run, and is closed instead.
-pub(super) fn open_turn(records: &[Record], pending: &BTreeSet<u64>) -> Option<OpenTurn> {
+pub(super) fn open_turn(records: &[Record], pending: &HashSet<u64>) -> Option<OpenTurn> {
     let last = records.iter().rev().find_map(|r| match r {
         Record::State(state) => Some(state),
         _ => None,
@@ -226,7 +226,7 @@ mod tests {
         })
     }
 
-    fn pending(qs: &[u64]) -> BTreeSet<u64> {
+    fn pending(qs: &[u64]) -> HashSet<u64> {
         qs.iter().copied().collect()
     }
 

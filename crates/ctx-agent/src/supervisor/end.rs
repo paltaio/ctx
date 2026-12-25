@@ -1,6 +1,6 @@
 //! `session.end` on a session and its descendants, and `session.delete`.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use serde_json::json;
 
@@ -17,14 +17,14 @@ use crate::store::{StoreError, StoreErrorKind};
 pub(super) struct EndOp {
     client: (ConnId, String),
     /// Members whose `killed` record is not written yet.
-    waiting: BTreeSet<String>,
+    waiting: HashSet<String>,
     /// Members whose lock another process holds.
     skipped: Vec<String>,
     error: Option<WireError>,
     /// The target, when the end is its parent's `agent_cancel`.
     cancelled: Option<String>,
     /// Every member of the set: the target and its descendants.
-    members: BTreeSet<String>,
+    members: HashSet<String>,
 }
 
 impl EndOp {
@@ -64,7 +64,7 @@ impl Hub {
             op,
             EndOp {
                 client: (conn, id),
-                waiting: BTreeSet::new(),
+                waiting: HashSet::new(),
                 skipped: Vec::new(),
                 error: None,
                 cancelled: cancel.then(|| sid.clone()),

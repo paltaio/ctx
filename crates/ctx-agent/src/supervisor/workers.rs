@@ -1,7 +1,7 @@
 //! Worker processes: starting them, talking to them, run slots and the
 //! run queue, and what follows a worker's exit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -115,8 +115,8 @@ pub(super) struct Worker {
     /// It was told to shut down.
     pub(super) stopping: bool,
     /// Tool process groups it reported running.
-    pub(super) pgids: BTreeSet<u32>,
-    pub(super) forwards: BTreeMap<String, Forward>,
+    pub(super) pgids: HashSet<u32>,
+    pub(super) forwards: HashMap<String, Forward>,
     pub(super) idle_since: Option<Instant>,
     pub(super) kill: Option<KillCause>,
     pub(super) eof_at: Option<Instant>,
@@ -247,8 +247,8 @@ fn spawn(
         slot: false,
         slot_request: None,
         stopping: false,
-        pgids: BTreeSet::new(),
-        forwards: BTreeMap::new(),
+        pgids: HashSet::new(),
+        forwards: HashMap::new(),
         idle_since: None,
         kill: None,
         eof_at: None,

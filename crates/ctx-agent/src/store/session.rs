@@ -404,7 +404,8 @@ pub struct Loaded {
 pub struct WorkerSession {
     w: Writer,
     context: UserRecord,
-    queued: BTreeMap<u64, Queued>,
+    /// Pending inputs, by ascending `q`.
+    queued: Vec<Queued>,
 }
 
 /// Records copied after the compaction item by a rewrite.
@@ -468,7 +469,7 @@ impl WorkerSession {
             .records
             .iter()
             .filter_map(|r| match r {
-                Record::Queued(q) if loaded.summary.is_pending(q.q) => Some((q.q, q.clone())),
+                Record::Queued(q) if loaded.summary.is_pending(q.q) => Some(q.clone()),
                 _ => None,
             })
             .collect();
@@ -520,7 +521,7 @@ impl WorkerSession {
 
     /// Pending inputs in queue order.
     pub fn pending_inputs(&self) -> impl Iterator<Item = &Queued> {
-        self.queued.values()
+        self.queued.iter()
     }
 
     pub fn credentials(&self) -> Result<Option<Credentials>, StoreError> {
@@ -530,7 +531,7 @@ impl WorkerSession {
     /// Drops the pending inputs the summary no longer lists.
     fn prune_queued(&mut self) {
         let summary = &self.w.summary;
-        self.queued.retain(|&q, _| summary.is_pending(q));
+        self.queued.retain(|queued| summary.is_pending(queued.q));
     }
 
     fn append(&mut self, record: &Record) -> Result<(), StoreError> {
@@ -594,7 +595,7 @@ impl WorkerSession {
     /// Records an input as `queued`: credentials and attachments first.
     pub fn queue_input(&mut self, input: QueuedInput) -> Result<QueuedAt, StoreError> {
         let (at, queued) = self.w.queue(input)?;
-        self.queued.insert(queued.q, queued);
+        self.queued.push(queued);
         Ok(at)
     }
 
@@ -711,7 +712,7 @@ impl WorkerSession {
             if let Some(state) = &last_state {
                 push_line(&mut text, state)?;
             }
-            for input in queued.values() {
+            for input in queued {
                 push_line(&mut text, &Record::Queued(input.clone()))?;
             }
             rotate(w, &text, &archive)?;

@@ -1,7 +1,7 @@
 //! The hub: the supervisor's one thread of state, its loop, its timers,
 //! and starting and stopping the whole supervisor.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -78,27 +78,24 @@ pub(super) enum Timer {
     },
 }
 
+/// The timers set, the next one due first, equal times in the order they
+/// were set.
 #[derive(Debug, Default)]
-pub(super) struct Timers {
-    seq: u64,
-    map: BTreeMap<(Instant, u64), Timer>,
-}
+pub(super) struct Timers(Vec<(Instant, Timer)>);
 
 impl Timers {
     pub(super) fn add(&mut self, at: Instant, timer: Timer) {
-        self.seq += 1;
-        self.map.insert((at, self.seq), timer);
+        let index = self.0.partition_point(|(set, _)| *set <= at);
+        self.0.insert(index, (at, timer));
     }
 
     fn next(&self) -> Option<Instant> {
-        self.map.keys().next().map(|&(at, _)| at)
+        self.0.first().map(|&(at, _)| at)
     }
 
     fn due(&mut self, now: Instant) -> Vec<Timer> {
-        let later = self.map.split_off(&(now, u64::MAX));
-        std::mem::replace(&mut self.map, later)
-            .into_values()
-            .collect()
+        let due = self.0.partition_point(|(at, _)| *at <= now);
+        self.0.drain(..due).map(|(_, timer)| timer).collect()
     }
 }
 
@@ -120,14 +117,14 @@ pub(super) struct Hub {
     pub(super) unreadable: HashMap<String, u64>,
     pub(super) conns: Conns,
     pub(super) readers: Readers,
-    pub(super) workers: BTreeMap<WorkerId, Worker>,
+    pub(super) workers: HashMap<WorkerId, Worker>,
     /// The number of the last worker started.
     pub(super) next_worker: u64,
     pub(super) next_forward: u64,
     pub(super) queue: VecDeque<Waiting>,
     pub(super) callbacks: VecDeque<WorkerId>,
     pub(super) timers: Timers,
-    pub(super) ends: BTreeMap<u64, EndOp>,
+    pub(super) ends: HashMap<u64, EndOp>,
     pub(super) next_end: u64,
     /// Set once the supervisor is stopping, with its exit code.
     pub(super) shutdown: Option<ExitCode>,
@@ -225,13 +222,13 @@ impl Hub {
             unreadable,
             conns: Conns::default(),
             readers,
-            workers: BTreeMap::new(),
+            workers: HashMap::new(),
             next_worker: 0,
             next_forward: 0,
             queue: VecDeque::new(),
             callbacks: VecDeque::new(),
             timers: Timers::default(),
-            ends: BTreeMap::new(),
+            ends: HashMap::new(),
             next_end: 0,
             shutdown: None,
             shutdown_deadline: None,

@@ -1,7 +1,7 @@
 //! Crash and restart recovery: restarts after a worker's crash, the
 //! crash loop that stops them, and resumes of turns left open on disk.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
@@ -281,7 +281,7 @@ impl Hub {
     /// mark when `resume` holds, and every session with pending input is
     /// queued for a run. An ended session is never run again.
     pub(super) fn resume_at_start(&mut self, resume: bool) {
-        let parents: BTreeSet<String> = self
+        let parents: HashSet<String> = self
             .sessions
             .rows
             .values()

@@ -17,7 +17,7 @@ mod resume;
 mod step;
 mod turn;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -113,7 +113,7 @@ pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
         log::warn(skipped);
     }
     let open = if init.resume {
-        let pending: BTreeSet<u64> = session.pending_inputs().map(|q| q.q).collect();
+        let pending: HashSet<u64> = session.pending_inputs().map(|q| q.q).collect();
         resume::open_turn(&loaded.records, &pending)
     } else {
         None
@@ -268,7 +268,7 @@ struct Worker {
     /// Provider events that arrived while a cancel waited in the queue.
     deferred: VecDeque<(u64, AttemptEvent)>,
     /// Thinking modes providers asked for, by model.
-    thinking: BTreeMap<String, Thinking>,
+    thinking: HashMap<String, Thinking>,
     accounting: Accounting,
     /// The binding of the last step counted in `accounting`.
     counted: Option<BindingKey>,
@@ -276,14 +276,14 @@ struct Worker {
     context: Option<ContextUsage>,
     held_compact: Option<HeldCompact>,
     /// Models the session's effort was reported as having no effect on.
-    effort_warned: BTreeSet<String>,
+    effort_warned: HashSet<String>,
     /// Models the server was reported as dropping old messages silently
     /// for.
-    truncation_warned: BTreeSet<String>,
+    truncation_warned: HashSet<String>,
     /// Why the profile binding of `internal.init` did not resolve.
     provider_error: Option<String>,
     /// Resolved profiles by name, from `internal.init` and forwarded sends.
-    profiles: BTreeMap<String, ResolvedProvider>,
+    profiles: HashMap<String, ResolvedProvider>,
     /// Grants settled: used by a turn whose `running` record is written,
     /// or lapsed. Every report carries this count.
     grants: u64,
@@ -341,13 +341,13 @@ impl Worker {
             conversation,
             attempts: 0,
             deferred: VecDeque::new(),
-            thinking: BTreeMap::new(),
+            thinking: HashMap::new(),
             accounting: Accounting::default(),
             counted: None,
             context: None,
             held_compact: None,
-            effort_warned: BTreeSet::new(),
-            truncation_warned: BTreeSet::new(),
+            effort_warned: HashSet::new(),
+            truncation_warned: HashSet::new(),
             provider_error: init.provider_error,
             profiles,
             grants: 0,

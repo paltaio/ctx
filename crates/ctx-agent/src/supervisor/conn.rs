@@ -1,7 +1,7 @@
 //! Client connections as the hub sees them, the handler each transport
 //! thread runs, and the delivery of events to subscribers.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
@@ -89,12 +89,12 @@ enum Delivery {
 
 #[derive(Debug, Default)]
 pub(super) struct Conns {
-    map: BTreeMap<ConnId, Conn>,
+    map: HashMap<ConnId, Conn>,
     /// Connections that became slow consumers since the hub last looked.
     slow: Vec<ConnId>,
     /// The stdin of each worker, for the answers to the requests it sends.
     /// Workers take no events.
-    workers: BTreeMap<ConnId, Sender<String>>,
+    workers: HashMap<ConnId, Sender<String>>,
 }
 
 impl Conns {
