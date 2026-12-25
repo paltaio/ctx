@@ -10,7 +10,6 @@
 //! go out in ascending turn order.
 
 use super::WorkerId;
-use super::conn::publish_event;
 use super::hub::Hub;
 use super::workers::{ForwardKind, Worker};
 use crate::internal::{Forwarded, Payload, ShutdownReason, Wake};
@@ -217,9 +216,7 @@ impl Hub {
     }
 
     fn announce_wake(&mut self, parent: &str, wake: &Wake) {
-        publish_event(
-            &mut self.sessions,
-            &mut self.conns,
+        self.publish(
             parent,
             &Event::ChildFinished(ChildFinished {
                 agent_id: parent.to_owned(),

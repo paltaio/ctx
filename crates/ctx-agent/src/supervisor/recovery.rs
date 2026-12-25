@@ -6,7 +6,6 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
-use super::conn::publish_event;
 use super::hub::{Hub, Timer, Waiting};
 use super::rows::{Owed, Restart};
 use super::workers::KillRecord;
@@ -62,9 +61,7 @@ impl Hub {
         };
         let now = Instant::now();
         let attempt = row.crashes.note(now, CRASH_WINDOW);
-        publish_event(
-            &mut self.sessions,
-            &mut self.conns,
+        self.publish(
             sid,
             &Event::EngineDied(EngineRestart {
                 agent_id: sid.to_owned(),
@@ -144,9 +141,7 @@ impl Hub {
         let Some(Restart { attempt, .. }) = restart else {
             return;
         };
-        publish_event(
-            &mut self.sessions,
-            &mut self.conns,
+        self.publish(
             sid,
             &Event::EngineResumed(EngineRestart {
                 agent_id: sid.to_owned(),
@@ -216,9 +211,7 @@ impl Hub {
         log::error(format_args!(
             "session {sid}: the worker crashed {attempt} times; no more restarts"
         ));
-        publish_event(
-            &mut self.sessions,
-            &mut self.conns,
+        self.publish(
             sid,
             &Event::TurnFinished(TurnFinished {
                 agent_id: sid.to_owned(),

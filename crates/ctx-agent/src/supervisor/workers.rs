@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::conn::{publish, publish_event};
+use super::conn::publish;
 use super::hub::{Hub, Timer, Waiting};
 use super::recovery::crash_detail;
 use super::rows::{HeldCompact, Owed};
@@ -25,9 +25,8 @@ use crate::internal::{
 };
 use crate::log::{self, Level};
 use crate::protocol::{
-    Event, Frame, PROTO_VERSION, Reason, ReqFrame, Request, ResFrame, SessionState,
-    SessionStateChanged, TurnFinished, TurnInterrupted, TurnStatus, Usage, WireError, decode_data,
-    wire_name,
+    Event, Frame, PROTO_VERSION, Reason, ReqFrame, Request, ResFrame, SessionState, TurnFinished,
+    TurnInterrupted, TurnStatus, Usage, WireError, decode_data, wire_name,
 };
 use crate::store::{Fold, ProviderRef, StoreError, Summary, SupervisorState};
 use crate::tools::group::kill_group;
@@ -1199,17 +1198,13 @@ impl Hub {
         let (wrote, in_turn, turn, summary) = written?;
         if wrote && in_turn {
             let agent_id = sid.to_owned();
-            publish_event(
-                &mut self.sessions,
-                &mut self.conns,
+            self.publish(
                 sid,
                 &Event::TurnInterrupted(TurnInterrupted {
                     agent_id: agent_id.clone(),
                 }),
             );
-            publish_event(
-                &mut self.sessions,
-                &mut self.conns,
+            self.publish(
                 sid,
                 &Event::TurnFinished(TurnFinished {
                     agent_id,
@@ -1242,15 +1237,7 @@ impl Hub {
         if let Some(row) = self.sessions.rows.get_mut(sid) {
             row.replace_summary(summary);
         }
-        publish_event(
-            &mut self.sessions,
-            &mut self.conns,
-            sid,
-            &Event::SessionState(SessionStateChanged {
-                state: SessionState::Killed,
-                reason: None,
-            }),
-        );
+        self.publish_state(sid, SessionState::Killed, None);
     }
 
     pub(super) fn row_state(&self, sid: &str) -> Option<(SessionState, Option<Reason>)> {
@@ -1271,15 +1258,7 @@ impl Hub {
             return;
         };
         if Some(after) != before {
-            publish_event(
-                &mut self.sessions,
-                &mut self.conns,
-                sid,
-                &Event::SessionState(SessionStateChanged {
-                    state: after.0,
-                    reason: after.1,
-                }),
-            );
+            self.publish_state(sid, after.0, after.1);
         }
     }
 

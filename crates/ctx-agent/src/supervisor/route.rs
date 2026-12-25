@@ -9,7 +9,6 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::accept::{self, NewSend};
-use super::conn::publish_event;
 use super::hub::Hub;
 use super::readers::{Done, Job, Reply};
 use super::rows::{HeldCompact, Parked, Row};
@@ -304,9 +303,7 @@ impl Hub {
             );
         }
         if let Some(parent) = &parent {
-            publish_event(
-                &mut self.sessions,
-                &mut self.conns,
+            self.publish(
                 &parent.sid,
                 &Event::ChildStarted(ChildStarted {
                     agent_id: parent.sid.clone(),
@@ -627,12 +624,7 @@ impl Hub {
             }
         }
         if let Some(switch) = switch {
-            publish_event(
-                &mut self.sessions,
-                &mut self.conns,
-                sid,
-                &Event::AgentModel(switch),
-            );
+            self.publish(sid, &Event::AgentModel(switch));
         }
     }
 

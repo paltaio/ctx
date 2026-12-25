@@ -23,7 +23,9 @@ use super::{
 use crate::config::{ConfigFile, Limits, Live, Start};
 use crate::internal::ShutdownReason;
 use crate::log::{self, Level};
-use crate::protocol::{Event, Log, LogLevel, Request, SessionDeleted};
+use crate::protocol::{
+    Event, Log, LogLevel, Reason, Request, SessionDeleted, SessionState, SessionStateChanged,
+};
 use crate::store::{
     Activity, IndexEntry, StateDir, StoreError, SupervisorLock, SupervisorMode, Unreadable,
     store_cap,
@@ -378,6 +380,19 @@ impl Hub {
                 Timer::HistoryDeadline => self.stop_history(),
             }
         }
+    }
+
+    /// Sends an event of session `sid` to its subscribers.
+    pub(super) fn publish(&mut self, sid: &str, event: &Event) {
+        publish_event(&mut self.sessions, &mut self.conns, sid, event);
+    }
+
+    /// Sends `session.state` to the subscribers of session `sid`.
+    pub(super) fn publish_state(&mut self, sid: &str, state: SessionState, reason: Option<Reason>) {
+        self.publish(
+            sid,
+            &Event::SessionState(SessionStateChanged { state, reason }),
+        );
     }
 
     fn unsubscribe_all(&mut self, conn: ConnId) {
