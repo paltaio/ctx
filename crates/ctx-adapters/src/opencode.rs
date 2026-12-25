@@ -35,7 +35,7 @@ use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted};
 
-use crate::codex::strip_ansi;
+use crate::helpers::strip_ansi;
 
 pub const ENGINE_ID: &str = "opencode";
 

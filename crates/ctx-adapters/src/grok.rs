@@ -50,11 +50,12 @@ use ctx_engine::{
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::wire::{
-    AgentReasoning, AgentText, Event, Log, QuestionOption, QuestionSpec, TaskPhase, TaskUpdate,
-    TaskUsage, ToolFinished, ToolStarted, error_chain,
+    Event, Log, QuestionOption, QuestionSpec, TaskPhase, TaskUpdate, TaskUsage, ToolStarted,
+    error_chain,
 };
 
-use crate::codex::{
+use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
+use crate::helpers::{
     days_from_civil, drain_lines, frame, now_unix_secs, strip_ansi, verification_url,
 };
 
@@ -984,80 +985,6 @@ fn rfc3339_secs(value: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
-/// The streamed delta runs of one turn: `text`/`thought` chunks on the
-/// exec stream, `agent_message_chunk`/`agent_thought_chunk` on the
-/// drive. Neither stream carries an aggregate line, so the
-/// concatenated chunks are the authoritative content: text chunks
-/// stream as non-final `agent.text` frames and the line ending a run
-/// flushes the whole concatenation - one final `agent.text`, one
-/// `agent.reasoning` per run - with the last flushed text run standing
-/// as the turn's final text.
-#[derive(Debug, Default)]
-struct DeltaRuns {
-    /// The current thought run's concatenated chunks.
-    thought: String,
-    /// The current text run's concatenated chunks.
-    text: String,
-}
-
-impl DeltaRuns {
-    /// Buffers one thought chunk, flushing the text run it ends.
-    fn push_thought(&mut self, data: &str, final_text: &mut Option<String>) -> Vec<Event> {
-        let events = self.flush_text(final_text);
-        self.thought.push_str(data);
-        events
-    }
-
-    /// Buffers one text chunk as a non-final delta, flushing the
-    /// thought run it ends.
-    fn push_text(&mut self, data: &str) -> Vec<Event> {
-        let mut events = self.flush_thought();
-        self.text.push_str(data);
-        if !data.is_empty() {
-            events.push(Event::AgentText(AgentText {
-                agent_id: String::new(),
-                text: data.to_owned(),
-                r#final: Some(false),
-            }));
-        }
-        events
-    }
-
-    /// Flushes a finished thought run as one whole reasoning summary.
-    fn flush_thought(&mut self) -> Vec<Event> {
-        if self.thought.is_empty() {
-            return Vec::new();
-        }
-        let summary = std::mem::take(&mut self.thought);
-        vec![Event::AgentReasoning(AgentReasoning {
-            agent_id: String::new(),
-            summary,
-        })]
-    }
-
-    /// Flushes a finished text run as one final frame carrying the
-    /// whole concatenation, the run's authoritative text.
-    fn flush_text(&mut self, final_text: &mut Option<String>) -> Vec<Event> {
-        if self.text.is_empty() {
-            return Vec::new();
-        }
-        let text = std::mem::take(&mut self.text);
-        *final_text = Some(text.clone());
-        vec![Event::AgentText(AgentText {
-            agent_id: String::new(),
-            text,
-            r#final: Some(true),
-        })]
-    }
-
-    /// Flushes both delta runs.
-    fn flush(&mut self, final_text: &mut Option<String>) -> Vec<Event> {
-        let mut events = self.flush_thought();
-        events.extend(self.flush_text(final_text));
-        events
-    }
-}
-
 /// The grok streaming-json normalizer; one per turn.
 ///
 /// `text` and `thought` arrive as per-token chunks with no aggregate
@@ -1286,7 +1213,7 @@ impl GrokParser {
     /// description line and `in_progress` partial output put nothing
     /// typed on the stream.
     fn on_tool_update(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
-        match tool_update(record) {
+        match acp::tool_update(record, command_end) {
             ToolUpdate::Finished(event) => {
                 if let Event::ToolFinished(finished) = event.as_ref()
                     && !finished.ok
@@ -1832,7 +1759,7 @@ impl GrokAcpParser {
     /// server to proceed without the input instead of waiting on it.
     fn on_elicit_request(&mut self, id: &Value) -> Vec<Event> {
         self.pending_stdin
-            .push(reply(id, json!({"action": "cancel"})));
+            .push(acp::reply(id, json!({"action": "cancel"})));
         vec![Event::Log(Log {
             level: "info".to_owned(),
             message: "grok MCP elicitation request answered cancel".to_owned(),
@@ -1957,15 +1884,7 @@ impl GrokAcpParser {
         id: &Value,
         params: Option<&Map<String, Value>>,
     ) -> Vec<Event> {
-        let reject = params
-            .and_then(|p| p.get("options"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|option| option.get("kind").and_then(Value::as_str) == Some("reject_once"))
-            .and_then(|option| option.get("optionId"))
-            .cloned();
-        let Some(option_id) = reject else {
+        let Some(answer) = acp::reject_permission(id, params) else {
             return vec![Event::Log(Log {
                 level: "warn".to_owned(),
                 message:
@@ -1973,10 +1892,7 @@ impl GrokAcpParser {
                         .to_owned(),
             })];
         };
-        self.pending_stdin.push(reply(
-            id,
-            json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
-        ));
+        self.pending_stdin.push(answer);
         vec![Event::Log(Log {
             level: "warn".to_owned(),
             message: "grok permission request arrived under the yolo posture; answered reject_once"
@@ -2037,13 +1953,13 @@ impl GrokAcpParser {
     fn on_update(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("agent_message_chunk") => {
-                let Some(text) = chunk_text(update) else {
+                let Some(text) = acp::chunk_text(update) else {
                     return vec![degraded(line)];
                 };
                 self.runs.push_text(text)
             }
             Some("agent_thought_chunk") => {
-                let Some(text) = chunk_text(update) else {
+                let Some(text) = acp::chunk_text(update) else {
                     return vec![degraded(line)];
                 };
                 self.runs.push_thought(text, &mut self.outcome.final_text)
@@ -2071,7 +1987,9 @@ impl GrokAcpParser {
             Some("subagent_finished") => self.on_subagent_finished(update, line),
             Some("tool_call") => {
                 let mut events = self.flush();
-                match acp_tool_call_event(update) {
+                // `rawInput.file_path` is absolute on the writing tools,
+                // the lock-observer field.
+                match acp::tool_call_event(update, tool_name) {
                     Some(event) => events.push(event),
                     None => events.push(degraded(line)),
                 }
@@ -2079,7 +1997,7 @@ impl GrokAcpParser {
             }
             Some("tool_call_update") => {
                 let mut events = self.flush();
-                match tool_update(update) {
+                match acp::tool_update(update, command_end) {
                     ToolUpdate::Finished(event) => events.push(*event),
                     ToolUpdate::Silent => {}
                     ToolUpdate::Outside => events.push(degraded(line)),
@@ -2326,22 +2244,17 @@ impl TurnParser for GrokAcpParser {
         if self.over {
             return self.post_settle(&record, line);
         }
-        let params = record.get("params").and_then(Value::as_object);
-        if let Some(method) = record.get("method").and_then(Value::as_str) {
-            // Direction, never id: both fields present make a request
-            // to the client.
-            return match record.get("id") {
-                Some(id) => self.on_client_request(id, params, method, line),
-                None => self.on_notification(method, params, line),
-            };
+        match acp::inbound(&record) {
+            Some(Inbound::Request { id, method, params }) => {
+                self.on_client_request(id, params, method, line)
+            }
+            Some(Inbound::Notification { method, params }) => {
+                self.on_notification(method, params, line)
+            }
+            Some(Inbound::Response { id }) => self.on_response(id, &record, line),
+            None if answers_engine_request(&record) => Vec::new(),
+            None => vec![degraded(line)],
         }
-        if let Some(id) = record.get("id").and_then(Value::as_u64) {
-            return self.on_response(id, &record, line);
-        }
-        if answers_engine_request(&record) {
-            return Vec::new();
-        }
-        vec![degraded(line)]
     }
 
     fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
@@ -2399,11 +2312,7 @@ impl TurnParser for GrokAcpParser {
         let Some(session) = self.outcome.engine_session.clone() else {
             return false;
         };
-        self.pending_stdin.push(frame(
-            None,
-            "session/cancel",
-            Some(json!({"sessionId": session})),
-        ));
+        self.pending_stdin.push(acp::cancel(&session));
         true
     }
 
@@ -2442,7 +2351,7 @@ impl TurnParser for GrokAcpParser {
             for entry in ask.entries {
                 answers.insert(entry.text, Value::String(entry.answer.unwrap_or_default()));
             }
-            self.pending_stdin.push(reply(
+            self.pending_stdin.push(acp::reply(
                 &ask.request_id,
                 json!({"outcome": "accepted", "answers": answers}),
             ));
@@ -2463,7 +2372,7 @@ impl TurnParser for GrokAcpParser {
         // on to `end_turn`.
         let ask = self.asks.swap_remove(index);
         self.pending_stdin
-            .push(reply(&ask.request_id, json!({"outcome": "cancelled"})));
+            .push(acp::reply(&ask.request_id, json!({"outcome": "cancelled"})));
         true
     }
 
@@ -2474,16 +2383,6 @@ impl TurnParser for GrokAcpParser {
     fn finish(self: Box<Self>) -> TurnOutcome {
         self.outcome
     }
-}
-
-/// One JSON-RPC result frame answering an engine request, echoing its
-/// id verbatim.
-fn reply(id: &Value, result: Value) -> String {
-    let mut frame = Map::new();
-    frame.insert("jsonrpc".to_owned(), json!("2.0"));
-    frame.insert("id".to_owned(), id.clone());
-    frame.insert("result".to_owned(), result);
-    Value::Object(frame).to_string()
 }
 
 /// The node key of a `subagent_*` notification: `subagent_id`, which
@@ -2594,103 +2493,27 @@ fn answers_engine_request(record: &Map<String, Value>) -> bool {
     !record.contains_key("method") && record.get("id").is_some_and(Value::is_string)
 }
 
-/// The text of one streamed chunk update (`content.text`).
-fn chunk_text(update: &Map<String, Value>) -> Option<&str> {
-    update
-        .get("content")
-        .and_then(|c| c.get("text"))
-        .and_then(Value::as_str)
-}
-
-/// The `tool.started` a live drive `tool_call` update opens its pair
-/// with; `None` for an update outside the captured shape. The stable
+/// The normalized tool name of a drive `tool_call` update. The stable
 /// name rides `_meta["x.ai/tool"].name` - `title` starts as the raw
-/// name and mutates to a display string on later updates - and
-/// `rawInput` rides as the args verbatim, its `file_path` absolute on
-/// the writing tools, the lock-observer field.
-fn acp_tool_call_event(update: &Map<String, Value>) -> Option<Event> {
-    let call_id = update
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())?;
-    let name = update
+/// name and mutates to a display string on later updates.
+fn tool_name(update: &Map<String, Value>) -> Option<String> {
+    update
         .get("_meta")
         .and_then(|m| m.get("x.ai/tool"))
         .and_then(|t| t.get("name"))
         .and_then(Value::as_str)
         .or_else(|| update.get("title").and_then(Value::as_str))
-        .filter(|name| !name.is_empty())?;
-    Some(Event::ToolStarted(ToolStarted {
-        agent_id: String::new(),
-        call_id: call_id.to_owned(),
-        tool: normalize_tool(name),
-        args: update.get("rawInput").cloned().unwrap_or(Value::Null),
-        display_name: None,
-    }))
+        .filter(|name| !name.is_empty())
+        .map(normalize_tool)
 }
 
-/// How one `tool_call_update` resolves; the field names are identical
-/// on the exec line and the drive update.
-enum ToolUpdate {
-    /// The terminal update closing the pair.
-    Finished(Box<Event>),
-    /// An intermediate update: the `status: null` description line and
-    /// `in_progress` partial output put nothing typed on the stream.
-    Silent,
-    /// Outside the captured shape.
-    Outside,
-}
-
-/// Resolves one `tool_call_update` into its pair-closing event, a
-/// consumed intermediate, or an out-of-shape line.
-fn tool_update(record: &Map<String, Value>) -> ToolUpdate {
-    let Some(call_id) = record
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
-        return ToolUpdate::Outside;
-    };
-    match record.get("status").and_then(Value::as_str) {
-        Some("completed") => {
-            let raw_output = record.get("rawOutput").cloned().unwrap_or(Value::Null);
-            let mut result = json!({
-                "content": record.get("content").cloned().unwrap_or(Value::Null),
-            });
-            // A terminal command's `rawOutput` is typed `Bash` and carries
-            // its exit code; its output is the update's content text.
-            let mut ok = true;
-            if raw_output.get("type").and_then(Value::as_str) == Some("Bash") {
-                result["output"] = Value::String(content_text(record.get("content")));
-                if let Some(exit) = raw_output.get("exit_code").filter(|exit| exit.is_i64()) {
-                    ok = exit.as_i64() == Some(0);
-                    result["exit_code"] = exit.clone();
-                }
-            }
-            result["raw_output"] = raw_output;
-            ToolUpdate::Finished(Box::new(Event::ToolFinished(ToolFinished {
-                call_id: call_id.to_owned(),
-                ok,
-                result: Some(result),
-                error: None,
-            })))
-        }
-        Some("failed") => {
-            let text = content_text(record.get("content"));
-            ToolUpdate::Finished(Box::new(Event::ToolFinished(ToolFinished {
-                call_id: call_id.to_owned(),
-                ok: false,
-                result: None,
-                error: Some(if text.is_empty() {
-                    "tool call failed".to_owned()
-                } else {
-                    text
-                }),
-            })))
-        }
-        None | Some("in_progress") => ToolUpdate::Silent,
-        Some(_) => ToolUpdate::Outside,
-    }
+/// The command end in a completed tool's `rawOutput`: a terminal
+/// command's is typed `Bash` and carries its exit code. The field names
+/// are identical on the exec line and the drive update.
+fn command_end(raw_output: &Value) -> Option<CommandEnd> {
+    (raw_output.get("type").and_then(Value::as_str) == Some("Bash")).then(|| CommandEnd {
+        exit_code: raw_output.get("exit_code").and_then(Value::as_i64),
+    })
 }
 
 /// The `tool.started` a `tool_call` line opens its pair with; `None`
@@ -2711,23 +2534,6 @@ fn tool_call_event(record: &Map<String, Value>) -> Option<Event> {
         args: record.get("rawInput").cloned().unwrap_or(Value::Null),
         display_name: None,
     }))
-}
-
-/// The human-readable text of an update's `content` items: the
-/// `content`-typed entries' inner text, concatenated. Diff items carry
-/// paths and text pairs, not message text.
-fn content_text(content: Option<&Value>) -> String {
-    let mut out = String::new();
-    for item in content.and_then(Value::as_array).into_iter().flatten() {
-        if let Some(text) = item
-            .get("content")
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-        {
-            out.push_str(text);
-        }
-    }
-    out
 }
 
 /// Maps grok's tool names onto the normalized vocabulary; other names
