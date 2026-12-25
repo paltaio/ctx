@@ -7,8 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use rustls::pki_types::CertificateDer;
+use rustls::crypto::{CryptoProvider, KeyProvider};
 use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::SigningKey;
 use rustls::{CertificateError, ClientConfig, RootCertStore};
 
 use crate::log;
@@ -61,12 +63,31 @@ pub(crate) fn client_config() -> Result<Arc<ClientConfig>, rustls::Error> {
 
 fn build() -> Result<Arc<ClientConfig>, rustls::Error> {
     let file = std::env::var_os("SSL_CERT_FILE").map(PathBuf::from);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(CryptoProvider {
+        key_provider: &NoClientKeys,
+        ..rustls::crypto::ring::default_provider()
+    });
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots(file.as_deref(), Path::new(SYSTEM_BUNDLE)))
         .with_no_client_auth();
     Ok(Arc::new(config))
+}
+
+/// Refuses every private key: no connection presents a client certificate,
+/// and the ring loader would link the whole signing side of ring.
+#[derive(Debug)]
+struct NoClientKeys;
+
+impl KeyProvider for NoClientKeys {
+    fn load_private_key(
+        &self,
+        _: PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn SigningKey>, rustls::Error> {
+        Err(rustls::Error::General(
+            "client keys are not supported".to_owned(),
+        ))
+    }
 }
 
 /// The first source that is readable and holds at least one certificate:
