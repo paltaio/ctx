@@ -5,7 +5,9 @@
 mod backward;
 mod pages;
 
+use backward::Backward;
 pub use backward::{TurnBody, TurnEnds, read_last_text, read_turn_body, read_turn_ends};
+use pages::Readable;
 
 #[cfg(test)]
 pub(super) use pages::reads;
@@ -103,42 +105,17 @@ fn truncate_tail(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let len = file.metadata()?.len();
-    let end = match rfind_newline(&file, 0, len)? {
+    let mut lines = Backward::new(Readable::open(file.try_clone()?)?)?;
+    let end = match lines.prev()? {
+        Some((start, line)) if is_json(&line) => line_end(start, &line),
+        Some((start, _)) => start,
         None => 0,
-        Some(newline) => {
-            let start = rfind_newline(&file, 0, newline)?.map_or(0, |p| p + 1);
-            let mut line = vec![0; usize::try_from(newline - start).map_err(io::Error::other)?];
-            file.read_exact_at(&mut line, start)?;
-            if serde_json::from_slice::<IgnoredAny>(&line).is_ok() {
-                newline + 1
-            } else {
-                start
-            }
-        }
     };
-    if end < len {
+    if end < file.metadata()?.len() {
         file.set_len(end)?;
         file.sync_data()?;
     }
     Ok(())
-}
-
-/// The offset of the last `\n` at or after `floor` and before `before`.
-fn rfind_newline(file: &File, floor: u64, before: u64) -> io::Result<Option<u64>> {
-    const CHUNK: usize = 64 << 10;
-    let mut buf = vec![0; CHUNK];
-    let mut end = before;
-    while end > floor {
-        let start = end.saturating_sub(CHUNK as u64).max(floor);
-        let chunk = &mut buf[..usize::try_from(end - start).map_err(io::Error::other)?];
-        file.read_exact_at(chunk, start)?;
-        if let Some(i) = chunk.iter().rposition(|&b| b == b'\n') {
-            return Ok(Some(start + i as u64));
-        }
-        end = start;
-    }
-    Ok(None)
 }
 
 fn open_existing(path: &Path) -> Result<Option<File>, StoreError> {
@@ -268,30 +245,6 @@ fn fold_on(file: &File, sid: &str, path: &Path, row: &Summary) -> io::Result<Opt
     }))
 }
 
-/// The complete lines at the start of `file`, counted up to `most`.
-fn leading_lines(file: &File, most: usize) -> io::Result<usize> {
-    let mut buf = vec![0; 8 << 10];
-    let mut offset = 0;
-    let mut lines = 0;
-    loop {
-        let read = match file.read_at(&mut buf, offset) {
-            Ok(0) => return Ok(lines),
-            Ok(read) => read,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        for &byte in &buf[..read] {
-            if byte == b'\n' {
-                lines += 1;
-                if lines == most {
-                    return Ok(lines);
-                }
-            }
-        }
-        offset += read as u64;
-    }
-}
-
 /// The whole segment in `file` folded into a row built from its header.
 fn fold_whole(mut file: &File, sid: &str, path: &Path) -> io::Result<Option<Fold>> {
     file.seek(SeekFrom::Start(0))?;
@@ -365,11 +318,16 @@ pub(super) fn scan_active(
     if folded.is_none() {
         folded = fold_whole(&file, sid, &path).map_err(io)?;
     }
-    match folded.filter(|fold| fold.summary.has_context_item()) {
-        Some(fold) => Ok(Active::Folded(Box::new(fold))),
-        None if leading_lines(&file, 2).map_err(io)? < 2 => Ok(Active::Incomplete),
-        None => Ok(Active::Unreadable(path)),
+    if let Some(fold) = folded.filter(|fold| fold.summary.has_context_item()) {
+        return Ok(Active::Folded(Box::new(fold)));
     }
+    let mut lines = 0;
+    for_each_line(&file, &mut |_, _, _| lines += 1).map_err(io)?;
+    Ok(if lines < 2 {
+        Active::Incomplete
+    } else {
+        Active::Unreadable(path)
+    })
 }
 
 /// The summary of a segment written whole in `text`, as the index scan

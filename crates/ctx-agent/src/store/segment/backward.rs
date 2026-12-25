@@ -21,7 +21,7 @@ use super::pages::Readable;
 use super::{AssistantText, TurnEnd, read_stable, turn_end};
 
 /// The complete lines of a segment, last first.
-struct Backward {
+pub(super) struct Backward {
     src: Readable,
     /// The `\n` that ends the next line back; `None` once the first line
     /// was returned.
@@ -29,7 +29,7 @@ struct Backward {
 }
 
 impl Backward {
-    fn new(mut src: Readable) -> io::Result<Self> {
+    pub(super) fn new(mut src: Readable) -> io::Result<Self> {
         let newline = src.rfind(0, u64::MAX)?;
         Ok(Self { src, newline })
     }
@@ -37,7 +37,7 @@ impl Backward {
     /// The line before the one returned last: its offset and its bytes
     /// without the `\n`. Its start is searched for backward a block at a
     /// time, then the line is read whole.
-    fn prev(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
+    pub(super) fn prev(&mut self) -> io::Result<Option<(u64, Vec<u8>)>> {
         let Some(newline) = self.newline else {
             return Ok(None);
         };
