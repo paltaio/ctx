@@ -51,57 +51,42 @@ pub fn decode_tool_result(content: Content) -> Result<Vec<InputPart>, InputError
 /// The per-part checks of every content part a client sends. Without
 /// `files`, a file part is refused.
 fn decode_parts(parts: Vec<Part>, files: bool) -> Result<Vec<InputPart>, InputError> {
-    let mut checked = Vec::with_capacity(parts.len());
     let mut total = 0usize;
-    for (index, part) in parts.into_iter().enumerate() {
+    for (index, part) in parts.iter().enumerate() {
         let at = |kind| part_error(index, kind);
-        let (bytes, part) = match part {
+        let bytes = match part {
             Part::Text { text } if text.len() > MAX_TEXT_BYTES => {
                 return Err(at(PartError::TextTooLarge { bytes: text.len() }));
             }
-            Part::Text { text } => (text.len(), Checked::Text(text)),
-            Part::Image { media_type, data } => {
-                if !accepted_image(&media_type) {
-                    return Err(at(PartError::ImageType { media_type }));
-                }
-                let bytes = attachment_len(&data).map_err(at)?;
-                (bytes, Checked::Image { data })
+            Part::Text { text } => text.len(),
+            Part::Image { media_type, .. } if !accepted_image(media_type) => {
+                let media_type = media_type.clone();
+                return Err(at(PartError::ImageType { media_type }));
             }
             Part::File { .. } if !files => return Err(at(PartError::FileInToolResult)),
-            Part::File {
-                name,
-                media_type,
-                data,
-            } => {
-                if name.len() > MAX_NAME_BYTES {
-                    return Err(at(PartError::NameTooLong { bytes: name.len() }));
-                }
-                let bytes = attachment_len(&data).map_err(at)?;
-                let file = Checked::File {
-                    name: clean_name(&name),
-                    media_type,
-                    data,
-                };
-                (bytes, file)
+            Part::File { name, .. } if name.len() > MAX_NAME_BYTES => {
+                return Err(at(PartError::NameTooLong { bytes: name.len() }));
+            }
+            Part::Image { data, .. } | Part::File { data, .. } => {
+                attachment_len(data).map_err(at)?
             }
         };
         total = total.saturating_add(bytes);
         if total > MAX_INPUT_BYTES {
             return Err(InputError::TooLarge);
         }
-        checked.push(part);
     }
-    checked
+    parts
         .into_iter()
         .enumerate()
-        .map(|(index, part)| -> Result<InputPart, InputError> {
+        .map(|(index, part)| {
             let n = u32::try_from(index + 1).unwrap_or(u32::MAX);
             let bytes = |data: &str| {
                 base64::decode(data).ok_or_else(|| part_error(index, PartError::Base64))
             };
             Ok(match part {
-                Checked::Text(text) => InputPart::Text(text),
-                Checked::Image { data } => {
+                Part::Text { text } => InputPart::Text(text),
+                Part::Image { data, .. } => {
                     let data = bytes(&data)?;
                     let (media_type, extension) = sniff_image(&data)
                         .ok_or_else(|| part_error(index, PartError::NotAnImage))?;
@@ -114,35 +99,25 @@ fn decode_parts(parts: Vec<Part>, files: bool) -> Result<Vec<InputPart>, InputEr
                         },
                     }
                 }
-                Checked::File {
+                Part::File {
                     name,
                     media_type,
                     data,
-                } => InputPart::File {
-                    file: Attachment {
-                        n,
-                        name: name.clone(),
-                        data: bytes(&data)?,
-                    },
-                    name,
-                    media_type,
-                },
+                } => {
+                    let name = clean_name(&name);
+                    InputPart::File {
+                        file: Attachment {
+                            n,
+                            name: name.clone(),
+                            data: bytes(&data)?,
+                        },
+                        name,
+                        media_type,
+                    }
+                }
             })
         })
         .collect()
-}
-
-/// A part whose type and size passed, its attachment still in base64.
-enum Checked {
-    Text(String),
-    Image {
-        data: String,
-    },
-    File {
-        name: String,
-        media_type: String,
-        data: String,
-    },
 }
 
 fn part_error(index: usize, kind: PartError) -> InputError {
