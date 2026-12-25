@@ -29,6 +29,12 @@ use crate::log;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The largest body chunk handed over at once.
 const CHUNK: usize = 8 << 10;
+/// The buffer a request is written from, one TLS record. ureq writes each
+/// line of the head whole, so [`run`] raises it for a longer one.
+const OUTPUT_BUFFER: usize = 16 << 10;
+/// The buffer a response is read into. ureq takes a head of up to 64 KiB,
+/// and one byte more tells a longer head from a connection that ended.
+const INPUT_BUFFER: usize = (64 << 10) + 1;
 /// The part of an error body that is read.
 const ERROR_BODY: usize = 64 << 10;
 
@@ -126,6 +132,8 @@ fn config() -> ConfigBuilder<AgentScope> {
         .proxy(None)
         .max_redirects(0)
         .max_redirects_will_error(false)
+        .input_buffer_size(INPUT_BUFFER)
+        .output_buffer_size(OUTPUT_BUFFER)
 }
 
 /// An agent on the provider connector, with the timeouts `timeouts` sets
@@ -149,7 +157,15 @@ fn run(
     connector: ProviderConnector,
     mut deliver: impl FnMut(AttemptEvent) -> bool,
 ) {
-    let config = config().timeout_connect(Some(CONNECT_TIMEOUT)).build();
+    let line = request
+        .headers
+        .iter()
+        .map(|(name, value)| name.len() + value.len());
+    let longest = line.max().unwrap_or(0).max(request.url.len());
+    let config = config()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .output_buffer_size(OUTPUT_BUFFER.max(longest + 64))
+        .build();
     let agent = Agent::with_parts(config, connector, DefaultResolver::default());
     let mut builder = agent.post(&request.url);
     for (name, value) in &request.headers {
@@ -571,6 +587,54 @@ mod tests {
         assert_matches!(e, ureq::Error::Io(_));
         let e = handshake_error(io::ErrorKind::TimedOut.into(), Timeout::Connect);
         assert_matches!(e, ureq::Error::Timeout(Timeout::Connect));
+    }
+
+    /// The events of one request with `header` to a server that sends
+    /// `response`, and what the server read of the request head.
+    fn exchange(header: &str, response: String) -> (Vec<AttemptEvent>, usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut head = Vec::new();
+            let mut buf = [0; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                    _ => return head.len(),
+                }
+            }
+            let _ = stream.write_all(response.as_bytes());
+            head.len()
+        });
+        let request = HttpRequest {
+            url: format!("http://{addr}/"),
+            headers: vec![("x-api-key".to_owned(), header.to_owned())],
+            body: Vec::new(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        start(request, 256 << 10, move |event| tx.send(event).is_ok()).expect("start");
+        (rx.iter().collect(), server.join().expect("server"))
+    }
+
+    #[test]
+    fn a_header_longer_than_the_output_buffer_is_sent_whole() {
+        for len in [OUTPUT_BUFFER - 64, OUTPUT_BUFFER, 60_000] {
+            let ok = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+            let (events, read) = exchange(&"k".repeat(len), ok.to_owned());
+            assert_matches!(events[..], [AttemptEvent::Head(_), AttemptEvent::End]);
+            assert!(read > len, "{read} of {len}");
+        }
+    }
+
+    #[test]
+    fn a_response_head_over_the_limit_is_named() {
+        let long = format!("HTTP/1.1 200 OK\r\nx: {}\r\n\r\n", "v".repeat(70_000));
+        let (events, _) = exchange("k", long);
+        let [AttemptEvent::Failed(text)] = &events[..] else {
+            unreachable!("expected one failure, got {} events", events.len());
+        };
+        assert!(text.contains("header is too big"), "{text}");
     }
 
     #[test]
