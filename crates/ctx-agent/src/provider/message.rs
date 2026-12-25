@@ -522,9 +522,9 @@ pub fn parse_arguments(args: &str) -> Result<Map<String, Value>, Value> {
     if args.trim().is_empty() {
         return Ok(Map::new());
     }
-    match serde_json::from_str::<Value>(args) {
+    match serde_json::from_slice::<Value>(args.as_bytes()) {
         Ok(Value::Object(map)) => Ok(map),
-        Ok(Value::String(inner)) => match serde_json::from_str::<Value>(&inner) {
+        Ok(Value::String(inner)) => match serde_json::from_slice::<Value>(inner.as_bytes()) {
             Ok(Value::Object(map)) => Ok(map),
             _ => Err(json!({ "INVALID_JSON": args })),
         },

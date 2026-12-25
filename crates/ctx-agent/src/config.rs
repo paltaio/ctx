@@ -79,10 +79,10 @@ impl ConfigFile {
         };
         let table: toml::Table =
             toml::from_str(&text).map_err(|e| syntax_error(&self.path, &text, &e))?;
-        read::config(table).map_err(|e| ConfigError::Invalid {
+        read::config(table).map_err(|read::Invalid(e)| ConfigError::Invalid {
             file: self.path.clone(),
-            key: e.key,
-            reason: e.reason,
+            key: e.0,
+            reason: e.1,
         })
     }
 

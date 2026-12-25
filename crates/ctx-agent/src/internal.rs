@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::config::{CacheTtl, Compaction, Limits, Retry};
 use crate::log;
@@ -92,11 +93,25 @@ impl Payload for Init {
 
 /// A profile binding with its key resolved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Map<String, Value>")]
 pub struct ResolvedProvider {
     /// The profile name.
     pub name: String,
     #[serde(flatten)]
     pub provider: InlineProvider,
+}
+
+/// Reads the fields besides `name` the way every other inline provider is
+/// read, which a flattened field would not.
+impl TryFrom<Map<String, Value>> for ResolvedProvider {
+    type Error = serde_json::Error;
+
+    fn try_from(mut fields: Map<String, Value>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            name: serde_json::from_value(fields.remove("name").unwrap_or_default())?,
+            provider: serde_json::from_value(Value::Object(fields))?,
+        })
+    }
 }
 
 /// The settings from the config file loaded for this worker start.

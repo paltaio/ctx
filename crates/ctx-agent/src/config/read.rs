@@ -15,20 +15,15 @@ use super::{
 };
 use crate::protocol::{Capabilities, MAX_SAFE_INTEGER, Secret};
 
-/// A key that is unknown or fails its check.
+/// The path of a key that is unknown or fails its check, and why. Boxed so
+/// results stay small.
 #[derive(Debug)]
-pub(super) struct Invalid {
-    pub(super) key: String,
-    pub(super) reason: String,
-}
+pub(super) struct Invalid(pub(super) Box<(String, String)>);
 
 type Result<T> = std::result::Result<T, Invalid>;
 
 fn invalid(key: &str, reason: impl Into<String>) -> Invalid {
-    Invalid {
-        key: key.to_owned(),
-        reason: reason.into(),
-    }
+    Invalid(Box::new((key.to_owned(), reason.into())))
 }
 
 fn unknown(key: &str) -> Invalid {

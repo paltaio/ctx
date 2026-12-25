@@ -308,7 +308,7 @@ fn assistant_part(part: NeutralPart) -> AssistantPart {
 /// A tool call's arguments as clients see them: the JSON object the
 /// stored text parses to, else the text itself.
 pub(crate) fn call_args(args: &str) -> Value {
-    match serde_json::from_str::<Value>(args) {
+    match serde_json::from_slice::<Value>(args.as_bytes()) {
         Ok(object @ Value::Object(_)) => object,
         _ => Value::String(args.to_owned()),
     }

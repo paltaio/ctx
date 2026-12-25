@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::Limits;
@@ -569,11 +569,11 @@ impl Worker {
         Ok(())
     }
 
-    fn on_send(&mut self, id: String, data: Value) -> Result<Flow, StoreError> {
+    fn on_send(&mut self, id: String, mut data: Value) -> Result<Flow, StoreError> {
         let grant = self.take_grant(&data);
-        match data.get("resolved").filter(|r| !r.is_null()) {
-            None => {}
-            Some(resolved) => match ResolvedProvider::deserialize(resolved) {
+        match data.get_mut("resolved").map(Value::take) {
+            None | Some(Value::Null) => {}
+            Some(resolved) => match serde_json::from_value::<ResolvedProvider>(resolved) {
                 Ok(resolved) => {
                     self.profiles.insert(resolved.name.clone(), resolved);
                 }

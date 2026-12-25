@@ -69,7 +69,7 @@ impl<'a> Gate<'a> {
                 Verdict::Reply(res)
             }
         };
-        let req = match serde_json::from_str::<Frame>(text) {
+        let req = match serde_json::from_slice::<Frame>(text.as_bytes()) {
             Ok(Frame::Req(req)) => req,
             Ok(Frame::Res(_) | Frame::Event(_)) if !first => return Verdict::Skip,
             Ok(_) => return refuse(invalid("", "the first frame must be a hello request")),

@@ -75,7 +75,7 @@ fn defs(tools: &[(&str, &str, &str)]) -> Vec<ToolDef> {
         .map(|&(name, description, schema)| ToolDef {
             name: name.to_owned(),
             description: description.to_owned(),
-            schema: serde_json::from_str::<Value>(schema).expect("tool schemas are valid JSON"),
+            schema: serde_json::from_slice(schema.as_bytes()).expect("tool schemas are valid JSON"),
         })
         .collect()
 }

@@ -80,6 +80,7 @@ pub(super) fn read(dir: &Path) -> Result<Option<Credentials>, StoreError> {
         Err(e) => return Err(io_error(&path)(e)),
     };
     serde_json::from_slice(&bytes)
+        .and_then(serde_json::from_value)
         .map(Some)
         .map_err(|e| io_error(&path)(io::Error::new(io::ErrorKind::InvalidData, e)))
 }

@@ -367,12 +367,12 @@ fn convert(field: &Field, value: Value) -> Result<Value, String> {
 /// The keys of the JSON object in `raw`, or in the JSON string `raw`
 /// holds, in the order they appear.
 fn key_order(raw: &str) -> Vec<String> {
-    if let Ok(KeyOrder(keys)) = serde_json::from_str(raw) {
+    if let Ok(KeyOrder(keys)) = serde_json::from_slice(raw.as_bytes()) {
         return keys;
     }
-    serde_json::from_str::<String>(raw)
+    serde_json::from_slice::<String>(raw.as_bytes())
         .ok()
-        .and_then(|inner| serde_json::from_str::<KeyOrder>(&inner).ok())
+        .and_then(|inner| serde_json::from_slice::<KeyOrder>(inner.as_bytes()).ok())
         .map(|KeyOrder(keys)| keys)
         .unwrap_or_default()
 }
