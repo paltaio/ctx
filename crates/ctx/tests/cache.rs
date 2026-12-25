@@ -1,8 +1,8 @@
 //! The engine-binary cache against local mock release channels: the
 //! atomic publish protocol, checksum verification, corrupt-entry
 //! replacement, concurrent fetchers, the codex and opencode tarball
-//! paths, codex's companion code-mode host, and grok's pinned-checksum
-//! bare binary.
+//! paths, codex's companion code-mode host, grok's pinned-checksum bare
+//! binary, and the faults the mock channels inject.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
@@ -10,16 +10,22 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use ctx::image::cache::{BinaryCache, FetchError};
 use ctx::wire::ErrorCode;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio::time::timeout;
 
 #[path = "common/http.rs"]
 #[expect(dead_code, reason = "this binary uses only the release origins")]
 mod common_http;
 use common_http::{
-    ReleaseAsset, codex_release_origin, grok_release_origin, opencode_release_origin,
+    Fault, ReleaseAsset, Until, codex_release_origin, grok_release_origin, opencode_release_origin,
     release_origin,
 };
 
@@ -723,4 +729,128 @@ async fn an_opencode_release_missing_the_linux_asset_is_not_found() {
     let err = cache.ensure("opencode", VERSION, |_| {}).await.unwrap_err();
     assert!(matches!(err, FetchError::AssetNotFound { .. }), "{err:?}");
     assert_eq!(err.wire_code(), ErrorCode::NotFound);
+}
+
+/// Sends a GET for the path and leaves the response unread.
+async fn request(base: &str, path: &str) -> TcpStream {
+    let address = base.strip_prefix("http://").unwrap();
+    let mut conn = TcpStream::connect(address).await.unwrap();
+    let head = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    conn.write_all(head.as_bytes()).await.unwrap();
+    conn
+}
+
+/// Reads a response up to the end of the connection: its status, its
+/// declared length and the body that arrived.
+async fn response(mut conn: TcpStream) -> (u16, usize, Vec<u8>) {
+    let mut bytes = Vec::new();
+    timeout(Duration::from_secs(10), conn.read_to_end(&mut bytes))
+        .await
+        .expect("the connection should end")
+        .unwrap();
+    let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let body = bytes.split_off(end);
+    let head = String::from_utf8(bytes).unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, length, body)
+}
+
+#[tokio::test]
+async fn a_damaged_response_hits_one_request_for_one_asset() {
+    let body = b"0123456789".to_vec();
+    let (base, _, _) = opencode_release_origin(
+        VERSION,
+        vec![asset("one", body.clone()), asset("two", body.clone())],
+    )
+    .await;
+    base.inject("/one", [Fault::Cut(4), Fault::Alter, Fault::Overstate(5)]);
+
+    let whole = (200, 10, body);
+    let two = response(request(&base, "/download/two").await).await;
+    assert_eq!(two, whole, "the other asset is served whole");
+    for expected in [
+        (200, 10, b"0123".to_vec()),
+        (200, 10, b"0123456788".to_vec()),
+        (200, 15, b"0123456789".to_vec()),
+        whole,
+    ] {
+        let one = response(request(&base, "/download/one").await).await;
+        assert_eq!(one, expected);
+    }
+    base.assert_faults_used();
+}
+
+#[tokio::test]
+async fn a_silent_response_stops_where_it_was_told_until_released() {
+    let (base, downloads) = grok_release_origin(VERSION, b"0123456789".to_vec()).await;
+    let path = format!("/grok-{VERSION}-linux-x86_64");
+    let gate = Arc::new(Semaphore::new(0));
+    let until = Until::Closed(Arc::clone(&gate));
+    base.inject(
+        &path,
+        [Fault::Silent(until.clone()), Fault::Stall(3, until)],
+    );
+
+    let silent = request(&base, &path).await;
+    // Faults go out in the order requests arrive, so the first request has
+    // to be in before the second is sent.
+    timeout(Duration::from_secs(10), async {
+        while downloads.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first request should arrive");
+    let quiet = timeout(Duration::from_millis(100), silent.readable()).await;
+    assert!(quiet.is_err(), "not even a status line arrives");
+    let mut stalled = request(&base, &path).await;
+    let mut arrived = Vec::new();
+    timeout(Duration::from_secs(10), async {
+        while !arrived.ends_with(b"\r\n\r\n012") {
+            stalled.read_buf(&mut arrived).await.unwrap();
+        }
+    })
+    .await
+    .expect("the first body bytes should arrive");
+    let quiet = timeout(Duration::from_millis(100), stalled.readable()).await;
+    assert!(quiet.is_err(), "nothing follows the third byte");
+
+    gate.close();
+    assert_eq!(response(silent).await, (200, 10, b"0123456789".to_vec()));
+    let mut rest = Vec::new();
+    timeout(Duration::from_secs(10), stalled.read_to_end(&mut rest))
+        .await
+        .expect("the connection should end")
+        .unwrap();
+    assert_eq!(rest, b"3456789");
+
+    let pause = Duration::from_millis(150);
+    base.inject(&path, [Fault::Stall(3, Until::After(pause))]);
+    let start = Instant::now();
+    let (_, _, body) = response(request(&base, &path).await).await;
+    assert_eq!(body, b"0123456789");
+    assert!(start.elapsed() >= pause);
+    base.assert_faults_used();
+}
+
+#[tokio::test]
+async fn a_failing_status_repeats_before_the_asset_is_served() {
+    let binary = fake_binary();
+    let (base, _) = release_origin(VERSION, binary.clone(), &sha256_hex(&binary)).await;
+    let path = format!("/{VERSION}/linux-x64/claude");
+    let unavailable = Fault::Status("503 Service Unavailable");
+    base.inject("/claude", std::iter::repeat_n(unavailable, 2));
+    for _ in 0..2 {
+        let failed = response(request(&base, &path).await).await;
+        assert_eq!(failed, (503, 0, Vec::new()));
+    }
+    base.assert_faults_used();
+    let served = response(request(&base, &path).await).await;
+    assert_eq!(served, (200, binary.len(), binary));
 }

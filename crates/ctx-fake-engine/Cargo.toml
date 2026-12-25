@@ -6,7 +6,11 @@ edition = "2024"
 [lints]
 workspace = true
 
+[dependencies]
+nix = { workspace = true, features = ["poll", "process"] }
+serde_json.workspace = true
+
 [dev-dependencies]
 ctx = { path = "../ctx" }
-serde_json.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }

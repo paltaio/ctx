@@ -358,7 +358,9 @@ name = "ctx-fake-engine"
 version = "0.1.0"
 dependencies = [
  "ctx",
+ "nix",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

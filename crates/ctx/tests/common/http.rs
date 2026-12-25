@@ -1,11 +1,15 @@
 //! Minimal HTTP origins: a fixed-body origin for proxy tests and a mock
-//! engine release channel for binary-cache tests.
+//! engine release channel for binary-cache tests, which can serve its
+//! assets with faults.
 
-use std::sync::Arc;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 
 /// The origin primitive: serves HTTP on a host loopback port, returning
 /// the port. Each connection is handled on its own task: the request
@@ -119,16 +123,134 @@ pub(crate) async fn switchable_recording_origin(
     (port, status, heads)
 }
 
+/// How one response of a release channel goes wrong.
+#[derive(Debug, Clone)]
+pub(crate) enum Fault {
+    /// Closes the connection after this many body bytes.
+    Cut(usize),
+    /// Changes the last body byte.
+    Alter,
+    /// Declares this many bytes more than the body has, sends the whole
+    /// body and closes the connection.
+    Overstate(usize),
+    /// Accepts the request and sends nothing until released.
+    Silent(Until),
+    /// Goes silent after this many body bytes, then sends the rest.
+    Stall(usize, Until),
+    /// Answers with this status-line tail and no body.
+    Status(&'static str),
+}
+
+/// When a silent response goes on.
+#[derive(Debug, Clone)]
+pub(crate) enum Until {
+    After(Duration),
+    /// Once the test calls [`Semaphore::close`].
+    Closed(Arc<Semaphore>),
+}
+
+impl Until {
+    async fn wait(self) {
+        match self {
+            Self::After(time) => tokio::time::sleep(time).await,
+            Self::Closed(gate) => drop(gate.acquire().await),
+        }
+    }
+}
+
+/// The base URL of a mock release channel, with the faults armed on it.
+#[derive(Debug, Clone)]
+pub(crate) struct Origin {
+    url: String,
+    /// Faults waiting for a request, as (path suffix, fault).
+    faults: Arc<Mutex<Vec<(String, Fault)>>>,
+}
+
+impl Deref for Origin {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.url
+    }
+}
+
+impl Origin {
+    /// Arms faults. Each request for a path ending in `asset` uses up the
+    /// next one; after the last, the asset is served whole again. The
+    /// download counter counts faulty responses too.
+    pub(crate) fn inject(&self, asset: &str, faults: impl IntoIterator<Item = Fault>) {
+        let armed = faults.into_iter().map(|fault| (asset.to_owned(), fault));
+        self.faults
+            .lock()
+            .expect("the faults should lock")
+            .extend(armed);
+    }
+
+    /// Asserts that requests have used up every armed fault.
+    pub(crate) fn assert_faults_used(&self) {
+        let left = self.faults.lock().expect("the faults should lock");
+        assert!(left.is_empty(), "never requested: {left:?}");
+    }
+
+    fn next_fault(&self, path: &str) -> Option<Fault> {
+        let mut faults = self.faults.lock().expect("the faults should lock");
+        let at = faults
+            .iter()
+            .position(|(asset, _)| path.ends_with(asset.as_str()))?;
+        Some(faults.remove(at).1)
+    }
+}
+
+/// Sends one response, going wrong as the fault says.
+async fn send_response(
+    conn: &mut TcpStream,
+    mut status: &'static str,
+    mut body: Vec<u8>,
+    fault: Option<Fault>,
+) -> std::io::Result<()> {
+    let mut stall = None;
+    let mut declared = body.len();
+    match fault {
+        None => {}
+        Some(Fault::Cut(after)) => body.truncate(after),
+        Some(Fault::Alter) => {
+            if let Some(last) = body.last_mut() {
+                *last ^= 1;
+            }
+        }
+        Some(Fault::Overstate(by)) => declared += by,
+        Some(Fault::Silent(until)) => until.wait().await,
+        Some(Fault::Stall(after, until)) => stall = Some((after, until)),
+        Some(Fault::Status(tail)) => {
+            status = tail;
+            body.clear();
+            declared = 0;
+        }
+    }
+    let head =
+        format!("HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n");
+    conn.write_all(head.as_bytes()).await?;
+    let mut rest = body.as_slice();
+    if let Some((after, until)) = stall {
+        let (sent, unsent) = body.split_at(after.min(body.len()));
+        conn.write_all(sent).await?;
+        until.wait().await;
+        rest = unsent;
+    }
+    conn.write_all(rest).await
+}
+
 /// A mock release channel on the host loopback: `meta_path` answers with
 /// the body `meta` builds from the bound port, each `(path, bytes)` in
 /// `files` serves its bytes and bumps the download counter, and
-/// everything else is 404. Returns the base URL, the download counter,
-/// and the recorded request heads.
+/// everything else is 404. [`Origin::inject`] makes any of these responses go
+/// wrong. Returns the base URL, the download counter, and the recorded
+/// request heads.
 async fn channel_origin(
     meta_path: String,
     meta: impl FnOnce(u16) -> String,
     files: Vec<(String, Vec<u8>)>,
-) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+) -> (Origin, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the release origin should bind");
@@ -137,6 +259,11 @@ async fn channel_origin(
         .expect("the release origin address should read")
         .port();
     let meta = meta(port);
+    let base = Origin {
+        url: format!("http://127.0.0.1:{port}"),
+        faults: Arc::default(),
+    };
+    let origin = base.clone();
     let files = Arc::new(files);
     let downloads = Arc::new(AtomicUsize::new(0));
     let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -147,6 +274,7 @@ async fn channel_origin(
             let Ok((mut conn, _)) = listener.accept().await else {
                 break;
             };
+            let origin = origin.clone();
             let meta = meta.clone();
             let meta_path = meta_path.clone();
             let files = Arc::clone(&files);
@@ -178,16 +306,12 @@ async fn channel_origin(
                 } else {
                     ("404 Not Found", Vec::new())
                 };
-                let header = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = conn.write_all(header.as_bytes()).await;
-                let _ = conn.write_all(&body).await;
+                let fault = origin.next_fault(&path);
+                let _ = send_response(&mut conn, status, body, fault).await;
             });
         }
     });
-    (format!("http://127.0.0.1:{port}"), downloads, heads)
+    (base, downloads, heads)
 }
 
 /// A mock engine release channel on the host loopback, shaped like
@@ -199,7 +323,7 @@ pub(crate) async fn release_origin(
     version: &str,
     binary: Vec<u8>,
     checksum: &str,
-) -> (String, Arc<AtomicUsize>) {
+) -> (Origin, Arc<AtomicUsize>) {
     let manifest = format!(r#"{{"platforms":{{"linux-x64":{{"checksum":"{checksum}"}}}}}}"#);
     let (base, downloads, _) = channel_origin(
         format!("/{version}/manifest.json"),
@@ -228,7 +352,7 @@ async fn github_release_origin(
     repo: &str,
     tag: &str,
     assets: Vec<ReleaseAsset>,
-) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+) -> (Origin, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     let entries: Vec<(String, String)> = assets
         .iter()
         .map(|asset| (asset.name.to_owned(), asset.digest.clone()))
@@ -261,7 +385,7 @@ async fn github_release_origin(
 pub(crate) async fn codex_release_origin(
     version: &str,
     assets: Vec<ReleaseAsset>,
-) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+) -> (Origin, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     github_release_origin("openai/codex", &format!("rust-v{version}"), assets).await
 }
 
@@ -270,7 +394,7 @@ pub(crate) async fn codex_release_origin(
 pub(crate) async fn opencode_release_origin(
     version: &str,
     assets: Vec<ReleaseAsset>,
-) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+) -> (Origin, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     github_release_origin("anomalyco/opencode", &format!("v{version}"), assets).await
 }
 
@@ -281,7 +405,7 @@ pub(crate) async fn opencode_release_origin(
 pub(crate) async fn grok_release_origin(
     version: &str,
     binary: Vec<u8>,
-) -> (String, Arc<AtomicUsize>) {
+) -> (Origin, Arc<AtomicUsize>) {
     let (base, downloads, _) = channel_origin(
         String::new(),
         |_| String::new(),

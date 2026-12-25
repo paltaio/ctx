@@ -1460,46 +1460,56 @@ fn profile_in(dir: &Path) -> ctx::engine::Profile {
 }
 
 /// Writes an executable stand-in for `codex app-server` next to the
-/// profile: it records its `CODEX_HOME`, the credential copy it was
-/// given, and everything it read on stdin into the profile directory
-/// (the disposable home it runs in is gone once the query ends), runs
-/// any extra shell first, and plays the given response lines on stdout.
-/// The trailing `cat` holds the process up until stdin EOF, the real
-/// server's shutdown signal.
-fn fake_app_server(dir: &Path, prelude: &str, responses: &[&str]) -> std::path::PathBuf {
-    use std::fmt::Write as _;
-
+/// profile. It records its `CODEX_HOME` and the credential copy it was
+/// given into the profile directory (the disposable home it runs in is
+/// gone once the query ends), runs any extra shell, and hands over to
+/// the fake engine, which plays `script`, or the file the extra shell
+/// named in `$script`.
+fn scripted_app_server(dir: &Path, prelude: &str, script: &str) -> std::path::PathBuf {
     let record = dir.display();
-    let mut script = format!(
+    let played = dir.join("app-server.script");
+    fs::write(&played, script).unwrap();
+    let mut engine = std::env::current_exe().unwrap();
+    engine.pop();
+    engine.set_file_name("ctx-fake-engine");
+    let stand_in = format!(
         "#!/bin/sh\nprintf '%s' \"$CODEX_HOME\" > \"{record}/seen-home\"\n\
-         cp \"$CODEX_HOME/auth.json\" \"{record}/seen-auth\"\n{prelude}"
+         cp \"$CODEX_HOME/auth.json\" \"{record}/seen-auth\"\nscript=\"{}\"\n\
+         {prelude}exec \"{}\" \"$script\"\n",
+        played.display(),
+        engine.display()
     );
-    for response in responses {
-        let _ = writeln!(script, "printf '%s\\n' '{response}'");
-    }
-    let _ = writeln!(script, "cat >> \"{record}/seen-stdin\"");
-    write_script(&dir.join("codex"), &script)
+    write_script(&dir.join("codex"), &stand_in)
+}
+
+/// The script of a server that records everything it reads into the
+/// profile directory, plays the given lines once the handshake arrives,
+/// and stays up until stdin EOF, the real server's shutdown signal.
+fn answers(dir: &Path, responses: &[&str]) -> String {
+    format!(
+        "#record {}/seen-stdin\n#await initialize 1\n{}\n#drain\n",
+        dir.display(),
+        responses.join("\n")
+    )
+}
+
+fn fake_app_server(dir: &Path, prelude: &str, responses: &[&str]) -> std::path::PathBuf {
+    scripted_app_server(dir, prelude, &answers(dir, responses))
 }
 
 /// Like [`fake_app_server`], but the first invocation plays `first` and
 /// every later one plays `rest`: each `model/list` page spawns a fresh
 /// server, so pagination needs per-invocation responses.
 fn fake_paged_app_server(dir: &Path, first: &[&str], rest: &[&str]) -> std::path::PathBuf {
-    use std::fmt::Write as _;
-
-    let record = dir.display();
-    let mut script = format!("#!/bin/sh\nif [ -f \"{record}/paged\" ]; then\n");
-    for response in rest {
-        let _ = writeln!(script, "printf '%s\\n' '{response}'");
-    }
-    script.push_str("else\n");
-    let _ = writeln!(script, ": > \"{record}/paged\"");
-    for response in first {
-        let _ = writeln!(script, "printf '%s\\n' '{response}'");
-    }
-    script.push_str("fi\n");
-    let _ = writeln!(script, "cat >> \"{record}/seen-stdin\"");
-    write_script(&dir.join("codex"), &script)
+    let later = dir.join("later.script");
+    fs::write(&later, answers(dir, rest)).unwrap();
+    let paged = dir.join("paged");
+    let prelude = format!(
+        "[ -f \"{0}\" ] && script=\"{1}\"\n: > \"{0}\"\n",
+        paged.display(),
+        later.display()
+    );
+    fake_app_server(dir, &prelude, first)
 }
 
 fn write_script(path: &Path, script: &str) -> std::path::PathBuf {
@@ -1659,11 +1669,8 @@ async fn usage_reports_a_rate_limit_read_error_as_an_engine_error() {
 async fn usage_reports_a_server_that_ends_before_answering() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
-    // No trailing `cat`: the stand-in answers the handshake and exits.
-    let bin = write_script(
-        &dir.path().join("codex"),
-        "#!/bin/sh\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\n",
-    );
+    // The stand-in answers the handshake and exits.
+    let bin = scripted_app_server(dir.path(), "", "{\"id\":1,\"result\":{}}\n");
     let engine = CodexEngine::new().with_app_server_binary(bin);
 
     let err = engine.usage(&profile_in(dir.path())).await.unwrap_err();
@@ -1944,11 +1951,8 @@ async fn a_stuck_models_cursor_ends_the_listing() {
 async fn models_reports_a_server_that_ends_before_answering() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
-    // No trailing `cat`: the stand-in answers the handshake and exits.
-    let bin = write_script(
-        &dir.path().join("codex"),
-        "#!/bin/sh\nprintf '%s\\n' '{\"id\":1,\"result\":{}}'\n",
-    );
+    // The stand-in answers the handshake and exits.
+    let bin = scripted_app_server(dir.path(), "", "{\"id\":1,\"result\":{}}\n");
     let engine = CodexEngine::new().with_app_server_binary(bin);
 
     let err = engine.models(&profile_in(dir.path())).await.unwrap_err();

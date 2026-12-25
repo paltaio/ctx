@@ -14,18 +14,30 @@ use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use bollard::Docker;
 use ctx::engine::ExecSpec;
+use ctx::engine::fake::SCRIPT_ENV;
 use ctx::profiles;
-use ctx::sandbox::{DockerDriver, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec};
+use ctx::sandbox::{
+    BindMount, DockerDriver, MountMode, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec,
+};
 use futures_util::FutureExt;
 
 #[path = "common/exec.rs"]
 #[expect(dead_code, reason = "this binary uses only the drain helper")]
 mod common_exec;
+#[path = "common/process.rs"]
+#[expect(dead_code, reason = "this binary counts no descriptors or tasks")]
+mod common_process;
 #[path = "common/sandbox.rs"]
 mod common_sandbox;
+#[path = "common/shim.rs"]
+#[expect(dead_code, reason = "this binary builds only the fake engine")]
+mod common_shim;
 use common_exec::drain;
+use common_process::{Listed, Process, assert_alive, assert_gone, listed_in_container};
 use common_sandbox::{IMAGE, ensure_image, test_sid};
+use common_shim::build_static;
 
 const TEST_LABEL: (&str, &str) = ("ctx.test", "1");
 
@@ -342,4 +354,84 @@ async fn list_by_label_sees_the_sandbox_until_it_is_destroyed() {
         infos.is_empty(),
         "a destroyed sandbox should leave no labeled container"
     );
+}
+
+/// Starts the fake engine and a detached child in the sandbox, both
+/// ignoring SIGTERM, and returns the host pid of the sandbox's first
+/// process with the two processes.
+async fn stubborn_pair(driver: &DockerDriver, id: &SandboxId, out: &Path) -> (i32, Listed) {
+    let script = "#ignore-term\n#pid /out/pids\n\
+        #child /out/pids setsid ignore-term\n#sleep 600000\n";
+    let spec = ExecSpec::Sandbox {
+        argv: vec!["/ctx-fake-engine".to_owned()],
+        env: vec![(SCRIPT_ENV.to_owned(), script.to_owned())],
+        cwd: None,
+        stdin: None,
+        interactive: false,
+        tty: false,
+    };
+    driver.exec(id, &spec).await.expect("the exec should start");
+    let docker = Docker::connect_with_defaults().expect("the daemon endpoint should parse");
+    let inspect = docker
+        .inspect_container(id.as_str(), None)
+        .await
+        .expect("the container should inspect");
+    let init = inspect
+        .state
+        .and_then(|state| state.pid)
+        .and_then(|pid| i32::try_from(pid).ok())
+        .expect("a running container should report its first process");
+    let pair = listed_in_container(init, &out.join("pids"), 2).await;
+    (init, pair)
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_container_pid_resolves_to_the_process_in_that_container_alone() {
+    let engine = build_static("ctx-fake-engine");
+    let spec = |out: &Path| {
+        let mut spec = test_spec(&test_sid());
+        for (host, container, mode) in [
+            (engine.as_path(), "/ctx-fake-engine", MountMode::ReadOnly),
+            (out, "/out", MountMode::ReadWrite),
+        ] {
+            spec.mounts.push(BindMount {
+                host: host.to_owned(),
+                container: container.to_owned(),
+                mode,
+            });
+        }
+        spec
+    };
+    let killed_out = tempfile::tempdir().expect("the out dir should create");
+    let sibling_out = tempfile::tempdir().expect("the out dir should create");
+    let sibling_spec = spec(sibling_out.path());
+    let sibling_out = sibling_out.path();
+    let out = killed_out.path();
+    with_sandbox(spec(out), |driver, id| async move {
+        with_sandbox(sibling_spec, |sibling_driver, sibling_id| async move {
+            let (init, pair) = stubborn_pair(&driver, &id, out).await;
+            let (sibling_init, sibling) =
+                stubborn_pair(&sibling_driver, &sibling_id, sibling_out).await;
+
+            // Both containers have a pid 1.
+            for init in [init, sibling_init] {
+                let first = Process::find_in_container(init, 1);
+                assert_eq!(first, Process::find(init));
+            }
+            for process in pair.iter().chain(sibling.iter()) {
+                let name = std::fs::read_to_string(format!("/proc/{}/comm", process.pid))
+                    .expect("the process should be running");
+                assert_eq!(name, "ctx-fake-engine\n");
+            }
+            assert!(pair.iter().all(|process| !sibling.contains(process)));
+
+            let killed = pair.to_vec();
+            drop(pair);
+            assert_gone(&killed).await;
+            assert_alive(&sibling);
+        })
+        .await;
+    })
+    .await;
 }
