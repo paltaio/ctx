@@ -288,7 +288,13 @@ impl Hub {
             grant,
             resolved: None,
         };
-        let sent = self.forward_id(wid, ForwardKind::Wake, None, Wake::TYPE, &forwarded);
+        let sent = self.forward_id(
+            wid,
+            ForwardKind::Wake,
+            None,
+            Wake::TYPE,
+            serde_json::to_value(&forwarded),
+        );
         match (sent, self.workers.get_mut(&wid)) {
             (Some(id), Some(worker)) => {
                 if grant {

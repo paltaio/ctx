@@ -345,7 +345,7 @@ impl io::Write for Counter {
 /// The length of a value's JSON.
 fn counted(value: &impl Serialize) -> u64 {
     let mut counter = Counter(0);
-    match serde_json::to_writer(&mut counter, value) {
+    match serde_json::to_writer(&mut counter as &mut dyn io::Write, value) {
         Ok(()) => counter.0,
         Err(_) => 0,
     }
@@ -385,7 +385,7 @@ impl Frame {
     }
 
     fn write(&mut self, value: &impl Serialize) {
-        if let Err(e) = serde_json::to_writer(&mut self.buf, value) {
+        if let Err(e) = serde_json::to_writer(&mut self.buf as &mut dyn io::Write, value) {
             self.failed.get_or_insert(e);
         }
     }

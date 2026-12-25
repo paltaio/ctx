@@ -422,20 +422,21 @@ impl Hub {
         wire_type: &str,
         data: &impl Serialize,
     ) -> bool {
-        self.forward_id(wid, kind, client, wire_type, data)
+        self.forward_id(wid, kind, client, wire_type, serde_json::to_value(data))
             .is_some()
     }
 
-    /// [`Hub::forward`], returning the id the request went out with.
+    /// [`Hub::forward`] of encoded data, returning the id the request went out
+    /// with.
     pub(super) fn forward_id(
         &mut self,
         wid: WorkerId,
         kind: ForwardKind,
         client: Option<(ConnId, String)>,
         wire_type: &str,
-        data: &impl Serialize,
+        data: serde_json::Result<Value>,
     ) -> Option<String> {
-        let refused = match (self.workers.contains_key(&wid), serde_json::to_value(data)) {
+        let refused = match (self.workers.contains_key(&wid), data) {
             (true, Ok(data)) => Ok(data),
             (false, _) => Err(gone()),
             (true, Err(e)) => Err(internal_error(format!("cannot encode {wire_type}: {e}"))),

@@ -33,7 +33,7 @@ use crate::protocol::{Reason, SessionState, TurnStatus};
 /// Calls `visit` with the 1-based number, byte offset and bytes (without
 /// the `\n`) of every complete line. An unterminated last line is not
 /// visited.
-fn for_each_line(file: &File, visit: impl FnMut(u64, u64, &[u8])) -> io::Result<()> {
+fn for_each_line(file: &File, visit: &mut dyn FnMut(u64, u64, &[u8])) -> io::Result<()> {
     for_each_line_from(file, 0, 0, visit)
 }
 
@@ -43,7 +43,7 @@ fn for_each_line_from(
     mut file: &File,
     from: u64,
     number: u64,
-    visit: impl FnMut(u64, u64, &[u8]),
+    visit: &mut dyn FnMut(u64, u64, &[u8]),
 ) -> io::Result<()> {
     file.seek(SeekFrom::Start(from))?;
     each_line(BufReader::new(file), from, number, visit)
@@ -55,7 +55,7 @@ fn each_line(
     mut reader: impl BufRead,
     from: u64,
     mut number: u64,
-    mut visit: impl FnMut(u64, u64, &[u8]),
+    visit: &mut dyn FnMut(u64, u64, &[u8]),
 ) -> io::Result<()> {
     let mut line = Vec::new();
     let mut offset = from;
@@ -228,7 +228,7 @@ fn fold_segment(
     };
     let mut summary = header_summary(header, 1, end);
     let mut skips = Vec::new();
-    each_line(reader, end, 1, |number, offset, line| {
+    each_line(reader, end, 1, &mut |number, offset, line| {
         if !fold_line(&mut summary, number, offset, line) {
             skips.push(skipped(sid, path, number));
         }
@@ -256,7 +256,7 @@ fn fold_on(file: &File, sid: &str, path: &Path, row: &Summary) -> io::Result<Opt
     }
     let mut summary = row.clone();
     let mut skips = Vec::new();
-    for_each_line_from(file, at.offset, at.line, |number, offset, line| {
+    for_each_line_from(file, at.offset, at.line, &mut |number, offset, line| {
         if !fold_line(&mut summary, number, offset, line) {
             skips.push(skipped(sid, path, number));
         }
@@ -393,7 +393,7 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
     };
     let io = io_error(&path);
     let mut cleared = HashSet::new();
-    for_each_line(&file, |_, _, line| {
+    for_each_line(&file, &mut |_, _, line| {
         if is_clear(line)
             && let Some(Record::Clear(clear)) = Record::parse(line)
         {
@@ -406,7 +406,7 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
     let mut records = Vec::new();
     let mut lines = Vec::new();
     let mut skips = Vec::new();
-    for_each_line(&file, |number, offset, line| {
+    for_each_line(&file, &mut |number, offset, line| {
         let end = line_end(offset, line);
         match (&mut summary, Record::parse(line)) {
             (None, Some(Record::Header(header))) if !bad_header => {
@@ -493,7 +493,7 @@ pub(super) fn referenced_files(dir: &Path) -> Result<HashSet<String>, StoreError
         let Some(file) = open_existing(&path)? else {
             continue;
         };
-        for_each_line(&file, |_, _, line| match Record::parse(line) {
+        for_each_line(&file, &mut |_, _, line| match Record::parse(line) {
             Some(Record::User(r)) => found.extend(part_files(&r.content)),
             Some(Record::Queued(r)) => found.extend(part_files(&r.content)),
             Some(Record::ToolResult(r)) => {
@@ -708,7 +708,7 @@ impl SegmentIndex {
         let mut entries = Vec::new();
         let mut skips = Vec::new();
         for (segment, (path, file)) in files.iter().enumerate() {
-            for_each_line(file, |line, offset, bytes| match Probe::read(bytes) {
+            for_each_line(file, &mut |line, offset, bytes| match Probe::read(bytes) {
                 Some(Probe {
                     kind, id: Some(id), ..
                 }) if kind.is_item() => entries.push(Entry {
