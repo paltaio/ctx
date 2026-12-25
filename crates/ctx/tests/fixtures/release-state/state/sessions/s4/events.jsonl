@@ -1,0 +1,15 @@
+{"v":3,"sid":"s4","seq":1,"type":"session.state","data":{"reason":"session created","state":"created"}}
+{"v":3,"sid":"s4","seq":2,"type":"agent.started","data":{"agent_id":"a1","depth":0,"effort":"low","engine":"grok","model":"grok-4.5","source":"ctx"}}
+{"v":3,"sid":"s4","seq":3,"type":"agent.input","data":{"agent_id":"a1","text":"Do not run any tools. Reply with exactly: noted"}}
+{"v":3,"sid":"s4","seq":4,"type":"turn.started","data":{"agent_id":"a1","inputs":[3]}}
+{"v":3,"sid":"s4","seq":5,"type":"session.state","data":{"reason":"turn started","state":"running"}}
+{"v":3,"sid":"s4","seq":6,"type":"log","data":{"level":"info","message":"grok available_commands_update: 6 commands"}}
+{"v":3,"sid":"s4","seq":7,"type":"log","data":{"level":"info","message":"grok available_commands_update: 6 commands"}}
+{"v":3,"sid":"s4","seq":8,"type":"agent.text","data":{"agent_id":"a1","final":true,"text":"noted"}}
+{"v":3,"sid":"s4","seq":9,"type":"log","data":{"level":"info","message":"grok available_commands_update: 6 commands"}}
+{"v":3,"sid":"s4","seq":10,"type":"context.usage","data":{"agent_id":"a1","ceiling":250000,"tokens":13498,"window":500000}}
+{"v":3,"sid":"s4","seq":11,"type":"context.usage","data":{"agent_id":"a1","ceiling":250000,"tokens":13498,"window":500000}}
+{"v":3,"sid":"s4","seq":12,"type":"usage","data":{"agent_id":"a1","cost_usd":0.027104,"input_tokens":13498,"output_tokens":18}}
+{"v":3,"sid":"s4","seq":13,"type":"agent.finished","data":{"agent_id":"a1","status":"completed"}}
+{"v":3,"sid":"s4","seq":14,"type":"session.result","data":{"text":"noted"}}
+{"v":3,"sid":"s4","seq":15,"type":"session.state","data":{"reason":"root turn ended with the session quiet","state":"completed"}}

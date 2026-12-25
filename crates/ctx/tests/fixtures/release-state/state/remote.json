@@ -1,0 +1,23 @@
+{
+  "keys": [
+    {
+      "id": "k_37b2e9c9a7ca4f3b",
+      "name": "tenant",
+      "hint": "ctx_00000000",
+      "hash": "27846800450373548d2e43f791662aec4c5d225bbdc5bad2ab310e6849ec010e",
+      "scopes": [
+        "sessions",
+        "read"
+      ],
+      "profile": "tenant",
+      "created": "2026-12-25T05:50:39Z",
+      "revoked": null
+    }
+  ],
+  "accounts": {},
+  "profiles": {
+    "tenant": {
+      "claude": "limited"
+    }
+  }
+}

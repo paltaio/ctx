@@ -1,0 +1,70 @@
+{
+  "config": {
+    "engine": "claude",
+    "model": "claude-sonnet-5-5",
+    "prompt": "Do not run any tools. Reply with exactly: noted",
+    "profiles": {
+      "claude": "default"
+    },
+    "caps": {
+      "max_depth": 3,
+      "max_live_agents": 5,
+      "max_total_spawns": 20,
+      "max_result_retries": 3
+    },
+    "policies": {
+      "carry_budget": 0.25,
+      "carry_output": "failed-tail",
+      "turn_max_s": 3600,
+      "rate_limit_wait_max_s": 691200,
+      "tool_timeout_s": 120,
+      "callback_grace_s": 60
+    }
+  },
+  "state": "completed",
+  "agents": {
+    "a1": {
+      "engine": "claude",
+      "model": "claude-sonnet-5-5",
+      "depth": 0,
+      "status": "completed",
+      "engine_sessions": {
+        "claude": "960c4092-4c14-4689-9215-632903afad45"
+      },
+      "engine_marks": {
+        "claude": 9
+      },
+      "turns_used": 1,
+      "spent_usd": 0.0044816,
+      "anchors": [
+        {
+          "seq": 11,
+          "engine": "claude",
+          "model": "claude-sonnet-5-5",
+          "native_session": "960c4092-4c14-4689-9215-632903afad45",
+          "path": "projects/-workspace/960c4092-4c14-4689-9215-632903afad45.jsonl",
+          "bytes": 7131,
+          "sha256": "cb28fd804c0f6000bb41ea3fb950f9ff08f48e5f304cb106a962fb64a34c4ac8",
+          "usage_baseline": {
+            "input_tokens": 22190,
+            "output_tokens": 4,
+            "cost_usd": 0.0044816
+          }
+        }
+      ],
+      "usage_baselines": {
+        "claude": {
+          "session": "960c4092-4c14-4689-9215-632903afad45",
+          "totals": {
+            "input_tokens": 22190,
+            "output_tokens": 4,
+            "cost_usd": 0.0044816
+          }
+        }
+      }
+    }
+  },
+  "pins": {
+    "claude": "2.1.286"
+  }
+}

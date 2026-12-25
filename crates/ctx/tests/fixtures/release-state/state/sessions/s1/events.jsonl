@@ -1,0 +1,15 @@
+{"v":3,"sid":"s1","seq":1,"type":"session.state","data":{"reason":"session created","state":"created"}}
+{"v":3,"sid":"s1","seq":2,"type":"agent.started","data":{"agent_id":"a1","depth":0,"engine":"claude","model":"claude-sonnet-5-5","source":"ctx"}}
+{"v":3,"sid":"s1","seq":3,"type":"agent.input","data":{"agent_id":"a1","text":"Do not run any tools. Reply with exactly: noted"}}
+{"v":3,"sid":"s1","seq":4,"type":"turn.started","data":{"agent_id":"a1","inputs":[3]}}
+{"v":3,"sid":"s1","seq":5,"type":"session.state","data":{"reason":"turn started","state":"running"}}
+{"v":3,"sid":"s1","seq":6,"type":"log","data":{"level":"info","message":"claude init: model claude-sonnet-5-5, version 2.1.286, session 960c4092-4c14-4689-9215-632903afad45"}}
+{"v":3,"sid":"s1","seq":7,"type":"turn.usage","data":{"agent_id":"a1","input_tokens":22190,"output_tokens":4}}
+{"v":3,"sid":"s1","seq":8,"type":"context.usage","data":{"agent_id":"a1","ceiling":100000,"tokens":22190,"window":200000}}
+{"v":3,"sid":"s1","seq":9,"type":"agent.text","data":{"agent_id":"a1","final":true,"text":"noted"}}
+{"v":3,"sid":"s1","seq":10,"type":"context.usage","data":{"agent_id":"a1","ceiling":500000,"tokens":22190,"window":1000000}}
+{"v":3,"sid":"s1","seq":11,"type":"usage","data":{"agent_id":"a1","cost_usd":0.0044816,"input_tokens":22190,"output_tokens":4}}
+{"v":3,"sid":"s1","seq":12,"type":"agent.finished","data":{"agent_id":"a1","status":"completed"}}
+{"v":3,"sid":"s1","seq":13,"type":"session.result","data":{"text":"noted"}}
+{"v":3,"sid":"s1","seq":14,"type":"session.state","data":{"reason":"root turn ended with the session quiet","state":"completed"}}
+{"v":3,"sid":"s1","seq":15,"type":"session.forked","data":{"initiator":"operator","seq":11,"session":"s5"}}

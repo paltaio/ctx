@@ -1,0 +1,24 @@
+{"v":3,"sid":"s6","seq":1,"type":"session.state","data":{"reason":"session created","state":"created"}}
+{"v":3,"sid":"s6","seq":2,"type":"agent.started","data":{"agent_id":"a1","depth":0,"engine":"claude","model":"claude-sonnet-5-5","source":"ctx"}}
+{"v":3,"sid":"s6","seq":3,"type":"agent.input","data":{"agent_id":"a1","text":"Do not run any tools. Reply with exactly: noted"}}
+{"v":3,"sid":"s6","seq":4,"type":"turn.started","data":{"agent_id":"a1","inputs":[3]}}
+{"v":3,"sid":"s6","seq":5,"type":"session.state","data":{"reason":"turn started","state":"running"}}
+{"v":3,"sid":"s6","seq":6,"type":"log","data":{"level":"info","message":"claude init: model claude-sonnet-5-5, version 2.1.286, session 3959620a-dded-41e1-b9e4-f261d1a0f834"}}
+{"v":3,"sid":"s6","seq":7,"type":"turn.usage","data":{"agent_id":"a1","input_tokens":12,"output_tokens":1}}
+{"v":3,"sid":"s6","seq":8,"type":"agent.text","data":{"agent_id":"a1","final":true,"text":"noted"}}
+{"v":3,"sid":"s6","seq":9,"type":"context.usage","data":{"agent_id":"a1","ceiling":500000,"tokens":12,"window":1000000}}
+{"v":3,"sid":"s6","seq":10,"type":"usage","data":{"agent_id":"a1","cost_usd":0.000054,"input_tokens":12,"output_tokens":3}}
+{"v":3,"sid":"s6","seq":11,"type":"agent.finished","data":{"agent_id":"a1","status":"completed"}}
+{"v":3,"sid":"s6","seq":12,"type":"session.result","data":{"text":"noted"}}
+{"v":3,"sid":"s6","seq":13,"type":"session.state","data":{"reason":"root turn ended with the session quiet","state":"completed"}}
+{"v":3,"sid":"s6","seq":14,"type":"session.state","data":{"reason":"reopened by send","state":"running"}}
+{"v":3,"sid":"s6","seq":15,"type":"agent.input","data":{"agent_id":"a1","text":"WAIT-MARK: reply with exactly: later"}}
+{"v":3,"sid":"s6","seq":16,"type":"turn.started","data":{"agent_id":"a1","inputs":[15]}}
+{"v":3,"sid":"s6","seq":17,"type":"log","data":{"level":"info","message":"claude init: model claude-sonnet-5-5, version 2.1.286, session 3959620a-dded-41e1-b9e4-f261d1a0f834"}}
+{"v":3,"sid":"s6","seq":18,"type":"engine.retrying","data":{"agent_id":"a1","attempt":1,"detail":"rate_limit (retrying in 1000 ms)"}}
+{"v":3,"sid":"s6","seq":19,"type":"agent.model_diverged","data":{"agent_id":"a1","requested":"claude-sonnet-5-5","served":"<synthetic>"}}
+{"v":3,"sid":"s6","seq":20,"type":"agent.text","data":{"agent_id":"a1","final":true,"text":"API Error: Request rejected (429) \u00b7 This request would exceed your account's rate limit. Please try again later."}}
+{"v":3,"sid":"s6","seq":21,"type":"log","data":{"level":"info","message":"claude result: served model <synthetic> has no contextWindow in modelUsage; keeping the name-derived window"}}
+{"v":3,"sid":"s6","seq":22,"type":"context.usage","data":{"agent_id":"a1","ceiling":500000,"tokens":0,"window":1000000}}
+{"v":3,"sid":"s6","seq":23,"type":"usage","data":{"agent_id":"a1","cost_usd":0.0,"input_tokens":0,"output_tokens":0}}
+{"v":3,"sid":"s6","seq":24,"type":"rate.limited","data":{"action":"waiting","agent_id":"a1","detail":"rate_limit","engine":"claude","profile":"limited","retry_at":"2026-12-25T05:51:41Z"}}

@@ -1,0 +1,57 @@
+{
+  "config": {
+    "engine": "codex",
+    "model": "gpt-6-luna",
+    "effort": "low",
+    "prompt": "Do not run any tools. Reply with exactly: noted",
+    "profiles": {
+      "codex": "default"
+    },
+    "caps": {
+      "max_depth": 3,
+      "max_live_agents": 5,
+      "max_total_spawns": 20,
+      "max_result_retries": 3
+    },
+    "policies": {
+      "carry_budget": 0.25,
+      "carry_output": "failed-tail",
+      "turn_max_s": 3600,
+      "rate_limit_wait_max_s": 691200,
+      "tool_timeout_s": 120,
+      "callback_grace_s": 60
+    }
+  },
+  "state": "completed",
+  "agents": {
+    "a1": {
+      "engine": "codex",
+      "model": "gpt-6-luna",
+      "effort": "low",
+      "depth": 0,
+      "status": "completed",
+      "engine_sessions": {
+        "codex": "01a2abc0-2279-76c2-aa71-bc4903767f32"
+      },
+      "engine_marks": {
+        "codex": 7
+      },
+      "turns_used": 1,
+      "spent_usd": 0.0,
+      "anchors": [
+        {
+          "seq": 9,
+          "engine": "codex",
+          "model": "gpt-6-luna",
+          "native_session": "01a2abc0-2279-76c2-aa71-bc4903767f32",
+          "path": "sessions/2026/12/25/rollout-2026-12-25T05-50-25-01a2abc0-2279-76c2-aa71-bc4903767f32.jsonl",
+          "bytes": 8782,
+          "sha256": "9954bd04e2643123b4629fe16cfa51feea766bd693f59f89f918ac3e7daea81f"
+        }
+      ]
+    }
+  },
+  "pins": {
+    "codex": "0.159.3"
+  }
+}

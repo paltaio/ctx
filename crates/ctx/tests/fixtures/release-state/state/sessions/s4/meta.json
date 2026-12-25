@@ -1,0 +1,53 @@
+{
+  "config": {
+    "engine": "grok",
+    "model": "grok-4.5",
+    "effort": "low",
+    "prompt": "Do not run any tools. Reply with exactly: noted",
+    "profiles": {
+      "grok": "default"
+    },
+    "caps": {
+      "max_depth": 3,
+      "max_live_agents": 5,
+      "max_total_spawns": 20,
+      "max_result_retries": 3
+    },
+    "policies": {
+      "carry_budget": 0.25,
+      "carry_output": "failed-tail",
+      "turn_max_s": 3600,
+      "rate_limit_wait_max_s": 691200,
+      "tool_timeout_s": 120,
+      "callback_grace_s": 60
+    }
+  },
+  "state": "completed",
+  "agents": {
+    "a1": {
+      "engine": "grok",
+      "model": "grok-4.5",
+      "effort": "low",
+      "depth": 0,
+      "status": "completed",
+      "engine_sessions": {
+        "grok": "01a2abc0-438f-7093-af3f-8762044c82b1"
+      },
+      "engine_marks": {
+        "grok": 10
+      },
+      "turns_used": 1,
+      "spent_usd": 0.027104,
+      "anchors": [
+        {
+          "seq": 12,
+          "engine": "grok",
+          "model": "grok-4.5"
+        }
+      ]
+    }
+  },
+  "pins": {
+    "grok": "1.0.46"
+  }
+}

@@ -1,0 +1,3 @@
+{"v":3,"sid":"s1","seq":3,"type":"agent.input","data":{"agent_id":"a1","text":"Do not run any tools. Reply with exactly: noted"}}
+{"v":3,"sid":"s1","seq":4,"type":"turn.started","data":{"agent_id":"a1","inputs":[3]}}
+{"v":3,"sid":"s1","seq":9,"type":"agent.text","data":{"agent_id":"a1","final":true,"text":"noted"}}

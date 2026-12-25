@@ -1,0 +1,61 @@
+{
+  "config": {
+    "engine": "opencode",
+    "model": "openrouter/openai/gpt-4.1-nano",
+    "prompt": "Do not run any tools. Reply with exactly: noted",
+    "profiles": {
+      "opencode": "default"
+    },
+    "caps": {
+      "max_depth": 3,
+      "max_live_agents": 5,
+      "max_total_spawns": 20,
+      "max_result_retries": 3
+    },
+    "policies": {
+      "carry_budget": 0.25,
+      "carry_output": "failed-tail",
+      "turn_max_s": 3600,
+      "rate_limit_wait_max_s": 691200,
+      "tool_timeout_s": 120,
+      "callback_grace_s": 60
+    }
+  },
+  "state": "failed",
+  "agents": {
+    "a1": {
+      "engine": "opencode",
+      "model": "openrouter/openai/gpt-4.1-nano",
+      "depth": 0,
+      "status": "failed",
+      "engine_sessions": {
+        "opencode": "ses_d543fcdcfffeMWe7jAkCGbcczs"
+      },
+      "engine_marks": {
+        "opencode": 14
+      },
+      "turns_used": 3,
+      "spent_usd": 0.0,
+      "anchors": [
+        {
+          "seq": 6,
+          "engine": "opencode",
+          "model": "openrouter/openai/gpt-4.1-nano"
+        },
+        {
+          "seq": 10,
+          "engine": "opencode",
+          "model": "openrouter/openai/gpt-4.1-nano"
+        },
+        {
+          "seq": 14,
+          "engine": "opencode",
+          "model": "openrouter/openai/gpt-4.1-nano"
+        }
+      ]
+    }
+  },
+  "pins": {
+    "opencode": "1.18.34"
+  }
+}

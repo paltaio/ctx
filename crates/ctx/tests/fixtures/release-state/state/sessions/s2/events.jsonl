@@ -1,0 +1,12 @@
+{"v":3,"sid":"s2","seq":1,"type":"session.state","data":{"reason":"session created","state":"created"}}
+{"v":3,"sid":"s2","seq":2,"type":"agent.started","data":{"agent_id":"a1","depth":0,"effort":"low","engine":"codex","model":"gpt-6-luna","source":"ctx"}}
+{"v":3,"sid":"s2","seq":3,"type":"agent.input","data":{"agent_id":"a1","text":"Do not run any tools. Reply with exactly: noted"}}
+{"v":3,"sid":"s2","seq":4,"type":"turn.started","data":{"agent_id":"a1","inputs":[3]}}
+{"v":3,"sid":"s2","seq":5,"type":"session.state","data":{"reason":"turn started","state":"running"}}
+{"v":3,"sid":"s2","seq":6,"type":"agent.text","data":{"agent_id":"a1","final":true,"text":"noted"}}
+{"v":3,"sid":"s2","seq":7,"type":"context.usage","data":{"agent_id":"a1","ceiling":129200,"tokens":14381,"window":258400}}
+{"v":3,"sid":"s2","seq":8,"type":"context.usage","data":{"agent_id":"a1","ceiling":129200,"tokens":14381,"window":258400}}
+{"v":3,"sid":"s2","seq":9,"type":"usage","data":{"agent_id":"a1","input_tokens":14375,"output_tokens":6}}
+{"v":3,"sid":"s2","seq":10,"type":"agent.finished","data":{"agent_id":"a1","status":"completed"}}
+{"v":3,"sid":"s2","seq":11,"type":"session.result","data":{"text":"noted"}}
+{"v":3,"sid":"s2","seq":12,"type":"session.state","data":{"reason":"root turn ended with the session quiet","state":"completed"}}

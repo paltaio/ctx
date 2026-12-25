@@ -1,0 +1,82 @@
+{
+  "config": {
+    "engine": "claude",
+    "model": "claude-sonnet-5-5",
+    "prompt": "Do not run any tools. Reply with exactly: noted",
+    "profiles": {
+      "claude": "limited"
+    },
+    "caps": {
+      "max_depth": 3,
+      "max_live_agents": 5,
+      "max_total_spawns": 20,
+      "max_result_retries": 3
+    },
+    "policies": {
+      "carry_budget": 0.25,
+      "carry_output": "failed-tail",
+      "turn_max_s": 3600,
+      "rate_limit_wait_max_s": 691200,
+      "tool_timeout_s": 120,
+      "callback_grace_s": 60
+    }
+  },
+  "state": "running",
+  "agents": {
+    "a1": {
+      "engine": "claude",
+      "model": "claude-sonnet-5-5",
+      "depth": 0,
+      "engine_sessions": {
+        "claude": "3959620a-dded-41e1-b9e4-f261d1a0f834"
+      },
+      "engine_marks": {
+        "claude": 21
+      },
+      "turns_used": 2,
+      "spent_usd": 0.000054,
+      "anchors": [
+        {
+          "seq": 10,
+          "engine": "claude",
+          "model": "claude-sonnet-5-5",
+          "native_session": "3959620a-dded-41e1-b9e4-f261d1a0f834",
+          "path": "projects/-workspace/3959620a-dded-41e1-b9e4-f261d1a0f834.jsonl",
+          "bytes": 7062,
+          "sha256": "a623e635029dedc375d4b1f5595aafb519d50de73b3ce0a0ee26881e52f598b8",
+          "usage_baseline": {
+            "input_tokens": 12,
+            "output_tokens": 3,
+            "cost_usd": 0.000054
+          }
+        },
+        {
+          "seq": 23,
+          "engine": "claude",
+          "model": "claude-sonnet-5-5"
+        }
+      ],
+      "usage_baselines": {
+        "claude": {
+          "session": "3959620a-dded-41e1-b9e4-f261d1a0f834",
+          "totals": {
+            "input_tokens": 12,
+            "output_tokens": 3,
+            "cost_usd": 0.000054
+          }
+        }
+      },
+      "retry": {
+        "kind": "rate_limit",
+        "due_ms": 1798177901171,
+        "charged_s": 60
+      },
+      "rate_waited_s": 60,
+      "rate_backoff": 1
+    }
+  },
+  "pins": {
+    "claude": "2.1.286"
+  },
+  "owner": "k_37b2e9c9a7ca4f3b"
+}
