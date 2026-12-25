@@ -7145,6 +7145,7 @@ impl SessionTask {
         self.emit(Event::Usage(Usage {
             agent_id: id.to_owned(),
             input_tokens: usage.input_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
             output_tokens: usage.output_tokens,
             cost_usd: usage.cost_usd,
         }))

@@ -2908,7 +2908,7 @@ fn is_lost_session(record: &Map<String, Value>) -> bool {
 /// a planted fork starting from its parent's totals; the result-level
 /// `usage` object is per-pair and never a turn-total source. The input
 /// side sums the prompt with cache reads and creation, the occupancy
-/// convention.
+/// convention; its cached part is the reads alone.
 fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
     let cost_usd = record.get("total_cost_usd").and_then(Value::as_f64);
     let tokens = record
@@ -2916,24 +2916,30 @@ fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
         .and_then(Value::as_object)
         .map(|per_model| {
             let mut input = 0;
+            let mut cached = None;
             let mut output = 0;
             for usage in per_model.values() {
                 let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
                 input += count("inputTokens")
                     + count("cacheReadInputTokens")
                     + count("cacheCreationInputTokens");
+                if let Some(read) = usage.get("cacheReadInputTokens").and_then(Value::as_u64) {
+                    *cached.get_or_insert(0) += read;
+                }
                 output += count("outputTokens");
             }
-            (input, output)
+            (input, cached, output)
         });
     match (tokens, cost_usd) {
-        (Some((input_tokens, output_tokens)), cost_usd) => Some(TurnUsage {
+        (Some((input_tokens, cached_input_tokens, output_tokens)), cost_usd) => Some(TurnUsage {
             input_tokens,
+            cached_input_tokens,
             output_tokens,
             cost_usd,
         }),
         (None, Some(cost)) => Some(TurnUsage {
             input_tokens: 0,
+            cached_input_tokens: None,
             output_tokens: 0,
             cost_usd: Some(cost),
         }),
@@ -2955,18 +2961,27 @@ fn parse_cli_version(version: &str) -> Option<(u64, u64, u64)> {
 
 /// One turn's usage from the session's reported totals and the totals
 /// at the previous settled turn: the field-wise difference. With no
-/// baseline, or when any reported figure is lower than the baseline's
-/// (the CLI restarted its count), the report is taken whole. A cost on
-/// the report with none on the baseline is taken whole too.
+/// baseline, or when any reported figure or the uncached part of the
+/// input is lower than the baseline's (the CLI restarted its count), the
+/// report is taken whole. A cost on
+/// the report with none on the baseline is taken whole too. A cached
+/// part missing on either side is absent: the session's whole figure can
+/// exceed the turn's input.
 fn turn_usage(reported: TurnUsage, baseline: Option<&TurnUsage>) -> TurnUsage {
     let Some(base) = baseline else {
         return reported;
     };
+    let cached = reported.cached_input_tokens.zip(base.cached_input_tokens);
     let lower_cost = matches!(
         (reported.cost_usd, base.cost_usd),
         (Some(now), Some(before)) if now < before
     );
     if reported.input_tokens < base.input_tokens
+        || cached.is_some_and(|(now, before)| {
+            now < before
+                || reported.input_tokens.saturating_sub(now)
+                    < base.input_tokens.saturating_sub(before)
+        })
         || reported.output_tokens < base.output_tokens
         || lower_cost
     {
@@ -2974,6 +2989,7 @@ fn turn_usage(reported: TurnUsage, baseline: Option<&TurnUsage>) -> TurnUsage {
     }
     TurnUsage {
         input_tokens: reported.input_tokens - base.input_tokens,
+        cached_input_tokens: cached.map(|(now, before)| now - before),
         output_tokens: reported.output_tokens - base.output_tokens,
         cost_usd: reported
             .cost_usd

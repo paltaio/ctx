@@ -30,7 +30,7 @@ mod common_login;
 #[path = "common/turn.rs"]
 mod common_turn;
 use common_login::{LOGIN_WAIT, assert_run_dir_cleaned, login_rig};
-use common_turn::{TurnExec, flag_value, sandbox_exec};
+use common_turn::{TurnExec, finish_replay, flag_value, sandbox_exec};
 
 fn parse_fixture(name: &str) -> (Vec<Event>, TurnOutcome) {
     common_turn::parse_fixture(Box::new(ClaudeParser::default()), "claude", name)
@@ -58,7 +58,7 @@ fn parse_fixture_windowed(name: &str) -> (Vec<Event>, Option<u64>, TurnOutcome) 
         events.extend(parser.feed_line(line));
     }
     let window = parser.context_window();
-    let outcome = Box::new(parser).finish();
+    let outcome = finish_replay(Box::new(parser));
     (events, window, outcome)
 }
 
@@ -1252,9 +1252,12 @@ fn resume_turns_keep_the_engine_session() {
 /// The engine session of the cumulative-report fixtures.
 const CUMULATIVE_SESSION: &str = "7c1fd1da-e387-4e26-a3cf-92f82a9f3535";
 
+/// Totals with nothing served from the cache, as [`cumulative_result`]
+/// reports them.
 fn totals(input_tokens: u64, output_tokens: u64, cost_usd: f64) -> TurnUsage {
     TurnUsage {
         input_tokens,
+        cached_input_tokens: Some(0),
         output_tokens,
         cost_usd: Some(cost_usd),
     }
@@ -1263,11 +1266,8 @@ fn totals(input_tokens: u64, output_tokens: u64, cost_usd: f64) -> TurnUsage {
 /// Asserts token counts exactly and cost to float tolerance.
 fn assert_usage(actual: Option<&TurnUsage>, expected: &TurnUsage) {
     let actual = actual.expect("the turn reports usage");
-    assert_eq!(
-        (actual.input_tokens, actual.output_tokens),
-        (expected.input_tokens, expected.output_tokens),
-        "tokens: {actual:?}"
-    );
+    let tokens = |u: &TurnUsage| (u.input_tokens, u.cached_input_tokens, u.output_tokens);
+    assert_eq!(tokens(actual), tokens(expected), "tokens: {actual:?}");
     let (got, want) = (actual.cost_usd.unwrap(), expected.cost_usd.unwrap());
     assert!((got - want).abs() < 1e-12, "cost {got} != {want}");
 }
@@ -1286,7 +1286,7 @@ fn feed(mut parser: Box<dyn TurnParser>, lines: &[&str]) -> (Vec<Event>, TurnOut
         .iter()
         .flat_map(|line| parser.feed_line(line))
         .collect();
-    (events, parser.finish())
+    (events, finish_replay(parser))
 }
 
 fn feed_fixture(parser: Box<dyn TurnParser>, name: &str) -> (Vec<Event>, TurnOutcome) {
@@ -1314,6 +1314,117 @@ fn cumulative_result(input: u64, output: u64, cost: f64, extra: &str) -> String 
     format!(
         r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok","session_id":"{CUMULATIVE_SESSION}","total_cost_usd":{cost},"usage":{{"input_tokens":1000,"output_tokens":5}},"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":{input},"outputTokens":{output},"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":{cost},"contextWindow":200000}}}}{extra}}}"#
     )
+}
+
+/// The input tokens and their cached part.
+fn input_side(usage: Option<&TurnUsage>) -> (u64, Option<u64>) {
+    let usage = usage.expect("the turn reports usage");
+    (usage.input_tokens, usage.cached_input_tokens)
+}
+
+/// A [`cumulative_result`] whose input holds `cached` tokens read from the
+/// cache beside `fresh` ones.
+fn cached_result(fresh: u64, cached: u64, output: u64, cost: f64) -> String {
+    cumulative_result(fresh, output, cost, "").replace(
+        r#""cacheReadInputTokens":0"#,
+        &format!(r#""cacheReadInputTokens":{cached}"#),
+    )
+}
+
+#[test]
+fn the_cached_input_is_what_the_models_read_from_the_cache() {
+    for (name, expected) in [
+        ("tool-use.jsonl", (70_486, Some(62_979))),
+        // 22997 tokens written to the cache and none read from it.
+        ("basic-turn.jsonl", (23_528, Some(0))),
+        // An empty `modelUsage`.
+        ("lost-session.jsonl", (0, None)),
+    ] {
+        let (_, outcome) = parse_fixture(name);
+        assert_eq!(input_side(outcome.usage.as_ref()), expected, "{name}");
+    }
+
+    // One model without the figure beside two that report it.
+    let (_, outcome) = feed(
+        baseline_parser(None, None),
+        &[
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok","total_cost_usd":0.01,"modelUsage":{"a":{"inputTokens":10,"outputTokens":1,"cacheReadInputTokens":300},"b":{"inputTokens":20,"outputTokens":1},"c":{"inputTokens":30,"outputTokens":1,"cacheReadInputTokens":4}}}"#,
+        ],
+    );
+    assert_eq!(input_side(outcome.usage.as_ref()), (364, Some(304)));
+}
+
+#[test]
+fn a_cached_total_is_diffed_against_the_baselines() {
+    let (_, first) = feed(
+        baseline_parser(None, None),
+        &[&cached_result(100, 5000, 10, 0.01)],
+    );
+    assert_eq!(input_side(first.usage.as_ref()), (5100, Some(5000)));
+
+    let (_, second) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), first.reported_totals),
+        &[&cached_result(150, 11_000, 20, 0.02)],
+    );
+    assert_eq!(input_side(second.usage.as_ref()), (6050, Some(6000)));
+    assert_eq!(
+        input_side(second.reported_totals.as_ref()),
+        (11_150, Some(11_000))
+    );
+}
+
+#[test]
+fn a_baseline_without_the_cached_total_leaves_it_out_of_one_turn() {
+    // As stored by a release that does not know the field.
+    let stored: TurnUsage =
+        serde_json::from_str(r#"{"input_tokens":5100,"output_tokens":10,"cost_usd":0.01}"#)
+            .unwrap();
+    let (_, next) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(stored)),
+        &[&cached_result(150, 11_000, 20, 0.02)],
+    );
+    assert_eq!(
+        input_side(next.usage.as_ref()),
+        (6050, None),
+        "the session's 11000 cached tokens are more than the turn's input"
+    );
+
+    let (_, after) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), next.reported_totals),
+        &[&cached_result(200, 18_000, 30, 0.03)],
+    );
+    assert_eq!(input_side(after.usage.as_ref()), (7050, Some(7000)));
+}
+
+#[test]
+fn a_cached_total_below_the_baselines_counts_as_a_restart() {
+    // Every other figure is above the baseline's.
+    let baseline = TurnUsage {
+        cached_input_tokens: Some(3001),
+        ..totals(3100, 10, 0.01)
+    };
+    let (_, outcome) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(baseline)),
+        &[&cached_result(1000, 3000, 20, 0.02)],
+    );
+    assert_eq!(input_side(outcome.usage.as_ref()), (4000, Some(3000)));
+    assert_eq!(outcome.usage, outcome.reported_totals);
+}
+
+#[test]
+fn an_uncached_part_below_the_baselines_counts_as_a_restart() {
+    // Every reported figure is above the baseline's; the uncached part of
+    // the input is 5000 against 6846.
+    let baseline = TurnUsage {
+        cached_input_tokens: Some(16_670),
+        ..totals(23_516, 118, 0.0107)
+    };
+    let (_, outcome) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(baseline)),
+        &[&cached_result(5000, 250_000, 2000, 0.0412)],
+    );
+    assert_eq!(input_side(outcome.usage.as_ref()), (255_000, Some(250_000)));
+    assert_eq!(outcome.usage, outcome.reported_totals);
 }
 
 #[test]
@@ -1432,6 +1543,7 @@ fn totals_below_the_baseline_start_a_new_baseline() {
 fn a_cost_missing_on_one_side_is_never_diffed() {
     let tokens_only = |input_tokens, output_tokens| TurnUsage {
         input_tokens,
+        cached_input_tokens: Some(0),
         output_tokens,
         cost_usd: None,
     };
@@ -1478,7 +1590,10 @@ fn a_resume_without_a_baseline_takes_the_report_whole_and_warns_once() {
 
 #[test]
 fn a_per_process_cli_reports_its_result_as_the_turn_usage() {
-    let report = totals(8 + 22_980 + 131, 97, 0.003_053);
+    let report = TurnUsage {
+        cached_input_tokens: Some(22_980),
+        ..totals(8 + 22_980 + 131, 97, 0.003_053)
+    };
     for baseline in [Some(totals(1000, 10, 0.001)), None] {
         let (events, outcome) = feed_fixture(
             baseline_parser(Some("5dee42c4-1ea8-4927-b3f2-13edbb2bceb9"), baseline),
@@ -1535,11 +1650,17 @@ fn a_multi_pair_stream_diffs_its_final_result_against_the_baseline() {
     );
     assert_usage(
         outcome.usage.as_ref(),
-        &totals(38 + 65_934 + 19_137 - 10_000, 503 - 100, 0.038_804_4 - 0.01),
+        &TurnUsage {
+            cached_input_tokens: Some(65_934),
+            ..totals(38 + 65_934 + 19_137 - 10_000, 503 - 100, 0.038_804_4 - 0.01)
+        },
     );
     assert_usage(
         outcome.reported_totals.as_ref(),
-        &totals(38 + 65_934 + 19_137, 503, 0.038_804_4),
+        &TurnUsage {
+            cached_input_tokens: Some(65_934),
+            ..totals(38 + 65_934 + 19_137, 503, 0.038_804_4)
+        },
     );
 }
 

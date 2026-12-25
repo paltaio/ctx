@@ -654,6 +654,37 @@ fn a_bash_turn_sums_usage_element_wise_across_steps() {
 }
 
 #[test]
+fn the_cached_input_sums_the_cache_reads_of_the_steps() {
+    for (name, expected) in [
+        ("basic-turn.jsonl", (6642, Some(5888))),
+        // 6528 on each of the two steps.
+        ("bash-turn.jsonl", (13_323, Some(13_056))),
+        ("reasoning-turn.jsonl", (6314, Some(0))),
+    ] {
+        let usage = parse_fixture(name).1.usage.unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.cached_input_tokens),
+            expected,
+            "{name}"
+        );
+    }
+
+    let bare = r#"{"type":"step_finish","sessionID":"ses_own","part":{"type":"step-finish","reason":"stop","sessionID":"ses_own","tokens":{"input":10,"output":5},"cost":0.5}}"#;
+    let cached = r#"{"type":"step_finish","sessionID":"ses_own","part":{"type":"step-finish","reason":"stop","sessionID":"ses_own","tokens":{"input":10,"output":5,"cache":{"write":2,"read":15}},"cost":0.5}}"#;
+    for (steps, expected) in [
+        (vec![bare], (10, None)),
+        (vec![bare, cached, bare], (47, Some(15))),
+    ] {
+        let mut parser = OpencodeParser::default();
+        for step in steps {
+            assert!(parser.feed_line(step).is_empty());
+        }
+        let usage = Box::new(parser).finish().usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.cached_input_tokens), expected);
+    }
+}
+
+#[test]
 fn a_nonzero_bash_exit_finishes_the_call_not_ok() {
     let mut parser = OpencodeParser::default();
     let line = r#"{"type":"tool_use","timestamp":1,"sessionID":"ses_own","part":{"type":"tool","tool":"bash","callID":"call_exit1","state":{"status":"completed","input":{"command":"false"},"output":"","metadata":{"output":"","exit":1,"truncated":false}},"sessionID":"ses_own"}}"#;

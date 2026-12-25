@@ -39,7 +39,7 @@ mod common_login;
 mod common_turn;
 use common_driver::FakeDriver;
 use common_login::{LOGIN_WAIT, assert_run_dir_cleaned, login_env, login_rig};
-use common_turn::{TurnExec, flag_value, sandbox_exec};
+use common_turn::{TurnExec, finish_replay, flag_value, sandbox_exec};
 
 fn spec(engine_session: Option<&str>) -> TurnSpec {
     common_turn::spec("gpt-5.1-codex", engine_session)
@@ -789,6 +789,32 @@ fn a_basic_turn_normalizes_to_final_text_and_usage() {
     let usage = outcome.usage.unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (9147, 15));
     assert_eq!(usage.cost_usd, None, "codex reports no cost");
+}
+
+#[test]
+fn an_exec_turn_reports_its_cached_input() {
+    let usage = parse_fixture("basic.jsonl").1.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.cached_input_tokens),
+        (9147, Some(4480))
+    );
+
+    for (line, expected) in [
+        (
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}"#,
+            Some(0),
+        ),
+        (
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}"#,
+            None,
+        ),
+    ] {
+        let usage = parse_lines(&[line]).1.usage.unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.cached_input_tokens),
+            (10, expected)
+        );
+    }
 }
 
 #[test]
@@ -3196,6 +3222,29 @@ fn token_usage_feeds_occupancy_the_runtime_window_and_the_turn_usage() {
 }
 
 #[test]
+fn a_watched_turn_reports_the_cached_input_of_its_last_request() {
+    let usage = drive_fixture("native-child.jsonl").outcome.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.cached_input_tokens),
+        (14_919, Some(14_720))
+    );
+
+    let mut parser = started_drive();
+    for line in [
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"tu-1","tokenUsage":{"total":{"totalTokens":12,"cachedInputTokens":4},"last":{"inputTokens":10,"outputTokens":2}}}}"#,
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let usage = Box::new(parser).finish().usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.cached_input_tokens),
+        (10, None),
+        "the thread total never stands in for the request's figure"
+    );
+}
+
+#[test]
 fn steer_targets_the_active_turn_and_the_ack_marks_delivery() {
     let watched = TurnSpec {
         watched: true,
@@ -3918,7 +3967,7 @@ fn drive_fixture(name: &str) -> DrivenFixture {
         gauge,
         fed,
         total: text.lines().count(),
-        outcome: Box::new(parser).finish(),
+        outcome: finish_replay(Box::new(parser)),
     }
 }
 

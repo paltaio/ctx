@@ -192,7 +192,8 @@ fn last_result_text(events: &[Event]) -> String {
 
 /// The session totals the newest claude `result` line in a session's
 /// raw logs reports: input counts every input-side field of every
-/// `modelUsage` entry, cost is `total_cost_usd`.
+/// `modelUsage` entry, its cached part is present once one entry has a
+/// cache read, cost is `total_cost_usd`.
 fn raw_reported_totals(state_dir: &Path, sid: &str) -> TurnUsage {
     let dir = state_dir.join("sessions").join(sid).join("raw");
     let mut turns: Vec<_> = fs::read_dir(&dir)
@@ -223,6 +224,10 @@ fn raw_reported_totals(state_dir: &Path, sid: &str) -> TurnUsage {
                     + field(m, "cacheCreationInputTokens")
             })
             .sum(),
+        cached_input_tokens: models
+            .clone()
+            .filter_map(|m| m["cacheReadInputTokens"].as_u64())
+            .reduce(|a, b| a + b),
         output_tokens: models.map(|m| field(m, "outputTokens")).sum(),
         cost_usd: result["total_cost_usd"].as_f64(),
     }
@@ -236,6 +241,7 @@ fn last_usage(events: &[Event]) -> TurnUsage {
         .find_map(|e| match e {
             Event::Usage(u) if u.agent_id == "a1" => Some(TurnUsage {
                 input_tokens: u.input_tokens,
+                cached_input_tokens: u.cached_input_tokens,
                 output_tokens: u.output_tokens,
                 cost_usd: u.cost_usd,
             }),
@@ -428,6 +434,8 @@ async fn a_native_forks_first_turn_settles_its_own_usage_only() {
             settled.input_tokens,
             reported.input_tokens - parent_totals.input_tokens
         );
+        let cached = |u: &TurnUsage| u.cached_input_tokens.expect("claude reports cache reads");
+        assert_eq!(cached(&settled), cached(&reported) - cached(&parent_totals));
         assert_eq!(
             settled.output_tokens,
             reported.output_tokens - parent_totals.output_tokens

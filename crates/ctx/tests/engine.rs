@@ -97,6 +97,7 @@ fn the_parser_normalizes_a_scripted_turn() {
         outcome.usage,
         Some(TurnUsage {
             input_tokens: 10,
+            cached_input_tokens: None,
             output_tokens: 4,
             cost_usd: Some(0.01),
         })

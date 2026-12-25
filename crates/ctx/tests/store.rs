@@ -485,6 +485,7 @@ fn usage_baselines_round_trip_and_old_meta_without_them_loads_empty() {
     let store = FsStore::open(tmp.path()).unwrap();
     let totals = TurnUsage {
         input_tokens: 2000,
+        cached_input_tokens: Some(1500),
         output_tokens: 10,
         cost_usd: Some(0.002_05),
     };

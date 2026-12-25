@@ -7,8 +7,9 @@
 //! - `{"emit": {"type": "<event type>", "data": {...}}}` yields that wire
 //!   event.
 //! - `{"session": "<id>"}` records the engine session id.
-//! - `{"usage": {"input_tokens": .., "output_tokens": .., "cost_usd": ..}}`
-//!   records the turn's usage; `cost_usd` is optional.
+//! - `{"usage": {"input_tokens": .., "cached_input_tokens": ..,
+//!   "output_tokens": .., "cost_usd": ..}}` records the turn's usage;
+//!   `cached_input_tokens` and `cost_usd` are optional.
 //! - `{"occupancy": <tokens>}` sets the engine-reported context
 //!   occupancy snapshot, latest wins.
 //! - `{"final": "<text>"}` records the final assistant text.

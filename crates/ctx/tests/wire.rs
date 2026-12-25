@@ -799,6 +799,7 @@ fn event_payload_round_trips() {
         Event::Usage(Usage {
             agent_id: "a1".into(),
             input_tokens: 1200,
+            cached_input_tokens: Some(800),
             output_tokens: 340,
             cost_usd: None,
         }),
@@ -1312,6 +1313,52 @@ fn a_steer_bearing_create_ok_decodes_for_a_consumer_lacking_the_field() {
     });
     let bare: BareCreateOk = serde_json::from_value(value).unwrap();
     assert_eq!(bare.session, "s1");
+}
+
+#[test]
+fn usage_field_is_additive() {
+    // The payload shape of a peer built before the field existed.
+    #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+    struct BareUsage {
+        agent_id: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    }
+    let bare = BareUsage {
+        agent_id: "a1".to_owned(),
+        input_tokens: 1200,
+        output_tokens: 340,
+        cost_usd: Some(0.5),
+    };
+    let usage = |cached_input_tokens| {
+        Event::Usage(Usage {
+            agent_id: "a1".to_owned(),
+            input_tokens: 1200,
+            cached_input_tokens,
+            output_tokens: 340,
+            cost_usd: Some(0.5),
+        })
+    };
+
+    // The older peer reads a frame that carries the field.
+    let sent = Frame::Event(EventFrame::new("s1", 7, &usage(Some(800))).unwrap());
+    let line = serde_json::to_string(&sent).unwrap();
+    assert!(line.contains(r#""cached_input_tokens":800"#), "{line}");
+    let Frame::Event(received) = serde_json::from_str(&line).unwrap() else {
+        panic!("expected an event frame: {line}");
+    };
+    assert_eq!(
+        serde_json::from_value::<BareUsage>(received.data).unwrap(),
+        bare
+    );
+
+    // Its own frame decodes as not reported and is written back as it came.
+    let old = serde_json::to_value(&bare).unwrap();
+    let decoded = Event::decode("usage", &old).unwrap();
+    assert_eq!(decoded, usage(None));
+    assert_eq!(decoded.to_data().unwrap(), old);
 }
 
 #[test]

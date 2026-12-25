@@ -585,7 +585,8 @@ const LOST_SESSION_STDERR: &str = "Error: Session not found";
 /// Element-wise sums over the turn's owned `step_finish` events, the
 /// only carriers of `tokens` and `cost`. Per-step values are
 /// per-request billing facts: a cache read is charged per request, so
-/// `cache_read` is never deduplicated, and nothing is take-last.
+/// `cache_read` is never deduplicated, and nothing is take-last; it
+/// stays `None` until a step reports one.
 /// `reasoning` counts the tokens the stream reports outside `output`;
 /// the wire fold adds the two.
 #[derive(Debug, Default)]
@@ -593,7 +594,7 @@ struct UsageSum {
     input: u64,
     output: u64,
     reasoning: u64,
-    cache_read: u64,
+    cache_read: Option<u64>,
     cache_write: u64,
     cost: f64,
 }
@@ -738,14 +739,19 @@ impl OpencodeParser {
         self.usage.input += count(tokens.and_then(|t| t.get("input")));
         self.usage.output += count(tokens.and_then(|t| t.get("output")));
         self.usage.reasoning += count(tokens.and_then(|t| t.get("reasoning")));
-        self.usage.cache_read += count(cache.and_then(|c| c.get("read")));
+        if let Some(read) = cache.and_then(|c| c.get("read")).and_then(Value::as_u64) {
+            *self.usage.cache_read.get_or_insert(0) += read;
+        }
         self.usage.cache_write += count(cache.and_then(|c| c.get("write")));
         self.usage.cost += part
             .and_then(|p| p.get("cost"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
         self.outcome.usage = Some(TurnUsage {
-            input_tokens: self.usage.input + self.usage.cache_read + self.usage.cache_write,
+            input_tokens: self.usage.input
+                + self.usage.cache_read.unwrap_or(0)
+                + self.usage.cache_write,
+            cached_input_tokens: self.usage.cache_read,
             output_tokens: self.usage.output + self.usage.reasoning,
             cost_usd: Some(self.usage.cost),
         });

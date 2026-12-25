@@ -480,6 +480,7 @@ fn irrelevant_events_shuffled_into_the_log_change_nothing() {
         Event::Usage(Usage {
             agent_id: AGENT.to_owned(),
             input_tokens: 1,
+            cached_input_tokens: None,
             output_tokens: 1,
             cost_usd: None,
         }),

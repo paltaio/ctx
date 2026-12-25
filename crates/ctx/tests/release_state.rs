@@ -27,7 +27,7 @@ use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     InputCap, LoginCtx, LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile,
-    ShadowEntry, TurnParser, TurnSpec, UsageInfo,
+    ShadowEntry, TurnParser, TurnSpec, TurnUsage, UsageInfo,
 };
 use ctx::history::{self, PageQuery};
 use ctx::image::cache::BinaryCache;
@@ -491,6 +491,28 @@ fn materialized_files_keep_the_stored_bytes_and_modes() {
             "{}",
             path.display()
         );
+    }
+}
+
+#[test]
+fn stored_usage_baselines_load_without_a_cached_total() {
+    let dir = TempDir::new().unwrap();
+    materialize(dir.path());
+    let store = FsStore::open(dir.path()).unwrap();
+    for (sid, input_tokens, output_tokens, cost_usd) in [
+        ("s1", 22_190, 4, 0.004_481_6),
+        (FORK, 44_427, 8, 0.008_972_6),
+    ] {
+        let root = &store.read_meta(sid).unwrap().agents["a1"];
+        let expected = TurnUsage {
+            input_tokens,
+            cached_input_tokens: None,
+            output_tokens,
+            cost_usd: Some(cost_usd),
+        };
+        assert_eq!(root.usage_baselines["claude"].totals, expected, "{sid}");
+        let anchor = root.anchors.last().unwrap();
+        assert_eq!(anchor.usage_baseline.as_ref(), Some(&expected), "{sid}");
     }
 }
 

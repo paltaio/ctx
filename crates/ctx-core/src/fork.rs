@@ -609,6 +609,7 @@ mod tests {
         Event::Usage(Usage {
             agent_id: "a1".to_owned(),
             input_tokens: 3,
+            cached_input_tokens: None,
             output_tokens: 2,
             cost_usd: None,
         })

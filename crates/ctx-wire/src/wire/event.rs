@@ -782,6 +782,10 @@ pub struct SessionResult {
 pub struct Usage {
     pub agent_id: String,
     pub input_tokens: u64,
+    /// The part of `input_tokens` served from a provider cache; `None`
+    /// when the engine does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
     pub output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,

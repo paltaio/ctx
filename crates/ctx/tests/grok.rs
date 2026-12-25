@@ -980,6 +980,47 @@ fn folded(outcome: &TurnOutcome) -> (u64, u64) {
     (usage.input_tokens, usage.output_tokens)
 }
 
+/// The input tokens and their cached part.
+fn input_side(outcome: &TurnOutcome) -> (u64, Option<u64>) {
+    let usage = outcome.usage.as_ref().unwrap();
+    (usage.input_tokens, usage.cached_input_tokens)
+}
+
+#[test]
+fn an_exec_turn_reports_its_cached_input() {
+    for (name, expected) in [
+        ("basic-turn.jsonl", (8990, Some(128))),
+        ("multi-tool-turn.jsonl", (44_601, Some(33_664))),
+        ("basic-turn-apikey.jsonl", (9278, Some(0))),
+    ] {
+        assert_eq!(input_side(&parse_fixture(name).1), expected, "{name}");
+    }
+
+    let mut parser = GrokParser::default();
+    parser.feed_line(
+        r#"{"type":"end","stopReason":"end_turn","sessionId":"a1b2","usage":{"input_tokens":10,"output_tokens":2}}"#,
+    );
+    assert_eq!(input_side(&Box::new(parser).finish()), (10, None));
+}
+
+#[test]
+fn an_acp_turn_reports_its_cached_input() {
+    for (name, expected) in [
+        ("basic-turn.jsonl", (9188, Some(128))),
+        ("file-write-turn.jsonl", (22_685, Some(256))),
+        ("basic-turn-apikey.jsonl", (9476, Some(0))),
+    ] {
+        let run = drive_capture(&watched_spec(None), name, &[(10, 4)], false);
+        assert_eq!(input_side(&run.outcome), expected, "{name}");
+    }
+
+    let mut parser = started_acp_drive();
+    parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":10,"outputTokens":2}}}}"#,
+    );
+    assert_eq!(input_side(&Box::new(parser).finish()), (10, None));
+}
+
 #[test]
 fn the_turn_parser_starts_from_the_spec_session() {
     let engine = GrokEngine::new();
@@ -2475,7 +2516,7 @@ fn drive_capture_calling(
         fed,
         total: text.lines().count(),
         calls: returned,
-        outcome: Box::new(parser).finish(),
+        outcome: common_turn::finish_replay(Box::new(parser)),
     }
 }
 

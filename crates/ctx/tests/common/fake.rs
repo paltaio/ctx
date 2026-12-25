@@ -1806,6 +1806,7 @@ pub(crate) fn usage_line(cost: f64) -> String {
 pub(crate) fn usage_totals(cost: f64) -> TurnUsage {
     TurnUsage {
         input_tokens: 3,
+        cached_input_tokens: None,
         output_tokens: 2,
         cost_usd: Some(cost),
     }

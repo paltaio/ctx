@@ -15,6 +15,19 @@ pub(crate) fn fixture_path(dir: &str, name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Finishes the parser of a replayed capture. The cached part of its
+/// usage never exceeds the input it belongs to.
+pub(crate) fn finish_replay(parser: Box<dyn TurnParser>) -> TurnOutcome {
+    let outcome = parser.finish();
+    if let Some(usage) = &outcome.usage {
+        assert!(
+            usage.cached_input_tokens <= Some(usage.input_tokens),
+            "{usage:?}"
+        );
+    }
+    outcome
+}
+
 /// Runs a captured CLI stream from `tests/fixtures/<dir>/<name>` through
 /// the parser and returns the events with the finished outcome.
 pub(crate) fn parse_fixture(
@@ -26,7 +39,7 @@ pub(crate) fn parse_fixture(
     for line in fs::read_to_string(fixture_path(dir, name)).unwrap().lines() {
         events.extend(parser.feed_line(line));
     }
-    (events, parser.finish())
+    (events, finish_replay(parser))
 }
 
 /// Like [`parse_fixture`], also collecting the native-node ops the
@@ -43,7 +56,7 @@ pub(crate) fn parse_fixture_with_ops(
         events.extend(parser.feed_line(line));
         ops.extend(parser.take_native_ops());
     }
-    (events, ops, parser.finish())
+    (events, ops, finish_replay(parser))
 }
 
 /// Like [`parse_fixture`], also collecting the compaction records the
@@ -60,7 +73,7 @@ pub(crate) fn parse_fixture_with_compactions(
         events.extend(parser.feed_line(line));
         compactions.extend(parser.take_compactions());
     }
-    (events, compactions, parser.finish())
+    (events, compactions, finish_replay(parser))
 }
 
 /// A baseline turn spec on the given model; tests override the rest via

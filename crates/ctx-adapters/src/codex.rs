@@ -2048,6 +2048,9 @@ impl TurnParser for CodexParser {
                                 .get("input_tokens")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(0),
+                            cached_input_tokens: usage
+                                .get("cached_input_tokens")
+                                .and_then(Value::as_u64),
                             output_tokens: usage
                                 .get("output_tokens")
                                 .and_then(Value::as_u64)
@@ -2462,9 +2465,9 @@ pub struct CodexAppServerParser {
     pending_stdin: Vec<String>,
     occupancy: Option<u64>,
     window: Option<u64>,
-    /// The latest request's token usage (input, output), reported as the
-    /// turn's usage at its end.
-    last_usage: Option<(u64, u64)>,
+    /// The latest request's token usage, reported as the turn's usage at
+    /// its end.
+    last_usage: Option<TurnUsage>,
     steered: u64,
     /// `session.steer` injections written so far; numbers their
     /// request ids above [`INJECT_ID_BASE`].
@@ -2887,12 +2890,15 @@ impl CodexAppServerParser {
             self.window = Some(window);
         }
         if let Some(last) = usage.get("last").and_then(Value::as_object) {
-            self.last_usage = Some((
-                last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
-                last.get("outputTokens")
+            self.last_usage = Some(TurnUsage {
+                input_tokens: last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
+                cached_input_tokens: last.get("cachedInputTokens").and_then(Value::as_u64),
+                output_tokens: last
+                    .get("outputTokens")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
-            ));
+                cost_usd: None,
+            });
         }
     }
 
@@ -2904,11 +2910,7 @@ impl CodexAppServerParser {
             .and_then(|t| t.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        self.exec.outcome.usage = self.last_usage.map(|(input, output)| TurnUsage {
-            input_tokens: input,
-            output_tokens: output,
-            cost_usd: None,
-        });
+        self.exec.outcome.usage.clone_from(&self.last_usage);
         match status {
             "completed" => {
                 self.over = true;

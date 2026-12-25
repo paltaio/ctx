@@ -1347,6 +1347,9 @@ impl GrokParser {
                 input_tokens: count("input_tokens")
                     + count("cache_read_input_tokens")
                     + count("cache_creation_input_tokens"),
+                cached_input_tokens: usage
+                    .and_then(|u| u.get("cache_read_input_tokens"))
+                    .and_then(Value::as_u64),
                 output_tokens: count("output_tokens"),
                 cost_usd,
             });
@@ -1766,6 +1769,7 @@ impl GrokAcpParser {
                 let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
                 self.outcome.usage = Some(TurnUsage {
                     input_tokens: count("inputTokens"),
+                    cached_input_tokens: usage.get("cachedReadTokens").and_then(Value::as_u64),
                     output_tokens: count("outputTokens"),
                     cost_usd: usage
                         .get("costUsdTicks")

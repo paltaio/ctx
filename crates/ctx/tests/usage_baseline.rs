@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use ctx::engine::TurnUsage;
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::{AgentMeta, FsStore, SessionMeta, Store, UsageBaseline};
@@ -106,6 +107,39 @@ async fn settled_totals_ride_only_the_next_turn_of_the_same_engine_session() {
         "the stored totals belong to es1, not the resumed es2"
     );
     let expected = BTreeMap::from([("fake".to_owned(), baseline("es2", 0.02))]);
+    wait_baselines(&rig.store, &sid, &expected).await;
+}
+
+#[tokio::test]
+async fn the_cached_input_reaches_the_logged_event_and_the_stored_baseline() {
+    let engine = ScriptEngine::new(&[lines(&[
+        session_line("es1"),
+        r#"{"usage":{"input_tokens":30,"cached_input_tokens":20,"output_tokens":2}}"#.to_owned(),
+        final_line("ok"),
+        EXIT_OK.to_owned(),
+    ])])
+    .with_reported_totals();
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
+    let logged: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Usage(usage) => Some((usage.input_tokens, usage.cached_input_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logged, [(30, Some(20))]);
+
+    let totals = TurnUsage {
+        input_tokens: 30,
+        cached_input_tokens: Some(20),
+        output_tokens: 2,
+        cost_usd: None,
+    };
+    let session = "es1".to_owned();
+    let expected = BTreeMap::from([("fake".to_owned(), UsageBaseline { session, totals })]);
     wait_baselines(&rig.store, &sid, &expected).await;
 }
 

@@ -143,6 +143,7 @@ async fn a_scripted_turn_round_trips_through_the_child_process() {
         outcome.usage,
         Some(TurnUsage {
             input_tokens: 12,
+            cached_input_tokens: None,
             output_tokens: 3,
             cost_usd: None,
         })
