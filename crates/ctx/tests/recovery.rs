@@ -1106,6 +1106,9 @@ async fn adoption_drops_a_retry_of_an_unknown_kind_or_on_a_finished_agent_with_a
             "agent a2: pending retry dropped: the agent runs no turns",
         ]
     );
+    // The warnings precede the meta write; a command the task answers
+    // runs only after `adopt` has.
+    manager.session_state("s-drop").await.unwrap();
     let stored = store.read_meta("s-drop").unwrap();
     assert_eq!(stored.agents["a1"].retry, None);
     assert_eq!(

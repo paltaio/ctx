@@ -314,6 +314,8 @@ mod tests {
             .await
             .unwrap();
         file.write_all(content.as_bytes()).await.unwrap();
+        // The write is only queued on the blocking pool until the flush.
+        file.flush().await.unwrap();
     }
 
     fn batch(batches: Vec<(String, Vec<String>)>) -> Vec<String> {
