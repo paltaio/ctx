@@ -52,7 +52,7 @@ pub(crate) const RETRY_DUE_MS: i64 = 1_798_177_901_171;
 pub(crate) struct Layout {
     pub(crate) dirs: BTreeMap<PathBuf, String>,
     pub(crate) files: BTreeMap<PathBuf, String>,
-    links: BTreeMap<PathBuf, PathBuf>,
+    pub(crate) links: BTreeMap<PathBuf, PathBuf>,
 }
 
 pub(crate) fn fixture() -> PathBuf {

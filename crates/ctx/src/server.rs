@@ -1904,7 +1904,8 @@ async fn profile_create_res(core: &Ctx, id: &str, create: ProfileCreate) -> ResF
     }
     let state_dir = core.state_dir().to_owned();
     let joined = tokio::task::spawn_blocking(move || {
-        profiles::create(&state_dir, &create.engine, &create.name, kind)
+        let shadow = adapter.shadow_entries();
+        profiles::create(&state_dir, &create.engine, &create.name, kind, shadow)
     })
     .await;
     match joined {
@@ -2850,7 +2851,7 @@ async fn adapter_login_setup(
             format!("engine {engine_id} does not support oauth profiles and has no login flow"),
         ));
     }
-    let profile = ensure_profile(core, id, engine_id, name).await?;
+    let profile = ensure_profile(core, id, engine.as_ref(), name).await?;
     let (prompt_tx, prompt_rx) = mpsc::channel(LOGIN_QUEUE);
     let (input_tx, input_rx) = mpsc::channel(LOGIN_QUEUE);
     let cancel = CancellationToken::new();
@@ -2882,14 +2883,17 @@ async fn adapter_login_setup(
 async fn ensure_profile(
     core: &Ctx,
     id: &str,
-    engine: &str,
+    engine: &dyn Engine,
     name: &str,
 ) -> Result<Profile, ResFrame> {
     let state_dir = core.state_dir().to_owned();
-    let engine = engine.to_owned();
+    let shadow = engine.shadow_entries();
+    let engine = engine.id();
     let name = name.to_owned();
-    let joined =
-        tokio::task::spawn_blocking(move || profiles::ensure(&state_dir, &engine, &name)).await;
+    let joined = tokio::task::spawn_blocking(move || {
+        profiles::ensure(&state_dir, engine.as_str(), &name, shadow)
+    })
+    .await;
     match joined {
         Ok(Ok(profile)) => Ok(profile),
         Ok(Err(e)) => Err(ResFrame::error(id, profile_code(&e), error_chain(&e))),
@@ -3032,7 +3036,7 @@ async fn api_key_login_setup(
             format!("engine {engine_id} declares no auth env keys"),
         ));
     };
-    ensure_profile(core, id, engine_id, account).await?;
+    ensure_profile(core, id, engine, account).await?;
     let (prompt_tx, prompt_rx) = mpsc::channel(LOGIN_QUEUE);
     let (input_tx, input_rx) = mpsc::channel(LOGIN_QUEUE);
     let cancel = CancellationToken::new();
@@ -4087,7 +4091,9 @@ mod tests {
     async fn lag_drop_closes_the_attached_connection() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(FsStore::open(dir.path()).unwrap());
-        store.create_session("s1", &running_meta()).unwrap();
+        store
+            .create_session("s1", &running_meta(), &BTreeMap::new())
+            .unwrap();
         let server = Server::new(Arc::clone(&store) as Arc<dyn Store>);
 
         let (client_io, server_io) = tokio::io::duplex(1 << 20);

@@ -594,7 +594,9 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
         pins: BTreeMap::new(),
         kit: None,
     };
-    rig.store.create_session("s-grok-resume", &meta).unwrap();
+    rig.store
+        .create_session("s-grok-resume", &meta, &BTreeMap::new())
+        .unwrap();
     rig.manager.adopt_session("s-grok-resume").await.unwrap();
     rig.manager
         .send(

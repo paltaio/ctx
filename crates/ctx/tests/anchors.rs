@@ -473,7 +473,9 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
         pins: BTreeMap::new(),
         kit: None,
     };
-    rig.store.create_session("s-anchors", &meta).unwrap();
+    rig.store
+        .create_session("s-anchors", &meta, &BTreeMap::new())
+        .unwrap();
     let history = [
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),

@@ -3,13 +3,13 @@
 //! session state into session-owned storage, and the mount table wiring
 //! both into a session's sandbox.
 //!
-//! A profile mounts at `/ctx/profile/<engine>` and is the engine's home
-//! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`). Credential files stay real files
-//! there so in-place rewrites propagate to the host. Everything else the
-//! engine writes under its home is redirected by symlinks planted at
-//! profile creation, each pointing at the container-absolute
-//! `/ctx/engine/<engine>/<entry>` - so the same profile resolves to a
-//! different session's state in every container.
+//! A profile mounts at `/ctx/profile/<engine>` and is the engine's home.
+//! Credential files stay real files there so in-place rewrites propagate
+//! to the host. Everything else the engine writes under its home, its
+//! shadow entries, is redirected by symlinks planted at profile creation,
+//! each pointing at the container-absolute `/ctx/engine/<engine>/<entry>` -
+//! so the same profile resolves to a different session's state in every
+//! container.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use ctx_engine::Profile;
+use ctx_engine::{Profile, ShadowEntry};
 
 use crate::store::{ENGINE_DIR, RUN_DIR, SESSIONS_DIR, WORKSPACE_DIR, valid_name};
 use ctx_sandbox::{BindMount, MountMode, grant_to_sandbox_user};
@@ -82,142 +82,9 @@ fn json_err(path: &Path, source: serde_json::Error) -> ProfileError {
     }
 }
 
-/// Whether a shadow entry is a directory or a file under the engine home.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShadowKind {
-    Dir,
-    File,
-}
-
-/// One engine-home entry redirected into session-owned state. `name`
-/// is a path relative to the engine home, nesting allowed; a nested
-/// entry's intermediate parents materialize as real directories in the
-/// profile, never symlinks, since a parent can hold profile-owned
-/// credential files beside symlinked children.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShadowEntry {
-    pub name: &'static str,
-    pub kind: ShadowKind,
-}
-
-const fn dir(name: &'static str) -> ShadowEntry {
-    ShadowEntry {
-        name,
-        kind: ShadowKind::Dir,
-    }
-}
-
-const fn file(name: &'static str) -> ShadowEntry {
-    ShadowEntry {
-        name,
-        kind: ShadowKind::File,
-    }
-}
-
-/// Everything claude writes under `CLAUDE_CONFIG_DIR` besides the
-/// profile-owned credential artifacts (`.credentials.json`,
-/// `.claude.json`, `backups/`).
-const CLAUDE_SHADOW: &[ShadowEntry] = &[
-    dir("projects"),
-    dir("sessions"),
-    dir("session-env"),
-    dir("shell-snapshots"),
-    dir("statsig"),
-    dir("telemetry"),
-    dir("logs"),
-    dir("file-history"),
-    file("history.jsonl"),
-    file(".last-cleanup"),
-];
-
-/// Everything codex writes under `CODEX_HOME` besides the profile-owned
-/// credential artifacts (`auth.json`, `models_cache.json`,
-/// `installation_id`).
-///
-/// The sqlite `-wal`/`-shm` sidecars need no entries: sqlite resolves
-/// the main db symlink and creates its journals next to the resolved
-/// file, so shadowing the main db is sufficient. The sqlite basenames
-/// carry a schema-version suffix tied to the pinned codex; a codex
-/// version bump must re-verify these names.
-const CODEX_SHADOW: &[ShadowEntry] = &[
-    dir("sessions"),
-    dir("shell_snapshots"),
-    dir("skills"),
-    dir("log"),
-    dir("tmp"),
-    file("config.toml"),
-    file("AGENTS.md"),
-    file("state_5.sqlite"),
-    file("goals_1.sqlite"),
-    file("logs_2.sqlite"),
-    file("memories_1.sqlite"),
-    file("queue_1.sqlite"),
-    file("thread_history_1.sqlite"),
-    dir("thread-writer-locks"),
-];
-
-/// Everything opencode writes under its `HOME` besides the
-/// profile-owned artifacts (`auth.json`, `mcp-auth.json`, the
-/// `.config/opencode` tree, `.cache/opencode`), which live beside the
-/// symlinked entries, so `.local/share/opencode` is a real directory.
-///
-/// Every directory target must exist before the engine runs: opencode
-/// crashes at startup on a dangling directory symlink (a non-recursive
-/// mkdir dying EEXIST). The sqlite `-wal`/`-shm` sidecars need no
-/// entries: sqlite resolves the main db symlink and creates its
-/// journals next to the resolved file.
-const OPENCODE_SHADOW: &[ShadowEntry] = &[
-    dir(".local/share/opencode/log"),
-    dir(".local/share/opencode/repos"),
-    dir(".local/share/opencode/storage"),
-    dir(".local/share/opencode/snapshot"),
-    dir(".local/share/opencode/worktree"),
-    dir(".local/share/opencode/plans"),
-    dir(".local/share/opencode/tool-output"),
-    dir(".local/state/opencode"),
-    file(".local/share/opencode/opencode.db"),
-];
-
-/// Everything grok writes under its home besides the profile-owned
-/// artifacts (`agent_id`, `auth.json` and its `.lock`,
-/// `.metadata_version`, `.config-init.lock`, `managed_config.lock`,
-/// `installed-plugins/registry.lock`, `README.md`, `docs/`,
-/// `models_cache.json`, `version.json`, `bundled/`).
-///
-/// The session search index (`sessions/session_search.sqlite`) rides
-/// the `sessions` dir symlink; sqlite creates its `-wal`/`-shm`
-/// sidecars next to the resolved file. The two `grove` dirs hold
-/// `pin_gc_orphans.json`, rewritten on every new session by temp-file
-/// rename, which would replace a file symlink with a real file, so
-/// the dirs carry the entries. Every target must exist before the
-/// engine runs: grok follows a dangling symlink into nothing silently,
-/// losing state with no error.
-const GROK_SHADOW: &[ShadowEntry] = &[
-    dir("sessions"),
-    dir("logs"),
-    dir("memtrace"),
-    dir("worktrees"),
-    dir("memory"),
-    dir("trace-exports"),
-    dir("crash"),
-    dir("debug"),
-    dir("grove"),
-    dir(".local/share/grove"),
-    file("config.toml"),
-    file("worktrees.db"),
-];
-
-/// The engine-home entries redirected into session-owned state; empty
-/// for engines with no shadow scheme.
-pub fn shadow_entries(engine: &str) -> &'static [ShadowEntry] {
-    match engine {
-        "claude" => CLAUDE_SHADOW,
-        "codex" => CODEX_SHADOW,
-        "opencode" => OPENCODE_SHADOW,
-        "grok" => GROK_SHADOW,
-        _ => &[],
-    }
-}
+/// The shadow entries of each engine, by engine id. An engine without a
+/// key has none.
+pub type ShadowMap = BTreeMap<String, &'static [ShadowEntry]>;
 
 /// The named profile, without touching the filesystem.
 ///
@@ -236,7 +103,8 @@ pub fn profile(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pr
 
 /// Materializes a profile: creates its directory (mode 0700, handed to
 /// the sandbox user that runs the engine against it) and plants
-/// the engine's shadow-home symlinks, each targeting the
+/// the shadow-home symlinks of `shadow`, the entries the engine's adapter
+/// declares ([`ctx_engine::Engine::shadow_entries`]), each targeting the
 /// container-absolute `/ctx/engine/<engine>/<entry>`. A nested entry's
 /// intermediate parents are created first as real directories.
 /// Idempotent: existing symlinks are left (retargeted if wrong), and a
@@ -247,13 +115,18 @@ pub fn profile(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pr
 ///
 /// Returns an error for an invalid component, an occupied shadow path,
 /// or a filesystem failure.
-pub fn ensure(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, ProfileError> {
+pub fn ensure(
+    state_dir: &Path,
+    engine: &str,
+    name: &str,
+    shadow: &[ShadowEntry],
+) -> Result<Profile, ProfileError> {
     let profile = profile(state_dir, engine, name)?;
     fs::create_dir_all(&profile.dir).map_err(|e| io_err(&profile.dir, e))?;
     fs::set_permissions(&profile.dir, fs::Permissions::from_mode(0o700))
         .map_err(|e| io_err(&profile.dir, e))?;
     grant_to_sandbox_user(&profile.dir);
-    for entry in shadow_entries(engine) {
+    for entry in shadow {
         let link = profile.dir.join(entry.name);
         let target = PathBuf::from(engine_state_mount(engine)).join(entry.name);
         materialize_parents(&profile.dir, entry.name)?;
@@ -316,6 +189,7 @@ pub fn create(
     engine: &str,
     name: &str,
     kind: ProfileKind,
+    shadow: &[ShadowEntry],
 ) -> Result<Profile, ProfileError> {
     let profile = profile(state_dir, engine, name)?;
     if profile.dir.exists() {
@@ -324,7 +198,7 @@ pub fn create(
             name: name.to_owned(),
         });
     }
-    let profile = ensure(state_dir, engine, name)?;
+    let profile = ensure(state_dir, engine, name, shadow)?;
     match kind {
         ProfileKind::Env => save_env(
             state_dir,

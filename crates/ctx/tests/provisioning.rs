@@ -245,7 +245,10 @@ async fn the_state_label_is_a_digest_of_the_sandbox_config() {
 
     let with_driver = Arc::new(FakeDriver::new());
     let with_ctx = ctx_with_helpers(state.path(), helpers.path().to_owned(), &with_driver).await;
-    with_ctx.store().create_session("s1", &meta).unwrap();
+    with_ctx
+        .store()
+        .create_session("s1", &meta, &BTreeMap::new())
+        .unwrap();
     with_ctx.registry().ensure("s1").await.unwrap();
     let with_helpers = created_spec(&with_driver).await;
 
@@ -305,6 +308,7 @@ async fn a_bad_helpers_dir_fails_provisioning_naming_the_path() {
                     pins: BTreeMap::new(),
                     kit: None,
                 },
+                &BTreeMap::new(),
             )
             .unwrap();
 

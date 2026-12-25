@@ -1268,7 +1268,9 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         two_engine_spec("adopt me", "beta"),
         &[("alpha", "alpha-s1"), ("beta", "beta-s1")],
     );
-    rig.store.create_session("s-marks", &meta).unwrap();
+    rig.store
+        .create_session("s-marks", &meta, &BTreeMap::new())
+        .unwrap();
     // The stored log: one turn on beta, then one on alpha, each engine's
     // mark at its own turn's end.
     let history = [
@@ -1370,7 +1372,9 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         two_engine_spec("adopt me", "beta"),
         &[("alpha", "alpha-s1"), ("beta", "beta-s1")],
     );
-    rig.store.create_session("s-dirty", &meta).unwrap();
+    rig.store
+        .create_session("s-dirty", &meta, &BTreeMap::new())
+        .unwrap();
     // The stored log: one turn on alpha, then a beta interim turn past
     // alpha's mark; the previous daemon died before alpha ran again.
     let history = [
@@ -2508,7 +2512,9 @@ async fn a_session_stored_without_an_output_policy_carries_no_command_output() {
     let mut config = two_engine_spec("stored before the policy", "beta");
     config.policies = Some(serde_json::from_value(json!({"carry_budget": 0.25})).unwrap());
     let mut meta = stored_meta(config, &[("alpha", "alpha-s1")]);
-    rig.store.create_session("s-legacy", &meta).unwrap();
+    rig.store
+        .create_session("s-legacy", &meta, &BTreeMap::new())
+        .unwrap();
     let history = [
         Event::AgentInput(AgentInput {
             agent_id: "a1".to_owned(),

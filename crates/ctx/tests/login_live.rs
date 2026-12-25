@@ -79,7 +79,13 @@ async fn a_live_login_prompts_a_claude_url_and_cancel_removes_the_sandbox() {
     build_test_image().await;
     let state = tempfile::tempdir().unwrap();
     seed_engine_cache(state.path(), "claude", CLAUDE_PIN).await;
-    let profile = profiles::ensure(state.path(), "claude", "default").unwrap();
+    let profile = profiles::ensure(
+        state.path(),
+        "claude",
+        "default",
+        ClaudeEngine::new().shadow_entries(),
+    )
+    .unwrap();
 
     let driver: Arc<dyn SandboxDriver> =
         Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
@@ -143,7 +149,13 @@ async fn c_live_claude_rejected_code_fails_the_login_without_credentials() {
     build_test_image().await;
     let state = tempfile::tempdir().unwrap();
     seed_engine_cache(state.path(), "claude", CLAUDE_PIN).await;
-    let profile = profiles::ensure(state.path(), "claude", "default").unwrap();
+    let profile = profiles::ensure(
+        state.path(),
+        "claude",
+        "default",
+        ClaudeEngine::new().shadow_entries(),
+    )
+    .unwrap();
 
     let driver: Arc<dyn SandboxDriver> =
         Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
@@ -242,7 +254,13 @@ async fn d_live_grok_device_auth_completes_and_authenticates() {
     build_test_image().await;
     let state = tempfile::tempdir().unwrap();
     seed_engine_cache(state.path(), "grok", GROK_PIN).await;
-    let profile = profiles::ensure(state.path(), "grok", "default").unwrap();
+    let profile = profiles::ensure(
+        state.path(),
+        "grok",
+        "default",
+        GrokEngine::new().shadow_entries(),
+    )
+    .unwrap();
 
     let driver: Arc<dyn SandboxDriver> =
         Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
@@ -325,7 +343,13 @@ async fn b_live_codex_device_auth_completes_and_authenticates() {
     build_test_image().await;
     let state = tempfile::tempdir().unwrap();
     seed_engine_cache(state.path(), "codex", CODEX_PIN).await;
-    let profile = profiles::ensure(state.path(), "codex", "default").unwrap();
+    let profile = profiles::ensure(
+        state.path(),
+        "codex",
+        "default",
+        CodexEngine::new().shadow_entries(),
+    )
+    .unwrap();
 
     let driver: Arc<dyn SandboxDriver> =
         Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));

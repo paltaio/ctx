@@ -1013,18 +1013,7 @@ impl Ctx {
             spec.policies = Some(self.inner.defaults.policies.clone());
         }
         let engine = spec.engine.clone();
-        {
-            let state_dir = self.inner.state_dir.clone();
-            let profiles = spec.profiles.clone();
-            tokio::task::spawn_blocking(move || {
-                for (engine, name) in &profiles {
-                    profiles::ensure(&state_dir, engine, name)?;
-                }
-                Ok::<(), ProfileError>(())
-            })
-            .await
-            .map_err(|_| CtxError::Task)??;
-        }
+        self.ensure_profiles(&spec.profiles).await?;
         let sid = self.inner.manager.create_session_owned(spec, owner).await?;
         if let Err(e) = self.serve_sockets(&sid).await {
             // The session task is already running; tear it down best
@@ -1112,18 +1101,7 @@ impl Ctx {
                 .iter()
                 .map(|(engine, name)| (engine.clone(), name.clone())),
         );
-        {
-            let state_dir = self.inner.state_dir.clone();
-            let profiles = profiles.clone();
-            tokio::task::spawn_blocking(move || {
-                for (engine, name) in &profiles {
-                    profiles::ensure(&state_dir, engine, name)?;
-                }
-                Ok::<(), ProfileError>(())
-            })
-            .await
-            .map_err(|_| CtxError::Task)??;
-        }
+        self.ensure_profiles(&profiles).await?;
         let seq = anchor.seq;
         let seed = ForkSeed {
             parent: spec.session.clone(),
@@ -1167,6 +1145,24 @@ impl Ctx {
             engine,
             model,
         })
+    }
+
+    /// Materializes every profile of an engine to profile name map, each
+    /// with its engine's shadow links.
+    async fn ensure_profiles(&self, profiles: &BTreeMap<String, String>) -> Result<(), CtxError> {
+        let state_dir = self.inner.state_dir.clone();
+        let shadow = self.inner.manager.shadow_entries(profiles.keys());
+        let profiles = profiles.clone();
+        tokio::task::spawn_blocking(move || {
+            for (engine, name) in &profiles {
+                let entries = shadow.get(engine).copied().unwrap_or_default();
+                profiles::ensure(&state_dir, engine, name, entries)?;
+            }
+            Ok::<(), ProfileError>(())
+        })
+        .await
+        .map_err(|_| CtxError::Task)??;
+        Ok(())
     }
 
     /// Binds a session's harness and egress-proxy sockets; sockets this

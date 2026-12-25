@@ -46,12 +46,15 @@ mod common_fake;
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_helper;
+#[path = "common/store.rs"]
+mod common_store;
 #[path = "common/wire.rs"]
 mod common_wire;
 use common_core::{SLOW_SCRIPT, harness_socket, root_token};
 use common_driver::FakeDriver;
 use common_fake::write_kit;
 use common_helper::{call, request};
+use common_store::CreateBare;
 use common_wire::{Client, connect, send_req};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -199,7 +202,7 @@ fn log_event(message: &str) -> Event {
 }
 
 fn seed(store: &FsStore, sid: &str, state: SessionState, events: usize) {
-    store.create_session(sid, &meta(state)).unwrap();
+    store.create_bare(sid, &meta(state)).unwrap();
     for i in 1..=events {
         store
             .append_event(sid, &log_event(&format!("event {i}")))
@@ -534,7 +537,7 @@ async fn session_list_never_carries_session_env_values() {
     let d = daemon().await;
     let mut meta = meta(SessionState::Running);
     meta.config.env = BTreeMap::from([("APP_KEY".into(), "env-secret".into())]);
-    d.store.create_session("s1", &meta).unwrap();
+    d.store.create_bare("s1", &meta).unwrap();
     let mut client = connect(&d.socket).await;
     hello(&mut client).await;
     send_req(
@@ -557,7 +560,7 @@ async fn session_list_carries_the_kit_name_from_the_config() {
     let d = daemon().await;
     let mut kitted = meta(SessionState::Running);
     kitted.config.kit = Some("tools".into());
-    d.store.create_session("s1", &kitted).unwrap();
+    d.store.create_bare("s1", &kitted).unwrap();
     let mut client = connect(&d.socket).await;
     hello(&mut client).await;
     send_req(
@@ -821,7 +824,7 @@ async fn reattach_does_not_duplicate_events() {
 async fn attach_replays_a_stored_flat_question_asked_frame_verbatim() {
     let d = daemon().await;
     d.store
-        .create_session("s1", &meta(SessionState::Running))
+        .create_bare("s1", &meta(SessionState::Running))
         .unwrap();
 
     // A question.asked frame stored before the event carried a questions
@@ -1132,7 +1135,7 @@ async fn a_slow_create_does_not_block_other_work_on_the_connection() {
     // An already-running session to attach and stream live events from.
     d.ctx
         .store()
-        .create_session("sa", &meta(SessionState::Running))
+        .create_bare("sa", &meta(SessionState::Running))
         .unwrap();
 
     let mut client = connect(&d.socket).await;
@@ -1930,7 +1933,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
         pins: BTreeMap::new(),
         kit: None,
     };
-    d.ctx.store().create_session("s-orph", &meta).unwrap();
+    d.ctx.store().create_bare("s-orph", &meta).unwrap();
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
         id: SandboxId::new("c1"),
         session: Some("s-orph".into()),
@@ -2027,7 +2030,7 @@ async fn a_wire_kill_of_a_stored_session_never_arms_its_pending_retry() {
     // An orphaned session: armed, its retry would read running again.
     d.ctx
         .store()
-        .create_session("s-wait", &overdue_wait(SessionState::Orphaned))
+        .create_bare("s-wait", &overdue_wait(SessionState::Orphaned))
         .unwrap();
 
     let mut client = connect(&d.socket).await;
@@ -2068,7 +2071,7 @@ async fn a_wire_interrupt_of_a_stored_session_cancels_its_overdue_retry_and_refu
     let d = core_daemon(SLOW_SCRIPT).await;
     d.ctx
         .store()
-        .create_session("s-cut", &overdue_wait(SessionState::Running))
+        .create_bare("s-cut", &overdue_wait(SessionState::Running))
         .unwrap();
 
     let mut client = connect(&d.socket).await;
@@ -2160,7 +2163,7 @@ async fn tool_register_adopts_a_stored_session() {
         pins: BTreeMap::new(),
         kit: None,
     };
-    d.ctx.store().create_session("s-reg", &meta).unwrap();
+    d.ctx.store().create_bare("s-reg", &meta).unwrap();
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
         id: SandboxId::new("c1"),
         session: Some("s-reg".into()),
@@ -2219,7 +2222,7 @@ async fn adoption_never_binds_another_deployments_container() {
         pins: BTreeMap::new(),
         kit: None,
     };
-    d.ctx.store().create_session("s-shared", &meta).unwrap();
+    d.ctx.store().create_bare("s-shared", &meta).unwrap();
     *d.driver.listing.lock().unwrap() = vec![SandboxInfo {
         id: SandboxId::new("c-foreign"),
         session: Some("s-shared".into()),
@@ -2843,6 +2846,12 @@ async fn an_unsupported_login_answers_unsupported_and_unknown_flows_not_found() 
     .await;
     let res = next_res(&mut client).await;
     assert_eq!(error_code(&res), ErrorCode::Unsupported);
+    // The refusal comes from the adapter, after the profile it would log
+    // in to got its links.
+    assert_eq!(
+        std::fs::read_link(d.dir.path().join("state/profiles/claude/default/sessions")).unwrap(),
+        Path::new("/ctx/engine/claude/sessions")
+    );
 
     send_req(
         &mut client,
@@ -3152,6 +3161,16 @@ async fn profile_create_validates_the_kind_against_the_engines_declaration() {
         .await;
         let res = next_res(&mut client).await;
         assert!(res.ok, "{engine}: profile.create failed: {res:?}");
+        let profile = d
+            .dir
+            .path()
+            .join("state/profiles")
+            .join(engine)
+            .join("work");
+        assert_eq!(
+            std::fs::read_link(profile.join("sessions")).unwrap(),
+            Path::new("/ctx/engine").join(engine).join("sessions")
+        );
     }
 
     // grok declares both kinds, so each passes explicitly.

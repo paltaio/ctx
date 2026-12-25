@@ -5,7 +5,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use ctx::profiles::{self, ProfileEnv, ProfileError, ProfileKind, ShadowKind};
+use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::codex::CodexEngine;
+use ctx::engine::grok::GrokEngine;
+use ctx::engine::opencode::OpencodeEngine;
+use ctx::engine::{Engine, Profile, ShadowEntry, ShadowKind};
+use ctx::profiles::{self, ProfileEnv, ProfileError, ProfileKind, ShadowMap};
 use ctx::sandbox::{BindMount, MountMode};
 use ctx::store::{FsStore, SessionMeta, Store};
 use ctx::wire::{SessionCreate, SessionState};
@@ -73,6 +78,31 @@ const GROK_DIRS: &[&str] = &[
 ];
 const GROK_FILES: &[&str] = &["config.toml", "worktrees.db"];
 
+/// The entries the engine's adapter declares; none for an engine without
+/// one.
+fn shadow(engine: &str) -> &'static [ShadowEntry] {
+    match engine {
+        "claude" => ClaudeEngine::new().shadow_entries(),
+        "codex" => CodexEngine::new().shadow_entries(),
+        "opencode" => OpencodeEngine::new().shadow_entries(),
+        "grok" => GrokEngine::new().shadow_entries(),
+        _ => &[],
+    }
+}
+
+fn ensure(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, ProfileError> {
+    profiles::ensure(state_dir, engine, name, shadow(engine))
+}
+
+fn create(
+    state_dir: &Path,
+    engine: &str,
+    name: &str,
+    kind: ProfileKind,
+) -> Result<Profile, ProfileError> {
+    profiles::create(state_dir, engine, name, kind, shadow(engine))
+}
+
 fn assert_shadow_link(profile_dir: &Path, engine: &str, entry: &str) {
     let link = profile_dir.join(entry);
     let meta = fs::symlink_metadata(&link).unwrap();
@@ -87,7 +117,7 @@ fn assert_shadow_link(profile_dir: &Path, engine: &str, entry: &str) {
 #[test]
 fn ensure_plants_the_claude_shadow_home() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "claude", "default").unwrap();
+    let profile = ensure(tmp.path(), "claude", "default").unwrap();
 
     assert_eq!(profile.name, "default");
     assert_eq!(profile.dir, tmp.path().join("profiles/claude/default"));
@@ -102,7 +132,7 @@ fn ensure_plants_the_claude_shadow_home() {
 #[test]
 fn ensure_plants_the_codex_shadow_home() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "codex", "work").unwrap();
+    let profile = ensure(tmp.path(), "codex", "work").unwrap();
 
     assert_eq!(profile.dir, tmp.path().join("profiles/codex/work"));
     for entry in CODEX_DIRS.iter().chain(CODEX_FILES) {
@@ -147,14 +177,14 @@ fn assert_grok_home(dir: &Path) {
 #[test]
 fn ensure_plants_the_grok_shadow_home() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "grok", "work").unwrap();
+    let profile = ensure(tmp.path(), "grok", "work").unwrap();
 
     assert_eq!(profile.dir, tmp.path().join("profiles/grok/work"));
     assert_grok_home(&profile.dir);
 
     // A re-ensure over the materialized parents leaves the home as
     // planted.
-    profiles::ensure(tmp.path(), "grok", "work").unwrap();
+    ensure(tmp.path(), "grok", "work").unwrap();
     assert_grok_home(&profile.dir);
 }
 
@@ -186,12 +216,12 @@ fn assert_opencode_home(dir: &Path) {
 #[test]
 fn ensure_plants_the_opencode_shadow_home_with_real_parents() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "opencode", "default").unwrap();
+    let profile = ensure(tmp.path(), "opencode", "default").unwrap();
     assert_opencode_home(&profile.dir);
 
     // A re-ensure over the materialized parents leaves the home as
     // planted.
-    profiles::ensure(tmp.path(), "opencode", "default").unwrap();
+    ensure(tmp.path(), "opencode", "default").unwrap();
     assert_opencode_home(&profile.dir);
 }
 
@@ -202,7 +232,7 @@ fn ensure_refuses_a_symlink_where_a_real_parent_belongs() {
     fs::create_dir_all(dir.join(".local")).unwrap();
     std::os::unix::fs::symlink("/somewhere/else", dir.join(".local/share")).unwrap();
 
-    let err = profiles::ensure(tmp.path(), "opencode", "default").unwrap_err();
+    let err = ensure(tmp.path(), "opencode", "default").unwrap_err();
     assert!(
         matches!(err, ProfileError::ShadowOccupied { path } if path == dir.join(".local/share"))
     );
@@ -211,13 +241,13 @@ fn ensure_refuses_a_symlink_where_a_real_parent_belongs() {
 #[test]
 fn ensure_is_idempotent_and_retargets_a_stray_symlink() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "claude", "default").unwrap();
+    let profile = ensure(tmp.path(), "claude", "default").unwrap();
 
     let stray = profile.dir.join("projects");
     fs::remove_file(&stray).unwrap();
     std::os::unix::fs::symlink("/somewhere/else", &stray).unwrap();
 
-    let again = profiles::ensure(tmp.path(), "claude", "default").unwrap();
+    let again = ensure(tmp.path(), "claude", "default").unwrap();
     assert_eq!(again, profile);
     for entry in CLAUDE_DIRS.iter().chain(CLAUDE_FILES) {
         assert_shadow_link(&profile.dir, "claude", entry);
@@ -230,21 +260,21 @@ fn ensure_refuses_a_real_path_where_a_shadow_link_belongs() {
     let dir = tmp.path().join("profiles/claude/default");
     fs::create_dir_all(dir.join("projects")).unwrap();
 
-    let err = profiles::ensure(tmp.path(), "claude", "default").unwrap_err();
+    let err = ensure(tmp.path(), "claude", "default").unwrap_err();
     assert!(matches!(err, ProfileError::ShadowOccupied { path } if path == dir.join("projects")));
 
     fs::remove_dir(dir.join("projects")).unwrap();
     fs::write(dir.join("history.jsonl"), b"{}\n").unwrap();
-    let err = profiles::ensure(tmp.path(), "claude", "default").unwrap_err();
+    let err = ensure(tmp.path(), "claude", "default").unwrap_err();
     assert!(
         matches!(err, ProfileError::ShadowOccupied { path } if path == dir.join("history.jsonl"))
     );
 }
 
 #[test]
-fn an_unknown_engine_gets_no_symlinks() {
+fn an_engine_without_entries_gets_no_symlinks() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "fake", "work").unwrap();
+    let profile = ensure(tmp.path(), "fake", "work").unwrap();
     assert_eq!(fs::read_dir(&profile.dir).unwrap().count(), 0);
 }
 
@@ -253,11 +283,11 @@ fn path_escaping_and_bind_breaking_components_are_rejected() {
     let tmp = TempDir::new().unwrap();
     for bad in ["", ".", "..", "a/b", "a\\b", "a:b"] {
         assert!(matches!(
-            profiles::ensure(tmp.path(), bad, "default").unwrap_err(),
+            ensure(tmp.path(), bad, "default").unwrap_err(),
             ProfileError::InvalidName { .. }
         ));
         assert!(matches!(
-            profiles::ensure(tmp.path(), "claude", bad).unwrap_err(),
+            ensure(tmp.path(), "claude", bad).unwrap_err(),
             ProfileError::InvalidName { .. }
         ));
         assert!(matches!(
@@ -481,7 +511,7 @@ fn every_profiled_engine_gets_its_mount_pair() {
 #[test]
 fn profile_env_roundtrips_through_a_sibling_file() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::ensure(tmp.path(), "claude", "work").unwrap();
+    let profile = ensure(tmp.path(), "claude", "work").unwrap();
     let env = ProfileEnv {
         kind: ProfileKind::Env,
         env: BTreeMap::from([
@@ -511,7 +541,7 @@ fn profile_env_roundtrips_through_a_sibling_file() {
 #[test]
 fn create_materializes_an_empty_profile_and_refuses_a_second() {
     let tmp = TempDir::new().unwrap();
-    let profile = profiles::create(tmp.path(), "claude", "work", ProfileKind::Oauth).unwrap();
+    let profile = create(tmp.path(), "claude", "work", ProfileKind::Oauth).unwrap();
     assert!(profile.dir.is_dir());
     // The same materialization a login target gets.
     assert_shadow_link(&profile.dir, "claude", "projects");
@@ -519,7 +549,7 @@ fn create_materializes_an_empty_profile_and_refuses_a_second() {
     assert!(!tmp.path().join("profiles/claude/work.env.json").exists());
 
     assert!(matches!(
-        profiles::create(tmp.path(), "claude", "work", ProfileKind::Oauth).unwrap_err(),
+        create(tmp.path(), "claude", "work", ProfileKind::Oauth).unwrap_err(),
         ProfileError::Exists { .. }
     ));
 }
@@ -540,7 +570,7 @@ fn an_oauth_create_removes_a_stale_sibling_env_file() {
     .unwrap();
     assert!(!tmp.path().join("profiles/fake/work").exists());
 
-    profiles::create(tmp.path(), "fake", "work", ProfileKind::Oauth).unwrap();
+    create(tmp.path(), "fake", "work", ProfileKind::Oauth).unwrap();
     assert!(!tmp.path().join("profiles/fake/work.env.json").exists());
     let env = profiles::load_env(tmp.path(), "fake", "work").unwrap();
     assert_eq!(env.kind, ProfileKind::Oauth);
@@ -551,12 +581,12 @@ fn an_oauth_create_removes_a_stale_sibling_env_file() {
 fn a_name_aliasing_an_env_file_path_is_rejected() {
     let tmp = TempDir::new().unwrap();
     assert!(matches!(
-        profiles::create(tmp.path(), "fake", "x.env.json", ProfileKind::Oauth).unwrap_err(),
+        create(tmp.path(), "fake", "x.env.json", ProfileKind::Oauth).unwrap_err(),
         ProfileError::InvalidName { .. }
     ));
 
     // The profile whose env file that name would alias is unaffected.
-    profiles::create(tmp.path(), "fake", "x", ProfileKind::Oauth).unwrap();
+    create(tmp.path(), "fake", "x", ProfileKind::Oauth).unwrap();
     profiles::set_env(
         tmp.path(),
         "fake",
@@ -573,7 +603,7 @@ fn a_name_aliasing_an_env_file_path_is_rejected() {
 #[test]
 fn an_env_kind_create_persists_the_kind_with_an_empty_map() {
     let tmp = TempDir::new().unwrap();
-    profiles::create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
+    create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
     let env = profiles::load_env(tmp.path(), "fake", "work").unwrap();
     assert_eq!(env.kind, ProfileKind::Env);
     assert!(env.env.is_empty());
@@ -582,7 +612,7 @@ fn an_env_kind_create_persists_the_kind_with_an_empty_map() {
 #[test]
 fn set_env_replaces_the_whole_map_and_keeps_the_kind() {
     let tmp = TempDir::new().unwrap();
-    profiles::create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
+    create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
     profiles::set_env(
         tmp.path(),
         "fake",
@@ -626,7 +656,7 @@ fn set_env_and_env_names_are_not_found_on_a_missing_profile() {
 #[test]
 fn delete_removes_the_directory_and_the_sibling_env_file() {
     let tmp = TempDir::new().unwrap();
-    profiles::create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
+    create(tmp.path(), "fake", "work", ProfileKind::Env).unwrap();
     profiles::set_env(
         tmp.path(),
         "fake",
@@ -642,7 +672,7 @@ fn delete_removes_the_directory_and_the_sibling_env_file() {
     assert!(!file.exists());
 
     // A recreated profile inherits neither kind nor env.
-    profiles::create(tmp.path(), "fake", "work", ProfileKind::Oauth).unwrap();
+    create(tmp.path(), "fake", "work", ProfileKind::Oauth).unwrap();
     let env = profiles::load_env(tmp.path(), "fake", "work").unwrap();
     assert_eq!(env.kind, ProfileKind::Oauth);
     assert!(env.env.is_empty());
@@ -739,14 +769,20 @@ fn session_creation_pre_creates_the_shadow_targets() {
         pins: BTreeMap::new(),
         kit: None,
     };
-    store.create_session("s1", &meta).unwrap();
+    let entries: ShadowMap = meta
+        .config
+        .profiles
+        .keys()
+        .map(|engine| (engine.clone(), shadow(engine)))
+        .collect();
+    store.create_session("s1", &meta, &entries).unwrap();
 
     // Dir targets are made recursively (a dangling directory symlink
     // cannot be mkdir'd through) and file targets are touched (an
     // engine may open one through its symlink before writing).
-    for engine in ["claude", "codex", "opencode", "grok"] {
+    for (engine, entries) in entries {
         let engine_dir = tmp.path().join("sessions/s1/engine").join(engine);
-        for entry in profiles::shadow_entries(engine) {
+        for entry in entries {
             let path = engine_dir.join(entry.name);
             match entry.kind {
                 ShadowKind::Dir => assert!(path.is_dir(), "{} should be a real dir", entry.name),

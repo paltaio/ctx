@@ -753,7 +753,9 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         pins: BTreeMap::new(),
         kit: None,
     };
-    store.create_session("s-nat", &meta).unwrap();
+    store
+        .create_session("s-nat", &meta, &BTreeMap::new())
+        .unwrap();
 
     let engine = common_fake::ScriptEngine::new(&[]);
     let manager = SessionManager::new(

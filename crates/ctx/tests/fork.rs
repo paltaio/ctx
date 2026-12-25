@@ -20,6 +20,7 @@ use std::time::Duration;
 use ctx::config::Config;
 use ctx::engine::fake::FakeEngine;
 use ctx::fork;
+use ctx::profiles::ShadowMap;
 use ctx::sandbox::SandboxDriver;
 use ctx::server::{ServeError, Server};
 use ctx::store::{ForkAnchor, FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
@@ -155,8 +156,13 @@ struct ForkFailStore {
 }
 
 impl Store for ForkFailStore {
-    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
-        self.inner.create_session(sid, meta)
+    fn create_session(
+        &self,
+        sid: &str,
+        meta: &SessionMeta,
+        shadow: &ShadowMap,
+    ) -> Result<(), StoreError> {
+        self.inner.create_session(sid, meta, shadow)
     }
 
     fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {

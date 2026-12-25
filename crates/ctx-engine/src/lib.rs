@@ -278,6 +278,15 @@ pub trait Engine: Send + Sync {
         None
     }
 
+    /// The entries of the engine's home that are session state. The
+    /// profile, which is that home, holds a symlink for each, and every
+    /// new session's engine-state dir holds the target. Whatever the
+    /// engine writes elsewhere in its home stays in the profile, shared
+    /// by every session on it. The default declares none.
+    fn shadow_entries(&self) -> &'static [ShadowEntry] {
+        &[]
+    }
+
     /// The session-owned files an engine reads from its home, authored
     /// into the session's engine-state dir before the engine's first
     /// turn; the profile's shadow-home symlinks surface them under the
@@ -618,6 +627,42 @@ pub struct ToolSurface {
     /// The containment disallow entries, always applied and never
     /// grantable.
     pub containment: &'static [&'static str],
+}
+
+/// Whether a shadow entry is a directory or a file under the engine home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowKind {
+    Dir,
+    File,
+}
+
+/// One engine-home entry redirected into session-owned state. `name`
+/// is a path relative to the engine home, nesting allowed; a nested
+/// entry's intermediate parents materialize as real directories in the
+/// profile, never symlinks, since a parent can hold profile-owned
+/// credential files beside symlinked children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowEntry {
+    pub name: &'static str,
+    pub kind: ShadowKind,
+}
+
+impl ShadowEntry {
+    /// A directory entry.
+    pub const fn dir(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: ShadowKind::Dir,
+        }
+    }
+
+    /// A file entry.
+    pub const fn file(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: ShadowKind::File,
+        }
+    }
 }
 
 /// One session-owned file an engine reads from its home, named

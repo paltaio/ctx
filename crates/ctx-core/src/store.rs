@@ -12,7 +12,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use crate::kits::ResolvedKit;
-use ctx_engine::TurnUsage;
+use crate::profiles::ShadowMap;
+use ctx_engine::{ShadowKind, TurnUsage};
 use ctx_sandbox::grant_to_sandbox_user;
 use ctx_wire::wire::{AgentStatus, Event, EventFrame, Lineage, SessionCreate, SessionState};
 
@@ -120,9 +121,8 @@ pub struct AgentMeta {
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentStatus>,
-    /// Engine-native session ids (claude session id, codex thread id),
-    /// keyed by engine id: each engine the agent has run on keeps a
-    /// resumable session.
+    /// Engine-native session ids keyed by engine id: each engine the
+    /// agent has run on keeps a resumable session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub engine_sessions: BTreeMap<String, String>,
     /// The event-log seq through which each engine's native session
@@ -518,11 +518,18 @@ impl RawTurn {
 /// Not public API in v1.
 pub trait Store: Send + Sync {
     /// Materializes a new session's directory layout and writes its meta.
+    /// Each entry `shadow` holds for one of the session's engines gets its
+    /// target in that engine's state dir.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Exists`] when the session already exists.
-    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError>;
+    fn create_session(
+        &self,
+        sid: &str,
+        meta: &SessionMeta,
+        shadow: &ShadowMap,
+    ) -> Result<(), StoreError>;
 
     /// Reads a session's meta projection.
     ///
@@ -698,7 +705,12 @@ impl FsStore {
 }
 
 impl Store for FsStore {
-    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+    fn create_session(
+        &self,
+        sid: &str,
+        meta: &SessionMeta,
+        shadow: &ShadowMap,
+    ) -> Result<(), StoreError> {
         let dir = self.session_dir(sid)?;
         let mut engines: BTreeSet<&str> = meta.config.profiles.keys().map(String::as_str).collect();
         engines.insert(&meta.config.engine);
@@ -735,9 +747,9 @@ impl Store for FsStore {
             // while its target is missing, and a file target is touched so
             // an engine opening it through its symlink finds a real file.
             // The engine sees real entries here from its first turn.
-            for entry in crate::profiles::shadow_entries(engine) {
+            for entry in shadow.get(*engine).copied().unwrap_or_default() {
                 let name = Path::new(entry.name);
-                if entry.kind == crate::profiles::ShadowKind::Dir {
+                if entry.kind == ShadowKind::Dir {
                     create_granted(&path, name)?;
                 } else {
                     if let Some(parent) = name.parent() {

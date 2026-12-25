@@ -35,8 +35,8 @@ use ctx_engine::{
     HealthReport, IoStep, LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx,
     LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo,
     NativeEnd, NativeOp, OverloadSignal, PermissionHook, Profile, ProfileAuth, RateLimitSignal,
-    Sandbox, SessionFile, SettingsFile, SilenceDeadline, SteerAdvert, SteerClass, SteerFiles,
-    ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    Sandbox, SessionFile, SettingsFile, ShadowEntry, SilenceDeadline, SteerAdvert, SteerClass,
+    SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
     credentials_fresh, credentials_mtime, degraded, error_message, failed, line_echoes_value,
     nonempty, now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
     rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
@@ -54,6 +54,22 @@ pub const ENGINE_ID: &str = "claude";
 /// The claude CLI's fixed path inside the sandbox: the pinned version's
 /// cache directory mounts read-only at `/ctx/engine-bin/claude`.
 const BIN: &str = "/ctx/engine-bin/claude/claude";
+
+/// Everything claude writes under `CLAUDE_CONFIG_DIR` besides the
+/// profile-owned credential artifacts (`.credentials.json`,
+/// `.claude.json`, `backups/`).
+const SHADOW: &[ShadowEntry] = &[
+    ShadowEntry::dir("projects"),
+    ShadowEntry::dir("sessions"),
+    ShadowEntry::dir("session-env"),
+    ShadowEntry::dir("shell-snapshots"),
+    ShadowEntry::dir("statsig"),
+    ShadowEntry::dir("telemetry"),
+    ShadowEntry::dir("logs"),
+    ShadowEntry::dir("file-history"),
+    ShadowEntry::file("history.jsonl"),
+    ShadowEntry::file(".last-cleanup"),
+];
 
 /// Containment tools removed from the model's context outright, on
 /// every exec.
@@ -1013,6 +1029,10 @@ impl Engine for ClaudeEngine {
             content: Value::Object(tenants).to_string(),
             name,
         })
+    }
+
+    fn shadow_entries(&self) -> &'static [ShadowEntry] {
+        SHADOW
     }
 
     fn session_files(

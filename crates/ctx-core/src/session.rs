@@ -25,6 +25,7 @@ use crate::fork::{self, FORK_PREFIX_FILE};
 use crate::history::HistoryScope;
 use crate::hub::EventHub;
 use crate::kits::{self, KitError, ResolvedKit};
+use crate::profiles::ShadowMap;
 use crate::store::{
     AgentMeta, ForkAnchor, SESSIONS_DIR, SessionMeta, Store, StoreError, UsageBaseline,
     WORKSPACE_DIR,
@@ -845,6 +846,16 @@ impl SessionManager {
         self.engines_lock().keys().cloned().collect()
     }
 
+    /// The shadow entries each named engine's adapter declares; an
+    /// unregistered engine is left out.
+    pub fn shadow_entries<'a>(&self, engines: impl IntoIterator<Item = &'a String>) -> ShadowMap {
+        let adapters = self.engines_lock();
+        engines
+            .into_iter()
+            .filter_map(|name| Some((name.clone(), adapters.get(name)?.shadow_entries())))
+            .collect()
+    }
+
     /// The steer capability block for a session able to run the given
     /// engines: one entry per registered engine, mapped from its
     /// adapter's advertisement.
@@ -1194,13 +1205,16 @@ impl SessionManager {
     /// layout with the given meta, retrying past ids the store already
     /// holds.
     async fn mint_session(&self, meta: &SessionMeta) -> Result<String, SessionError> {
+        let config = &meta.config;
+        let shadow = self.shadow_entries(config.profiles.keys().chain([&config.engine]));
         loop {
             let n = self.next_sid.fetch_add(1, Ordering::Relaxed);
             let sid = format!("s{n}");
             let store = Arc::clone(&self.store);
             let candidate = sid.clone();
             let meta = meta.clone();
-            match run_store(move || store.create_session(&candidate, &meta)).await {
+            let shadow = shadow.clone();
+            match run_store(move || store.create_session(&candidate, &meta, &shadow)).await {
                 Ok(()) => break Ok(sid),
                 Err(SessionError::Store(StoreError::Exists { .. })) => {}
                 Err(e) => break Err(e),

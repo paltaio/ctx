@@ -6,6 +6,7 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,9 +31,13 @@ mod common_driver;
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_helper;
+#[path = "common/release_state.rs"]
+#[expect(dead_code, reason = "this binary uses only the stored layout")]
+mod common_release_state;
 use common_core::{SLOW_SCRIPT, harness_socket, root_token};
 use common_driver::FakeDriver;
 use common_helper::{call, request};
+use common_release_state::{ENGINE_SESSIONS, layout};
 
 fn config(dir: &Path) -> Config {
     Config {
@@ -495,6 +500,7 @@ async fn the_event_stream_skips_a_stored_flat_question_asked_without_ending() {
                 pins: BTreeMap::new(),
                 kit: None,
             },
+            &BTreeMap::new(),
         )
         .unwrap();
     let line = serde_json::to_string(&json!({
@@ -787,13 +793,19 @@ async fn the_start_sweep_adopts_only_sessions_holding_a_pending_retry() {
     let store = FsStore::open(dir.path()).unwrap();
     let mut killed = waiting.clone();
     killed.state = SessionState::Killed;
-    store.create_session("s-killed", &killed).unwrap();
+    store
+        .create_session("s-killed", &killed, &BTreeMap::new())
+        .unwrap();
     let mut ghost = waiting.clone();
     ghost.agents.get_mut("a1").unwrap().engine = "ghost".to_owned();
-    store.create_session("s-ghost", &ghost).unwrap();
+    store
+        .create_session("s-ghost", &ghost, &BTreeMap::new())
+        .unwrap();
     let mut idle = waiting.clone();
     idle.agents.get_mut("a1").unwrap().retry = None;
-    store.create_session("s-idle", &idle).unwrap();
+    store
+        .create_session("s-idle", &idle, &BTreeMap::new())
+        .unwrap();
 
     // The waiting session's container outlived the old core, so the
     // reconcile pass marks it orphaned first.
@@ -1797,14 +1809,148 @@ async fn claude_sessions_write_no_session_files() {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         files.sort();
-        let mut expected: Vec<String> = ctx::profiles::shadow_entries(engine)
+        let mut expected: Vec<String> = ctx
+            .manager()
+            .engine(engine)
+            .unwrap()
+            .shadow_entries()
             .iter()
-            .filter(|e| e.kind == ctx::profiles::ShadowKind::File)
+            .filter(|e| e.kind == ctx::engine::ShadowKind::File)
             .map(|e| e.name.to_owned())
             .collect();
         expected.sort();
         assert_eq!(files, expected, "engine {engine}");
     }
+}
+
+/// A directory or file with its mode, or a symlink with its target.
+#[derive(Debug, PartialEq)]
+enum Node {
+    Dir(String),
+    File(String),
+    Link(PathBuf),
+}
+
+/// Adds `path` and everything below it, keyed by the path below `root`.
+fn tree(root: &Path, path: &Path, into: &mut BTreeMap<PathBuf, Node>) {
+    let meta = std::fs::symlink_metadata(path).unwrap();
+    let mode = format!("{:04o}", meta.permissions().mode() & 0o7777);
+    let node = if meta.is_symlink() {
+        Node::Link(std::fs::read_link(path).unwrap())
+    } else if meta.is_dir() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            tree(root, &entry.unwrap().path(), into);
+        }
+        Node::Dir(mode)
+    } else {
+        Node::File(mode)
+    };
+    into.insert(path.strip_prefix(root).unwrap().to_owned(), node);
+}
+
+#[tokio::test]
+async fn new_profiles_and_sessions_have_the_release_layout() {
+    // The stored modes are the ones this umask leaves.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    let mut spec = spec("lay out the directories");
+    for (_, engine, _) in ENGINE_SESSIONS {
+        spec.profiles
+            .insert(engine.to_owned(), "default".to_owned());
+    }
+    // No channel serves the fake engine's pin, so the create stops right
+    // after the store laid the session out and no engine file lands in it.
+    seed_engine_cache(dir.path(), "claude", "9.9.9", &[]);
+    seed_engine_cache(dir.path(), "codex", "9.9.9", &["codex-code-mode-host"]);
+    for engine in ["claude", "codex", "fake"] {
+        config.engines.insert(
+            engine.to_owned(),
+            EngineConfig {
+                version: Some("9.9.9".to_owned()),
+                ..EngineConfig::default()
+            },
+        );
+    }
+    let ctx = Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(SLOW_SCRIPT)))
+        .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+    ctx.create_session(spec).await.err().unwrap();
+
+    let release = layout();
+    for (sid, engine, _) in ENGINE_SESSIONS {
+        let profile = Path::new("profiles").join(engine).join("default");
+        let stored = Path::new("sessions").join(sid).join("engine").join(engine);
+        let mut planted: BTreeMap<PathBuf, Node> = release
+            .dirs
+            .iter()
+            .filter_map(|(path, mode)| {
+                let name = path.strip_prefix(&profile).ok()?;
+                Some((name.to_owned(), Node::Dir(mode.clone())))
+            })
+            .collect();
+        let mut targets = BTreeMap::new();
+        for (link, target) in &release.links {
+            let Ok(name) = link.strip_prefix(&profile) else {
+                continue;
+            };
+            planted.insert(name.to_owned(), Node::Link(target.clone()));
+            // The release state leaves out the empty file targets, and two
+            // engines tightened their `sessions` directory as they ran.
+            let node = match release.dirs.get(&stored.join(name)) {
+                Some(_) if name == Path::new("sessions") => Node::Dir("0755".to_owned()),
+                Some(mode) => Node::Dir(mode.clone()),
+                None => Node::File("0644".to_owned()),
+            };
+            targets.insert(name.to_owned(), node);
+            for parent in name.ancestors().skip(1) {
+                targets.insert(parent.to_owned(), Node::Dir("0755".to_owned()));
+            }
+        }
+
+        let mut found = BTreeMap::new();
+        let root = dir.path().join(&profile);
+        tree(&root, &root, &mut found);
+        assert_eq!(found, planted, "{engine} profile");
+        let mut found = BTreeMap::new();
+        let root = dir.path().join("sessions/s1/engine").join(engine);
+        tree(&root, &root, &mut found);
+        assert_eq!(found, targets, "{engine} session state");
+    }
+}
+
+#[tokio::test]
+async fn an_unregistered_engine_gets_a_bare_profile_and_the_unknown_engine_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_ctx(dir.path(), &driver).await;
+    let mut spec = spec("run nowhere");
+    spec.profiles
+        .insert("nope".to_owned(), "default".to_owned());
+
+    // Beside a registered engine it is only a profile and a state dir.
+    let sess = ctx.create_session(spec.clone()).await.unwrap();
+    let state = dir.path().join("sessions").join(sess.id());
+    for bare in [
+        dir.path().join("profiles/nope/default"),
+        state.join("engine/nope"),
+    ] {
+        assert_eq!(std::fs::read_dir(bare).unwrap().count(), 0);
+    }
+
+    spec.engine = "nope".to_owned();
+    let err = ctx.create_session(spec).await.err().unwrap();
+    assert!(
+        matches!(
+            &err,
+            CtxError::Session(SessionError::UnknownEngine { engine }) if engine == "nope"
+        ),
+        "got {err}"
+    );
 }
 
 #[tokio::test]

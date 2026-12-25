@@ -19,6 +19,7 @@ use ctx::engine::{
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
+use ctx::profiles::ShadowMap;
 use ctx::server::EventHub;
 use ctx::session::{
     LocalProcessRunner, ManagerConfig, OutputLine, ProcessError, ProcessRunner, RunningProcess,
@@ -1250,8 +1251,13 @@ fn injected_fault() -> StoreError {
 }
 
 impl Store for FaultStore {
-    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
-        self.inner.create_session(sid, meta)
+    fn create_session(
+        &self,
+        sid: &str,
+        meta: &SessionMeta,
+        shadow: &ShadowMap,
+    ) -> Result<(), StoreError> {
+        self.inner.create_session(sid, meta, shadow)
     }
 
     fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {
@@ -1387,8 +1393,13 @@ impl GateStore {
 }
 
 impl Store for GateStore {
-    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
-        self.inner.create_session(sid, meta)
+    fn create_session(
+        &self,
+        sid: &str,
+        meta: &SessionMeta,
+        shadow: &ShadowMap,
+    ) -> Result<(), StoreError> {
+        self.inner.create_session(sid, meta, shadow)
     }
 
     fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {
@@ -1518,8 +1529,13 @@ impl CountingStore {
 }
 
 impl Store for CountingStore {
-    fn create_session(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
-        self.inner.create_session(sid, meta)
+    fn create_session(
+        &self,
+        sid: &str,
+        meta: &SessionMeta,
+        shadow: &ShadowMap,
+    ) -> Result<(), StoreError> {
+        self.inner.create_session(sid, meta, shadow)
     }
 
     fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {

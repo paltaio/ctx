@@ -27,8 +27,8 @@ use serde_json::{Map, Value, json};
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
     LoginFlow, ModelInfo, OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox,
-    SessionFile, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, degraded,
-    proxy_env, unsupported,
+    SessionFile, ShadowEntry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    degraded, proxy_env, unsupported,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
@@ -243,6 +243,28 @@ const BIN: &str = "/ctx/engine-bin/opencode/opencode";
 /// all four of its roots (config, data, state, cache).
 const PROFILE_HOME: &str = "/ctx/profile/opencode";
 
+/// Everything opencode writes under its `HOME` besides the
+/// profile-owned artifacts (`auth.json`, `mcp-auth.json`, the
+/// `.config/opencode` tree, `.cache/opencode`), which live beside the
+/// symlinked entries, so `.local/share/opencode` is a real directory.
+///
+/// Every directory target must exist before the engine runs: opencode
+/// crashes at startup on a dangling directory symlink (a non-recursive
+/// mkdir dying EEXIST). The sqlite `-wal`/`-shm` sidecars need no
+/// entries: sqlite resolves the main db symlink and creates its
+/// journals next to the resolved file.
+const SHADOW: &[ShadowEntry] = &[
+    ShadowEntry::dir(".local/share/opencode/log"),
+    ShadowEntry::dir(".local/share/opencode/repos"),
+    ShadowEntry::dir(".local/share/opencode/storage"),
+    ShadowEntry::dir(".local/share/opencode/snapshot"),
+    ShadowEntry::dir(".local/share/opencode/worktree"),
+    ShadowEntry::dir(".local/share/opencode/plans"),
+    ShadowEntry::dir(".local/share/opencode/tool-output"),
+    ShadowEntry::dir(".local/state/opencode"),
+    ShadowEntry::file(".local/share/opencode/opencode.db"),
+];
+
 /// The ctx-authored prologue file, named relative to the session's
 /// engine-state dir.
 const PROLOGUE_FILE: &str = "prologue.md";
@@ -366,6 +388,10 @@ impl Engine for OpencodeEngine {
 
     fn parser(&self) -> Box<dyn TurnParser> {
         Box::new(OpencodeParser::default())
+    }
+
+    fn shadow_entries(&self) -> &'static [ShadowEntry] {
+        SHADOW
     }
 
     fn session_files(

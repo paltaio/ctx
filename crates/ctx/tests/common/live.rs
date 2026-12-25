@@ -23,7 +23,7 @@ use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
-use ctx::engine::{Engine, ExecSpec, TurnOutcome, TurnSpec};
+use ctx::engine::{Engine, ExecSpec, ShadowEntry, TurnOutcome, TurnSpec};
 use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN, GROK_PIN, OPENCODE_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::profiles;
@@ -156,6 +156,8 @@ pub(crate) struct LiveEngine {
     /// The hosts seeding the session's egress allowlist: the adapter's
     /// provider domains, plus the proxy host on a proxied claude run.
     pub(crate) domains: Vec<String>,
+    /// The adapter's shadow entries.
+    pub(crate) shadow: &'static [ShadowEntry],
     /// The engine binary version live sessions record and run.
     pub(crate) pin: &'static str,
     /// Where the profile's auth comes from.
@@ -196,6 +198,7 @@ impl LiveEngine {
             id: "claude",
             model: CLAUDE_MODEL,
             domains: ClaudeEngine::new().provider_domains(),
+            shadow: ClaudeEngine::new().shadow_entries(),
             pin: CLAUDE_PIN,
             login: LiveLogin::Host(HostLogin {
                 dir_var: "CLAUDE_CONFIG_DIR",
@@ -211,6 +214,7 @@ impl LiveEngine {
             id: "codex",
             model: CODEX_MODEL,
             domains: CodexEngine::new().provider_domains(),
+            shadow: CodexEngine::new().shadow_entries(),
             pin: CODEX_PIN,
             login: LiveLogin::Host(HostLogin {
                 dir_var: "CODEX_HOME",
@@ -231,6 +235,7 @@ impl LiveEngine {
             id: "grok",
             model: "grok-4.5",
             domains: GrokEngine::new().provider_domains(),
+            shadow: GrokEngine::new().shadow_entries(),
             pin: GROK_PIN,
             login: LiveLogin::File(FileLogin {
                 path_var: "GROK_LIVE_AUTH_FILE",
@@ -255,6 +260,7 @@ impl LiveEngine {
             id: "opencode",
             model: "openrouter/openai/gpt-4.1-nano",
             domains: OpencodeEngine::new().provider_domains(),
+            shadow: OpencodeEngine::new().shadow_entries(),
             pin: OPENCODE_PIN,
             login: LiveLogin::Env(&["OPENROUTER_API_KEY"]),
         }
@@ -423,7 +429,7 @@ pub(crate) async fn seed_state(engine: &LiveEngine) -> (tempfile::TempDir, PathB
 /// into an existing state dir, returning the profile directory; a
 /// cross-engine session seeds every engine it names this way.
 pub(crate) async fn seed_engine(state: &Path, engine: &LiveEngine) -> PathBuf {
-    let profile = profiles::ensure(state, engine.id, "default").unwrap();
+    let profile = profiles::ensure(state, engine.id, "default", engine.shadow).unwrap();
     match &engine.login {
         LiveLogin::Host(login) => seed_credentials(login, &profile.dir),
         LiveLogin::Env(keys) => seed_profile_env(state, engine.id, process_env(engine.id, keys)),
@@ -524,7 +530,11 @@ async fn create(engine: &LiveEngine, prompt: &str) -> LiveSession {
     let sid = test_sid();
     let store = FsStore::open(state.path()).unwrap();
     store
-        .create_session(&sid, &session_meta(engine, prompt, &profile_map))
+        .create_session(
+            &sid,
+            &session_meta(engine, prompt, &profile_map),
+            &BTreeMap::from([(engine.id.to_owned(), engine.shadow)]),
+        )
         .unwrap();
     let run_dir = store.run_dir(&sid).unwrap();
 

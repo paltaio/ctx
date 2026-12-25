@@ -152,7 +152,9 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
         pins: BTreeMap::new(),
         kit: None,
     };
-    rig.store.create_session("s-baseline", &meta).unwrap();
+    rig.store
+        .create_session("s-baseline", &meta, &BTreeMap::new())
+        .unwrap();
     assert_eq!(rig.store.read_meta("s-baseline").unwrap(), meta);
     for event in [
         Event::AgentInput(AgentInput {

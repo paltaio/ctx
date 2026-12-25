@@ -1601,7 +1601,7 @@ async fn a_stored_pending_rebind_migrates_to_a_binding_entry_at_adoption() {
         HarnessConfig::default(),
     );
     rig.store
-        .create_session("s-reb", &stored_meta(None))
+        .create_session("s-reb", &stored_meta(None), &BTreeMap::new())
         .unwrap();
     // A meta written with the single rebind slot, as before queue entries
     // carried bindings.
@@ -1656,7 +1656,9 @@ async fn adoption_restores_the_stored_agent_effort() {
     );
     let mut stored = stored_meta(None);
     stored.agents.get_mut("a1").unwrap().effort = Some("high".to_owned());
-    rig.store.create_session("s-eff", &stored).unwrap();
+    rig.store
+        .create_session("s-eff", &stored, &BTreeMap::new())
+        .unwrap();
 
     rig.manager.adopt_session("s-eff").await.unwrap();
     rig.manager
@@ -1706,7 +1708,9 @@ async fn queued_bindings_to_an_unregistered_engine_are_dropped_at_adoption() {
             ..QueuedInput::default()
         },
     );
-    rig.store.create_session("s-ghost", &meta).unwrap();
+    rig.store
+        .create_session("s-ghost", &meta, &BTreeMap::new())
+        .unwrap();
 
     rig.manager.adopt_session("s-ghost").await.unwrap();
     let events = wait_until(&rig.store, "s-ghost", |events| {

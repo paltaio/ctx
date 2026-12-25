@@ -28,12 +28,15 @@ mod common_driver;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
+#[path = "common/store.rs"]
+mod common_store;
 
 use common_driver::FakeDriver;
 use common_fake::{
     EXIT_FAILED, EXIT_OK, ScriptEngine, bin_dir, create_spec, decode, final_line, interrupts,
     lines, rate_limit_line, session_line, sleep_line, wait_root_row, wait_state, wait_until,
 };
+use common_store::CreateBare;
 
 /// A stored session in the given state, with one live root agent bound
 /// to a resumable engine session.
@@ -116,10 +119,10 @@ async fn reconcile_marks_live_stored_sessions_orphaned() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     store
-        .create_session("s-run", &stored_meta(SessionState::Running, None))
+        .create_bare("s-run", &stored_meta(SessionState::Running, None))
         .unwrap();
     store
-        .create_session("s-susp", &stored_meta(SessionState::Suspended, None))
+        .create_bare("s-susp", &stored_meta(SessionState::Suspended, None))
         .unwrap();
 
     let driver = Arc::new(FakeDriver::new());
@@ -176,7 +179,7 @@ async fn resuming_an_orphaned_session_quiesces_the_container_first() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     store
-        .create_session(
+        .create_bare(
             "s-orph",
             &stored_meta(SessionState::Running, Some("es-orph")),
         )
@@ -265,7 +268,7 @@ async fn adoption_restores_every_engines_stored_session_id() {
         .unwrap()
         .engine_sessions
         .insert("other".to_owned(), "es-other".to_owned());
-    store.create_session("s-orph", &meta).unwrap();
+    store.create_bare("s-orph", &meta).unwrap();
 
     let driver = Arc::new(FakeDriver::new());
     let digest = DeploymentScope::resolve(dir.path()).digest;
@@ -313,7 +316,7 @@ async fn adoption_restores_cap_accounting() {
         ..Caps::default()
     });
     meta.agents.get_mut("a1").unwrap().turns_used = 1;
-    store.create_session("s-cap", &meta).unwrap();
+    store.create_bare("s-cap", &meta).unwrap();
 
     let engine = ScriptEngine::new(&[]);
     let manager = SessionManager::new(
@@ -469,7 +472,7 @@ async fn a_live_agents_restored_queue_starts_with_the_first_request_after_adopti
         ..ctx::store::QueuedInput::default()
     }];
     meta.agents.insert("a2".to_owned(), child);
-    store.create_session("s-live", &meta).unwrap();
+    store.create_bare("s-live", &meta).unwrap();
 
     let engine = ScriptEngine::new(&[
         lines(&[final_line("done"), EXIT_OK.to_owned()]),
@@ -599,7 +602,7 @@ async fn reconciled_orphan(
 ) {
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     store
-        .create_session(
+        .create_bare(
             "s-orph",
             &stored_meta(SessionState::Running, Some("es-orph")),
         )
@@ -801,10 +804,10 @@ async fn reconciliation_never_crosses_state_dirs_sharing_a_session_id() {
     let store_a = Arc::new(FsStore::open(dir_a.path()).unwrap());
     let store_b = Arc::new(FsStore::open(dir_b.path()).unwrap());
     store_a
-        .create_session("s1", &stored_meta(SessionState::Running, None))
+        .create_bare("s1", &stored_meta(SessionState::Running, None))
         .unwrap();
     store_b
-        .create_session("s1", &stored_meta(SessionState::Running, None))
+        .create_bare("s1", &stored_meta(SessionState::Running, None))
         .unwrap();
 
     let driver = Arc::new(FakeDriver::new());
@@ -840,10 +843,10 @@ async fn a_pre_scheme_container_needs_the_store_and_a_matching_mount() {
     let foreign = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     store
-        .create_session("s-mine", &stored_meta(SessionState::Running, None))
+        .create_bare("s-mine", &stored_meta(SessionState::Running, None))
         .unwrap();
     store
-        .create_session("s-alien", &stored_meta(SessionState::Running, None))
+        .create_bare("s-alien", &stored_meta(SessionState::Running, None))
         .unwrap();
 
     let mine_ws = dir.path().join("sessions/s-mine/workspace");
@@ -980,7 +983,7 @@ async fn adoption_restores_a_retry_unarmed_and_an_overdue_one_fires_once_armed()
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     store
-        .create_session(
+        .create_bare(
             "s-due",
             &waiting_meta(SessionState::Running, now_unix_ms() - 5_000),
         )
@@ -1025,7 +1028,7 @@ async fn an_interrupt_refunds_a_cut_wait_to_the_counter_its_kind_charged() {
         row.overload_waited_s = 900;
         row.overload_backoff = 2;
         let sid = format!("s-{kind}");
-        store.create_session(&sid, &meta).unwrap();
+        store.create_bare(&sid, &meta).unwrap();
         manager.adopt_session(&sid).await.unwrap();
 
         manager.interrupt(&sid, None).await.unwrap();
@@ -1053,7 +1056,7 @@ async fn a_send_to_an_adopted_session_waits_behind_its_restored_retry() {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     store
-        .create_session(
+        .create_bare(
             "s-held",
             &waiting_meta(SessionState::Running, now_unix_ms() - 5_000),
         )
@@ -1097,7 +1100,7 @@ async fn adoption_drops_a_retry_of_an_unknown_kind_or_on_a_finished_agent_with_a
         .as_mut()
         .unwrap()
         .kind = "capacity".to_owned();
-    store.create_session("s-drop", &meta).unwrap();
+    store.create_bare("s-drop", &meta).unwrap();
     let engine = ScriptEngine::new(&[]);
     let manager = manager_with(&store, dir.path(), &engine);
 

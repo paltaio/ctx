@@ -22,8 +22,8 @@ use ctx::sandbox::SandboxDriver;
 use ctx::server::{ServeError, Server};
 use ctx::store::{FsStore, RetryMeta, Store};
 use ctx::wire::{
-    Event, ForkInitiator, Hello, KeyList, KeyListOk, Lineage, Request, ResFrame, SessionList,
-    SessionListOk, SessionState, SessionSummary,
+    ErrorCode, Event, ForkInitiator, ForkWorkspace, Hello, KeyList, KeyListOk, Lineage, Request,
+    ResFrame, SessionFork, SessionList, SessionListOk, SessionState, SessionSummary,
 };
 use tempfile::TempDir;
 use tokio::net::UnixStream;
@@ -225,6 +225,39 @@ async fn a_release_state_dir_opens_with_its_sessions_keys_and_links() {
             assert_eq!(target, Path::new("/ctx/engine").join(engine).join(link));
         }
     }
+}
+
+#[tokio::test]
+async fn a_fork_over_an_occupied_shadow_path_fails_naming_the_path() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    materialize(&state_dir);
+    hold_retry(&state_dir);
+    let occupied = state_dir.join("profiles/claude/default/projects");
+    fs::remove_file(&occupied).unwrap();
+    fs::create_dir(&occupied).unwrap();
+
+    let daemon = start(&state_dir, dir.path().join("ctx.sock")).await;
+    let mut host = client(&daemon, None).await;
+    let before = sessions(&mut host).await;
+    let (parent, _, _) = ENGINE_SESSIONS[0];
+    let fork = Request::SessionFork(SessionFork {
+        session: parent.to_owned(),
+        seq: None,
+        workspace: ForkWorkspace::Fresh,
+        engine: None,
+        model: None,
+        effort: None,
+        profiles: BTreeMap::new(),
+    });
+    let error = request(&mut host, &fork).await.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert!(
+        error.message.contains(occupied.to_str().unwrap()),
+        "{error:?}"
+    );
+    assert_eq!(sessions(&mut host).await, before);
+    assert!(occupied.is_dir());
 }
 
 #[tokio::test]

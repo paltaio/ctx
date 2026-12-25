@@ -499,7 +499,9 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         pins: BTreeMap::new(),
         kit: None,
     };
-    rig.store.create_session("s-def", &meta).unwrap();
+    rig.store
+        .create_session("s-def", &meta, &BTreeMap::new())
+        .unwrap();
 
     rig.manager.adopt_session("s-def").await.unwrap();
     rig.manager

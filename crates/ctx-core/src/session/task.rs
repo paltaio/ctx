@@ -1304,8 +1304,7 @@ struct Ladder {
     occupancy: Option<u64>,
     /// Whether the running turn has reported an occupancy snapshot;
     /// cleared by the turn-end emit, so a turn whose stream carries no
-    /// occupancy (a codex exec turn after the backstop disarmed) never
-    /// re-emits a stale snapshot as fresh.
+    /// occupancy never re-emits a stale snapshot as fresh.
     reported: bool,
     /// Occupancy at the last `context.usage` emission.
     emitted: Option<u64>,

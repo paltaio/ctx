@@ -122,7 +122,7 @@ impl Turn {
             owner: None,
             lineage: None,
         };
-        store.create_session("s", &meta).unwrap();
+        store.create_session("s", &meta, &BTreeMap::new()).unwrap();
         let polls = Arc::new(AtomicU32::new(0));
         let (lines, lines_rx) = mpsc::unbounded_channel();
         let (stdin_tx, stdin) = mpsc::channel(1);

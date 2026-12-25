@@ -36,8 +36,7 @@ use std::time::Duration;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
-use ctx::engine::{Engine, ExecSpec, ProfileAuth, TurnEnd, TurnSpec, uuid_v4};
-use ctx::profiles::{ShadowKind, shadow_entries};
+use ctx::engine::{Engine, ExecSpec, ProfileAuth, ShadowKind, TurnEnd, TurnSpec, uuid_v4};
 use ctx::sandbox::{SandboxDriver, SandboxId};
 use futures_util::FutureExt;
 
@@ -238,9 +237,14 @@ fn rollout_files(dir: &Path) -> Vec<PathBuf> {
 /// Asserts every shadow entry of the engine still resolves through the
 /// profile's symlink into the session engine dir, with the session-side
 /// target matching the entry's kind.
-fn assert_shadow_resolves(engine: &str, state: &Path, sid: &str, profile_dir: &Path) {
-    let engine_dir = state.join("sessions").join(sid).join("engine").join(engine);
-    for entry in shadow_entries(engine) {
+fn assert_shadow_resolves(engine: &dyn Engine, state: &Path, sid: &str, profile_dir: &Path) {
+    let id = engine.id();
+    let engine_dir = state
+        .join("sessions")
+        .join(sid)
+        .join("engine")
+        .join(id.as_str());
+    for entry in engine.shadow_entries() {
         let link = profile_dir.join(entry.name);
         let meta = fs::symlink_metadata(&link).unwrap();
         assert!(
@@ -250,7 +254,7 @@ fn assert_shadow_resolves(engine: &str, state: &Path, sid: &str, profile_dir: &P
         );
         assert_eq!(
             fs::read_link(&link).unwrap(),
-            Path::new("/ctx/engine").join(engine).join(entry.name),
+            Path::new("/ctx/engine").join(id.as_str()).join(entry.name),
             "the {} symlink should target the session engine mount",
             entry.name
         );
@@ -325,7 +329,7 @@ async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
         .await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
 
-        assert_shadow_resolves("codex", live.state.path(), &live.sid, &live.profile_dir);
+        assert_shadow_resolves(&engine, live.state.path(), &live.sid, &live.profile_dir);
 
         let engine_dir = live
             .state
@@ -340,7 +344,8 @@ async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
         );
         eprintln!("rollout landed: {}", rollouts[0].display());
 
-        let sqlite_sizes: Vec<(&str, u64)> = shadow_entries("codex")
+        let sqlite_sizes: Vec<(&str, u64)> = engine
+            .shadow_entries()
             .iter()
             .filter(|e| e.name.ends_with(".sqlite"))
             .map(|e| (e.name, fs::metadata(engine_dir.join(e.name)).unwrap().len()))
@@ -425,7 +430,7 @@ async fn an_opencode_turn_writes_its_state_through_the_shadow_home() {
         .await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
 
-        assert_shadow_resolves("opencode", live.state.path(), &live.sid, &live.profile_dir);
+        assert_shadow_resolves(&engine, live.state.path(), &live.sid, &live.profile_dir);
         for parent in [".local", ".local/share", OPENCODE_DATA_ROOT, ".local/state"] {
             let meta = fs::symlink_metadata(live.profile_dir.join(parent)).unwrap();
             assert!(
@@ -550,7 +555,7 @@ async fn a_grok_turn_writes_its_state_through_the_shadow_home_and_survives_recre
             .engine_session
             .expect("end.sessionId settles the engine session");
 
-        assert_shadow_resolves("grok", live.state.path(), &live.sid, &live.profile_dir);
+        assert_shadow_resolves(&engine, live.state.path(), &live.sid, &live.profile_dir);
 
         let engine_dir = live
             .state
@@ -619,7 +624,7 @@ async fn a_grok_turn_writes_its_state_through_the_shadow_home_and_survives_recre
             answer.contains("ember-lantern-42"),
             "the recreated container recalls the codeword: {answer:?}"
         );
-        assert_shadow_resolves("grok", live.state.path(), &live.sid, &live.profile_dir);
+        assert_shadow_resolves(&engine, live.state.path(), &live.sid, &live.profile_dir);
         eprintln!("recreation ok: session {session} resumed, answer {answer:?}");
     })
     .await;

@@ -14,6 +14,10 @@ use ctx::store::{
 use ctx::wire::{Event, Log, SessionCreate, SessionState};
 use tempfile::TempDir;
 
+#[path = "common/store.rs"]
+mod common_store;
+use common_store::CreateBare;
+
 fn meta() -> SessionMeta {
     SessionMeta {
         owner: None,
@@ -68,7 +72,7 @@ fn create_materializes_layout_and_meta_roundtrips() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
     let meta = meta();
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
 
     let dir = tmp.path().join("sessions/s1");
     assert!(dir.join("meta.json").is_file());
@@ -88,7 +92,7 @@ fn create_materializes_layout_and_meta_roundtrips() {
 fn run_dir_is_recreated_confined_when_missing() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
 
     let run = tmp.path().join("sessions/s1/run");
     fs::remove_dir(&run).unwrap();
@@ -104,7 +108,7 @@ fn an_external_workspace_skips_the_session_owned_directory() {
     let store = FsStore::open(tmp.path()).unwrap();
     let mut meta = meta();
     meta.config.workspace = Some("/home/user/project".into());
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
 
     assert!(!tmp.path().join("sessions/s1/workspace").exists());
     assert!(tmp.path().join("sessions/s1/run").is_dir());
@@ -114,8 +118,8 @@ fn an_external_workspace_skips_the_session_owned_directory() {
 fn create_existing_session_is_a_conflict() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
-    let err = store.create_session("s1", &meta()).unwrap_err();
+    store.create_bare("s1", &meta()).unwrap();
+    let err = store.create_bare("s1", &meta()).unwrap_err();
     assert!(matches!(err, StoreError::Exists { .. }));
 }
 
@@ -123,7 +127,7 @@ fn create_existing_session_is_a_conflict() {
 fn meta_rewrite_on_state_change_is_atomic() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
 
     let mut updated = meta();
     updated.state = SessionState::Running;
@@ -170,7 +174,7 @@ fn meta_rewrite_on_state_change_is_atomic() {
 fn meta_written_before_pins_existed_deserializes_with_none() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
 
     let path = tmp.path().join("sessions/s1/meta.json");
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -188,7 +192,7 @@ fn session_env_rides_the_meta_and_old_meta_without_it_loads_empty() {
     let store = FsStore::open(tmp.path()).unwrap();
     let mut meta = meta();
     meta.config.env = BTreeMap::from([("APP_KEY".into(), "on-disk-value".into())]);
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
 
     let path = tmp.path().join("sessions/s1/meta.json");
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -238,7 +242,7 @@ fn agent_meta_without_effort_deserializes_with_none() {
             unanchored: Vec::new(),
         },
     );
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
 
     let path = tmp.path().join("sessions/s1/meta.json");
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -295,7 +299,7 @@ fn queue_entries_round_trip_their_seq_and_binding() {
         },
     ];
     meta.agents.insert("a1".into(), agent);
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
     assert_eq!(store.read_meta("s1").unwrap(), meta);
 
     let path = tmp.path().join("sessions/s1/meta.json");
@@ -322,7 +326,7 @@ fn a_stored_pending_rebind_loads_as_a_tail_binding_entry_and_is_never_written() 
     let mut meta = meta();
     meta.agents.insert("a1".into(), agent_meta(BTreeMap::new()));
     meta.agents.insert("a2".into(), agent_meta(BTreeMap::new()));
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
 
     // a1 is stored by a daemon with kept queues and the rebind slot, a2
     // by one predating kept queues.
@@ -412,7 +416,7 @@ fn legacy_scalar_engine_session_keys_under_the_agents_engine() {
     let store = FsStore::open(tmp.path()).unwrap();
     let mut meta = meta();
     meta.agents.insert("a1".into(), agent_meta(BTreeMap::new()));
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
 
     let path = tmp.path().join("sessions/s1/meta.json");
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -434,7 +438,7 @@ fn legacy_null_engine_session_deserializes_empty() {
     let store = FsStore::open(tmp.path()).unwrap();
     let mut meta = meta();
     meta.agents.insert("a1".into(), agent_meta(BTreeMap::new()));
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
 
     let path = tmp.path().join("sessions/s1/meta.json");
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -463,7 +467,7 @@ fn engine_sessions_write_the_map_shape_and_roundtrip() {
             ("codex".to_owned(), "x-1".to_owned()),
         ])),
     );
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
 
     let path = tmp.path().join("sessions/s1/meta.json");
     let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -504,7 +508,7 @@ fn usage_baselines_round_trip_and_old_meta_without_them_loads_empty() {
     }];
     let mut meta = meta();
     meta.agents.insert("a1".into(), agent);
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
     assert_eq!(store.read_meta("s1").unwrap(), meta);
 
     let path = tmp.path().join("sessions/s1/meta.json");
@@ -540,7 +544,7 @@ fn a_queue_round_trips_in_accept_order_and_old_meta_without_it_loads_empty() {
         .collect();
     let mut meta = meta();
     meta.agents.insert("a1".into(), agent);
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
     assert_eq!(store.read_meta("s1").unwrap(), meta);
 
     let path = tmp.path().join("sessions/s1/meta.json");
@@ -587,7 +591,7 @@ fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_e
     agent.overload_backoff = 2;
     let mut meta = meta();
     meta.agents.insert("a1".into(), agent);
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
     assert_eq!(store.read_meta("s1").unwrap(), meta);
 
     let path = tmp.path().join("sessions/s1/meta.json");
@@ -648,7 +652,7 @@ fn undelivered_input_round_trips_and_is_omitted_when_there_is_none() {
     agent.unanchored = vec![7];
     let mut meta = meta();
     meta.agents.insert("a1".into(), agent);
-    store.create_session("s1", &meta).unwrap();
+    store.create_bare("s1", &meta).unwrap();
     assert_eq!(store.read_meta("s1").unwrap(), meta);
 
     let agent = meta.agents.get_mut("a1").unwrap();
@@ -671,7 +675,7 @@ fn undelivered_input_round_trips_and_is_omitted_when_there_is_none() {
 fn meta_tolerates_unknown_fields() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
 
     let path = tmp.path().join("sessions/s1/meta.json");
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -685,7 +689,7 @@ fn meta_tolerates_unknown_fields() {
 fn append_allocates_gapless_seq_and_resumes_after_reopen() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
 
     for i in 1..=3u64 {
         let frame = store.append_event("s1", &log_event("hi")).unwrap();
@@ -707,7 +711,7 @@ fn append_allocates_gapless_seq_and_resumes_after_reopen() {
 fn torn_tail_without_newline_is_truncated() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     append_n(&store, "s1", 2);
     drop(store);
 
@@ -740,7 +744,7 @@ fn torn_tail_without_newline_is_truncated() {
 fn invalid_final_complete_line_is_truncated() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     append_n(&store, "s1", 2);
     drop(store);
 
@@ -765,7 +769,7 @@ fn invalid_final_complete_line_is_truncated() {
 fn invalid_line_before_the_tail_is_corruption() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     append_n(&store, "s1", 3);
     drop(store);
 
@@ -784,7 +788,7 @@ fn invalid_line_before_the_tail_is_corruption() {
 fn seq_gap_is_corruption() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     append_n(&store, "s1", 3);
     drop(store);
 
@@ -807,7 +811,7 @@ fn seq_gap_is_corruption() {
 fn backfill_honors_after_seq_across_reopen() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     append_n(&store, "s1", 5);
 
     let seqs =
@@ -832,7 +836,7 @@ fn backfill_honors_after_seq_across_reopen() {
 fn backfill_round_trips_event_payloads() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     let event = log_event("payload check");
     store.append_event("s1", &event).unwrap();
 
@@ -845,8 +849,8 @@ fn backfill_round_trips_event_payloads() {
 fn listing_reports_corrupt_entries_without_failing() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
-    store.create_session("s2", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
+    store.create_bare("s2", &meta()).unwrap();
 
     let sessions_dir = tmp.path().join("sessions");
     fs::create_dir(sessions_dir.join("alien")).unwrap();
@@ -873,7 +877,7 @@ fn listing_reports_corrupt_entries_without_failing() {
 fn delete_removes_the_session_dir() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     append_n(&store, "s1", 1);
 
     store.delete_session("s1").unwrap();
@@ -892,7 +896,7 @@ fn delete_removes_the_session_dir() {
 fn raw_turn_log_appends_verbatim_lines() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
 
     let mut turn = store.create_raw_turn("s1", "turn-1.jsonl").unwrap();
     turn.append_line(r#"{"type":"system","subtype":"init"}"#)
@@ -916,11 +920,11 @@ fn path_escaping_and_bind_breaking_names_are_rejected() {
     let store = FsStore::open(tmp.path()).unwrap();
     for sid in ["", ".", "..", "a/b", "a\\b", "a:b"] {
         assert!(matches!(
-            store.create_session(sid, &meta()).unwrap_err(),
+            store.create_bare(sid, &meta()).unwrap_err(),
             StoreError::InvalidName { .. }
         ));
     }
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     assert!(matches!(
         store.create_raw_turn("s1", "../escape").unwrap_err(),
         StoreError::InvalidName { .. }
@@ -931,7 +935,7 @@ fn path_escaping_and_bind_breaking_names_are_rejected() {
 fn last_seq_tracks_appends() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     assert_eq!(store.last_seq("s1").unwrap(), 0);
     append_n(&store, "s1", 3);
     assert_eq!(store.last_seq("s1").unwrap(), 3);
@@ -945,7 +949,7 @@ fn last_seq_tracks_appends() {
 fn a_scan_streams_frames_in_order_and_stops_when_asked() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     append_n(&store, "s1", 5);
 
     let mut seen = Vec::new();
@@ -966,7 +970,7 @@ fn a_scan_streams_frames_in_order_and_stops_when_asked() {
 fn appends_land_during_a_scan_and_stay_out_of_it() {
     let tmp = TempDir::new().unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
-    store.create_session("s1", &meta()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
     append_n(&store, "s1", 3);
 
     // Each visit appends to the same log: were the store lock held for

@@ -42,8 +42,8 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport,
     LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow,
     LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
-    Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert,
-    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, ShadowEntry, SilenceDeadline,
+    SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
     credentials_fresh, credentials_mtime, degraded, failed, nonempty, oauth_status, proxy_env,
     read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
 };
@@ -68,6 +68,35 @@ const BIN: &str = "/ctx/engine-bin/grok/grok";
 /// the home with no `.grok` level, and `HOME` at the same path keeps
 /// the compat reads inside the profile.
 const PROFILE_HOME: &str = "/ctx/profile/grok";
+
+/// Everything grok writes under its home besides the profile-owned
+/// artifacts (`agent_id`, `auth.json` and its `.lock`,
+/// `.metadata_version`, `.config-init.lock`, `managed_config.lock`,
+/// `installed-plugins/registry.lock`, `README.md`, `docs/`,
+/// `models_cache.json`, `version.json`, `bundled/`).
+///
+/// The session search index (`sessions/session_search.sqlite`) rides
+/// the `sessions` dir symlink; sqlite creates its `-wal`/`-shm`
+/// sidecars next to the resolved file. The two `grove` dirs hold
+/// `pin_gc_orphans.json`, rewritten on every new session by temp-file
+/// rename, which would replace a file symlink with a real file, so
+/// the dirs carry the entries. Every target must exist before the
+/// engine runs: grok follows a dangling symlink into nothing silently,
+/// losing state with no error.
+const SHADOW: &[ShadowEntry] = &[
+    ShadowEntry::dir("sessions"),
+    ShadowEntry::dir("logs"),
+    ShadowEntry::dir("memtrace"),
+    ShadowEntry::dir("worktrees"),
+    ShadowEntry::dir("memory"),
+    ShadowEntry::dir("trace-exports"),
+    ShadowEntry::dir("crash"),
+    ShadowEntry::dir("debug"),
+    ShadowEntry::dir("grove"),
+    ShadowEntry::dir(".local/share/grove"),
+    ShadowEntry::file("config.toml"),
+    ShadowEntry::file("worktrees.db"),
+];
 
 /// The session engine-state dir's in-container mount, where the
 /// per-turn prompt file lands.
@@ -390,6 +419,10 @@ impl Engine for GrokEngine {
         // against; a fresh turn's minted `-s` id reaches the parser
         // only through that `end` line.
         Box::new(GrokParser::new(t.engine_session.clone()))
+    }
+
+    fn shadow_entries(&self) -> &'static [ShadowEntry] {
+        SHADOW
     }
 
     fn session_files(

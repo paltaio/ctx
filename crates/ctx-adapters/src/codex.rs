@@ -37,11 +37,11 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     InputCap, IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs,
     LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
-    OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SilenceDeadline,
-    SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
-    UsageInfo, credentials_mtime, degraded, error_message, failed, line_echoes_value, now_unix_ms,
-    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
-    run_login_scaffold, unsupported, uuid_v4,
+    OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, ShadowEntry,
+    SilenceDeadline, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded, error_message, failed,
+    line_echoes_value, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
+    remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
@@ -58,6 +58,32 @@ pub const ENGINE_ID: &str = "codex";
 /// The codex CLI's fixed path inside the sandbox: the pinned version's
 /// cache directory mounts read-only at `/ctx/engine-bin/codex`.
 const BIN: &str = "/ctx/engine-bin/codex/codex";
+
+/// Everything codex writes under `CODEX_HOME` besides the profile-owned
+/// credential artifacts (`auth.json`, `models_cache.json`,
+/// `installation_id`).
+///
+/// The sqlite `-wal`/`-shm` sidecars need no entries: sqlite resolves
+/// the main db symlink and creates its journals next to the resolved
+/// file, so shadowing the main db is sufficient. The sqlite basenames
+/// carry a schema-version suffix tied to the pinned codex; a codex
+/// version bump must re-verify these names.
+const SHADOW: &[ShadowEntry] = &[
+    ShadowEntry::dir("sessions"),
+    ShadowEntry::dir("shell_snapshots"),
+    ShadowEntry::dir("skills"),
+    ShadowEntry::dir("log"),
+    ShadowEntry::dir("tmp"),
+    ShadowEntry::file("config.toml"),
+    ShadowEntry::file("AGENTS.md"),
+    ShadowEntry::file("state_5.sqlite"),
+    ShadowEntry::file("goals_1.sqlite"),
+    ShadowEntry::file("logs_2.sqlite"),
+    ShadowEntry::file("memories_1.sqlite"),
+    ShadowEntry::file("queue_1.sqlite"),
+    ShadowEntry::file("thread_history_1.sqlite"),
+    ShadowEntry::dir("thread-writer-locks"),
+];
 
 /// The `web_search` mode the authored `config.toml` carries when
 /// `[engines.codex.settings]` sets none.
@@ -539,6 +565,10 @@ impl Engine for CodexEngine {
 
     fn extra_in_prompt(&self) -> bool {
         true
+    }
+
+    fn shadow_entries(&self) -> &'static [ShadowEntry] {
+        SHADOW
     }
 
     fn session_files(
