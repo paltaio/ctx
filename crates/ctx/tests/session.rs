@@ -448,7 +448,7 @@ async fn a_registered_opencode_engine_reserves_home_for_every_session() {
 }
 
 #[tokio::test]
-async fn a_registered_opencode_engine_seeds_its_provider_domain_into_every_policy() {
+async fn a_profiled_opencode_engine_seeds_its_provider_domain_into_the_policy() {
     let rig = rig(&[]);
     rig.manager
         .register_engine(Arc::new(OpencodeEngine::new()) as Arc<dyn Engine>);
@@ -456,6 +456,8 @@ async fn a_registered_opencode_engine_seeds_its_provider_domain_into_every_polic
     // A deny naming the provider domain is accepted but inert: the
     // provider class is evaluated ahead of deny in every mode.
     let mut spec = create_spec("do it");
+    spec.profiles
+        .insert("opencode".to_owned(), "default".to_owned());
     spec.egress = Some(EgressSpec {
         mode: None,
         allow: Vec::new(),
@@ -474,7 +476,7 @@ async fn a_registered_opencode_engine_seeds_its_provider_domain_into_every_polic
 }
 
 #[tokio::test]
-async fn a_registered_grok_engine_seeds_its_domain_union_into_every_policy() {
+async fn a_profiled_grok_engine_seeds_its_domain_union_into_the_policy() {
     let rig = rig(&[]);
     rig.manager
         .register_engine(Arc::new(GrokEngine::new()) as Arc<dyn Engine>);
@@ -482,6 +484,8 @@ async fn a_registered_grok_engine_seeds_its_domain_union_into_every_policy() {
     // A deny naming a provider domain is accepted but inert: the
     // provider class is evaluated ahead of deny in every mode.
     let mut spec = create_spec("do it");
+    spec.profiles
+        .insert("grok".to_owned(), "default".to_owned());
     spec.egress = Some(EgressSpec {
         mode: None,
         allow: Vec::new(),
@@ -490,7 +494,7 @@ async fn a_registered_grok_engine_seeds_its_domain_union_into_every_policy() {
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 
-    // The domain union over both credential kinds seeds every policy;
+    // The domain union over both credential kinds seeds the policy;
     // the seeding takes no profile-kind input.
     let policy = rig.manager.egress_policy(&sid).await.unwrap();
     for domain in ["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"] {

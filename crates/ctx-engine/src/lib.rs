@@ -96,8 +96,8 @@ pub trait Engine: Send + Sync {
         self.steer_advert()
     }
 
-    /// The provider endpoints this engine's CLI must reach; the union
-    /// across registered engines seeds every session's egress allowlist.
+    /// The provider endpoints this engine's CLI must reach. A session's
+    /// egress policy admits those of every engine the session can run.
     fn provider_domains(&self) -> Vec<String>;
 
     /// Builds the exec for one turn: a fresh conversation when the spec

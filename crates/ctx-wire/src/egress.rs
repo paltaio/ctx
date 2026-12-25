@@ -1,6 +1,6 @@
 //! The egress policy: which hosts and ports sandbox-originated traffic
-//! may reach. One session's policy is composed from every registered
-//! engine's provider domains, a mode, an allow list, and a deny list;
+//! may reach. One session's policy is composed from the provider domains
+//! of the engines it can run, a mode, an allow list, and a deny list;
 //! both the `ctx fetch` helper and the egress proxy consult the same
 //! type, so the two enforcement points cannot diverge.
 //!

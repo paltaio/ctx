@@ -57,7 +57,7 @@ pub use runner::{
     SandboxProcessRunner, SessionSandboxRunner,
 };
 
-use task::{Cmd, SessionSeed, Start};
+use task::{Cmd, EgressInputs, SessionSeed, Start};
 
 /// A session-manager failure. Spawn-cap violations are distinct variants
 /// so callers relay them precisely.
@@ -2090,27 +2090,28 @@ impl SessionManager {
         .await
     }
 
-    /// The session's egress policy. Providers are every registered
-    /// engine's domains; the mode is the session's explicit choice, the
-    /// daemon default, or allowlist; allow unions the daemon
-    /// `extra_allow`, the legacy `egress_extra`, the kit's per-server
-    /// egress entries, and the session's `egress.allow`, extended by
-    /// the session's base-URL env admissions; deny unions the daemon
-    /// and session lists.
+    /// The session's egress policy. Providers are the domains of the
+    /// profiled engines and the root engine, an unregistered one adding
+    /// nothing. The mode is the session's explicit choice, the daemon
+    /// default, or allowlist; allow unions the daemon `extra_allow`, the
+    /// legacy `egress_extra`, the kit's per-server egress entries, and
+    /// the session's `egress.allow`, extended by the session's base-URL
+    /// env admissions; deny unions the daemon and session lists.
     ///
     /// # Errors
     ///
     /// Returns an error for a missing session.
     pub async fn egress_policy(&self, sid: &str) -> Result<EgressPolicy, SessionError> {
-        let (egress, extra, admissions) =
-            self.command(sid, |reply| Cmd::EgressSpec { reply }).await?;
-        let providers: Vec<String> = {
-            let engines = self.engines_lock();
-            engines
-                .values()
-                .flat_map(|engine| engine.provider_domains())
-                .collect()
-        };
+        let EgressInputs {
+            engines,
+            egress,
+            extra,
+            admissions,
+        } = self.command(sid, |reply| Cmd::EgressSpec { reply }).await?;
+        let providers = self
+            .profile_engines(engines.iter())
+            .into_values()
+            .flat_map(|engine| engine.provider_domains());
         let egress = egress.unwrap_or_default();
         let mode = egress.mode.or(self.config.egress_mode).unwrap_or_default();
         let mut allow = self.config.egress_extra.clone();
@@ -2565,8 +2566,8 @@ impl SessionManager {
         self.tokens.find(sid, agent)
     }
 
-    /// The registered adapter for each named engine, for the engines a
-    /// session's profiles map names; unregistered names are skipped.
+    /// The registered adapter for each named engine; unregistered names
+    /// are skipped.
     fn profile_engines<'a>(
         &self,
         names: impl Iterator<Item = &'a String>,

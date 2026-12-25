@@ -250,12 +250,9 @@ pub(super) enum Cmd {
         payload: Value,
         reply: Reply<()>,
     },
-    /// The session's egress inputs: the `egress` policy object, the
-    /// create-fixed allow extras (the legacy `egress_extra` list plus
-    /// the kit's per-server egress entries), and the current base-URL
-    /// env admissions.
+    /// The session's egress inputs.
     EgressSpec {
-        reply: Reply<(Option<EgressSpec>, Vec<String>, Vec<EnvAdmission>)>,
+        reply: Reply<EgressInputs>,
     },
     HelperToolStarted {
         agent: String,
@@ -377,6 +374,20 @@ pub(super) enum Cmd {
         specs: Vec<ToolSpec>,
         reply: Reply<()>,
     },
+}
+
+/// What a session contributes to its egress policy.
+pub(super) struct EgressInputs {
+    /// The profiled engines and the root engine, by name; a name may
+    /// repeat. Only a profiled engine has its binary, profile, and state
+    /// mounted, so an agent on any other cannot run.
+    pub engines: Vec<String>,
+    pub egress: Option<EgressSpec>,
+    /// The create-fixed allow entries: the legacy `egress_extra` list
+    /// plus the kit's per-server egress entries.
+    pub extra: Vec<String>,
+    /// The current base-URL env admissions.
+    pub admissions: Vec<EnvAdmission>,
 }
 
 /// Everything a new session task starts from.
@@ -3245,11 +3256,19 @@ impl SessionTask {
                             .flat_map(|server| server.egress.iter().cloned()),
                     );
                 }
-                let _ = reply.send(Ok((
-                    self.meta.config.egress.clone(),
+                let config = &self.meta.config;
+                let engines = config
+                    .profiles
+                    .keys()
+                    .chain([&config.engine])
+                    .cloned()
+                    .collect();
+                let _ = reply.send(Ok(EgressInputs {
+                    engines,
+                    egress: config.egress.clone(),
                     extra,
-                    self.env_admissions.clone(),
-                )));
+                    admissions: self.env_admissions.clone(),
+                }));
             }
             Cmd::HelperToolStarted {
                 agent,
