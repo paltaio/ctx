@@ -466,6 +466,8 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
                 rate_backoff: 0,
                 overload_waited_s: 0,
                 overload_backoff: 0,
+                input_turn: None,
+                unanchored: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),

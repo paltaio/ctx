@@ -186,6 +186,8 @@ fn fake_root(engine_session: &str) -> AgentMeta {
         rate_backoff: 0,
         overload_waited_s: 0,
         overload_backoff: 0,
+        input_turn: None,
+        unanchored: Vec::new(),
     }
 }
 
@@ -2005,6 +2007,8 @@ fn overdue_wait(state: SessionState) -> SessionMeta {
                 kind: "rate_limit".into(),
                 due_ms: ctx::engine::now_unix_ms() - 5_000,
                 charged_s: 60,
+                undelivered: 0,
+                nudge: None,
             }),
             rate_waited_s: 100,
             rate_backoff: 1,

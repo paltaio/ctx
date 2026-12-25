@@ -484,6 +484,8 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         rate_backoff: 0,
         overload_waited_s: 0,
         overload_backoff: 0,
+        input_turn: None,
+        unanchored: Vec::new(),
     };
     let meta = SessionMeta {
         owner: None,

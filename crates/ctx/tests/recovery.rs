@@ -71,6 +71,8 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 rate_backoff: 0,
                 overload_waited_s: 0,
                 overload_backoff: 0,
+                input_turn: None,
+                unanchored: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -903,6 +905,8 @@ fn waiting_meta(state: SessionState, due_ms: i64) -> SessionMeta {
         kind: "rate_limit".to_owned(),
         due_ms,
         charged_s: 500,
+        undelivered: 0,
+        nudge: None,
     });
     row.rate_waited_s = 700;
     row.rate_backoff = 3;

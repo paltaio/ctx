@@ -269,9 +269,12 @@ pub struct SessionSteer {
 /// Queues a batch of user turns for one agent, one queue entry per
 /// message (empty messages skipped), and starts a turn on the queued
 /// input when the agent is idle; an empty batch runs input already
-/// queued. The binding fields bind every entry the request queues, as on
-/// [`SessionSend`]; an empty batch carrying one queues a binding entry,
-/// applied when it reaches a drain.
+/// queued, what an interrupted retry left there included. The binding
+/// fields bind every entry the request queues, as on [`SessionSend`]; an
+/// empty batch carrying one queues a binding entry, applied when it
+/// reaches a drain. It starts no turn for input an interrupt left queued,
+/// but can run other queued input: what a finished agent kept, or the
+/// input of a wait the binding escapes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRun {
     pub session: String,

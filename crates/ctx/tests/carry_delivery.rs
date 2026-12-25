@@ -897,10 +897,10 @@ async fn a_lost_stored_session_at_switch_back_retries_with_a_full_replay() {
     assert!(replay.contains(REPLAY_BEGIN), "got {replay}");
     assert!(replay.contains("alpha early work"), "got {replay}");
     assert!(replay.contains("beta interim"), "got {replay}");
-    assert!(replay.contains("back to alpha"), "got {replay}");
+    assert_eq!(replay.matches("back to alpha").count(), 1, "got {replay}");
     assert!(
-        replay.contains("Continue the task from where it stopped."),
-        "the continuation nudge follows the replay: {replay}"
+        replay.ends_with("\n\nback to alpha"),
+        "the send that never arrived follows the replay: {replay}"
     );
 
     // One record per delivered replay: beta's first-switch replay, the
@@ -1241,6 +1241,8 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
                 rate_backoff: 0,
                 overload_waited_s: 0,
                 overload_backoff: 0,
+                input_turn: None,
+                unanchored: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),
@@ -1534,16 +1536,16 @@ async fn a_spawn_failure_retry_re_renders_the_same_bridge_slice() {
     }
     let (bridge, rest) = a[2].prompt.split_once(BRIDGE_END).unwrap();
     assert!(
-        bridge.contains("back to alpha"),
-        "the consumed send renders inside the retry's bridge: {bridge}"
+        !bridge.contains("back to alpha"),
+        "the send is the retry's prompt, not history: {bridge}"
     );
     assert!(
-        rest.ends_with("Continue the task from where it stopped."),
-        "the continuation nudge follows the bridge: {rest}"
+        rest.ends_with("\n\nback to alpha"),
+        "the send that never arrived follows the bridge: {rest}"
     );
     // The attempt that never ran delivered nothing and records nothing;
     // the retry's bridge starts at the same mark and reads through the
-    // failed turn's consumed send.
+    // failed turn.
     let carried = carries(&events);
     assert_eq!(
         carried.len(),
@@ -2042,6 +2044,62 @@ async fn a_codex_replay_thread_reaches_the_projection_only_with_its_delivery() {
         "the carrying turn is still running"
     );
     wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+}
+
+#[tokio::test]
+async fn an_input_interrupted_before_its_carry_arrived_is_carried_back() {
+    let turn = |text: &str| {
+        lines(&[
+            session_line("alpha-s1"),
+            final_line(text),
+            EXIT_OK.to_owned(),
+        ])
+    };
+    let scripts = [turn("phase one"), turn("phase two")];
+    let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &scripts);
+    let beta = ScriptEngine::app_server_named(
+        "beta",
+        &[lines(&[
+            r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+            r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#,
+            "#stderr inject not acked",
+            "#sleep 30000",
+        ])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let switch = |text, engine| {
+        let model = Some("fake-1");
+        rig.manager
+            .send(&sid, None, text, model, None, Some(engine), true, false)
+    };
+    switch("over to beta", "beta").await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Log(Log { message, .. }) if message.contains("not acked")))
+    })
+    .await;
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    switch("back to alpha", "alpha").await.unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+
+    let spec = &alpha.specs()[1];
+    assert_eq!(spec.engine_session.as_deref(), Some("alpha-s1"));
+    let prompt = &spec.prompt;
+    assert!(prompt.contains(BRIDGE_BEGIN), "got {prompt}");
+    assert_eq!(prompt.matches("over to beta").count(), 1, "got {prompt}");
 }
 
 /// App-server lines answering a watched codex turn on `thread` through

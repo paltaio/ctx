@@ -5,7 +5,8 @@
 //! the fake engine and an in-memory driver), so killing it severs the
 //! WS connection the way a real daemon death does; the restart reuses
 //! the state dir and port, and startup reconciliation adopts the
-//! orphaned session so a send resumes its stream.
+//! orphaned session so a send resumes its stream. The same daemon killed
+//! while a turn waits to send its input again sends it after the restart.
 
 #![expect(
     clippy::unwrap_used,
@@ -18,7 +19,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use ctx::wire::{AccountAssign, EventFrame, KeyCreate, KeyCreateOk, ProfileCreate, Request};
+use ctx::store::{AgentMeta, FsStore, Store};
+use ctx::wire::{
+    AccountAssign, Event, EventFrame, KeyCreate, KeyCreateOk, ProfileCreate, Request, SessionCreate,
+};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
@@ -66,7 +70,7 @@ fn free_port() -> u16 {
 /// Boots the fake daemon over the state dir and waits until both its
 /// listeners answer; `adopt` names the session and container startup
 /// reconciliation recovers.
-async fn spawn_daemon(dir: &Path, port: u16, adopt: Option<(&str, &str)>) -> Child {
+async fn spawn_daemon(dir: &Path, port: u16, script: &str, adopt: Option<(&str, &str)>) -> Child {
     let mut cmd = tokio::process::Command::new(daemon_bin());
     cmd.arg("--state-dir")
         .arg(dir.join("state"))
@@ -74,7 +78,7 @@ async fn spawn_daemon(dir: &Path, port: u16, adopt: Option<(&str, &str)>) -> Chi
         .arg(dir.join("ctx.sock"))
         .arg("--ws")
         .arg(format!("127.0.0.1:{port}"))
-        .env("CTX_FAKE_SCRIPT", SCRIPT)
+        .env("CTX_FAKE_SCRIPT", script)
         .kill_on_drop(true);
     if let Some((sid, container)) = adopt {
         cmd.arg("--adopt")
@@ -186,7 +190,7 @@ fn is_log(event: &EventFrame, message: &str) -> bool {
 async fn an_attach_stream_resumes_gaplessly_across_a_daemon_restart() {
     let dir = TempDir::new().unwrap();
     let port = free_port();
-    let mut daemon = spawn_daemon(dir.path(), port, None).await;
+    let mut daemon = spawn_daemon(dir.path(), port, SCRIPT, None).await;
     let socket = dir.path().join("ctx.sock");
 
     // Keyed creates resolve profile "default" through its account
@@ -245,7 +249,7 @@ async fn an_attach_stream_resumes_gaplessly_across_a_daemon_restart() {
 
     // Same state dir, same port; discovery reports the session's
     // container so reconciliation orphans and adopts it.
-    let daemon = spawn_daemon(dir.path(), port, Some((&sid, "sb1"))).await;
+    let daemon = spawn_daemon(dir.path(), port, SCRIPT, Some((&sid, "sb1"))).await;
     let out = cli(
         dir.path(),
         port,
@@ -301,4 +305,72 @@ async fn an_attach_stream_resumes_gaplessly_across_a_daemon_restart() {
         "an output leaked the key: {stderr}"
     );
     drop(daemon);
+}
+
+/// Polls the stored root row until it matches.
+async fn wait_root_row(store: &FsStore, sid: &str, pred: impl Fn(&AgentMeta) -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !store
+        .read_meta(sid)
+        .is_ok_and(|meta| meta.agents.get("a1").is_some_and(&pred))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting on the root row"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_killed_daemon_sends_undelivered_input_again_once_restarted() {
+    let dir = TempDir::new().unwrap();
+    let port = free_port();
+    let undelivered = concat!(
+        "{\"input_undelivered\":true}\n",
+        "{\"overload\":{\"detail\":\"busy\"}}\n",
+        "{\"exit\":\"failed\"}\n",
+    );
+    let mut daemon = spawn_daemon(dir.path(), port, undelivered, None).await;
+    let socket = dir.path().join("ctx.sock");
+    let profile = ProfileCreate {
+        engine: "fake".into(),
+        name: "default".into(),
+        kind: None,
+    };
+    host_ok(&socket, "pc", &Request::ProfileCreate(profile)).await;
+    let create = SessionCreate {
+        engine: "fake".to_owned(),
+        model: Some("fake-1".to_owned()),
+        prompt: "do the work".to_owned(),
+        profiles: [("fake".to_owned(), "default".to_owned())].into(),
+        ..SessionCreate::default()
+    };
+    host_ok(&socket, "sc", &Request::SessionCreate(Box::new(create))).await;
+    let store = FsStore::open(dir.path().join("state")).unwrap();
+    let sid = "s1";
+    wait_root_row(&store, sid, |row| row.retry.is_some()).await;
+    daemon.kill().await.unwrap();
+
+    // The wait is over by the time the next daemon starts.
+    let mut meta = store.read_meta(sid).unwrap();
+    let row = meta.agents.get_mut("a1").unwrap();
+    row.retry.as_mut().unwrap().due_ms = 0;
+    store.write_meta(sid, &meta).unwrap();
+    let completes = "{\"final\":\"worked\"}\n{\"exit\":\"completed\"}\n";
+    let mut daemon = spawn_daemon(dir.path(), port, completes, Some((sid, "sb1"))).await;
+    wait_root_row(&store, sid, |row| row.status.is_some()).await;
+    daemon.kill().await.unwrap();
+
+    let events = store.events_after(sid, 0).unwrap();
+    let work = events.iter().find(|e| e.r#type == "agent.input").unwrap();
+    let turns: Vec<(bool, Option<Vec<u64>>)> = events
+        .iter()
+        .filter_map(|e| match Event::decode(&e.r#type, &e.data).unwrap() {
+            Event::TurnStarted(turn) => Some((turn.nudge, turn.inputs)),
+            _ => None,
+        })
+        .collect();
+    let sent = (false, Some(vec![work.seq]));
+    assert_eq!(turns, [sent.clone(), sent]);
 }

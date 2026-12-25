@@ -946,8 +946,15 @@ pub struct TurnOutcome {
     /// A failed turn whose engine error names a lost conversation: the
     /// resumed engine session no longer exists engine-side. The session
     /// layer clears the stored id, retries on a fresh conversation, and
-    /// logs the discontinuity.
+    /// logs the discontinuity. On a resumed turn it implies
+    /// `input_undelivered`.
     pub lost_session: bool,
+    /// The turn's prompt never reached the engine's conversation. When the
+    /// turn dies, the session layer sends the same input again instead of a
+    /// nudge and forgets an engine session first seen in the turn. Set only
+    /// when that is certain: input that did arrive would be delivered twice.
+    /// A completed or cancelled turn ignores it.
+    pub input_undelivered: bool,
     /// The engine-reported session-cumulative totals at turn end, for
     /// engines whose report is cumulative across invocations of one
     /// engine session; `usage` stays the per-turn figure. `None` when

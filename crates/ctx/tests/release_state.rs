@@ -156,6 +156,8 @@ async fn a_release_state_dir_opens_with_its_sessions_keys_and_links() {
             kind: "rate_limit".to_owned(),
             due_ms: RETRY_DUE_MS,
             charged_s: 60,
+            undelivered: 0,
+            nudge: None,
         })
     );
     hold_retry(&state_dir);

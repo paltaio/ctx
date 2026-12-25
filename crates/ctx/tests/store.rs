@@ -8,8 +8,8 @@ use std::path::Path;
 
 use ctx::engine::TurnUsage;
 use ctx::store::{
-    AgentMeta, Binding, ForkAnchor, FsStore, QueuedInput, RetryMeta, SessionMeta, Store,
-    StoreError, UsageBaseline,
+    AgentMeta, Binding, ForkAnchor, FsStore, InputTurnMeta, QueuedInput, RetryMeta, SessionMeta,
+    Store, StoreError, UsageBaseline,
 };
 use ctx::wire::{Event, Log, SessionCreate, SessionState};
 use tempfile::TempDir;
@@ -156,6 +156,8 @@ fn meta_rewrite_on_state_change_is_atomic() {
             rate_backoff: 0,
             overload_waited_s: 0,
             overload_backoff: 0,
+            input_turn: None,
+            unanchored: Vec::new(),
         },
     );
     store.write_meta("s1", &updated).unwrap();
@@ -232,6 +234,8 @@ fn agent_meta_without_effort_deserializes_with_none() {
             rate_backoff: 0,
             overload_waited_s: 0,
             overload_backoff: 0,
+            input_turn: None,
+            unanchored: Vec::new(),
         },
     );
     store.create_session("s1", &meta).unwrap();
@@ -388,6 +392,8 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         rate_backoff: 0,
         overload_waited_s: 0,
         overload_backoff: 0,
+        input_turn: None,
+        unanchored: Vec::new(),
     }
 }
 
@@ -563,6 +569,8 @@ fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_e
         kind: "rate_limit".to_owned(),
         due_ms: 1_790_000_000_123,
         charged_s: 120,
+        undelivered: 0,
+        nudge: None,
     });
     agent.rate_waited_s = 180;
     agent.rate_backoff = 2;
@@ -609,6 +617,45 @@ fn a_pending_retry_and_its_counters_round_trip_and_old_meta_without_them_loads_e
     for key in RETRY_FIELDS {
         assert!(value["agents"]["a1"].get(key).is_none(), "{key} written");
     }
+}
+
+#[test]
+fn undelivered_input_round_trips_and_is_omitted_when_there_is_none() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut agent = agent_meta(BTreeMap::new());
+    agent.retry = Some(RetryMeta {
+        kind: "overload".to_owned(),
+        due_ms: 5,
+        charged_s: 30,
+        undelivered: 2,
+        nudge: Some("result".to_owned()),
+    });
+    agent.input_turn = Some(InputTurnMeta {
+        seq: 9,
+        joined: vec![4],
+        completed: true,
+    });
+    agent.unanchored = vec![7];
+    let mut meta = meta();
+    meta.agents.insert("a1".into(), agent);
+    store.create_session("s1", &meta).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap(), meta);
+
+    let agent = meta.agents.get_mut("a1").unwrap();
+    let retry = agent.retry.as_mut().unwrap();
+    (retry.undelivered, retry.nudge) = (0, None);
+    agent.input_turn = None;
+    agent.unanchored = Vec::new();
+    store.write_meta("s1", &meta).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap(), meta);
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let row = &value["agents"]["a1"];
+    assert!(row.get("input_turn").is_none());
+    assert!(row.get("unanchored").is_none());
+    assert!(row["retry"].get("undelivered").is_none());
+    assert!(row["retry"].get("nudge").is_none());
 }
 
 #[test]

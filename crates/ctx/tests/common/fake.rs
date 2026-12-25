@@ -3,9 +3,9 @@
 //! rig wiring manager, harness, and store over a temp dir, script
 //! builders for the `ctx-fake-engine` CLI, and event-log polling.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use ctx::session::{
 };
 use ctx::store::{AgentMeta, FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
 use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 /// An engine whose turns play queued scripts through the fake engine CLI,
 /// recording every [`TurnSpec`] it is asked to run.
@@ -754,6 +754,10 @@ impl TurnParser for SteerRecordingParser {
 pub(crate) struct RecordingRunner {
     inner: LocalProcessRunner,
     specs: Mutex<Vec<ExecSpec>>,
+    /// The numbers of the spawns that fail, counted from 1.
+    failing: Mutex<BTreeSet<usize>>,
+    /// The names of the open gates.
+    gates: watch::Sender<BTreeSet<String>>,
     fail_next: AtomicBool,
     park_next: AtomicBool,
     /// A file to snapshot at each spawn, with the snapshots taken.
@@ -762,10 +766,12 @@ pub(crate) struct RecordingRunner {
 }
 
 impl RecordingRunner {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             inner: LocalProcessRunner::with_bin_dir(bin_dir()),
             specs: Mutex::new(Vec::new()),
+            failing: Mutex::new(BTreeSet::new()),
+            gates: watch::Sender::new(BTreeSet::new()),
             fail_next: AtomicBool::new(false),
             park_next: AtomicBool::new(false),
             probe: Mutex::new(None),
@@ -775,6 +781,19 @@ impl RecordingRunner {
 
     pub(crate) fn specs(&self) -> Vec<ExecSpec> {
         self.specs.lock().unwrap().clone()
+    }
+
+    /// Makes the spawn with that number, counted from 1, fail as
+    /// [`Self::fail_next_spawn`] does.
+    pub(crate) fn fail_spawn(&self, number: usize) {
+        self.failing.lock().unwrap().insert(number);
+    }
+
+    /// Lets every turn past its [`gate_line`] of that name.
+    pub(crate) fn open_gate(&self, name: &str) {
+        self.gates.send_modify(|open| {
+            open.insert(name.to_owned());
+        });
     }
 
     /// Makes the next spawn fail before a process exists, so that turn
@@ -815,14 +834,71 @@ impl ProcessRunner for RecordingRunner {
             let content = std::fs::read_to_string(path).ok();
             self.probed.lock().unwrap().push(content);
         }
-        self.specs.lock().unwrap().push(spec.clone());
-        if self.fail_next.swap(false, Ordering::SeqCst) {
+        let number = {
+            let mut specs = self.specs.lock().unwrap();
+            specs.push(spec.clone());
+            specs.len()
+        };
+        if self.failing.lock().unwrap().contains(&number)
+            || self.fail_next.swap(false, Ordering::SeqCst)
+        {
             return Err(ProcessError::NoProcess);
         }
         if self.park_next.swap(false, Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
-        self.inner.spawn(sid, spec).await
+        Ok(Box::new(GatedProcess {
+            inner: self.inner.spawn(sid, spec).await?,
+            gates: self.gates.subscribe(),
+            closed: None,
+        }))
+    }
+}
+
+/// A script line that holds the turn's output back until the test opens
+/// the gate with [`RecordingRunner::open_gate`]. The parser never sees it.
+pub(crate) fn gate_line(name: &str) -> String {
+    format!("{GATE}{name}")
+}
+
+const GATE: &str = "gate ";
+
+struct GatedProcess {
+    inner: Box<dyn RunningProcess>,
+    gates: watch::Receiver<BTreeSet<String>>,
+    /// The gate the output has reached.
+    closed: Option<String>,
+}
+
+#[async_trait]
+impl RunningProcess for GatedProcess {
+    async fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError> {
+        loop {
+            // The turn loop drops this future at will, so a gate stays
+            // recorded until it is open.
+            if let Some(name) = &self.closed {
+                let opened = self.gates.wait_for(|open| open.contains(name)).await;
+                drop(opened.unwrap());
+                self.closed = None;
+            }
+            let line = self.inner.next_line().await?;
+            match line.as_ref().and_then(|line| line.text.strip_prefix(GATE)) {
+                Some(name) => self.closed = Some(name.to_owned()),
+                None => return Ok(line),
+            }
+        }
+    }
+
+    async fn write_stdin(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.write_stdin(bytes).await
+    }
+
+    async fn wait(&mut self) -> std::io::Result<bool> {
+        self.inner.wait().await
+    }
+
+    async fn terminate(&mut self) {
+        self.inner.terminate().await;
     }
 }
 
@@ -1032,9 +1108,10 @@ pub(crate) fn two_engine_spec(prompt: &str, other: &str) -> SessionCreate {
 }
 
 /// A [`Store`] decorator that forces the two event-log failures the broken
-/// path guards against: an event append and a raw-log open. Each is armed
-/// independently through an atomic toggle; every other method delegates to
-/// the inner filesystem store, so reads and meta writes stay real.
+/// path guards against: an event append and a raw-log open. It can also
+/// stand in for a daemon killed at a chosen event, and hand out a raw log
+/// over any writer. Each is armed on its own; everything else delegates to
+/// the inner filesystem store.
 pub(crate) struct FaultStore {
     inner: Arc<FsStore>,
     fail_append: AtomicBool,
@@ -1042,6 +1119,22 @@ pub(crate) struct FaultStore {
     fail_from_rate_limited: AtomicBool,
     fail_raw: AtomicBool,
     cap_next_events_after: Mutex<Option<u64>>,
+    crash_at: Mutex<Option<Crash>>,
+    crashed: AtomicBool,
+    next_raw: Mutex<Option<Box<dyn std::io::Write + Send>>>,
+    fail_next_scan: AtomicBool,
+    /// How many more turn starts have their queue write fail.
+    failing_drains: AtomicUsize,
+    fail_next_meta: AtomicBool,
+}
+
+/// Where the daemon dies.
+#[derive(Clone, Copy)]
+struct Crash {
+    /// Accepts the event it dies at.
+    pick: fn(&Event) -> bool,
+    /// Whether that event is stored.
+    stored: bool,
 }
 
 impl FaultStore {
@@ -1052,7 +1145,48 @@ impl FaultStore {
             fail_from_rate_limited: AtomicBool::new(false),
             fail_raw: AtomicBool::new(false),
             cap_next_events_after: Mutex::new(None),
+            crash_at: Mutex::new(None),
+            crashed: AtomicBool::new(false),
+            next_raw: Mutex::new(None),
+            fail_next_scan: AtomicBool::new(false),
+            failing_drains: AtomicUsize::new(0),
+            fail_next_meta: AtomicBool::new(false),
         })
+    }
+
+    /// Stores nothing from the first event `pick` accepts on, as if the
+    /// daemon was killed just before it.
+    pub(crate) fn crash_before(&self, pick: fn(&Event) -> bool) {
+        *self.crash_at.lock().unwrap() = Some(Crash {
+            pick,
+            stored: false,
+        });
+    }
+
+    /// Stores nothing after the first event `pick` accepts, as if the
+    /// daemon was killed right after it.
+    pub(crate) fn crash_after(&self, pick: fn(&Event) -> bool) {
+        *self.crash_at.lock().unwrap() = Some(Crash { pick, stored: true });
+    }
+
+    pub(crate) fn crashed(&self) -> bool {
+        self.crashed.load(Ordering::SeqCst)
+    }
+
+    /// Writes the next turn's raw log to `out`.
+    pub(crate) fn write_next_raw_to(&self, out: impl std::io::Write + Send + 'static) {
+        *self.next_raw.lock().unwrap() = Some(Box::new(out));
+    }
+
+    /// Makes the next [`Store::scan_events`] fail.
+    pub(crate) fn fail_next_scan(&self) {
+        self.fail_next_scan.store(true, Ordering::SeqCst);
+    }
+
+    /// Makes the first meta write after each of the next `turns`
+    /// `turn.started` events fail; zero ends it.
+    pub(crate) fn fail_drain_writes(&self, turns: usize) {
+        self.failing_drains.store(turns, Ordering::SeqCst);
     }
 
     /// Makes every later [`Store::append_event`] fail.
@@ -1096,10 +1230,29 @@ impl Store for FaultStore {
     }
 
     fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        if self.crashed() || self.fail_next_meta.swap(false, Ordering::SeqCst) {
+            return Err(injected_fault());
+        }
         self.inner.write_meta(sid, meta)
     }
 
     fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        if self.crashed() {
+            return Err(injected_fault());
+        }
+        let crash = *self.crash_at.lock().unwrap();
+        if let Some(crash) = crash.filter(|crash| (crash.pick)(event)) {
+            if crash.stored {
+                self.inner.append_event(sid, event)?;
+            }
+            self.crashed.store(true, Ordering::SeqCst);
+            return Err(injected_fault());
+        }
+        let left = self.failing_drains.load(Ordering::SeqCst);
+        if left > 0 && matches!(event, Event::TurnStarted(_)) {
+            self.failing_drains.store(left - 1, Ordering::SeqCst);
+            self.fail_next_meta.store(true, Ordering::SeqCst);
+        }
         if self.fail_from_rate_limited.load(Ordering::SeqCst)
             && matches!(event, Event::RateLimited(_))
         {
@@ -1124,6 +1277,9 @@ impl Store for FaultStore {
         sid: &str,
         visit: &mut dyn FnMut(EventFrame) -> bool,
     ) -> Result<(), StoreError> {
+        if self.fail_next_scan.swap(false, Ordering::SeqCst) {
+            return Err(injected_fault());
+        }
         self.inner.scan_events(sid, visit)
     }
 
@@ -1142,6 +1298,9 @@ impl Store for FaultStore {
     fn create_raw_turn(&self, sid: &str, turn: &str) -> Result<RawTurn, StoreError> {
         if self.fail_raw.load(Ordering::SeqCst) {
             return Err(injected_fault());
+        }
+        if let Some(out) = self.next_raw.lock().unwrap().take() {
+            return Ok(RawTurn::new(PathBuf::from(turn), out));
         }
         self.inner.create_raw_turn(sid, turn)
     }

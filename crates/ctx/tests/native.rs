@@ -727,6 +727,8 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         rate_backoff: 0,
         overload_waited_s: 0,
         overload_backoff: 0,
+        input_turn: None,
+        unanchored: Vec::new(),
     };
     let meta = SessionMeta {
         owner: None,

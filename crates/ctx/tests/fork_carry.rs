@@ -761,15 +761,16 @@ async fn the_forks_own_unconsumed_send_stays_out_of_its_full_replay() {
     assert_eq!(delivery, Delivery::Queued);
     wait_until(&r.store, &sid, |events| completions(events) == 2).await;
 
-    // The retry's replay renders the consumed send but not the note
-    // still awaiting a turn: the drop covers the fork's own slice.
+    // The retry sends the lost send after the replay, and leaves out the
+    // note still awaiting a turn: the drop covers the fork's own slice.
     let a = alpha.specs();
     let retry = &a[3];
     assert_eq!(retry.engine_session, None, "the retry starts fresh");
-    let (replay, _) = retry.prompt.split_once(REPLAY_END).unwrap();
+    let (replay, rest) = retry.prompt.split_once(REPLAY_END).unwrap();
     assert!(replay.contains("parent groundwork"), "got {replay}");
-    assert!(replay.contains("keep going"), "got {replay}");
-    assert!(!replay.contains("parting note"), "got {replay}");
+    assert!(!replay.contains("keep going"), "got {replay}");
+    assert!(rest.ends_with("\n\nkeep going"), "got {rest}");
+    assert!(!retry.prompt.contains("parting note"), "got {rest}");
 }
 
 #[tokio::test]

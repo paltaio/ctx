@@ -303,8 +303,11 @@ pub struct TurnStarted {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nudge: bool,
     /// The seqs of the `agent.input` rows a draining turn consumes, in
-    /// queue order. Omitted on nudge turns and on a drained batch holding
-    /// an entry queued before entries recorded their row's seq.
+    /// queue order. A retry of input that never reached the engine lists
+    /// the seqs of the turn that first drained it again, also when nudge
+    /// turns, which list none, ran in between. Omitted on nudge turns and
+    /// on a drained batch holding an entry queued before entries recorded
+    /// their row's seq.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<u64>>,
 }
@@ -313,12 +316,15 @@ pub struct TurnStarted {
 /// one per delivered carry, emitted at delivery - after the carrying
 /// turn's [`TurnStarted`] and before any text, reasoning, or tool event
 /// of that turn - never throttled, and fired even when the elision is
-/// empty. A turn that never delivers its carry emits none, and a
-/// switch-back that resumes the stored session untouched carries
-/// nothing. The carry text itself is never recorded; re-rendering the
-/// recorded slice under these figures reconstructs it. An event without
-/// `delivery` predates the range and channel fields: it was delivered
-/// in the prompt and emitted before its turn's [`TurnStarted`].
+/// empty. A turn that never delivers its carry emits none, except that a
+/// carry in the prompt counts as delivered once the process started: when
+/// that prompt turns out not to have reached the engine, the retry
+/// delivers the slice again with a record of its own. A switch-back that
+/// resumes the stored session untouched carries nothing. The carry text
+/// itself is never recorded; re-rendering the recorded slice under these
+/// figures reconstructs it. An event without `delivery` predates the
+/// range and channel fields: it was delivered in the prompt and emitted
+/// before its turn's [`TurnStarted`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCarry {
     pub agent_id: String,

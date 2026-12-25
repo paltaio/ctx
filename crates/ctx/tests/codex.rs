@@ -1452,6 +1452,35 @@ fn the_stderr_feed_classifies_lines_and_raises_the_lost_signal() {
     assert_eq!(outcome.end, None);
 }
 
+/// What codex logs on stderr as it exits after a turn it was stopped in.
+const RECORDING_FAILED: &str = "2026-12-25T04:29:53.354244Z ERROR codex_core::session: failed \
+    to record rollout items: thread 019f0000-0000-7000-8000-000000000000 not found";
+
+#[test]
+fn a_thread_that_opened_is_not_lost_whatever_stderr_says() {
+    let opened = r#"{"type":"thread.started","thread_id":"019f0000-0000-7000-8000-000000000000"}"#;
+    // The two streams are read apart, so either line can come first.
+    for stderr_first in [false, true] {
+        let mut parser = CodexParser::default();
+        if stderr_first {
+            parser.feed_stderr_line(RECORDING_FAILED);
+        }
+        parser.feed_line(opened);
+        parser.feed_line(r#"{"type":"turn.started"}"#);
+        if !stderr_first {
+            let events = parser.feed_stderr_line(RECORDING_FAILED);
+            assert!(matches!(events.as_slice(), [Event::Log(_)]));
+        }
+        let outcome = Box::new(parser).finish();
+        assert_eq!(outcome.end, Some(TurnEnd::Interrupted));
+        assert!(!outcome.lost_session, "stderr first: {stderr_first}");
+    }
+
+    let mut drive = started_drive();
+    drive.feed_stderr_line(RECORDING_FAILED);
+    assert!(!Box::new(drive).finish().lost_session);
+}
+
 fn profile_in(dir: &Path) -> ctx::engine::Profile {
     ctx::engine::Profile {
         name: "default".to_owned(),

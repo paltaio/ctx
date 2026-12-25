@@ -1952,6 +1952,8 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[derive(Debug, Default)]
 pub struct CodexParser {
     outcome: TurnOutcome,
+    /// Whether stderr named a thread that does not exist.
+    missing_stderr: bool,
     /// Tool calls already announced, by call id.
     tools_started: Vec<String>,
     /// The last fatal error message logged, so a `turn.failed` restating
@@ -2055,9 +2057,7 @@ impl TurnParser for CodexParser {
         // not the JSON stream: `Error: thread/resume: thread/resume
         // failed: no rollout found for thread id <id> (code -32600)`,
         // then exit 1 with no terminal stdout event.
-        if is_lost_session(&strip_ansi(line)) {
-            self.outcome.lost_session = true;
-        }
+        self.missing_stderr |= is_lost_session(&strip_ansi(line));
         stderr_event(line).into_iter().collect()
     }
 
@@ -2099,6 +2099,9 @@ impl CodexParser {
 
     fn into_outcome(self) -> TurnOutcome {
         let mut outcome = self.outcome;
+        // Codex also logs a thread as not found when it stops and can no
+        // longer record it. A thread the stream opened was there to resume.
+        outcome.lost_session |= self.missing_stderr && outcome.engine_session.is_none();
         if outcome.final_text.is_none() {
             outcome.final_text = self.async_text;
         }

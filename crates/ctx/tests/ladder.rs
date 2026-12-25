@@ -435,6 +435,8 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 rate_backoff: 0,
                 overload_waited_s: 0,
                 overload_backoff: 0,
+                input_turn: None,
+                unanchored: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),

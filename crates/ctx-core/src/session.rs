@@ -616,6 +616,8 @@ impl ForkStaging {
             rate_backoff: 0,
             overload_waited_s: 0,
             overload_backoff: 0,
+            input_turn: None,
+            unanchored: Vec::new(),
         }
     }
 

@@ -188,6 +188,34 @@ pub struct AgentMeta {
     /// each one step of the capacity backoff; restored on adoption.
     #[serde(default, skip_serializing_if = "is_default")]
     pub overload_backoff: u32,
+    /// The agent's last turn that carried input, written with the queue it
+    /// drained and dropped when that input goes back to the queue. An
+    /// agent stored without one is only nudged after a restart, until its
+    /// next input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_turn: Option<InputTurnMeta>,
+    /// The seqs of the root's `usage` events past its newest anchor whose
+    /// turns never reached the engine. A fork does not take one for a
+    /// conversation boundary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unanchored: Vec<u64>,
+}
+
+/// Which turn last carried an agent's input. That input goes out again,
+/// read back from the rows the turn listed, when a later nudge turn does
+/// not reach the engine: before any turn has completed, in any case; from
+/// then on, only when the engine's conversation is gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputTurnMeta {
+    /// The seq of its `turn.started`.
+    pub seq: u64,
+    /// The seqs it listed without sending their text: terminal notices a
+    /// join had delivered. Their rows still hold the text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joined: Vec<u64>,
+    /// Whether a turn has completed since.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub completed: bool,
 }
 
 /// A pending retry as the agent row records it. The nudge its turn
@@ -204,6 +232,16 @@ pub struct RetryMeta {
     /// `rate_waited_s` or `overload_waited_s`, refunded when an
     /// interrupt cancels it.
     pub charged_s: u64,
+    /// How many entries at the head of the agent's `queue` the retry sends
+    /// in place of the nudge, because they never reached the engine. Zero,
+    /// also when absent, is a nudge.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub undelivered: usize,
+    /// The nudge the retry repeats, because it never reached the engine:
+    /// `continuation`, `handoff`, or `result` for the demand of a result.
+    /// Absent, or not known to this build, is the nudge of `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudge: Option<String>,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -371,6 +409,10 @@ struct AgentMetaCompat {
     overload_waited_s: u64,
     #[serde(default)]
     overload_backoff: u32,
+    #[serde(default)]
+    input_turn: Option<InputTurnMeta>,
+    #[serde(default)]
+    unanchored: Vec<u64>,
 }
 
 impl From<AgentMetaCompat> for AgentMeta {
@@ -411,6 +453,8 @@ impl From<AgentMetaCompat> for AgentMeta {
             rate_backoff: raw.rate_backoff,
             overload_waited_s: raw.overload_waited_s,
             overload_backoff: raw.overload_backoff,
+            input_turn: raw.input_turn,
+            unanchored: raw.unanchored,
         }
     }
 }
@@ -426,13 +470,28 @@ pub struct SessionListing {
 }
 
 /// A verbatim engine-stream log for one turn under `raw/`.
-#[derive(Debug)]
 pub struct RawTurn {
     path: PathBuf,
-    file: File,
+    out: Box<dyn Write + Send>,
+}
+
+impl std::fmt::Debug for RawTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawTurn")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RawTurn {
+    /// A log written to `out`; errors name `path`.
+    pub fn new(path: PathBuf, out: impl Write + Send + 'static) -> Self {
+        Self {
+            path,
+            out: Box::new(out),
+        }
+    }
+
     /// Appends one verbatim line.
     ///
     /// # Errors
@@ -442,7 +501,7 @@ impl RawTurn {
         let mut buf = Vec::with_capacity(line.len() + 1);
         buf.extend_from_slice(line.as_bytes());
         buf.push(b'\n');
-        self.file.write_all(&buf).map_err(|e| io_err(&self.path, e))
+        self.out.write_all(&buf).map_err(|e| io_err(&self.path, e))
     }
 }
 
@@ -818,7 +877,7 @@ impl Store for FsStore {
             .append(true)
             .open(&path)
             .map_err(|e| io_err(&path, e))?;
-        Ok(RawTurn { path, file })
+        Ok(RawTurn::new(path, file))
     }
 
     fn raw_turn_count(&self, sid: &str) -> Result<u32, StoreError> {

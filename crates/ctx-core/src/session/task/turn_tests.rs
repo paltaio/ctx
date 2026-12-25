@@ -446,17 +446,29 @@ async fn parser_deadline_contract() {
     assert_matches!(ended.end, TurnEnded::Stalled { .. });
 }
 
+/// Set in the process that runs a test alone.
+const ALONE: &str = "CTX_TEST_ALONE";
+
 #[tokio::test(start_paused = true)]
 async fn a_parser_clock_fault_is_logged() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("log");
-    let writer = Arc::new(std::fs::File::create(&log).unwrap());
-    let subscriber = tracing_subscriber::fmt().with_writer(writer).finish();
-    let _logged = tracing::subscriber::set_default(subscriber);
+    if std::env::var_os(ALONE).is_none() {
+        // Whether anything listens to a log line is cached for the whole
+        // process by the first thread to reach it, and other tests reach
+        // this one with no subscriber.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["session::task::turn_tests::a_parser_clock_fault_is_logged"])
+            .args(["--exact", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{printed}");
+        assert_eq!(printed.matches("ERROR").count(), 1, "{printed}");
+        assert!(printed.contains("parser clock"), "{printed}");
+        return;
+    }
+    tracing_subscriber::fmt().init();
     play(Reached::Stays, &[(0, "due 5")]).await;
-    let log = std::fs::read_to_string(log).unwrap();
-    assert_eq!(log.matches("ERROR").count(), 1, "{log}");
-    assert!(log.contains("parser clock"), "{log}");
 }
 
 #[tokio::test(start_paused = true)]

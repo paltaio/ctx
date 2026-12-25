@@ -88,6 +88,8 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
                 rate_backoff: 0,
                 overload_waited_s: 0,
                 overload_backoff: 0,
+                input_turn: None,
+                unanchored: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),

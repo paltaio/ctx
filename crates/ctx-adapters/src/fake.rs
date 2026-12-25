@@ -51,6 +51,8 @@
 //!   what the parser reports under those names.
 //! - `{"stopped_commands": <n>}` records how many commands end with the
 //!   turn.
+//! - `{"input_undelivered": <bool>}` records whether the turn's prompt
+//!   failed to reach the conversation.
 //! - `{"turn_over": true}` declares the turn over with the stream open.
 //! - `{"own_transcript": "<relpath>"}` names the turn's own transcript. Its
 //!   lines normalize as those of a node do, and the native-node, `ask` and
@@ -472,6 +474,8 @@ impl FakeParser {
             self.answer_waiting = waits;
         } else if let Some(over) = flag("turn_over") {
             self.turn_over = over;
+        } else if let Some(undelivered) = flag("input_undelivered") {
+            self.outcome.input_undelivered = undelivered;
         } else if let Some(deadline) = record.get("deadline") {
             self.deadline = deadline.get("ms").and_then(Value::as_u64).map(|ms| {
                 let then = deadline.get("then").and_then(Value::as_array);

@@ -145,6 +145,8 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
                 rate_backoff: 0,
                 overload_waited_s: 0,
                 overload_backoff: 0,
+                input_turn: None,
+                unanchored: Vec::new(),
             },
         )]),
         pins: BTreeMap::new(),

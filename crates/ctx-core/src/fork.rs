@@ -46,7 +46,8 @@ pub enum ForkError {
 ///
 /// Boundaries come from the root agent's stamped anchors; root `usage`
 /// events past the newest anchor (the whole log when no anchor exists)
-/// mark settled turn ends best-effort and resolve carry-only.
+/// mark settled turn ends best-effort and resolve carry-only, except those
+/// the meta names as turns that never reached the engine.
 ///
 /// # Errors
 ///
@@ -83,12 +84,12 @@ pub fn resolve(
         None => tail,
         Some(seq) => boundary_target(&events, root, seq, tail),
     };
-    let anchors = root
-        .and_then(|id| meta.agents.get(id))
-        .map(|agent| agent.anchors.as_slice())
-        .unwrap_or_default();
+    let row = root.and_then(|id| meta.agents.get(id));
+    let anchors = row.map_or(&[][..], |agent| &agent.anchors);
+    let unanchored = row.map_or(&[][..], |agent| &agent.unanchored);
     let newest = anchors.last().map_or(0, |anchor| anchor.seq);
-    let scanned = usage_boundaries(&events, root, newest);
+    let mut scanned = usage_boundaries(&events, root, newest);
+    scanned.retain(|boundary| !unanchored.contains(&boundary.seq));
     anchors
         .iter()
         .chain(scanned.iter())
@@ -541,6 +542,8 @@ mod tests {
                     rate_backoff: 0,
                     overload_waited_s: 0,
                     overload_backoff: 0,
+                    input_turn: None,
+                    unanchored: Vec::new(),
                 },
             )]),
             pins: BTreeMap::new(),
