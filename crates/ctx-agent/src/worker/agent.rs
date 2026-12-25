@@ -15,8 +15,8 @@ use super::{Direct, Flow, Worker};
 use crate::internal::{ChildCreated, SlotCause, Wake, not_a_subagent};
 use crate::log;
 use crate::protocol::{
-    self, CallbackTool, Effort, ErrorCode, ErrorReason, Frame, Origin, PROTO_VERSION, ProviderSpec,
-    ReqFrame, ResFrame, SessionListOk, SessionRow, SystemMode, SystemPrompt, WireError,
+    CallbackTool, Effort, ErrorCode, ErrorReason, Frame, Origin, PROTO_VERSION, ProviderSpec,
+    ReqFrame, ResFrame, SystemMode, SystemPrompt, WireError,
 };
 use crate::store::{InputPart, QueuedInput, StoreError, read_last_text};
 use crate::tools::{AgentCall, Outcome, SpawnArgs};
@@ -140,24 +140,25 @@ fn not_finished(tool: &str) -> String {
     )
 }
 
-/// A row as `agent_status` lists it, with `queued` for one child.
-fn row_line(row: &SessionRow, queued: bool) -> String {
-    let mut state = protocol::wire_name(&row.state);
-    if let Some(reason) = row.reason {
-        state = format!("{state} ({})", protocol::wire_name(&reason));
+/// A `session.list` row as `agent_status` lists it, with `queued` for one
+/// child.
+fn row_line(row: &Value, queued: bool) -> String {
+    let text = |name: &str| row[name].as_str();
+    let field = |name: &str| text(name).unwrap_or_default().to_owned();
+    let mut state = field("state");
+    if let Some(reason) = text("reason") {
+        state = format!("{state} ({reason})");
     }
-    let mut fields = vec![row.session.clone(), state, format!("turns={}", row.turns)];
+    let mut fields = vec![field("session"), state, format!("turns={}", row["turns"])];
     if queued {
-        fields.push(format!("queued={}", row.queued));
+        fields.push(format!("queued={}", row["queued"]));
     }
-    fields.push(format!("{}/{}", row.provider, row.model));
-    if let Some(label) = row.title.as_ref().or(row.preview.as_ref()) {
-        fields.push(label.clone());
-    }
+    fields.push(format!("{}/{}", field("provider"), field("model")));
+    fields.extend(text("title").or(text("preview")).map(str::to_owned));
     fields.join("  ")
 }
 
-fn status_list(rows: &[SessionRow]) -> String {
+fn status_list(rows: &[Value]) -> String {
     if rows.is_empty() {
         return "No subagents.".to_owned();
     }
@@ -167,7 +168,7 @@ fn status_list(rows: &[SessionRow]) -> String {
 
 /// One child's row, a blank line and its last assistant text as `read`
 /// found it.
-fn status_one(row: &SessionRow, read: Result<Option<&str>, &StoreError>) -> String {
+fn status_one(row: &Value, read: Result<Option<&str>, &StoreError>) -> String {
     let text = match read {
         Ok(Some(text)) => cut_text(text.to_owned(), STATUS_TEXT_BYTES, STATUS_CUT),
         Ok(None) => "[no assistant text yet]".to_owned(),
@@ -301,14 +302,13 @@ impl Worker {
                 Outcome::ok(cancelled(id, &skipped))
             }
             Pending::Status(id) => {
-                let rows = match serde_json::from_value::<SessionListOk>(data) {
-                    Ok(list) => list.sessions,
-                    Err(e) => return Outcome::error(format!("cannot read the subagents: {e}")),
+                let Some(rows) = data["sessions"].as_array() else {
+                    return Outcome::error("cannot read the subagents");
                 };
                 let Some(id) = id else {
-                    return Outcome::ok(status_list(&rows));
+                    return Outcome::ok(status_list(rows));
                 };
-                let Some(row) = rows.iter().find(|row| row.session == *id) else {
+                let Some(row) = rows.iter().find(|row| row["session"] == **id) else {
                     return Outcome::error(not_a_subagent(id));
                 };
                 let read = read_last_text(&self.state, id);
@@ -390,7 +390,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::protocol::{Dialect, InlineProvider, Reason, SessionState};
+    use crate::protocol::{Dialect, InlineProvider, Reason, SessionRow, SessionState};
     use crate::store::{CredId, StoreErrorKind};
 
     fn resolved(cred: Option<CredId>) -> Resolved {
@@ -491,6 +491,10 @@ mod tests {
         assert_eq!(create.cwd, PathBuf::from("/abs"));
     }
 
+    fn wire(row: &SessionRow) -> Value {
+        serde_json::to_value(row).expect("encodes")
+    }
+
     fn row(session: &str) -> SessionRow {
         SessionRow {
             session: session.into(),
@@ -535,7 +539,7 @@ mod tests {
             ..row("s3")
         };
         assert_eq!(
-            status_list(&[titled, failed, waiting]),
+            status_list(&[wire(&titled), wire(&failed), wire(&waiting)]),
             "s1  completed  turns=2  fast/m1  tests\n\
              s2  failed (turn_timeout)  turns=2  fast/m1  look around\n\
              s3  waiting_input  turns=2  fast/m1"
@@ -544,7 +548,7 @@ mod tests {
 
     #[test]
     fn status_of_one_child_adds_queued_and_its_last_text() {
-        let child = row("s1");
+        let child = wire(&row("s1"));
         assert_eq!(
             status_one(&child, Ok(Some("All tests pass."))),
             "s1  completed  turns=2  queued=1  fast/m1\n\nAll tests pass."
@@ -567,7 +571,7 @@ mod tests {
 
     #[test]
     fn the_last_text_of_one_child_is_cut_at_32_kib_on_a_character_boundary() {
-        let child = row("s1");
+        let child = wire(&row("s1"));
         let head = "s1  completed  turns=2  queued=1  fast/m1\n\n";
         let fits = "a".repeat(STATUS_TEXT_BYTES);
         assert_eq!(status_one(&child, Ok(Some(&fits))), format!("{head}{fits}"));
