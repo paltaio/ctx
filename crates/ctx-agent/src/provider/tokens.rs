@@ -10,9 +10,9 @@
 //! no step counted yet, or after a compaction, the whole request is
 //! estimated.
 
-use std::io;
 use std::path::Path;
 
+use serde::Serialize;
 use serde_json::Value;
 
 use super::attachment::{PDF, inline_text_bytes, pdf_bytes};
@@ -40,11 +40,8 @@ pub struct Estimate {
 
 impl Estimate {
     /// Adds the length of `value` serialized as JSON.
-    pub fn json(&mut self, value: &Value) {
-        let mut counter = Counter(0);
-        if serde_json::to_writer(&mut counter, value).is_ok() {
-            self.bytes(counter.0);
-        }
+    pub fn json(&mut self, value: &impl Serialize) {
+        self.bytes(serde_json::to_vec(value).map_or(0, |json| json.len() as u64));
     }
 
     /// Adds rendered bytes counted at the per-byte rate.
@@ -72,26 +69,16 @@ impl Estimate {
             .div_ceil(BYTES_PER_TOKEN)
             .saturating_add(self.fixed)
     }
-
-    /// Adds a record's JSON without its `native` output.
-    fn record(&mut self, record: &Record) {
-        if let Ok(mut value) = serde_json::to_value(record) {
-            if let Some(map) = value.as_object_mut() {
-                map.remove("native");
-            }
-            self.json(&value);
-        }
-    }
 }
 
 /// The estimate of an item as requests render it: the JSON of its stored
-/// record without the provider's native output, attachments named by
-/// their stored path, plus a fixed count per image, the PDF rate per PDF
-/// file whose bytes start like one, and the size of any other file sent
-/// as inline text. A result in `cleared`
-/// counts the clear placeholder in place of its content, and a compaction
-/// item its rendered text. `dir` is the session directory the stored
-/// paths are relative to.
+/// record, or the provider's native output of an assistant item, with
+/// attachments named by their stored path, plus a fixed count per image,
+/// the PDF rate per PDF file whose bytes start like one, and the size of
+/// any other file sent as inline text. A result in `cleared` counts the
+/// clear placeholder in place of its content, and a compaction item its
+/// rendered text. `dir` is the session directory the stored paths are
+/// relative to.
 pub fn item_estimate(dir: &Path, item: &Item, cleared: bool) -> Estimate {
     let mut estimate = Estimate::default();
     let content = match item {
@@ -104,14 +91,17 @@ pub fn item_estimate(dir: &Path, item: &Item, cleared: bool) -> Estimate {
             r.content = vec![StoredPart::Text {
                 text: CLEARED_RESULT.to_owned(),
             }];
-            estimate.record(&Record::ToolResult(r));
+            estimate.json(&Record::ToolResult(r));
             return estimate;
         }
         Item::User(r) => r.content.as_slice(),
         Item::ToolResult(r) => r.content.as_slice(),
-        Item::Assistant(_) => &[],
+        Item::Assistant(r) => {
+            estimate.json(&r.native.json);
+            return estimate;
+        }
     };
-    estimate.record(&Record::from(item.clone()));
+    estimate.json(&Record::from(item.clone()));
     for part in content {
         match part {
             StoredPart::Text { .. } => {}
@@ -147,20 +137,6 @@ pub fn request_overhead(dialect: Dialect, system: &str, tools: &[ToolDef]) -> Es
         estimate.json(&Value::Array(tools));
     }
     estimate
-}
-
-/// Counts bytes written.
-struct Counter(u64);
-
-impl io::Write for Counter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len() as u64);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 /// The projected context size of a session between steps.
@@ -437,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn records_count_without_their_native_output() {
+    fn an_assistant_item_counts_the_native_output_alone() {
         let assistant = Item::Assistant(crate::store::AssistantRecord {
             at: String::new(),
             id: 3,
@@ -448,17 +424,21 @@ mod tests {
             base_url: "https://api.anthropic.com".into(),
             model: "m".into(),
             parts: vec![crate::store::NeutralPart::Text {
-                text: "short".into(),
+                text: "x".repeat(4000),
             }],
             native: crate::store::Native {
                 dialect: Dialect::Anthropic,
-                json: json!([{"type": "text", "text": "x".repeat(40_000)}]),
+                json: json!([{"type": "text", "text": "short"}]),
             },
             stop: crate::protocol::Stop::End,
             usage: Usage::default(),
             cred: None,
         });
-        assert!(item_estimate(Path::new("/nonexistent"), &assistant, false).tokens() < 200);
+        // [{"text":"short","type":"text"}] is 32 bytes.
+        assert_eq!(
+            item_estimate(Path::new("/nonexistent"), &assistant, false).tokens(),
+            8
+        );
     }
 
     fn not_called() -> Estimate {

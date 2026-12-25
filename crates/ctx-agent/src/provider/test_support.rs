@@ -74,7 +74,6 @@ pub(crate) fn call_part(id: &str, name: &str, args: &str) -> NeutralPart {
         call_id: id.into(),
         name: name.into(),
         args: args.into(),
-        extras: None,
     }
 }
 

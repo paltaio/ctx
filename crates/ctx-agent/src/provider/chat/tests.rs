@@ -113,9 +113,7 @@ fn reasoning_and_text_stream_as_deltas_with_finals_at_completion() {
         output.parts,
         [
             NeutralPart::Reasoning {
-                dialect: Dialect::Chat,
                 summary: Some("let me look".into()),
-                data: json!({"reasoning_content": "let me look"}),
             },
             NeutralPart::Text {
                 text: "Hello".into()
@@ -168,13 +166,11 @@ fn calls_keyed_by_index_assemble_in_the_order_they_opened() {
                 call_id: "b".into(),
                 name: "shell".into(),
                 args: "{\"command\":\"ls\"}".into(),
-                extras: Some(json!({"extra_content": {"sig": 1}})),
             },
             NeutralPart::ToolCall {
                 call_id: "a".into(),
                 name: "read".into(),
                 args: "{\"path\":\"x\"}".into(),
-                extras: Some(json!({"extra_content": {"sig": 3}})),
             },
         ]
     );
@@ -321,9 +317,7 @@ fn reasoning_details_are_joined_and_show_their_readable_text() {
     assert_eq!(
         output.parts[0],
         NeutralPart::Reasoning {
-            dialect: Dialect::Chat,
             summary: Some("plan it".into()),
-            data: json!({"reasoning_details": details}),
         }
     );
 }
@@ -656,9 +650,7 @@ fn the_request_sends_its_keys_in_order_with_the_conversation() {
         user("hi"),
         anthropic_item(vec![
             NeutralPart::Reasoning {
-                dialect: Dialect::Anthropic,
                 summary: Some("plan".into()),
-                data: json!({}),
             },
             NeutralPart::Text {
                 text: "reading".into(),

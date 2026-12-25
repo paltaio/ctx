@@ -326,7 +326,6 @@ mod tests {
             call_id: "c1".into(),
             name: "shell".into(),
             args: "{}".into(),
-            extras: None,
         };
         let calling = with_parts(assistant(3, 1, 1, 4), vec![call], Stop::ToolUse);
         let records = [user(1, 0, vec![]), running(1), user(2, 1, vec![]), calling];

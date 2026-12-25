@@ -260,9 +260,7 @@ fn summary_parts_are_joined_by_a_blank_line_that_is_also_a_delta() {
     assert_eq!(
         output.parts,
         [NeutralPart::Reasoning {
-            dialect: Dialect::Responses,
             summary: Some("First part\n\nSecond".into()),
-            data: item.clone(),
         }]
     );
     assert_eq!(output.native.json, json!([item]));
@@ -380,9 +378,7 @@ fn items_are_stored_as_received_in_output_order() {
         output.parts,
         [
             NeutralPart::Reasoning {
-                dialect: Dialect::Responses,
                 summary: Some("plan".into()),
-                data: items[0].clone(),
             },
             NeutralPart::Text {
                 text: "Reading both.".into()
@@ -588,9 +584,7 @@ fn the_reasoning_item_before_a_cut_call_is_removed_with_it() {
             output.parts,
             [
                 NeutralPart::Reasoning {
-                    dialect: Dialect::Responses,
                     summary: Some("one".into()),
-                    data: reasoning("rs_0", &["one"], Some("enc-0")),
                 },
                 call_part("call_1", "read", r#"{"path":"a"}"#),
             ]
@@ -874,9 +868,7 @@ fn the_request_sends_its_keys_in_order_with_the_conversation() {
         user("hi"),
         anthropic_item(vec![
             NeutralPart::Reasoning {
-                dialect: Dialect::Anthropic,
                 summary: Some("plan".into()),
-                data: json!({}),
             },
             NeutralPart::Text {
                 text: "reading".into(),

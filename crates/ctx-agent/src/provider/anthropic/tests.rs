@@ -131,9 +131,7 @@ fn thinking_and_text_stream_as_deltas_and_finals_into_native_blocks() {
         output.parts,
         [
             NeutralPart::Reasoning {
-                dialect: Dialect::Anthropic,
                 summary: Some("let me look".into()),
-                data: json!({"type": "thinking", "thinking": "let me look", "signature": "sig-1"}),
             },
             NeutralPart::Text {
                 text: "Hello".into()
@@ -239,7 +237,6 @@ fn input_json_deltas_assemble_the_call_arguments_as_received() {
             call_id: "toolu_1".into(),
             name: "read".into(),
             args: "{\"path\": \"a\", \"limit\": 2}".into(),
-            extras: None,
         }
     );
     assert_eq!(
@@ -555,7 +552,6 @@ fn conversation(model: &str, native: &Value) -> Vec<Message> {
         call_id: "call:1".into(),
         name: "read".into(),
         args: "{\"path\": \"b\"}".into(),
-        extras: None,
     };
     vec![
         user("<environment>\n</environment>"),
@@ -566,11 +562,7 @@ fn conversation(model: &str, native: &Value) -> Vec<Message> {
             "claude-opus-5-5",
             json!([]),
             vec![
-                NeutralPart::Reasoning {
-                    dialect: Dialect::Anthropic,
-                    summary: None,
-                    data: json!({}),
-                },
+                NeutralPart::Reasoning { summary: None },
                 NeutralPart::Text {
                     text: "next".into(),
                 },

@@ -287,18 +287,14 @@ pub enum NeutralPart {
         text: String,
     },
     Reasoning {
-        dialect: Dialect,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
-        data: Value,
     },
     ToolCall {
         call_id: String,
         name: String,
         /// The arguments exactly as received.
         args: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        extras: Option<Value>,
     },
 }
 

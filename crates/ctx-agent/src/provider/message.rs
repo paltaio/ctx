@@ -311,9 +311,7 @@ pub enum Replay<'a> {
         json: &'a Value,
         keep_thinking: bool,
     },
-    /// The parts. Codecs send the text and tool call parts, in order, and
-    /// render a call from its id, name and arguments, ignoring its
-    /// `extras`.
+    /// The parts. Codecs send the text and tool call parts, in order.
     Neutral(&'a [NeutralPart]),
 }
 
@@ -562,16 +560,13 @@ mod tests {
             model: "claude-opus-5-5".into(),
             parts: vec![
                 NeutralPart::Reasoning {
-                    dialect: Dialect::Anthropic,
                     summary: Some("plan".into()),
-                    data: json!({"type": "thinking", "thinking": "plan", "signature": "s"}),
                 },
                 NeutralPart::Text { text: "ok".into() },
                 NeutralPart::ToolCall {
                     call_id: "toolu_1".into(),
                     name: "read".into(),
                     args: r#"{"path": "a"}"#.into(),
-                    extras: None,
                 },
             ],
             native: Native {
@@ -735,18 +730,13 @@ mod tests {
             }])
             .is_empty()
         );
-        let reasoning = NeutralPart::Reasoning {
-            dialect: Dialect::Chat,
-            summary: None,
-            data: json!({}),
-        };
+        let reasoning = NeutralPart::Reasoning { summary: None };
         assert!(output(vec![reasoning]).is_empty());
         assert!(!output(vec![NeutralPart::Text { text: "a".into() }]).is_empty());
         let call = NeutralPart::ToolCall {
             call_id: "c".into(),
             name: "shell".into(),
             args: "{}".into(),
-            extras: None,
         };
         assert!(!output(vec![call]).is_empty());
     }
@@ -790,7 +780,6 @@ mod tests {
                 call_id: long.clone(),
                 name: "read".into(),
                 args: "{}".into(),
-                extras: None,
             }],
             ..assistant()
         };

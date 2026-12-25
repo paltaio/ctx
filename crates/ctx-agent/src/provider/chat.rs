@@ -819,9 +819,7 @@ impl Stream {
         let mut native = json!({"role": "assistant", "content": text_or_null(self.text.clone())});
         if !self.reasoning.is_empty() {
             parts.push(NeutralPart::Reasoning {
-                dialect: Dialect::Chat,
                 summary: Some(self.display_text.clone()),
-                data: Value::Object(self.reasoning.clone()),
             });
             if let Some(fields) = native.as_object_mut() {
                 fields.extend(self.reasoning.clone());
@@ -847,7 +845,6 @@ impl Stream {
                 call_id: call.id.clone(),
                 name: call.name.clone(),
                 args: call.arguments.clone(),
-                extras: (!call.extras.is_empty()).then(|| Value::Object(call.extras.clone())),
             });
         }
         if !tool_calls.is_empty() {

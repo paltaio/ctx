@@ -653,9 +653,7 @@ impl Stream {
         for (item, value) in &done {
             match item.kind {
                 Kind::Reasoning => parts.push(NeutralPart::Reasoning {
-                    dialect: Dialect::Responses,
                     summary: Some(display_text(value, item.source)),
-                    data: value.clone(),
                 }),
                 Kind::Message => {
                     let text = message_text(value);
@@ -667,7 +665,6 @@ impl Stream {
                     call_id: text_of_field(value, "call_id").to_owned(),
                     name: text_of_field(value, "name").to_owned(),
                     args: text_of_field(value, "arguments").to_owned(),
-                    extras: None,
                 }),
                 Kind::Other => {}
             }

@@ -1414,7 +1414,6 @@ fn a_resumed_turn_counts_the_usage_of_steps_stored_before() {
                 call_id: "call_1".into(),
                 name: "shell".into(),
                 args: "{}".into(),
-                extras: None,
             }],
             native: Native {
                 dialect: Dialect::Chat,
@@ -3558,7 +3557,6 @@ fn shell_call(id: &str) -> NeutralPart {
         call_id: id.into(),
         name: "shell".into(),
         args: r#"{"command": "ls"}"#.into(),
-        extras: None,
     }
 }
 

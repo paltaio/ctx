@@ -563,16 +563,10 @@ impl Stream {
                         value["signature"] = block.signature.clone().into();
                     }
                     parts.push(NeutralPart::Reasoning {
-                        dialect: Dialect::Anthropic,
                         summary: Some(block.text.clone()),
-                        data: value.clone(),
                     });
                 }
-                Kind::Redacted => parts.push(NeutralPart::Reasoning {
-                    dialect: Dialect::Anthropic,
-                    summary: None,
-                    data: value.clone(),
-                }),
+                Kind::Redacted => parts.push(NeutralPart::Reasoning { summary: None }),
                 Kind::ToolUse => {
                     let parsed = parse_arguments(&block.json);
                     if let StepStop::Length { cut_call } = &mut stop
@@ -591,7 +585,6 @@ impl Stream {
                         call_id: id("id").to_owned(),
                         name: id("name").to_owned(),
                         args: block.json.clone(),
-                        extras: None,
                     });
                 }
                 Kind::Other => {}

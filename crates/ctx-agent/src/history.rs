@@ -671,7 +671,6 @@ mod tests {
             call_id: id.into(),
             name: "shell".into(),
             args: args.into(),
-            extras: Some(json!({"opaque": true})),
         };
         let record = AssistantRecord {
             at: "2026-10-20T14:00:00.000Z".into(),
@@ -683,11 +682,7 @@ mod tests {
             base_url: "https://api.anthropic.com".into(),
             model: "claude-sonnet-5-5".into(),
             parts: vec![
-                NeutralPart::Reasoning {
-                    dialect: Dialect::Anthropic,
-                    summary: None,
-                    data: json!({"type": "thinking", "signature": "opaque"}),
-                },
+                NeutralPart::Reasoning { summary: None },
                 NeutralPart::Text {
                     text: "Running make.".into(),
                 },

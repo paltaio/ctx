@@ -382,7 +382,6 @@ pub(super) mod tests {
                     call_id: format!("c{c}"),
                     name: "shell".into(),
                     args: "{}".into(),
-                    extras: None,
                 })
                 .collect(),
             native: Native {

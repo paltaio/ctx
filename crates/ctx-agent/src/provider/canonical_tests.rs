@@ -119,9 +119,7 @@ fn conversations(dialect: Dialect) -> Vec<Vec<Message>> {
             ]),
             foreign(vec![
                 NeutralPart::Reasoning {
-                    dialect: Dialect::Anthropic,
                     summary: Some("r".into()),
-                    data: json!({}),
                 },
                 NeutralPart::Text {
                     text: String::new(),
