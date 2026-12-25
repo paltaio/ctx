@@ -295,15 +295,12 @@ impl Hub {
                     out: io::stdout(),
                     _done: done,
                 };
-                let started = std::thread::Builder::new()
-                    .name("stdio".to_owned())
-                    .stack_size(self.stack)
-                    .spawn(move || {
-                        let handler = handler(STDIO_CONN, tx, max_outstanding, None);
-                        if let Err(e) = serve_stdio(io::stdin(), output, &settings, handler) {
-                            log::warn(format_args!("stdin: {e}"));
-                        }
-                    });
+                let started = crate::spawn("stdio", self.stack, move || {
+                    let handler = handler(STDIO_CONN, tx, max_outstanding, None);
+                    if let Err(e) = serve_stdio(io::stdin(), output, &settings, handler) {
+                        log::warn(format_args!("stdin: {e}"));
+                    }
+                });
                 if let Err(e) = started {
                     log::error(format_args!("cannot start the stdio connection: {e}"));
                     return Err(ExitCode::FAILURE);

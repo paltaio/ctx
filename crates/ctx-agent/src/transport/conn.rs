@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::hello::{Gate, PRE_HELLO_FRAME_BYTES, Verdict, too_large};
 use super::upgrade::{self, HeadError, Rejection};
 use super::ws::{self, CloseCode, CloseFrame, Endpoint, FrameReader, Message, Opcode, ReadError};
-use super::{Inbound, Out, Outbound, Queue, Settings, Timeouts, deliver, spawn, tls};
+use super::{Inbound, Out, Outbound, Queue, Settings, Timeouts, deliver, tls};
 use crate::protocol::{Frame, Mode, ResFrame};
 use crate::token::Token;
 
@@ -228,7 +228,7 @@ pub(super) fn run(
     let pong = Arc::new(Mutex::new(None));
     let writer_pong = Arc::clone(&pong);
     let queue = Arc::clone(&outbound.queue);
-    let writer = spawn("ws-writer", settings.thread_stack_bytes, move || {
+    let writer = crate::spawn("ws-writer", settings.thread_stack_bytes, move || {
         write_frames(output, &rx, &writer_pong, &queue, endpoint, timeouts);
     })?;
     let mut frames = FrameReader::new(input, endpoint, PRE_HELLO_FRAME_BYTES);

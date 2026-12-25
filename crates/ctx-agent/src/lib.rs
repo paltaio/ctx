@@ -20,6 +20,10 @@ pub mod transport;
 pub mod update;
 pub mod worker;
 
+use std::io;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
 pub use tls::ClockBehind;
 
 /// Until it execs, a child forked by a test holds every lock file open in
@@ -27,6 +31,26 @@ pub use tls::ClockBehind;
 /// spawn; tests that expect a lock to be free hold it shared.
 #[cfg(test)]
 pub(crate) static FORKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Starts thread `name` with a `stack`-byte stack. The closure is boxed, so
+/// the thread start is compiled once.
+pub(crate) fn spawn(
+    name: &str,
+    stack: usize,
+    run: impl FnOnce() + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    let run: Box<dyn FnOnce() + Send> = Box::new(run);
+    thread::Builder::new()
+        .name(name.to_owned())
+        .stack_size(stack)
+        .spawn(run)
+}
+
+/// The milliseconds in environment variable `var`, a test hook.
+pub(crate) fn test_ms(var: &str) -> Option<Duration> {
+    let ms = std::env::var(var).ok()?.parse().ok()?;
+    Some(Duration::from_millis(ms))
+}
 
 /// This build's version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use super::hello::{Gate, PRE_HELLO_FRAME_BYTES, Verdict, invalid, too_large};
-use super::{Inbound, Out, Outbound, Queue, Settings, deliver, spawn};
+use super::{Inbound, Out, Outbound, Queue, Settings, deliver};
 use crate::protocol::{Frame, Mode};
 
 /// Serves the stdio connection on the calling thread.
@@ -26,7 +26,7 @@ pub fn serve_stdio(
 ) -> io::Result<()> {
     let (outbound, rx) = Outbound::new(settings);
     let queue = Arc::clone(&outbound.queue);
-    let writer = spawn("stdio-writer", settings.thread_stack_bytes, move || {
+    let writer = crate::spawn("stdio-writer", settings.thread_stack_bytes, move || {
         write_lines(output, &rx, &queue);
     })?;
     let mut gate = Gate::new(Mode::Stdio, None, settings.limits);

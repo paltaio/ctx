@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use nix::sys::statfs::{TMPFS_MAGIC, statfs};
-use nix::sys::statvfs::statvfs;
+use nix::sys::statvfs::{Statvfs, statvfs};
 
 use super::index::IndexEntry;
 use super::lock::{SessionLock, SupervisorLock};
@@ -66,8 +66,7 @@ pub fn store_cap(state: &StateDir, configured: Option<u64>) -> Result<StoreCap, 
         bytes
     } else {
         let vfs = statvfs(path).map_err(errno)?;
-        let free = widen(vfs.blocks_available()).saturating_mul(widen(vfs.fragment_size()));
-        let cap = (32 * MIB).min(free / 2);
+        let cap = (32 * MIB).min(available(&vfs) / 2);
         if tmpfs { cap.min(8 * MIB) } else { cap }
     };
     Ok(StoreCap {
@@ -76,9 +75,13 @@ pub fn store_cap(state: &StateDir, configured: Option<u64>) -> Result<StoreCap, 
     })
 }
 
-/// The `statvfs` field types differ by target.
-fn widen<T: TryInto<u64>>(value: T) -> u64 {
-    value.try_into().unwrap_or(u64::MAX)
+/// The bytes of a filesystem available to unprivileged users.
+pub(crate) fn available(vfs: &Statvfs) -> u64 {
+    // The field types differ by target.
+    fn widen<T: TryInto<u64>>(value: T) -> u64 {
+        value.try_into().unwrap_or(u64::MAX)
+    }
+    widen(vfs.blocks_available()).saturating_mul(widen(vfs.fragment_size()))
 }
 
 /// Shell output spill limits.

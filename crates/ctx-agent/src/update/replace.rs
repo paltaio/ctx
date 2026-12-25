@@ -18,6 +18,7 @@ use ring::digest::{Context, SHA256};
 
 use super::UpdateError;
 use crate::hex::push_hex;
+use crate::store::available;
 use crate::tools::group::ProcessGroup;
 
 const TEMP_PREFIX: &str = ".ctx-agent.update.";
@@ -84,7 +85,7 @@ pub(super) fn check_space(dir: &Path, size: u64) -> Result<(), UpdateError> {
     if vfs.flags().contains(FsFlags::ST_RDONLY) {
         return Err(UpdateError::ReadOnly(dir.to_owned()));
     }
-    let free = widen(vfs.blocks_available()).saturating_mul(widen(vfs.fragment_size()));
+    let free = available(&vfs);
     let needed = size.saturating_add(SPARE);
     if free < needed {
         return Err(UpdateError::NoSpace {
@@ -94,11 +95,6 @@ pub(super) fn check_space(dir: &Path, size: u64) -> Result<(), UpdateError> {
         });
     }
     Ok(())
-}
-
-/// The `statvfs` field types differ by target.
-fn widen<T: TryInto<u64>>(value: T) -> u64 {
-    value.try_into().unwrap_or(u64::MAX)
 }
 
 /// A temp file that is removed when dropped, unless it was renamed.

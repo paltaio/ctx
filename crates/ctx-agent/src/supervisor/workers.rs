@@ -2,12 +2,11 @@
 //! run queue, and what follows a worker's exit.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -221,16 +220,19 @@ fn spawn(
     };
     let (input, lines) = mpsc::channel();
     let frames = tx.clone();
-    let started = thread::Builder::new()
-        .name(format!("worker-{id}-out"))
-        .stack_size(stack)
-        .spawn(move || read_frames(stdout, id, &frames))
-        .and_then(|_| {
-            thread::Builder::new()
-                .name(format!("worker-{id}-in"))
-                .stack_size(stack)
-                .spawn(move || write_lines(stdin, &lines))
+    let read = move || {
+        let open = internal::read_frames(stdout, &format_args!("worker {id}"), |frame| {
+            frames.send(Msg::Worker { worker: id, frame }).is_ok()
         });
+        if open {
+            let _ = frames.send(Msg::WorkerEof { worker: id });
+        }
+    };
+    let started = crate::spawn(&format!("worker-{id}-out"), stack, read).and_then(|_| {
+        crate::spawn(&format!("worker-{id}-in"), stack, move || {
+            write_lines(stdin, &lines);
+        })
+    });
     if let Err(e) = started {
         let _ = child.kill();
         let _ = child.wait();
@@ -254,30 +256,6 @@ fn spawn(
         init_error: None,
         wakes: Vec::new(),
     })
-}
-
-fn read_frames(stdout: impl Read, id: WorkerId, tx: &Sender<Msg>) {
-    let mut input = BufReader::new(stdout);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match input.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if line.trim_ascii().is_empty() {
-            continue;
-        }
-        match serde_json::from_slice::<Frame>(&line) {
-            Ok(frame) => {
-                if tx.send(Msg::Worker { worker: id, frame }).is_err() {
-                    return;
-                }
-            }
-            Err(e) => log::warn(format_args!("worker {id}: skipped a malformed frame: {e}")),
-        }
-    }
-    let _ = tx.send(Msg::WorkerEof { worker: id });
 }
 
 fn write_lines(mut stdin: impl Write, lines: &Receiver<String>) {

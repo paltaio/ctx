@@ -81,18 +81,12 @@ pub(super) fn start(
         .map_err(|e| io::Error::other(format!("cannot encode agent.hello: {e}")))?;
     let headers = request_headers(&identity.id, &connect.headers);
     let dialer = Dialer::new(url.clone(), headers, hello);
-    thread::Builder::new()
-        .name("connect".to_owned())
-        .stack_size(link.stack)
-        .spawn(move || keep_up(dialer, &link, &tx))?;
+    crate::spawn("connect", link.stack, move || keep_up(dialer, &link, &tx))?;
     Ok(())
 }
 
 fn keep_up(mut dialer: Dialer, link: &Link, tx: &Sender<Msg>) {
-    let fixed = std::env::var(TEST_REDIAL_VAR)
-        .ok()
-        .and_then(|ms| ms.parse::<u64>().ok())
-        .map(Duration::from_millis);
+    let fixed = crate::test_ms(TEST_REDIAL_VAR);
     let target = dialer.url().to_string();
     let mut failures: u32 = 0;
     while link.accepting.load(Ordering::SeqCst) {

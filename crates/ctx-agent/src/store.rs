@@ -31,6 +31,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::protocol::{ErrorCode, ErrorReason, WireError};
 
 pub use credentials::{CredId, Credentials};
+pub(crate) use evict::available;
 pub use evict::{Activity, Eviction, RemovedArchive, SpillCaps, StoreCap, store_cap};
 pub use index::{IndexEntry, Scan, Unreadable};
 pub use lock::{SupervisorLock, SupervisorMode};

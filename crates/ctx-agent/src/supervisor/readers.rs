@@ -85,10 +85,7 @@ impl Readers {
         stack: usize,
         tx: &Sender<Msg>,
     ) -> io::Result<Self> {
-        let pause = std::env::var(TEST_PAUSE_VAR)
-            .ok()
-            .and_then(|ms| ms.parse().ok())
-            .map_or(Duration::ZERO, Duration::from_millis);
+        let pause = crate::test_ms(TEST_PAUSE_VAR).unwrap_or_default();
         let mut tasks = Vec::new();
         for reader in 0..usize::try_from(count).unwrap_or(usize::MAX) {
             let (task_tx, task_rx) = mpsc::channel();
@@ -99,10 +96,7 @@ impl Readers {
                 pause,
                 tx: tx.clone(),
             };
-            thread::Builder::new()
-                .name("history".to_owned())
-                .stack_size(stack)
-                .spawn(move || reading.run(&task_rx))?;
+            crate::spawn("history", stack, move || reading.run(&task_rx))?;
             tasks.push(task_tx);
         }
         Ok(Self::new(tasks))

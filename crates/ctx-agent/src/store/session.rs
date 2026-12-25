@@ -10,7 +10,6 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use super::credentials::{self, CredId, Credentials};
 use super::lock::{SessionLock, SupervisorLock};
@@ -747,13 +746,6 @@ impl WorkerSession {
 /// many milliseconds before each of its two renames.
 const TEST_ROTATE_PAUSE_VAR: &str = "CTX_AGENT_TEST_ROTATE_PAUSE_MS";
 
-fn rotate_pause() -> Duration {
-    std::env::var(TEST_ROTATE_PAUSE_VAR)
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-        .map_or(Duration::ZERO, Duration::from_millis)
-}
-
 /// Appends `record` as a line to `text` and returns where the line is.
 fn push_line(text: &mut Vec<u8>, record: &Record) -> Result<Line, StoreError> {
     let at = text.len();
@@ -818,7 +810,7 @@ fn rotate(w: &mut Writer, text: &[u8], archive: &str) -> Result<(), StoreError> 
             io::Error::from(io::ErrorKind::AlreadyExists),
         ));
     }
-    let pause = rotate_pause();
+    let pause = crate::test_ms(TEST_ROTATE_PAUSE_VAR).unwrap_or_default();
     std::thread::sleep(pause);
     fs::rename(&active, &archive).map_err(|source| StoreError::io(&archive, source))?;
     std::thread::sleep(pause);

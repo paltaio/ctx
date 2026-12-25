@@ -31,10 +31,7 @@ const TEST_BACKOFF_VAR: &str = "CTX_AGENT_TEST_CRASH_BACKOFF_MS";
 /// The restart backoffs, or the test hook's value for each when it is set
 /// to a decimal number of milliseconds.
 pub(super) fn restart_backoff() -> [Duration; 3] {
-    std::env::var(TEST_BACKOFF_VAR)
-        .ok()
-        .and_then(|ms| ms.parse::<u64>().ok())
-        .map_or(BACKOFF, |ms| [Duration::from_millis(ms); 3])
+    crate::test_ms(TEST_BACKOFF_VAR).map_or(BACKOFF, |wait| [wait; 3])
 }
 
 /// How a crashed worker went away, as `engine.died` says it.

@@ -475,11 +475,10 @@ pub(crate) fn spawn_reader(
     stack: usize,
     send: impl Fn(Option<Vec<u8>>) -> bool + Send + 'static,
 ) -> io::Result<()> {
-    thread::Builder::new()
-        .name("tool-output".to_owned())
-        .stack_size(stack)
-        .spawn(move || read_pipe(pipe, &stop, &backlog, &send))
-        .map(drop)
+    crate::spawn("tool-output", stack, move || {
+        read_pipe(pipe, &stop, &backlog, &send);
+    })
+    .map(drop)
 }
 
 fn read_pipe(

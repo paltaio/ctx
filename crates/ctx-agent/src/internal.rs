@@ -2,12 +2,16 @@
 //! client envelope; their types start with `internal.` and never reach a
 //! client.
 
+use std::fmt;
+use std::io::{BufRead, BufReader, Read};
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{CacheTtl, Compaction, Limits, Retry};
+use crate::log;
 use crate::protocol::{
-    ContextUsage, EventFrame, InlineProvider, PROTO_VERSION, Reason, ReqFrame, SessionState,
+    ContextUsage, EventFrame, Frame, InlineProvider, PROTO_VERSION, Reason, ReqFrame, SessionState,
     TurnStatus, count,
 };
 use crate::store::{Summary, Totals};
@@ -265,6 +269,36 @@ impl Payload for ToolPgid {
     const TYPE: &'static str = "internal.tool_pgid";
 }
 
+/// Hands each frame of `input`, one JSON object per line, to `take`. Blank
+/// lines are skipped, and malformed ones too, with a warning from `who`.
+/// Returns true at the end of the input, false once `take` did.
+pub fn read_frames(
+    input: impl Read,
+    who: &dyn fmt::Display,
+    mut take: impl FnMut(Frame) -> bool,
+) -> bool {
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return true,
+            Ok(_) => {}
+        }
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        match serde_json::from_slice(&line) {
+            Ok(frame) => {
+                if !take(frame) {
+                    return false;
+                }
+            }
+            Err(e) => log::warn(format_args!("{who}: skipped a malformed frame: {e}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -273,7 +307,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::protocol::{DecodeError, Dialect, Frame, Secret, SessionSend, decode_data};
+    use crate::protocol::{DecodeError, Dialect, Secret, SessionSend, decode_data};
 
     fn init(provider: Option<ResolvedProvider>, provider_error: Option<String>) -> Init {
         Init {

@@ -68,13 +68,6 @@ const GROUP_GRACE: Duration = Duration::from_secs(2);
 /// announces the end.
 const TEST_TURN_END_PAUSE_VAR: &str = "CTX_AGENT_TEST_TURN_END_PAUSE_MS";
 
-fn turn_end_pause() -> Duration {
-    std::env::var(TEST_TURN_END_PAUSE_VAR)
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-        .map_or(Duration::ZERO, Duration::from_millis)
-}
-
 /// Serves session `sid` until the supervisor ends it or goes away.
 pub fn run(state_dir: PathBuf, sid: String) -> ExitCode {
     let cancel = Arc::new(AtomicU32::new(0));
@@ -837,7 +830,8 @@ impl Worker {
                 ..StateRecord::next(self.session.summary(), state)
             })?;
             self.send_state();
-            std::thread::sleep(turn_end_pause());
+            let pause = crate::test_ms(TEST_TURN_END_PAUSE_VAR);
+            std::thread::sleep(pause.unwrap_or_default());
         }
         if matches!(end, End::Interrupted | End::Killed { .. }) {
             self.emit(&Event::TurnInterrupted(TurnInterrupted {

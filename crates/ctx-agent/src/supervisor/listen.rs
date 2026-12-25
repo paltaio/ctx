@@ -39,10 +39,7 @@ pub(super) fn start(listener: Listener, tx: Sender<Msg>) -> io::Result<()> {
     let socket = TcpListener::bind(listener.addr)?;
     log::info(format_args!("listening on {}", socket.local_addr()?));
     let stack = listener.stack;
-    thread::Builder::new()
-        .name("ws-accept".to_owned())
-        .stack_size(stack)
-        .spawn(move || accept(&socket, listener, &tx))?;
+    crate::spawn("ws-accept", stack, move || accept(&socket, listener, &tx))?;
     Ok(())
 }
 
@@ -75,22 +72,19 @@ fn accept(socket: &TcpListener, listener: Listener, tx: &Sender<Msg>) {
         let token = Arc::clone(&token);
         let open = Arc::clone(&open);
         let tx = tx.clone();
-        let spawned = thread::Builder::new()
-            .name(format!("ws-{conn}"))
-            .stack_size(stack)
-            .spawn(move || {
-                let admit = || {
-                    open.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                        (n < limit).then_some(n + 1)
-                    })
-                    .is_ok()
-                };
-                let handler = handler(conn, tx, max_outstanding, Some(Arc::clone(&open)));
-                match serve_ws(stream, &token, &settings, admit, handler) {
-                    Ok(()) | Err(ServeError::Rejected(_)) => {}
-                    Err(e) => log::debug(format_args!("connection {conn}: {e}")),
-                }
-            });
+        let spawned = crate::spawn(&format!("ws-{conn}"), stack, move || {
+            let admit = || {
+                open.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    (n < limit).then_some(n + 1)
+                })
+                .is_ok()
+            };
+            let handler = handler(conn, tx, max_outstanding, Some(Arc::clone(&open)));
+            match serve_ws(stream, &token, &settings, admit, handler) {
+                Ok(()) | Err(ServeError::Rejected(_)) => {}
+                Err(e) => log::debug(format_args!("connection {conn}: {e}")),
+            }
+        });
         if let Err(e) = spawned {
             log::warn(format_args!("cannot serve a connection: {e}"));
         }

@@ -19,10 +19,8 @@ pub(crate) mod tests;
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub use conn::{ServeError, serve_ws};
@@ -342,15 +340,4 @@ fn deliver(
         Verdict::Skip => {}
     }
     None
-}
-
-fn spawn(
-    name: &str,
-    stack: usize,
-    f: impl FnOnce() + Send + 'static,
-) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new()
-        .name(name.to_owned())
-        .stack_size(stack)
-        .spawn(f)
 }

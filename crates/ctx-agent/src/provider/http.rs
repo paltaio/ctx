@@ -9,7 +9,6 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
@@ -115,10 +114,7 @@ pub fn start(
         socket: Arc::clone(&socket),
         body_len: Some(request.body.len()),
     };
-    thread::Builder::new()
-        .name("provider".to_owned())
-        .stack_size(stack)
-        .spawn(move || run(&request, connector, deliver))?;
+    crate::spawn("provider", stack, move || run(&request, connector, deliver))?;
     Ok(Attempt { socket })
 }
 

@@ -2,12 +2,13 @@
 //! thread of their own, and frames out on stdout. The stdin thread, the
 //! provider attempt threads and the shell output readers feed one queue.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 
+use crate::internal;
 use crate::log;
 use crate::protocol::Frame;
 use crate::provider::http::AttemptEvent;
@@ -44,42 +45,20 @@ pub(super) fn spawn(
     cancel: Arc<AtomicU32>,
     stack: usize,
 ) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new()
-        .name("worker-stdin".to_owned())
-        .stack_size(stack)
-        .spawn(move || read(input, &tx, &cancel))
-}
-
-fn read(input: impl Read, tx: &Sender<Msg>, cancel: &AtomicU32) {
-    let mut input = BufReader::new(input);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        match input.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if line.trim_ascii().is_empty() {
-            continue;
-        }
-        let frame = match serde_json::from_slice::<Frame>(&line) {
-            Ok(frame) => frame,
-            Err(e) => {
-                log::warn(format_args!("worker: skipped a malformed frame: {e}"));
-                continue;
+    crate::spawn("worker-stdin", stack, move || {
+        let open = internal::read_frames(input, &"worker", |frame| {
+            if let Frame::Req(req) = &frame
+                && CANCELS.contains(&req.r#type.as_str())
+            {
+                cancel.fetch_add(1, Ordering::SeqCst);
             }
-        };
-        if let Frame::Req(req) = &frame
-            && CANCELS.contains(&req.r#type.as_str())
-        {
+            tx.send(Msg::Frame(frame)).is_ok()
+        });
+        if open {
             cancel.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(Msg::Eof);
         }
-        if tx.send(Msg::Frame(frame)).is_err() {
-            return;
-        }
-    }
-    cancel.fetch_add(1, Ordering::SeqCst);
-    let _ = tx.send(Msg::Eof);
+    })
 }
 
 /// Writes frames to stdout, one per line. After a failed write it writes

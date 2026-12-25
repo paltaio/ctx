@@ -4,7 +4,6 @@
 
 use std::io;
 use std::sync::mpsc::Sender;
-use std::thread;
 
 use nix::sys::signal::{SigSet, Signal};
 
@@ -18,24 +17,21 @@ pub(super) fn start(tx: Sender<Msg>, stack: usize) -> io::Result<()> {
     set.add(Signal::SIGTERM);
     set.add(Signal::SIGINT);
     set.thread_block().map_err(io::Error::from)?;
-    thread::Builder::new()
-        .name("signals".to_owned())
-        .stack_size(stack)
-        .spawn(move || {
-            loop {
-                match set.wait() {
-                    Ok(signal) => {
-                        log::info(format_args!("received {signal}; stopping"));
-                        if tx.send(Msg::Signal).is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        log::warn(format_args!("waiting for signals: {e}"));
+    crate::spawn("signals", stack, move || {
+        loop {
+            match set.wait() {
+                Ok(signal) => {
+                    log::info(format_args!("received {signal}; stopping"));
+                    if tx.send(Msg::Signal).is_err() {
                         return;
                     }
                 }
+                Err(e) => {
+                    log::warn(format_args!("waiting for signals: {e}"));
+                    return;
+                }
             }
-        })?;
+        }
+    })?;
     Ok(())
 }
