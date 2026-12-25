@@ -857,7 +857,7 @@ struct HoldingProcess {
 
 #[async_trait]
 impl RunningProcess for HoldingProcess {
-    async fn next_line(&mut self) -> std::io::Result<Option<OutputLine>> {
+    async fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError> {
         self.inner.next_line().await
     }
 

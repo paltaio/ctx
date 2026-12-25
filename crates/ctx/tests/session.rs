@@ -2057,6 +2057,7 @@ async fn an_interrupt_during_the_exit_wait_is_honored_promptly() {
 /// `wait` pends forever, the way a sandbox exec's exit poll can outlive
 /// its stream.
 struct HangingDriver {
+    wait_fails: bool,
     killed: Arc<AtomicBool>,
 }
 
@@ -2073,6 +2074,7 @@ impl SandboxDriver for HangingDriver {
     ) -> Result<Box<dyn ExecHandle>, SandboxError> {
         Ok(Box::new(HangingExec {
             output: Some(lines(&[final_line("done"), EXIT_OK.to_owned()]).into_bytes()),
+            wait_fails: self.wait_fails,
             killed: Arc::clone(&self.killed),
         }))
     }
@@ -2090,6 +2092,7 @@ struct HangingExec {
     /// The scripted stdout, handed out as one chunk; then the stream is
     /// over while the exec lives on.
     output: Option<Vec<u8>>,
+    wait_fails: bool,
     killed: Arc<AtomicBool>,
 }
 
@@ -2103,6 +2106,9 @@ impl ExecHandle for HangingExec {
     }
 
     async fn wait(&mut self) -> Result<i64, SandboxError> {
+        if self.wait_fails {
+            return Err(SandboxError::NoExitCode);
+        }
         std::future::pending().await
     }
 
@@ -2111,16 +2117,14 @@ impl ExecHandle for HangingExec {
     }
 }
 
-#[tokio::test]
-async fn a_sandbox_exec_that_outlives_its_stream_is_killed_and_the_stream_classifies_the_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+fn hanging_manager(store: &Arc<FsStore>, wait_fails: bool) -> (SessionManager, Arc<AtomicBool>) {
     let killed = Arc::new(AtomicBool::new(false));
     let driver = Arc::new(HangingDriver {
+        wait_fails,
         killed: Arc::clone(&killed),
     });
     let manager = SessionManager::new(
-        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(store) as Arc<dyn Store>,
         Arc::new(EventHub::default()),
         Arc::new(SandboxProcessRunner::new(
             driver as _,
@@ -2129,6 +2133,27 @@ async fn a_sandbox_exec_that_outlives_its_stream_is_killed_and_the_stream_classi
         ManagerConfig::default(),
     );
     manager.register_engine(ScriptEngine::new(&[]));
+    (manager, killed)
+}
+
+#[tokio::test]
+async fn a_sandbox_exec_whose_exit_cannot_be_read_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let (manager, killed) = hanging_manager(&store, true);
+    let mut spec = create_spec("lose the exit");
+    spec.policies = death_policy(0);
+    let sid = manager.create_session(spec).await.unwrap();
+
+    wait_state(&store, &sid, SessionState::Failed).await;
+    assert!(killed.load(Ordering::SeqCst), "the exec may still run");
+}
+
+#[tokio::test]
+async fn a_sandbox_exec_that_outlives_its_stream_is_killed_and_the_stream_classifies_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FsStore::open(dir.path()).unwrap());
+    let (manager, killed) = hanging_manager(&store, false);
     let started = Instant::now();
     let sid = manager
         .create_session(create_spec("wedge in the sandbox"))

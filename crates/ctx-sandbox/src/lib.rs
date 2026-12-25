@@ -2,6 +2,7 @@
 //! destroyed through a driver trait so alternative isolation backends can
 //! carry the same session logic.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,10 +10,12 @@ use async_trait::async_trait;
 
 mod docker;
 pub mod hostwrite;
+mod proctree;
 pub mod proxy;
 mod registry;
 
 pub use docker::DockerDriver;
+pub use proctree::ProcessTree;
 pub use registry::{SandboxProvisioner, SandboxRegistry};
 
 /// The sessions root under the state directory.
@@ -273,12 +276,21 @@ pub trait ExecHandle: Send {
     /// interactive exec's stdin is closed first, so a process reading
     /// it sees EOF. Unread output is drained and discarded.
     ///
+    /// The process's descendants are looked up before stdin closes, and
+    /// those left after the exit are killed. The lookup follows parent
+    /// links, so it misses the descendants of a process that ended before
+    /// it, the exec's own process included.
+    ///
     /// # Errors
     ///
     /// Returns an error when the exec cannot be inspected.
     async fn wait(&mut self) -> Result<i64, SandboxError>;
 
-    /// Terminates the process: SIGTERM, then SIGKILL after a grace period.
+    /// Terminates the process, by SIGTERM and then by SIGKILL after a
+    /// grace period, and kills what is left of its descendants. The lookup
+    /// follows parent links, so it misses the descendants of a process
+    /// that ended before it, and those keep running. A process that called
+    /// `setsid` is found as long as its parent runs.
     async fn kill(&mut self);
 }
 
@@ -294,6 +306,15 @@ pub struct ExecChunk {
 pub enum ExecStream {
     Stdout,
     Stderr,
+}
+
+impl fmt::Display for ExecStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        })
+    }
 }
 
 /// How a turn executes.

@@ -2,6 +2,7 @@
 //! names, defaulting to the local socket.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
@@ -18,22 +19,41 @@ use bollard::query_parameters::{
 use futures_util::{Stream, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
-use tokio::time::{Instant, sleep};
+use tokio::time::error::Elapsed;
+use tokio::time::{Instant, sleep, timeout};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    ExecChunk, ExecHandle, ExecSpec, ExecStream, SANDBOX_UID, SESSION_LABEL, STATE_DIR_LABEL,
-    STATE_LABEL, SandboxDriver, SandboxError, SandboxId, SandboxInfo, SandboxSpec,
+    ExecChunk, ExecHandle, ExecSpec, ExecStream, ProcessTree, SANDBOX_UID, SESSION_LABEL,
+    STATE_DIR_LABEL, STATE_LABEL, SandboxDriver, SandboxError, SandboxId, SandboxInfo, SandboxSpec,
 };
 
-/// The grace a killed exec gets between SIGTERM and SIGKILL.
-const TERM_GRACE: Duration = Duration::from_secs(2);
+/// How often an exec is inspected again while its state settles.
+const INSPECT_POLL: Duration = Duration::from_millis(50);
 
-/// How often a signaled exec is re-inspected while it is dying.
-const KILL_POLL: Duration = Duration::from_millis(50);
+/// How long Docker may take to answer one look at an exec before the look
+/// is repeated.
+const ANSWER_WAIT: Duration = Duration::from_secs(3);
 
-/// How long a kill waits for the daemon to report a just-started exec's
-/// pid before giving up.
-const PID_WAIT: Duration = Duration::from_secs(5);
+/// The pause after a look that failed.
+const RETRY_WAIT: Duration = Duration::from_millis(500);
+
+/// How long the search for an exec's process goes on.
+const SEARCH_LIMIT: Duration = Duration::from_mins(1);
+
+/// How long a kill waits for the search.
+const KILL_SEARCH: Duration = Duration::from_secs(6);
+
+/// The same for a wait, which closes stdin only after it and has callers
+/// that give the exit five seconds.
+const WAIT_SEARCH: Duration = Duration::from_secs(2);
+
+/// How long an exec whose process is gone may still be reported as running.
+const END_WAIT: Duration = Duration::from_millis(500);
+
+/// How long an exec whose output has ended may be reported as not running
+/// and without an exit code.
+const CODE_WAIT: Duration = Duration::from_secs(1);
 
 /// How many stdin writes may queue on an interactive exec.
 const STDIN_QUEUE: usize = 16;
@@ -133,12 +153,19 @@ impl SandboxDriver for DockerDriver {
                 })
             })
         };
-        Ok(Box::new(DockerExec {
+        let target = Target {
             docker: self.docker.clone(),
-            exec_id: exec.id,
+            container: id.as_str().to_owned(),
+            exec: exec.id,
+        };
+        Ok(Box::new(DockerExec {
+            search: Some(target.start_search()),
+            target,
             output,
             writer,
             stdin_tx,
+            tree: None,
+            warned: false,
         }))
     }
 
@@ -282,8 +309,7 @@ fn force_remove() -> bollard::query_parameters::RemoveContainerOptions {
 /// One attached exec and the demultiplexed output stream Docker returns
 /// for it.
 struct DockerExec {
-    docker: Docker,
-    exec_id: String,
+    target: Target,
     output: Pin<Box<dyn Stream<Item = Result<LogOutput, bollard::errors::Error>> + Send>>,
     /// The stdin writer; it ends on its own once the payload is written
     /// (interactive: once the write queue closes) or the exec stream
@@ -291,38 +317,181 @@ struct DockerExec {
     writer: Option<tokio::task::JoinHandle<()>>,
     /// The interactive write queue; dropping it closes the exec's stdin.
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
+    /// The search for the exec's process. It starts with the exec, while
+    /// Docker is known to answer, and ends with this handle.
+    search: Option<AbortOnDropHandle<Result<Search, Elapsed>>>,
+    /// The exec's processes, once the search has found them.
+    tree: Option<ProcessTree>,
+    /// Whether a failed search has been logged.
+    warned: bool,
 }
 
-/// The exec process's pid while it runs, in the daemon host's pid
-/// namespace, or `None` when the process is already gone.
-///
-/// The daemon reports `Running` before it fills in `Pid`, and pid 0 must
-/// never reach `kill(2)` (it would signal this process's own group), so
-/// this polls until a positive pid or a finished exec appears.
-async fn live_host_pid(docker: &Docker, exec_id: &str) -> Option<i32> {
-    let deadline = Instant::now() + PID_WAIT;
-    loop {
-        let inspect = docker.inspect_exec(exec_id).await.ok()?;
-        if let Some(pid) = inspect.pid
-            && pid > 0
-        {
-            if inspect.running == Some(true) {
-                return i32::try_from(pid).ok();
+impl DockerExec {
+    /// Brings the tree up to date, waiting for the search within the
+    /// limit. Returns whether the search is still without an answer.
+    async fn collect(&mut self, limit: Duration) -> bool {
+        if self.tree.is_none() {
+            let answer = async {
+                loop {
+                    let search = self
+                        .search
+                        .get_or_insert_with(|| self.target.start_search());
+                    let found = search.await;
+                    self.search = None;
+                    match found {
+                        // Docker may have reported the exec's end only
+                        // after the search.
+                        Ok(Ok(Search::Hidden)) => {
+                            return match self.target.look().await {
+                                Ok(Look::Found(tree)) => Search::Found(tree),
+                                Ok(Look::Over) => Search::Over,
+                                _ => Search::Hidden,
+                            };
+                        }
+                        Ok(Ok(found)) => return found,
+                        // An earlier search that gave up says nothing
+                        // about Docker now.
+                        Ok(Err(_)) | Err(_) => {}
+                    }
+                }
+            };
+            match timeout(limit, answer).await {
+                Ok(Search::Found(tree)) => self.tree = Some(tree),
+                Ok(Search::Over) => {}
+                Ok(Search::Hidden) if self.warned => {}
+                Ok(Search::Hidden) => {
+                    self.warned = true;
+                    self.target.warn_unfound();
+                }
+                Err(_) => return true,
             }
-            return None;
         }
-        if inspect.running != Some(true) || Instant::now() >= deadline {
-            return None;
+        if let Some(tree) = &mut self.tree {
+            tree.refresh().await;
         }
-        sleep(KILL_POLL).await;
+        false
     }
 }
 
-async fn running(docker: &Docker, exec_id: &str) -> bool {
-    docker
-        .inspect_exec(exec_id)
+/// How the search for an exec's process ends.
+enum Search {
+    Found(ProcessTree),
+    /// The exec is over.
+    Over,
+    /// The exec runs, and its process is not among those this one sees.
+    Hidden,
+}
+
+/// What one look at an exec shows.
+enum Look {
+    Found(ProcessTree),
+    /// Docker answers the start request before it reports the exec as
+    /// running, and reports that before it knows the pid.
+    Starting,
+    /// No process of the container has the pid.
+    Missing,
+    /// The exec has an exit code, or its record is gone.
+    Over,
+}
+
+/// Names an exec to Docker, which has no endpoint to kill one and reports
+/// its pid in the pid namespace of its own host. Only a daemon that sees
+/// that namespace can find the process.
+#[derive(Clone)]
+struct Target {
+    docker: Docker,
+    container: String,
+    exec: String,
+}
+
+impl Target {
+    fn start_search(&self) -> AbortOnDropHandle<Result<Search, Elapsed>> {
+        let target = self.clone();
+        AbortOnDropHandle::new(tokio::spawn(async move { target.search().await }))
+    }
+
+    /// Looks until there is an answer or [`SEARCH_LIMIT`] is reached.
+    async fn search(&self) -> Result<Search, Elapsed> {
+        timeout(SEARCH_LIMIT, async {
+            let mut missing_since = None;
+            loop {
+                match timeout(ANSWER_WAIT, self.look()).await {
+                    Ok(Ok(Look::Found(tree))) => return Search::Found(tree),
+                    Ok(Ok(Look::Over)) => return Search::Over,
+                    Ok(Ok(Look::Starting)) => sleep(INSPECT_POLL).await,
+                    Ok(Ok(Look::Missing)) => {
+                        let since = *missing_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= END_WAIT {
+                            return Search::Hidden;
+                        }
+                        sleep(INSPECT_POLL).await;
+                    }
+                    Ok(Err(_)) | Err(_) => sleep(RETRY_WAIT).await,
+                }
+            }
+        })
         .await
-        .is_ok_and(|inspect| inspect.running == Some(true))
+    }
+
+    async fn look(&self) -> io::Result<Look> {
+        let inspect = match self.docker.inspect_exec(&self.exec).await {
+            // The record goes away with the container.
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => return Ok(Look::Over),
+            inspect => inspect.map_err(io::Error::other)?,
+        };
+        if inspect.running != Some(true) {
+            return Ok(if inspect.exit_code.is_some() {
+                Look::Over
+            } else {
+                Look::Starting
+            });
+        }
+        let Some(pid) = inspect.pid.filter(|pid| *pid > 0) else {
+            return Ok(Look::Starting);
+        };
+        let container = self
+            .docker
+            .inspect_container(&self.container, None)
+            .await
+            .map_err(io::Error::other)?;
+        let init = container.state.and_then(|state| state.pid).unwrap_or(0);
+        let cgroup = match tokio::fs::read_to_string(format!("/proc/{init}/cgroup")).await {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Look::Missing),
+            cgroup => cgroup?,
+        };
+        if !names_container(&cgroup, &self.container) {
+            return Ok(Look::Missing);
+        }
+        let pid = i32::try_from(pid).map_err(io::Error::other)?;
+        let tree = ProcessTree::find(pid, Some(cgroup)).await?;
+        Ok(tree.map_or(Look::Missing, Look::Found))
+    }
+
+    /// Stops the exec once Docker answers again.
+    async fn stop_later(self) {
+        match self.search().await {
+            Ok(Search::Found(mut tree)) => tree.stop().await,
+            Ok(Search::Over) => {}
+            Ok(Search::Hidden) | Err(_) => self.warn_unfound(),
+        }
+    }
+
+    fn warn_unfound(&self) {
+        tracing::warn!(
+            exec = %self.exec,
+            container = %self.container,
+            "cannot find the exec's process in its container, so it is not signalled"
+        );
+    }
+}
+
+/// Whether a `/proc/<pid>/cgroup` text is that of a process of the
+/// container. Inside another container every process can read as being in
+/// the root cgroup, which proves nothing.
+fn names_container(cgroup: &str, container: &str) -> bool {
+    !container.is_empty() && cgroup.contains(container)
 }
 
 #[async_trait]
@@ -357,54 +526,51 @@ impl ExecHandle for DockerExec {
     }
 
     async fn wait(&mut self) -> Result<i64, SandboxError> {
-        // Close an interactive stdin first: a process blocked on it
-        // would otherwise never exit, and the writer never end.
+        // The descendants are out of reach once the process has exited, so
+        // they are looked up while an interactive stdin still holds it.
+        // Then stdin has to close: a process blocked on it would never
+        // exit, and the writer never end.
+        self.collect(WAIT_SEARCH).await;
         drop(self.stdin_tx.take());
         while self.next_chunk().await?.is_some() {}
         if let Some(writer) = self.writer.take() {
             let _ = writer.await;
         }
+        let drained = Instant::now();
         loop {
-            let inspect = self.docker.inspect_exec(&self.exec_id).await?;
-            if inspect.running != Some(true) {
+            let inspect = self.target.docker.inspect_exec(&self.target.exec).await?;
+            if inspect.running != Some(true)
+                && (inspect.exit_code.is_some() || drained.elapsed() >= CODE_WAIT)
+            {
+                if let Some(tree) = &mut self.tree {
+                    tree.kill().await;
+                }
                 return inspect.exit_code.ok_or(SandboxError::NoExitCode);
             }
-            sleep(KILL_POLL).await;
+            sleep(INSPECT_POLL).await;
         }
     }
 
-    // Docker has no exec-kill endpoint. The inspect-reported pid lives in
-    // the daemon host's pid namespace and belongs to the same uid the exec
-    // runs as, so a driver on that host signals it directly.
     async fn kill(&mut self) {
+        let unanswered = self.collect(KILL_SEARCH).await;
         drop(self.stdin_tx.take());
         if let Some(writer) = self.writer.take() {
             writer.abort();
         }
-        let Some(pid) = live_host_pid(&self.docker, &self.exec_id).await else {
-            return;
-        };
-        signal(pid, nix::sys::signal::Signal::SIGTERM);
-        let deadline = Instant::now() + TERM_GRACE;
-        while Instant::now() < deadline {
-            if !running(&self.docker, &self.exec_id).await {
-                return;
-            }
-            sleep(KILL_POLL).await;
+        if let Some(tree) = &mut self.tree {
+            tree.stop().await;
+        } else if unanswered {
+            // Left alone, the exec would run beside the next one.
+            tokio::spawn(self.target.clone().stop_later());
         }
-        signal(pid, nix::sys::signal::Signal::SIGKILL);
     }
-}
-
-fn signal(pid: i32, sig: nix::sys::signal::Signal) {
-    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), sig);
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{container_body, exec_config};
+    use super::{container_body, exec_config, names_container};
     use crate::{BindMount, ExecSpec, MountMode, SandboxError, SandboxSpec};
 
     fn spec() -> SandboxSpec {
@@ -430,6 +596,18 @@ mod tests {
             Some(&"rw,exec,nosuid,nodev".to_owned())
         );
         assert_eq!(host.cap_add, None);
+    }
+
+    #[test]
+    fn only_a_cgroup_that_names_the_container_is_the_containers() {
+        let id = "3f1c".repeat(16);
+        let other = "a07b".repeat(16);
+        let scope = |id: &str| format!("0::/system.slice/docker-{id}.scope\n");
+        assert!(names_container(&scope(&id), &id));
+        assert!(names_container(&format!("0::/docker/{id}\n"), &id));
+        assert!(!names_container(&scope(&other), &id));
+        assert!(!names_container("0::/\n", &id));
+        assert!(!names_container("0::/\n", ""));
     }
 
     #[test]

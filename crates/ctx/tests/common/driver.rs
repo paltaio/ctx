@@ -19,7 +19,7 @@ use ctx::sandbox::{
 };
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
@@ -165,11 +165,12 @@ impl SandboxDriver for FakeDriver {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|_| SandboxError::NoProcess)?;
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         // Mirrors the docker driver: writes ride a channel into a copier
         // task, and dropping the sender closes the child's stdin.
         let stdin_tx = child.stdin.take().map(|mut stdin| {
@@ -188,6 +189,7 @@ impl SandboxDriver for FakeDriver {
         Ok(Box::new(ChildExec {
             child,
             stdout,
+            stderr,
             stdin_tx,
         }))
     }
@@ -222,6 +224,7 @@ impl ExecHandle for InstantExit {
 struct ChildExec {
     child: Child,
     stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
 }
 
@@ -237,23 +240,32 @@ impl ExecHandle for ChildExec {
     }
 
     async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
-        let Some(stdout) = self.stdout.as_mut() else {
-            return Ok(None);
-        };
-        let mut buf = vec![0u8; 4096];
-        let n = stdout
-            .read(&mut buf)
-            .await
-            .map_err(|_| SandboxError::NoExitCode)?;
-        if n == 0 {
-            self.stdout = None;
-            return Ok(None);
+        loop {
+            let Some(stdout) = self.stdout.as_mut() else {
+                return Ok(None);
+            };
+            let mut out = vec![0u8; 4096];
+            let mut err = vec![0u8; 4096];
+            let read_err = async {
+                match self.stderr.as_mut() {
+                    Some(stderr) => stderr.read(&mut err).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let (stream, mut bytes, read) = tokio::select! {
+                read = stdout.read(&mut out) => (ExecStream::Stdout, out, read),
+                read = read_err => (ExecStream::Stderr, err, read),
+            };
+            let n = read.map_err(|_| SandboxError::NoExitCode)?;
+            if n > 0 {
+                bytes.truncate(n);
+                return Ok(Some(ExecChunk { stream, bytes }));
+            }
+            match stream {
+                ExecStream::Stdout => self.stdout = None,
+                ExecStream::Stderr => self.stderr = None,
+            }
         }
-        buf.truncate(n);
-        Ok(Some(ExecChunk {
-            stream: ExecStream::Stdout,
-            bytes: buf,
-        }))
     }
 
     async fn wait(&mut self) -> Result<i64, SandboxError> {

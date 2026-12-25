@@ -25,3 +25,4 @@ tracing.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util", "time"] }
+tracing-subscriber.workspace = true

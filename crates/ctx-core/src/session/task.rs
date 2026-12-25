@@ -13,7 +13,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::runner::{OutputLine, ProcessRunner, RunningProcess};
+use super::runner::{OutputLine, ProcessError, ProcessRunner, RunningProcess};
 use super::transcript::TranscriptTails;
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, EgressRefresher, ManagerConfig,
@@ -523,6 +523,12 @@ enum TurnEnded {
     Stalled { outcome: TurnOutcome },
     /// The invocation ran past `turn_max_s`; the process was terminated.
     Overran { outcome: TurnOutcome },
+    /// The process wrote a line over the cap and was terminated; the
+    /// detail names the stream and the cap.
+    LineTooLong {
+        outcome: TurnOutcome,
+        detail: String,
+    },
     /// The turn was cancelled (kill or armed completion) and the process
     /// terminated.
     Cancelled,
@@ -1801,7 +1807,8 @@ async fn poll_transcripts(
 /// inside [`EXIT_GRACE`], observing the turn's cancel token throughout.
 /// A cancel terminates the process, and a process that outlives the
 /// grace is terminated and reads as a success, so the parsed stream
-/// alone classifies the turn.
+/// alone classifies the turn. A failed wait says nothing about the
+/// process, so it is terminated too, and reads as a failure.
 async fn end_after_eof(
     process: &mut dyn RunningProcess,
     token: &CancellationToken,
@@ -1814,7 +1821,11 @@ async fn end_after_eof(
             return TurnEnded::Cancelled;
         }
         exited = tokio::time::timeout(EXIT_GRACE, process.wait()) => match exited {
-            Ok(result) => result.unwrap_or(false),
+            Ok(Ok(success)) => success,
+            Ok(Err(_)) => {
+                process.terminate().await;
+                false
+            }
             Err(_elapsed) => {
                 process.terminate().await;
                 true
@@ -2192,7 +2203,16 @@ async fn run_turn(job: TurnJob) {
                 return;
             }
             Some(Ok(Some(line))) => line,
-            // EOF and stream errors both end the stream; the exit status
+            Some(Err(e @ ProcessError::LineTooLong { .. })) => {
+                process.terminate().await;
+                let ended = TurnEnded::LineTooLong {
+                    outcome: parser.finish(),
+                    detail: e.to_string(),
+                };
+                report_end(&mut ctl, &tx, &agent, turn, ended).await;
+                return;
+            }
+            // EOF and read errors both end the stream; the exit status
             // and the parsed outcome classify what happened.
             Some(Ok(None) | Err(_)) => {
                 let end = end_after_eof(process.as_mut(), &token, parser).await;
@@ -5985,6 +6005,7 @@ impl SessionTask {
             TurnEnded::Finished { .. } => "finished",
             TurnEnded::Stalled { .. } => "stalled",
             TurnEnded::Overran { .. } => "overran",
+            TurnEnded::LineTooLong { .. } => "line-too-long",
             TurnEnded::Cancelled => "cancelled",
             TurnEnded::NotRun { .. } => "not-run",
         };
@@ -6041,7 +6062,8 @@ impl SessionTask {
         match &ended {
             TurnEnded::Finished { outcome, .. }
             | TurnEnded::Stalled { outcome }
-            | TurnEnded::Overran { outcome } => self.harvest(id, outcome).await,
+            | TurnEnded::Overran { outcome }
+            | TurnEnded::LineTooLong { outcome, .. } => self.harvest(id, outcome).await,
             TurnEnded::Cancelled | TurnEnded::NotRun { .. } => {}
         }
         // A replay the turn never delivered leaves the conversation the
@@ -6089,6 +6111,17 @@ impl SessionTask {
                     "no output for {}s",
                     self.manager.stall_timeout.as_secs_f64()
                 );
+                self.on_turn_death(
+                    id,
+                    detail,
+                    outcome.rate_limit,
+                    outcome.overload,
+                    false,
+                    interrupt_requested && !backstop,
+                )
+                .await;
+            }
+            TurnEnded::LineTooLong { outcome, detail } => {
                 self.on_turn_death(
                     id,
                     detail,

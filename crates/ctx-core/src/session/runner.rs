@@ -10,14 +10,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 
 use ctx_engine::ExecSpec;
-use ctx_sandbox::{ExecHandle, ExecStream, SandboxDriver, SandboxId, SandboxRegistry};
+use ctx_sandbox::{ExecHandle, ExecStream, ProcessTree, SandboxDriver, SandboxId, SandboxRegistry};
 
-/// The grace a terminated process gets between SIGTERM and SIGKILL.
-const TERM_GRACE: Duration = Duration::from_secs(2);
+/// The longest line a turn process may write, without its newline.
+const LINE_CAP_MIB: usize = 16;
+
+/// How long a killed process may take to be reaped.
+const REAP_WAIT: Duration = Duration::from_secs(1);
 
 /// The total time stderr is drained after stdout EOF ends a local turn
 /// stream. An exiting engine's final stderr lines are already in the
@@ -36,6 +39,8 @@ pub enum ProcessError {
         #[source]
         source: io::Error,
     },
+    #[error("a {stream} line is over the {LINE_CAP_MIB} MiB cap")]
+    LineTooLong { stream: ExecStream },
     #[error("process io failed")]
     Io(#[from] io::Error),
 }
@@ -89,8 +94,9 @@ pub trait RunningProcess: Send {
     ///
     /// # Errors
     ///
-    /// Returns an error when reading the streams fails.
-    async fn next_line(&mut self) -> io::Result<Option<OutputLine>>;
+    /// Returns [`ProcessError::LineTooLong`] for a line over 16 MiB, whose
+    /// text is dropped, and another error when reading the streams fails.
+    async fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError>;
 
     /// Writes bytes to an interactive process's stdin.
     ///
@@ -107,12 +113,21 @@ pub trait RunningProcess: Send {
     /// reading it sees EOF. Cancel-safe: dropping the future leaves the
     /// process running, and [`Self::terminate`] still applies afterwards.
     ///
+    /// The process's descendants are looked up before stdin closes, and
+    /// those left after the exit are killed. The lookup follows parent
+    /// links, so it misses the descendants of a process that ended before
+    /// it, the turn process included.
+    ///
     /// # Errors
     ///
     /// Returns an error when the wait fails.
     async fn wait(&mut self) -> io::Result<bool>;
 
-    /// Terminates the process: SIGTERM, then SIGKILL after a grace period.
+    /// Terminates the process, by SIGTERM and then by SIGKILL after a
+    /// grace period, and kills what is left of its descendants. The lookup
+    /// follows parent links, so it misses the descendants of a process
+    /// that ended before it, and those keep running. A process that called
+    /// `setsid` is found as long as its parent runs.
     async fn terminate(&mut self);
 }
 
@@ -218,13 +233,14 @@ impl ProcessRunner for LocalProcessRunner {
         let stderr = child.stderr.take().ok_or(ProcessError::NoProcess)?;
         Ok(Box::new(LocalProcess {
             child,
-            out: BufReader::new(stdout).lines(),
-            err: BufReader::new(stderr).lines(),
+            out: LineReader::new(stdout, ExecStream::Stdout),
+            err: LineReader::new(stderr, ExecStream::Stderr),
             out_eof: false,
             err_eof: false,
             drain_deadline: None,
             writer,
             stdin_tx,
+            tree: None,
         }))
     }
 }
@@ -232,8 +248,8 @@ impl ProcessRunner for LocalProcessRunner {
 /// A local child process and its output line streams.
 struct LocalProcess {
     child: Child,
-    out: Lines<BufReader<ChildStdout>>,
-    err: Lines<BufReader<ChildStderr>>,
+    out: LineReader<ChildStdout>,
+    err: LineReader<ChildStderr>,
     out_eof: bool,
     err_eof: bool,
     /// When the post-stdout-EOF stderr drain gives up, set as the drain
@@ -247,11 +263,32 @@ struct LocalProcess {
     /// The interactive write queue; dropping it closes the child's
     /// stdin.
     stdin_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// The child and its descendants, once [`Self::collect`] has found
+    /// them.
+    tree: Option<ProcessTree>,
+}
+
+impl LocalProcess {
+    async fn collect(&mut self) {
+        if self.tree.is_none()
+            && let Some(pid) = self.child.id()
+        {
+            match ProcessTree::find(pid.cast_signed(), None).await {
+                Ok(tree) => self.tree = tree,
+                Err(error) => {
+                    tracing::warn!(pid, %error, "cannot look up the descendants of a process");
+                }
+            }
+        }
+        if let Some(tree) = &mut self.tree {
+            tree.refresh().await;
+        }
+    }
 }
 
 #[async_trait]
 impl RunningProcess for LocalProcess {
-    async fn next_line(&mut self) -> io::Result<Option<OutputLine>> {
+    async fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError> {
         loop {
             if self.out_eof {
                 // Stdout EOF ends the turn stream; what stderr already
@@ -266,12 +303,7 @@ impl RunningProcess for LocalProcess {
                     return Ok(None);
                 };
                 match line? {
-                    Some(text) => {
-                        return Ok(Some(OutputLine {
-                            stream: ExecStream::Stderr,
-                            text,
-                        }));
-                    }
+                    Some(line) => return Ok(Some(line)),
                     None => self.err_eof = true,
                 }
                 continue;
@@ -280,21 +312,11 @@ impl RunningProcess for LocalProcess {
             // race leaves its stream intact for the next call.
             tokio::select! {
                 line = self.out.next_line() => match line? {
-                    Some(text) => {
-                        return Ok(Some(OutputLine {
-                            stream: ExecStream::Stdout,
-                            text,
-                        }));
-                    }
+                    Some(line) => return Ok(Some(line)),
                     None => self.out_eof = true,
                 },
                 line = self.err.next_line(), if !self.err_eof => match line? {
-                    Some(text) => {
-                        return Ok(Some(OutputLine {
-                            stream: ExecStream::Stderr,
-                            text,
-                        }));
-                    }
+                    Some(line) => return Ok(Some(line)),
                     None => self.err_eof = true,
                 },
             }
@@ -311,10 +333,15 @@ impl RunningProcess for LocalProcess {
     }
 
     async fn wait(&mut self) -> io::Result<bool> {
-        // Close an interactive stdin first: a process blocked on it must
-        // see EOF to exit.
+        // The descendants are out of reach once the process has exited, so
+        // they are looked up while an interactive stdin still holds it.
+        // Then stdin has to close: a process blocked on it needs the EOF.
+        self.collect().await;
         drop(self.stdin_tx.take());
         let status = self.child.wait().await?;
+        if let Some(tree) = &mut self.tree {
+            tree.kill().await;
+        }
         if let Some(writer) = self.writer.take() {
             let _ = writer.await;
         }
@@ -322,22 +349,16 @@ impl RunningProcess for LocalProcess {
     }
 
     async fn terminate(&mut self) {
+        self.collect().await;
         drop(self.stdin_tx.take());
         if let Some(writer) = self.writer.take() {
             writer.abort();
         }
-        if let Some(pid) = self.child.id() {
-            let pid = nix::unistd::Pid::from_raw(pid.cast_signed());
-            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
-            if tokio::time::timeout(TERM_GRACE, self.child.wait())
-                .await
-                .is_ok()
-            {
-                return;
-            }
+        if let Some(tree) = &mut self.tree {
+            tree.stop().await;
         }
         let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
+        let _ = tokio::time::timeout(REAP_WAIT, self.child.wait()).await;
     }
 }
 
@@ -418,14 +439,112 @@ impl ProcessRunner for SessionSandboxRunner {
     }
 }
 
+/// Cuts the bytes of one stream into lines, each without its line ending
+/// and with invalid UTF-8 replaced.
+struct LineSplitter {
+    stream: ExecStream,
+    buf: Vec<u8>,
+    /// Where the first line not yet returned starts.
+    start: usize,
+    /// How far the search for a newline has come.
+    searched: usize,
+}
+
+impl LineSplitter {
+    fn new(stream: ExecStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+            start: 0,
+            searched: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next complete line, or `None` until more bytes arrive. A line
+    /// over the cap is an error, complete or not, and empties the buffer.
+    fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError> {
+        let newline = self.buf[self.searched..].iter().position(|b| *b == b'\n');
+        let end = newline.map_or(self.buf.len(), |at| self.searched + at);
+        if end - self.start > LINE_CAP_MIB << 20 {
+            *self = Self::new(self.stream);
+            return Err(ProcessError::LineTooLong {
+                stream: self.stream,
+            });
+        }
+        if newline.is_none() {
+            // The rest moves to a buffer of its own size, so a long line
+            // does not hold its memory after it was returned.
+            if self.start > 0 {
+                self.buf = self.buf.split_off(self.start);
+                self.start = 0;
+            }
+            self.searched = self.buf.len();
+            return Ok(None);
+        }
+        let line = &self.buf[self.start..end];
+        let line = self.line(line.strip_suffix(b"\r").unwrap_or(line));
+        self.start = end + 1;
+        self.searched = self.start;
+        Ok(Some(line))
+    }
+
+    /// What is left at the end of the stream, once [`Self::next_line`]
+    /// has returned `None`.
+    fn remainder(&mut self) -> Option<OutputLine> {
+        let rest = std::mem::replace(self, Self::new(self.stream));
+        (!rest.buf.is_empty()).then(|| rest.line(&rest.buf))
+    }
+
+    fn line(&self, bytes: &[u8]) -> OutputLine {
+        OutputLine {
+            stream: self.stream,
+            text: String::from_utf8_lossy(bytes).into_owned(),
+        }
+    }
+}
+
+/// The lines of one pipe of a local process.
+struct LineReader<R> {
+    pipe: BufReader<R>,
+    lines: LineSplitter,
+}
+
+impl<R: AsyncRead + Unpin> LineReader<R> {
+    fn new(pipe: R, stream: ExecStream) -> Self {
+        Self {
+            pipe: BufReader::new(pipe),
+            lines: LineSplitter::new(stream),
+        }
+    }
+
+    /// The next line, or `None` at the end of the pipe. Cancel-safe: the
+    /// bytes move to the splitter without an await in between.
+    async fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError> {
+        loop {
+            if let Some(line) = self.lines.next_line()? {
+                return Ok(Some(line));
+            }
+            let bytes = self.pipe.fill_buf().await?;
+            if bytes.is_empty() {
+                return Ok(self.lines.remainder());
+            }
+            self.lines.push(bytes);
+            let read = bytes.len();
+            self.pipe.consume(read);
+        }
+    }
+}
+
 /// One sandbox exec adapted to a line stream: stdout and stderr chunks
 /// buffer per stream until a line boundary.
 struct SandboxProcess {
     handle: Box<dyn ExecHandle>,
-    /// Stdout bytes received but not yet consumed as complete lines.
-    out: Vec<u8>,
-    /// Stderr bytes received but not yet consumed as complete lines.
-    err: Vec<u8>,
+    out: LineSplitter,
+    err: LineSplitter,
     eof: bool,
 }
 
@@ -433,76 +552,34 @@ impl SandboxProcess {
     fn new(handle: Box<dyn ExecHandle>) -> Self {
         Self {
             handle,
-            out: Vec::new(),
-            err: Vec::new(),
+            out: LineSplitter::new(ExecStream::Stdout),
+            err: LineSplitter::new(ExecStream::Stderr),
             eof: false,
         }
     }
-
-    /// The next buffered line from either stream, stdout first.
-    fn buffered_line(&mut self) -> Option<OutputLine> {
-        if let Some(text) = take_line(&mut self.out) {
-            return Some(OutputLine {
-                stream: ExecStream::Stdout,
-                text,
-            });
-        }
-        take_line(&mut self.err).map(|text| OutputLine {
-            stream: ExecStream::Stderr,
-            text,
-        })
-    }
-
-    /// Drains an unterminated remainder at EOF, stdout first.
-    fn remainder(&mut self) -> Option<OutputLine> {
-        for (buf, stream) in [
-            (&mut self.out, ExecStream::Stdout),
-            (&mut self.err, ExecStream::Stderr),
-        ] {
-            if !buf.is_empty() {
-                let line = std::mem::take(buf);
-                return Some(OutputLine {
-                    stream,
-                    text: String::from_utf8_lossy(&line).into_owned(),
-                });
-            }
-        }
-        None
-    }
-}
-
-/// Splits the next complete line off a chunk buffer, without its
-/// terminator.
-fn take_line(buf: &mut Vec<u8>) -> Option<String> {
-    let pos = buf.iter().position(|b| *b == b'\n')?;
-    let rest = buf.split_off(pos + 1);
-    let mut line = std::mem::replace(buf, rest);
-    line.pop();
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    Some(String::from_utf8_lossy(&line).into_owned())
 }
 
 #[async_trait]
 impl RunningProcess for SandboxProcess {
-    async fn next_line(&mut self) -> io::Result<Option<OutputLine>> {
+    async fn next_line(&mut self) -> Result<Option<OutputLine>, ProcessError> {
         loop {
-            if let Some(line) = self.buffered_line() {
-                return Ok(Some(line));
+            for lines in [&mut self.out, &mut self.err] {
+                if let Some(line) = lines.next_line()? {
+                    return Ok(Some(line));
+                }
             }
             if self.eof {
-                return Ok(self.remainder());
+                return Ok(self.out.remainder().or_else(|| self.err.remainder()));
             }
             // Chunks land in the buffer before any further await, so a
             // cancelled read loses nothing.
             match self.handle.next_chunk().await {
                 Ok(Some(chunk)) => match chunk.stream {
-                    ExecStream::Stdout => self.out.extend(chunk.bytes),
-                    ExecStream::Stderr => self.err.extend(chunk.bytes),
+                    ExecStream::Stdout => self.out.push(&chunk.bytes),
+                    ExecStream::Stderr => self.err.push(&chunk.bytes),
                 },
                 Ok(None) => self.eof = true,
-                Err(source) => return Err(io::Error::other(source)),
+                Err(source) => return Err(io::Error::other(source).into()),
             }
         }
     }
@@ -587,5 +664,105 @@ mod tests {
                 line(ExecStream::Stderr, "e2"),
             ]
         );
+    }
+
+    const CAP: usize = 16 << 20;
+
+    /// Every line the chunks make, up to the end or the first error.
+    async fn read(chunks: Vec<ExecChunk>) -> Result<Vec<OutputLine>, String> {
+        let mut process = SandboxProcess::new(Box::new(ScriptedExec {
+            chunks: chunks.into(),
+        }));
+        let mut lines = Vec::new();
+        while let Some(next) = process.next_line().await.map_err(|e| e.to_string())? {
+            lines.push(next);
+        }
+        Ok(lines)
+    }
+
+    #[tokio::test]
+    async fn lines_split_the_same_one_byte_at_a_time() {
+        let text = "\u{f1}\u{20ac}\r\n\n\u{1f980} b\nrest\u{20ac}";
+        let expected: Vec<_> = ["\u{f1}\u{20ac}", "", "\u{1f980} b", "rest\u{20ac}"]
+            .map(|text| line(ExecStream::Stdout, text))
+            .into();
+        for size in 1..=text.len() {
+            let chunks = text.as_bytes().chunks(size).map(|bytes| ExecChunk {
+                stream: ExecStream::Stdout,
+                bytes: bytes.to_vec(),
+            });
+            assert_eq!(read(chunks.collect()).await.unwrap(), expected, "{size}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_may_reach_the_cap_and_not_pass_it() {
+        for stream in [ExecStream::Stdout, ExecStream::Stderr] {
+            for end in ["", "\n"] {
+                let full = "x".repeat(CAP);
+                for size in [CAP + 1, 65_536] {
+                    let chunks = |text: &str| {
+                        let chunks = text.as_bytes().chunks(size).map(<[u8]>::to_vec);
+                        chunks.map(|bytes| ExecChunk { stream, bytes }).collect()
+                    };
+                    let lines = read(chunks(&format!("a\n{full}{end}"))).await.unwrap();
+                    assert_eq!(lines.len(), 2);
+                    assert!(lines[1] == line(stream, &full));
+
+                    let refused = read(chunks(&format!("{full}x{end}"))).await.unwrap_err();
+                    assert!(refused.contains("16 MiB"), "{refused}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_line_may_reach_the_cap_and_not_pass_it() {
+        for (bytes, redirect) in [(CAP, ""), (CAP + 1, ""), (CAP, ">&2"), (CAP + 1, ">&2")] {
+            let script = format!("head -c {bytes} /dev/zero | tr '\\0' x {redirect}; echo >&2");
+            let spec = ExecSpec::Sandbox {
+                argv: vec!["sh".to_owned(), "-c".to_owned(), script],
+                env: Vec::new(),
+                cwd: None,
+                stdin: None,
+                interactive: false,
+                tty: false,
+            };
+            let mut process = LocalProcessRunner::new().spawn("s1", &spec).await.unwrap();
+            let read = loop {
+                match process.next_line().await {
+                    Ok(Some(line)) if line.text.is_empty() => {}
+                    read => break read,
+                }
+            };
+            if bytes == CAP {
+                assert_eq!(read.unwrap().unwrap().text.len(), CAP);
+            } else {
+                assert!(read.unwrap_err().to_string().contains("16 MiB"));
+            }
+            process.terminate().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_from_a_local_process_is_replaced() {
+        let spec = ExecSpec::Sandbox {
+            argv: vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "printf 'a\\377b\\nnext\\n'".to_owned(),
+            ],
+            env: Vec::new(),
+            cwd: None,
+            stdin: None,
+            interactive: false,
+            tty: false,
+        };
+        let mut process = LocalProcessRunner::new().spawn("s1", &spec).await.unwrap();
+        for text in ["a\u{fffd}b", "next"] {
+            let next = process.next_line().await.unwrap();
+            assert_eq!(next, Some(line(ExecStream::Stdout, text)));
+        }
+        assert_eq!(process.next_line().await.unwrap(), None);
     }
 }

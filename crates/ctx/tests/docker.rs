@@ -7,21 +7,32 @@
 //! id plus a `ctx.test` marker, lists only through that label, and removes
 //! its containers even when an assertion fails. Nothing else on the daemon
 //! is touched.
+//!
+//! The process tree checks also run against local processes, which needs
+//! no daemon.
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::os::unix::fs::MetadataExt;
 use std::panic::AssertUnwindSafe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bollard::Docker;
+use bollard::models::{ContainerCreateBody, HostConfig};
+use bollard::query_parameters::{CreateContainerOptions, StartContainerOptions};
 use ctx::engine::ExecSpec;
 use ctx::engine::fake::SCRIPT_ENV;
 use ctx::profiles;
 use ctx::sandbox::{
     BindMount, DockerDriver, MountMode, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec,
 };
+use ctx::session::{LocalProcessRunner, ProcessRunner, RunningProcess, SandboxProcessRunner};
 use futures_util::FutureExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
 
 #[path = "common/exec.rs"]
 #[expect(dead_code, reason = "this binary uses only the drain helper")]
@@ -35,7 +46,7 @@ mod common_sandbox;
 #[expect(dead_code, reason = "this binary builds only the fake engine")]
 mod common_shim;
 use common_exec::drain;
-use common_process::{Listed, Process, assert_alive, assert_gone, listed_in_container};
+use common_process::{Listed, Process, assert_alive, assert_gone, listed, listed_in_container};
 use common_sandbox::{IMAGE, ensure_image, test_sid};
 use common_shim::build_static;
 
@@ -371,18 +382,23 @@ async fn stubborn_pair(driver: &DockerDriver, id: &SandboxId, out: &Path) -> (i3
         tty: false,
     };
     driver.exec(id, &spec).await.expect("the exec should start");
+    let init = first_process(id).await;
+    let pair = listed_in_container(init, &out.join("pids"), 2).await;
+    (init, pair)
+}
+
+/// The host pid of the sandbox's first process.
+async fn first_process(id: &SandboxId) -> i32 {
     let docker = Docker::connect_with_defaults().expect("the daemon endpoint should parse");
     let inspect = docker
         .inspect_container(id.as_str(), None)
         .await
         .expect("the container should inspect");
-    let init = inspect
+    inspect
         .state
         .and_then(|state| state.pid)
         .and_then(|pid| i32::try_from(pid).ok())
-        .expect("a running container should report its first process");
-    let pair = listed_in_container(init, &out.join("pids"), 2).await;
-    (init, pair)
+        .expect("a running container should report its first process")
 }
 
 #[tokio::test]
@@ -432,6 +448,594 @@ async fn a_container_pid_resolves_to_the_process_in_that_container_alone() {
             assert_alive(&sibling);
         })
         .await;
+    })
+    .await;
+}
+
+/// Runs a program that appends its pid to the file named by `$0`.
+const RUN: &str = "export RUN='echo $$ >> $0; exec sleep 600'\n";
+
+/// A command and its own child in a new session, both ignoring SIGTERM.
+const COMMAND: &str = "trap '' TERM\n\
+    sh -c 'setsid sh -c \"$RUN\" tree & eval \"$RUN\"' tree &\n\
+    trap - TERM\n";
+
+/// No descendant of the engine once the subshell that starts it has ended.
+const DETACHED: &str = "(setsid sh -c \"$RUN\" detached &)\n";
+
+/// Where the scripts of a process tree check run.
+struct Place<'a> {
+    runner: &'a dyn ProcessRunner,
+    /// The working directory of the scripts, and the same directory as
+    /// this process sees it.
+    cwd: &'a str,
+    out: &'a Path,
+    /// The host pid of the container's first process; `None` on the host.
+    init: Option<i32>,
+}
+
+impl Place<'_> {
+    async fn start(&self, script: &str) -> Box<dyn RunningProcess> {
+        let spec = ExecSpec::Sandbox {
+            argv: ["sh", "-c", &format!("{RUN}{script}")]
+                .map(str::to_owned)
+                .to_vec(),
+            env: vec![],
+            cwd: Some(self.cwd.to_owned()),
+            stdin: None,
+            interactive: true,
+            tty: false,
+        };
+        self.runner
+            .spawn("s1", &spec)
+            .await
+            .expect("the script should start")
+    }
+
+    async fn listed(&self, file: &str, count: usize) -> Listed {
+        let file = self.out.join(file);
+        match self.init {
+            Some(init) => listed_in_container(init, &file, count).await,
+            None => listed(&file, count).await,
+        }
+    }
+
+    async fn check_kill(&self) {
+        let _running = self.start("eval \"$RUN\"").await;
+        let sibling = self.listed("sh", 1).await;
+
+        // The engine answers SIGTERM by starting one more process, and
+        // stays.
+        let mut engine = self
+            .start(&format!(
+                "{DETACHED}{COMMAND}\
+                 trap 'sh -c \"$RUN\" forked & trap \"\" TERM' TERM\n\
+                 echo $$ >> tree\n\
+                 while :; do sleep 0.1; done"
+            ))
+            .await;
+        let tree = self.listed("tree", 3).await;
+        let detached = self.listed("detached", 1).await;
+        let ((), forked) = tokio::join!(engine.terminate(), self.listed("forked", 1));
+        assert_gone(&tree).await;
+        assert_gone(&forked).await;
+
+        // This one ends at SIGTERM, before its command is looked at.
+        let mut engine = self
+            .start("sh -c 'trap \"\" TERM; eval \"$RUN\"' cooperative & wait")
+            .await;
+        let command = self.listed("cooperative", 1).await;
+        engine.terminate().await;
+        assert_gone(&command).await;
+
+        // This one starts another process at SIGTERM and then ends by
+        // itself, within the grace.
+        let mut engine = self
+            .start(
+                "trap 'sh -c \"$RUN\" late & sleep 1; exit' TERM; echo $$ >> up; sleep 600 & wait",
+            )
+            .await;
+        let _up = self.listed("up", 1).await;
+        let ((), late) = tokio::join!(engine.terminate(), self.listed("late", 1));
+        assert_gone(&late).await;
+
+        assert_alive(&detached);
+        assert_alive(&sibling);
+    }
+
+    async fn check_wait(&self) {
+        let mut engine = self.start(&format!("{DETACHED}{COMMAND}cat > input")).await;
+        let tree = self.listed("tree", 2).await;
+        let detached = self.listed("detached", 1).await;
+        let started = Instant::now();
+        assert!(engine.wait().await.expect("the exit should report"));
+        // A turn gives the exit five seconds before it kills.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_gone(&tree).await;
+        assert_alive(&detached);
+    }
+}
+
+/// A sandbox whose `/out` is the directory.
+fn out_spec(out: &Path) -> SandboxSpec {
+    let mut spec = test_spec(&test_sid());
+    spec.mounts.push(BindMount {
+        host: out.to_owned(),
+        container: "/out".to_owned(),
+        mode: MountMode::ReadWrite,
+    });
+    spec
+}
+
+/// Runs a check in a sandbox whose `/out` this process can read.
+async fn in_sandbox(check: impl AsyncFnOnce(&Place<'_>)) {
+    let out = tempfile::tempdir().expect("the out dir should create");
+    with_sandbox(out_spec(out.path()), |driver, id| async move {
+        let init = first_process(&id).await;
+        check(&Place {
+            runner: &SandboxProcessRunner::new(Arc::new(driver), id),
+            cwd: "/out",
+            out: out.path(),
+            init: Some(init),
+        })
+        .await;
+    })
+    .await;
+}
+
+/// Runs a check on this machine.
+async fn locally(check: impl AsyncFnOnce(&Place<'_>)) {
+    let out = tempfile::tempdir().expect("the out dir should create");
+    check(&Place {
+        runner: &LocalProcessRunner::new(),
+        cwd: out.path().to_str().expect("the path should be UTF-8"),
+        out: out.path(),
+        init: None,
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn kill_stops_the_tree_and_nothing_else() {
+    in_sandbox(async |place| place.check_kill().await).await;
+}
+
+#[tokio::test]
+async fn kill_stops_a_local_tree_and_nothing_else() {
+    locally(async |place| place.check_kill().await).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn an_engine_that_exits_at_stdin_eof_leaves_no_command() {
+    in_sandbox(async |place| place.check_wait().await).await;
+}
+
+#[tokio::test]
+async fn a_local_engine_that_exits_at_stdin_eof_leaves_no_command() {
+    locally(async |place| place.check_wait().await).await;
+}
+
+#[tokio::test]
+async fn a_command_that_keeps_forking_is_stopped() {
+    locally(async |place| {
+        let mut engine = place
+            .start(
+                "trap '' TERM\nsh -c 'echo $$ >> forker; for _ in $(seq 300); do\n\
+                 sh -c \"echo \\$\\$ >> storm; exec sleep 20\" & sleep 0.01\ndone; wait' &\nwait",
+            )
+            .await;
+        let forker = place.listed("forker", 1).await;
+        while !place.out.join("storm").exists() {
+            assert_alive(&forker);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        engine.terminate().await;
+        assert_gone(&forker).await;
+        let storm = std::fs::read_to_string(place.out.join("storm")).expect("the list should read");
+        let left: Vec<Process> = storm
+            .lines()
+            .filter_map(|pid| Process::find(pid.parse().expect("the file should list pids")))
+            .collect();
+        assert_gone(&left).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn an_endless_line_from_a_container_is_refused() {
+    in_sandbox(async |place| {
+        for (redirect, stream) in [("", "stdout"), (" >&2", "stderr")] {
+            let mut engine = place
+                .start(&format!(
+                    "echo $$ >> {stream}\nhead -c 20971520 /dev/zero | tr '\\0' x{redirect}\nsleep 600"
+                ))
+                .await;
+            let tree = place.listed(stream, 1).await;
+            let read = tokio::time::timeout(Duration::from_secs(20), engine.next_line()).await;
+            let refused = read
+                .expect("the read should end")
+                .expect_err("the line should be refused")
+                .to_string();
+            assert!(refused.contains(stream) && refused.contains("16 MiB"), "{refused}");
+            engine.terminate().await;
+            assert_gone(&tree).await;
+        }
+    })
+    .await;
+}
+
+/// Processes of root cannot be signalled by the user the tests run as.
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_kill_that_is_not_permitted_ends_in_time() {
+    ensure_image().await;
+    let docker = Docker::connect_with_defaults().expect("the daemon endpoint should parse");
+    let created = docker
+        .create_container(
+            None::<CreateContainerOptions>,
+            ContainerCreateBody {
+                image: Some(IMAGE.to_owned()),
+                cmd: Some(PID1.map(str::to_owned).to_vec()),
+                user: Some("0".to_owned()),
+                labels: Some([(TEST_LABEL.0.to_owned(), TEST_LABEL.1.to_owned())].into()),
+                host_config: Some(HostConfig {
+                    network_mode: Some("none".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the container should create");
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let id = SandboxId::new(created.id);
+    let result = AssertUnwindSafe(async {
+        docker
+            .start_container(id.as_str(), None::<StartContainerOptions>)
+            .await
+            .expect("the container should start");
+        let mut handle = driver
+            .exec(&id, &sh("sleep 600 & echo $$; wait"))
+            .await
+            .expect("the exec should start");
+        let pid = handle.next_chunk().await.expect("the stream should read");
+        let pid = String::from_utf8(pid.expect("output should arrive").bytes)
+            .expect("the pid should be text");
+        let pid = pid.trim().parse().expect("the output should be a pid");
+        let process = Process::find_in_container(first_process(&id).await, pid)
+            .expect("the process should be running");
+        let started = Instant::now();
+        handle.kill().await;
+        let elapsed = started.elapsed();
+        assert!(
+            (Duration::from_secs(2)..Duration::from_secs(8)).contains(&elapsed),
+            "took {elapsed:?}"
+        );
+        assert_alive(&[process]);
+    })
+    .catch_unwind()
+    .await;
+    let destroyed = driver.destroy(&id).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    destroyed.expect("the sandbox should be destroyed");
+}
+
+/// A stand-in for the Docker socket that passes everything on, until it
+/// is told to stall. Then GET requests, which all inspections are, get no
+/// answer.
+struct Proxy {
+    socket: PathBuf,
+    stalled: AtomicBool,
+    /// How many of the next exec inspections are answered with
+    /// [`NOT_STARTED`].
+    not_started: AtomicUsize,
+    /// How many unanswered requests the client still waits for.
+    waiting: AtomicUsize,
+    /// How many container inspections were passed on.
+    inspected: AtomicUsize,
+}
+
+/// What Docker says about an exec until it marks it as running, which can
+/// be after it has answered the start request.
+const NOT_STARTED: &str = r#"{"Running":false,"ExitCode":null,"Pid":0}"#;
+
+impl Proxy {
+    fn start(dir: &Path) -> Arc<Self> {
+        let proxy = Arc::new(Self {
+            socket: dir.join("docker.sock"),
+            stalled: AtomicBool::new(false),
+            not_started: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
+            inspected: AtomicUsize::new(0),
+        });
+        let listener = UnixListener::bind(&proxy.socket).expect("the socket should bind");
+        let accepting = Arc::clone(&proxy);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(Arc::clone(&accepting).pass_on(client));
+            }
+        });
+        proxy
+    }
+
+    fn driver(&self) -> DockerDriver {
+        DockerDriver::connect_host(&format!("unix://{}", self.socket.display()))
+            .expect("the endpoint should parse")
+    }
+
+    fn stall(&self, stalled: bool) {
+        self.stalled.store(stalled, Ordering::SeqCst);
+    }
+
+    /// Whether the request is an exec inspection to be answered with
+    /// [`NOT_STARTED`], which it then counts.
+    fn hides_start(&self, request: &[u8]) -> bool {
+        let line = String::from_utf8_lossy(&request[..request.len().min(64)]);
+        line.starts_with("GET ")
+            && line.contains("/exec/")
+            && self
+                .not_started
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+    }
+
+    async fn pass_on(self: Arc<Self>, client: UnixStream) {
+        let docker = UnixStream::connect(docker_socket())
+            .await
+            .expect("the daemon should accept");
+        let (mut requests, mut to_client) = client.into_split();
+        let (mut answers, mut to_docker) = docker.into_split();
+        let copy = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut answers, &mut to_client).await;
+            to_client
+        });
+        let mut unanswered = 0;
+        let mut hidden = false;
+        let mut buf = vec![0; 1 << 16];
+        while let Ok(n @ 1..) = requests.read(&mut buf).await {
+            if buf.starts_with(b"GET ") && self.stalled.load(Ordering::SeqCst) {
+                unanswered += 1;
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                continue;
+            }
+            // The client opens a connection for each request, so no answer
+            // of the daemon is due on this one.
+            hidden = self.hides_start(&buf[..n]);
+            if hidden {
+                break;
+            }
+            if to_docker.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
+            if String::from_utf8_lossy(&buf[..n.min(64)]).contains("/containers/") {
+                self.inspected.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        self.waiting.fetch_sub(unanswered, Ordering::SeqCst);
+        drop(to_docker);
+        if let Ok(mut to_client) = copy.await
+            && hidden
+        {
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{NOT_STARTED}",
+                NOT_STARTED.len()
+            );
+            let _ = to_client.write_all(answer.as_bytes()).await;
+        }
+    }
+}
+
+fn docker_socket() -> String {
+    let host = std::env::var("DOCKER_HOST").unwrap_or_default();
+    host.strip_prefix("unix://")
+        .unwrap_or("/var/run/docker.sock")
+        .to_owned()
+}
+
+async fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !holds() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Runs a check in a sandbox that is driven through a [`Proxy`].
+async fn behind_proxy(check: impl AsyncFnOnce(&Place<'_>, &Proxy)) {
+    let dir = tempfile::tempdir().expect("the socket dir should create");
+    let proxy = Proxy::start(dir.path());
+    let out = tempfile::tempdir().expect("the out dir should create");
+    with_sandbox(out_spec(out.path()), |_, id| async {
+        let init = first_process(&id).await;
+        let place = Place {
+            runner: &SandboxProcessRunner::new(Arc::new(proxy.driver()), id),
+            cwd: "/out",
+            out: out.path(),
+            init: Some(init),
+        };
+        check(&place, &proxy).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_kill_works_while_docker_hangs() {
+    behind_proxy(async |place, proxy| {
+        // Creating the exec names the container too.
+        let mut engine = place.start(&format!("{COMMAND}trap '' TERM; wait")).await;
+        eventually("the exec should be looked up", || {
+            proxy.inspected.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        let tree = place.listed("tree", 2).await;
+        // The answer to the inspection is on its way.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        proxy.stall(true);
+        let started = Instant::now();
+        engine.terminate().await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        assert_gone(&tree).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn an_exec_docker_never_described_is_stopped_once_it_does() {
+    behind_proxy(async |place, proxy| {
+        proxy.stall(true);
+        let mut engine = place
+            .start("echo $$ >> engine; cat; echo >> eof; exec sleep 600")
+            .await;
+        let process = place.listed("engine", 1).await;
+
+        // The time a turn gives the exit before it kills.
+        let waited = tokio::time::timeout(Duration::from_secs(5), engine.wait()).await;
+        assert!(waited.is_err(), "the exit cannot be known: {waited:?}");
+        let eof = place.out.join("eof");
+        assert!(eof.exists(), "stdin should have closed");
+
+        let started = Instant::now();
+        engine.terminate().await;
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
+        drop(engine);
+        assert_alive(&process);
+        proxy.stall(false);
+        assert_gone(&process).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn the_search_for_an_execs_process_ends_with_its_handle() {
+    behind_proxy(async |place, proxy| {
+        proxy.stall(true);
+        let engine = place.start("sleep 600").await;
+        let waiting = || proxy.waiting.load(Ordering::SeqCst);
+        eventually("the search should start", || waiting() == 1).await;
+        drop(engine);
+        eventually("the search should end", || waiting() == 0).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(waiting(), 0, "the search should not go on");
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_kill_stops_an_exec_first_reported_as_not_running() {
+    behind_proxy(async |place, proxy| {
+        proxy.not_started.store(1, Ordering::SeqCst);
+        let mut engine = place
+            .start(&format!("{COMMAND}echo $$ >> tree; echo up; wait"))
+            .await;
+        let up = engine.next_line().await.expect("the stream should read");
+        assert!(up.is_some(), "output should arrive");
+        let tree = place.listed("tree", 3).await;
+        let left = || proxy.not_started.load(Ordering::SeqCst);
+        eventually("the exec should be inspected", || left() == 0).await;
+        engine.terminate().await;
+        assert_gone(&tree).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_wait_outlasts_an_exec_reported_as_not_running() {
+    behind_proxy(async |place, proxy| {
+        let mut engine = place.start("cat").await;
+        // Creating the exec names the container too, and the search
+        // inspects the exec no more once it has looked at the container.
+        eventually("the exec should be looked up", || {
+            proxy.inspected.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        proxy.not_started.store(3, Ordering::SeqCst);
+        assert!(engine.wait().await.expect("the exit should report"));
+        assert_eq!(proxy.not_started.load(Ordering::SeqCst), 0);
+
+        // An exec that never starts, within the time a turn gives the exit.
+        proxy.not_started.store(usize::MAX, Ordering::SeqCst);
+        let mut engine = place.start("true").await;
+        let waited = tokio::time::timeout(Duration::from_secs(5), engine.wait()).await;
+        let error = waited
+            .expect("the wait should end")
+            .expect_err("the exit code should be unknown")
+            .to_string();
+        assert!(error.contains("exit code unavailable"), "{error}");
+    })
+    .await;
+}
+
+/// Names the sandbox to the copy of the test that runs in a container.
+const SANDBOX: &str = "CTX_TEST_SANDBOX";
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_driver_in_another_pid_namespace_signals_nothing() {
+    if let Ok(id) = std::env::var(SANDBOX) {
+        tracing_subscriber::fmt().init();
+        let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+        let exec = sh("echo $$ >> /out/engine; echo up; exec sleep 600");
+        let mut handle = driver
+            .exec(&SandboxId::new(id), &exec)
+            .await
+            .expect("the exec should start");
+        let up = handle.next_chunk().await.expect("the stream should read");
+        assert_eq!(up.expect("output should arrive").bytes, b"up\n");
+        handle.kill().await;
+        handle.kill().await;
+        return;
+    }
+    let out = tempfile::tempdir().expect("the out dir should create");
+    with_sandbox(out_spec(out.path()), |_, id| async move {
+        let init = first_process(&id).await;
+        let test = std::env::current_exe().expect("the path should be known");
+        let socket = docker_socket();
+        let group = std::fs::metadata(&socket)
+            .expect("the socket should exist")
+            .gid();
+        let mut docker = tokio::process::Command::new("docker");
+        docker.args(["run", "--rm", "--network", "none", "--label", "ctx.test=1"]);
+        docker.args(["--user", "1000", "--group-add", &group.to_string()]);
+        docker.args(["--env", &format!("{SANDBOX}={}", id.as_str())]);
+        docker.args(["--volume", &format!("{socket}:/var/run/docker.sock")]);
+        docker.args(["--volume", &format!("{}:/driver:ro", test.display())]);
+        // The loader and the libraries of the test binary.
+        for dir in ["/nix/store", "/lib", "/lib64", "/usr/lib"] {
+            if Path::new(dir).exists() {
+                docker.args(["--volume", &format!("{dir}:{dir}:ro")]);
+            }
+        }
+        docker.args([IMAGE, "/driver", "--ignored", "--exact", "--nocapture"]);
+        docker.arg("a_driver_in_another_pid_namespace_signals_nothing");
+        let output = docker.output().await.expect("docker should run");
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{printed}{errors}");
+        assert_eq!(
+            printed.matches("it is not signalled").count(),
+            1,
+            "{printed}"
+        );
+        let engine = listed_in_container(init, &out.path().join("engine"), 1).await;
+        assert_alive(&engine);
     })
     .await;
 }
