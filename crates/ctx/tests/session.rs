@@ -36,9 +36,9 @@ use serde_json::json;
 mod common_fake;
 use common_fake::{
     EXIT_FAILED, EXIT_OK, HoldingRunner, Rig, ScriptEngine, create_spec, decode, final_line,
-    input_seq, interrupts, lines, listing, overload_line, rate_limit_line, root_turns, seq_log,
-    session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_root_row,
-    wait_state, wait_until, write_kit,
+    held_turn, input_seq, interrupts, lines, listing, overload_line, rate_limit_line, root_turns,
+    seq_log, session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_root_row,
+    wait_state, wait_text, wait_until, write_kit,
 };
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -948,7 +948,11 @@ async fn send_reopens_a_completed_session_and_the_latest_result_wins() {
         .send(&sid, None, "one more thing", None, None, None, true, false)
         .await
         .unwrap();
-    let events = wait_until(&rig.store, &sid, |e| results(e).len() == 2).await;
+    // The second result precedes the transition that ends its turn.
+    let events = wait_until(&rig.store, &sid, |e| {
+        results(e).len() == 2 && states_only(e).last() == Some(&SessionState::Completed)
+    })
+    .await;
     assert_eq!(
         states_only(&events),
         vec![
@@ -1048,17 +1052,13 @@ async fn kill_terminates_a_running_turn_and_later_sends_error() {
 
 #[tokio::test]
 async fn interrupt_cancels_the_running_turn_and_keeps_the_session_alive() {
-    let rig = rig(&[lines(&[
-        session_line("es1"),
-        sleep_line(30_000),
-        EXIT_OK.to_owned(),
-    ])]);
+    let rig = rig(&[held_turn("es1", "working")]);
     let sid = rig
         .manager
         .create_session(create_spec("long haul"))
         .await
         .unwrap();
-    wait_state(&rig.store, &sid, SessionState::Running).await;
+    wait_text(&rig.store, &sid, "working").await;
 
     rig.manager.interrupt(&sid, None).await.unwrap();
 
@@ -1275,7 +1275,7 @@ async fn an_engine_interrupted_turn_with_a_pending_wait_rests() {
 async fn interrupt_then_send_steers_the_same_conversation() {
     let rig = rig(&[
         // First turn: captures the engine session, then idles until cut.
-        lines(&[session_line("es1"), sleep_line(30_000), EXIT_OK.to_owned()]),
+        held_turn("es1", "working"),
         // Resume turn: the steer message runs on the same conversation.
         lines(&[final_line("steered"), EXIT_OK.to_owned()]),
     ]);
@@ -1284,7 +1284,7 @@ async fn interrupt_then_send_steers_the_same_conversation() {
         .create_session(create_spec("first direction"))
         .await
         .unwrap();
-    wait_state(&rig.store, &sid, SessionState::Running).await;
+    wait_text(&rig.store, &sid, "working").await;
 
     rig.manager.interrupt(&sid, None).await.unwrap();
     wait_until(&rig.store, &sid, |e| !interrupts(e).is_empty()).await;

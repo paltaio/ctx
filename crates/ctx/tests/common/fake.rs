@@ -1683,11 +1683,19 @@ pub(crate) async fn wait_text(store: &FsStore, sid: &str, mark: &str) -> Vec<Eve
     .await
 }
 
+/// Polls the log until the session has reached `state` and the stored meta
+/// is at least as new as the log's last transition. The session task
+/// appends a transition, then writes the meta, then goes on, and no
+/// transition repeats the state before it: once the two states agree, that
+/// write has happened.
 pub(crate) async fn wait_state(store: &FsStore, sid: &str, state: SessionState) -> Vec<Event> {
     wait_until(store, sid, |events| {
-        events
-            .iter()
-            .any(|e| matches!(e, Event::SessionState(s) if s.state == state))
+        let mut states = events.iter().filter_map(|e| match e {
+            Event::SessionState(s) => Some(s.state),
+            _ => None,
+        });
+        states.clone().any(|s| s == state)
+            && states.next_back() == Some(store.read_meta(sid).unwrap().state)
     })
     .await
 }
