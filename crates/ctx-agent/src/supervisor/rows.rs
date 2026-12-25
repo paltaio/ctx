@@ -9,7 +9,7 @@ use super::conn::Conns;
 use super::{ConnId, WorkerId};
 use crate::internal::{State, Wake};
 use crate::protocol::{
-    ContextUsage, Origin, Reason, Request, SessionCompact, SessionRow, SessionState, Snapshot,
+    ContextUsage, Reason, Request, SessionCompact, SessionRow, SessionState, Snapshot,
 };
 use crate::store::{IndexEntry, Summary, SupervisorState};
 
@@ -217,15 +217,6 @@ impl Row {
 
     pub(super) fn depth(&self) -> u32 {
         self.summary().header().depth
-    }
-
-    /// Pending client inputs, as the transcript shows them.
-    pub(super) fn client_pending(&self) -> usize {
-        self.summary()
-            .pending()
-            .iter()
-            .filter(|p| p.origin == Origin::Client)
-            .count()
     }
 
     pub(super) fn list_row(&self, children: u32, owned_elsewhere: bool) -> SessionRow {

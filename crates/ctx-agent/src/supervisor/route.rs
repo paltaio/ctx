@@ -23,13 +23,13 @@ use crate::internal::{ChildCreated, not_a_subagent};
 use crate::log;
 use crate::prompt;
 use crate::protocol::{
-    AgentModel, ChildStarted, DecodeError, ErrorCode, ErrorReason, Event, OkFrame, ReqFrame,
-    Request, ResFrame, SessionCompact, SessionCreate, SessionCreateOk, SessionHistory, SessionList,
-    SessionListOk, SessionRow, SessionSend, SessionSendOk, SessionState, SessionTarget,
-    SessionUpdate, ToolResult, WireError,
+    ChildStarted, DecodeError, ErrorCode, ErrorReason, Event, OkFrame, ReqFrame, Request, ResFrame,
+    SessionCompact, SessionCreate, SessionCreateOk, SessionHistory, SessionList, SessionListOk,
+    SessionRow, SessionSend, SessionSendOk, SessionState, SessionTarget, SessionUpdate, ToolResult,
+    WireError,
 };
 use crate::provider::CapabilitySource;
-use crate::store::{self, ClientInput, IndexEntry, NewProvider, NewSession, ProviderRef};
+use crate::store::{self, ClientInput, IndexEntry, NewSession, ProviderRef};
 use crate::transport::Encoded;
 
 /// A session's worker as a request sees it.
@@ -552,28 +552,16 @@ impl Hub {
             return self.fail(conn, id, not_found(sid));
         };
         let limit = self.limits.max_queued_inputs;
-        if row.client_pending() >= cap(limit) {
+        if row.summary().client_pending() >= cap(limit) {
             let message = format!("{limit} client inputs are already queued");
             return self.fail(conn, id, at_capacity(message));
         }
         let NewSend { send, provider, .. } = accepted;
-        let parts = match accept::decode_input(send.input.clone()) {
+        let switch = row.summary().switch(&send);
+        let parts = match accept::decode_input(send.input) {
             Ok(parts) => parts,
             Err(e) => return self.fail(conn, id, e),
         };
-        let switch = send.changes_binding().then(|| {
-            let next = row.summary().next_binding();
-            AgentModel {
-                agent_id: sid.to_owned(),
-                model: send.model.as_deref().unwrap_or(next.model).to_owned(),
-                effort: send.effort.or(next.effort),
-                provider: match &provider {
-                    Some(NewProvider::Profile(name)) => name.clone(),
-                    Some(NewProvider::Inline(_)) => "inline".to_owned(),
-                    None => next.provider.name().to_owned(),
-                },
-            }
-        });
         if let Err(e) = self.settle_owed(sid) {
             return self.fail(conn, id, WireError::from(&e));
         }

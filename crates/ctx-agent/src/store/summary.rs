@@ -9,7 +9,9 @@ use super::credentials::CredId;
 use super::record::{
     Header, ProviderRef, Record, ScanLine, StateRecord, StoredPart, Totals, first_text,
 };
-use crate::protocol::{Effort, Origin, Reason, SessionState, Snapshot, count};
+use crate::protocol::{
+    AgentModel, Effort, Origin, ProviderSpec, Reason, SessionSend, SessionState, Snapshot, count,
+};
 
 /// Scalar values of the first client text kept as a session's preview.
 const PREVIEW_CHARS: usize = 120;
@@ -344,6 +346,28 @@ impl Summary {
 
     pub fn pending(&self) -> &[PendingInput] {
         &self.pending
+    }
+
+    /// The number of pending client inputs.
+    pub fn client_pending(&self) -> usize {
+        let client = |p: &&PendingInput| p.origin == Origin::Client;
+        self.pending.iter().filter(client).count()
+    }
+
+    /// The binding a send switches the session to; `None` when the send
+    /// names no part of one.
+    pub fn switch(&self, send: &SessionSend) -> Option<AgentModel> {
+        let next = self.next_binding();
+        send.changes_binding().then(|| AgentModel {
+            agent_id: self.session().to_owned(),
+            model: send.model.as_deref().unwrap_or(next.model).to_owned(),
+            effort: send.effort.or(next.effort),
+            provider: match &send.provider {
+                Some(ProviderSpec::Profile(name)) => name.clone(),
+                Some(ProviderSpec::Inline(_)) => "inline".to_owned(),
+                None => next.provider.name().to_owned(),
+            },
+        })
     }
 
     /// The binding the next turn starts with: the current one with the

@@ -37,8 +37,8 @@ use crate::internal::{
 };
 use crate::log;
 use crate::protocol::{
-    self, AgentModel, ContextUsage, Effort, ErrorCode, ErrorReason, Event, EventFrame, Frame,
-    Origin, ProviderSpec, Reason, ReqFrame, ResFrame, SessionCompact, SessionSend, SessionSendOk,
+    self, ContextUsage, Effort, ErrorCode, ErrorReason, Event, EventFrame, Frame, Origin,
+    ProviderSpec, Reason, ReqFrame, ResFrame, SessionCompact, SessionSend, SessionSendOk,
     SessionState, SessionStateChanged, SessionTarget, SessionUpdate, Snapshot, Stop, Thinking,
     TurnCause, TurnFinished, TurnInterrupted, TurnStarted, Usage, WireError,
 };
@@ -587,7 +587,7 @@ impl Worker {
         let Some(send) = self.decode::<SessionSend>(&id, data) else {
             return Ok(self.lapsed(grant));
         };
-        let switches = send.changes_binding();
+        let switch = self.session.summary().switch(&send);
         let parts = match input::decode(send.input) {
             Ok(parts) => parts,
             Err(e) => {
@@ -595,19 +595,6 @@ impl Worker {
                 return Ok(self.lapsed(grant));
             }
         };
-        let switch = switches.then(|| {
-            let next = self.session.summary().next_binding();
-            AgentModel {
-                agent_id: self.sid.clone(),
-                model: send.model.as_deref().unwrap_or(next.model).to_owned(),
-                effort: send.effort.or(next.effort),
-                provider: match &send.provider {
-                    Some(ProviderSpec::Profile(name)) => name.clone(),
-                    Some(ProviderSpec::Inline(_)) => "inline".to_owned(),
-                    None => next.provider.name().to_owned(),
-                },
-            }
-        });
         let provider = send.provider.map(|spec| match spec {
             ProviderSpec::Profile(name) => NewProvider::Profile(name),
             ProviderSpec::Inline(inline) => NewProvider::Inline(inline),
@@ -630,7 +617,7 @@ impl Worker {
             );
         } else {
             let cap = usize::try_from(self.limits.max_queued_inputs).unwrap_or(usize::MAX);
-            if self.client_inputs_pending() >= cap {
+            if self.session.summary().client_pending() >= cap {
                 let message = format!("{cap} client inputs are already queued");
                 self.reply_error(
                     &id,
@@ -1186,15 +1173,6 @@ impl Worker {
 
     fn has_pending(&self) -> bool {
         self.session.pending_inputs().next().is_some()
-    }
-
-    fn client_inputs_pending(&self) -> usize {
-        self.session
-            .summary()
-            .pending()
-            .iter()
-            .filter(|p| p.origin == Origin::Client)
-            .count()
     }
 
     /// The full report of the session, with the context usage after the
