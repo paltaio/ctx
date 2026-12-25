@@ -844,15 +844,8 @@ impl Worker {
             self.reply_busy(&held.id);
         }
         let summary = self.session.summary();
-        let current = Binding {
-            provider: summary.provider().clone(),
-            model: summary.model().to_owned(),
-            effort: summary.effort(),
-        };
-        let mut binding = current.clone();
-        for queued in self.session.pending_inputs() {
-            binding.apply_queued(queued);
-        }
+        let current = Binding::from(summary.binding());
+        let mut binding = Binding::from(summary.next_binding());
         if let Some(direct) = &mut direct {
             let provider = direct
                 .provider

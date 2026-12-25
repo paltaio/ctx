@@ -308,12 +308,7 @@ impl Hub {
         self.reload_config();
         let Some((binding, resume, open)) = self.sessions.rows.get(sid).map(|row| {
             let summary = row.summary();
-            let binding = summary
-                .pending()
-                .iter()
-                .rev()
-                .find_map(|p| p.provider.clone())
-                .unwrap_or_else(|| summary.provider().clone());
+            let binding = summary.next_binding().provider.clone();
             let open =
                 (row.resume && summary.state().in_turn()).then(|| summary.provider().clone());
             (binding, row.resume, open)

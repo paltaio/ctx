@@ -370,17 +370,22 @@ impl Summary {
         })
     }
 
+    /// The current binding.
+    pub fn binding(&self) -> BindingRef<'_> {
+        BindingRef {
+            provider: &self.provider,
+            model: &self.model,
+            effort: self.effort,
+        }
+    }
+
     /// The binding the next turn starts with: the current one with the
     /// switches of the pending inputs applied in `q` order, the last one
     /// winning per field.
     pub fn next_binding(&self) -> BindingRef<'_> {
         let mut pending: Vec<&PendingInput> = self.pending.iter().collect();
         pending.sort_by_key(|p| p.q);
-        let mut binding = BindingRef {
-            provider: &self.provider,
-            model: &self.model,
-            effort: self.effort,
-        };
+        let mut binding = self.binding();
         for input in pending {
             if let Some(provider) = &input.provider {
                 binding.provider = provider;

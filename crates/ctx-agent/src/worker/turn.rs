@@ -2,7 +2,7 @@
 //! and the binding a turn runs with.
 
 use crate::protocol::{Effort, Reason, SessionState, TurnError, TurnStatus};
-use crate::store::{ProviderRef, Queued};
+use crate::store::{BindingRef, ProviderRef};
 
 /// How a turn ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +88,16 @@ pub(super) struct Binding {
     pub(super) effort: Option<Effort>,
 }
 
+impl From<BindingRef<'_>> for Binding {
+    fn from(binding: BindingRef<'_>) -> Self {
+        Self {
+            provider: binding.provider.clone(),
+            model: binding.model.to_owned(),
+            effort: binding.effort,
+        }
+    }
+}
+
 impl Binding {
     /// Applies the fields an input sets; an absent field changes nothing.
     pub(super) fn apply(
@@ -105,14 +115,6 @@ impl Binding {
         if effort.is_some() {
             self.effort = effort;
         }
-    }
-
-    pub(super) fn apply_queued(&mut self, queued: &Queued) {
-        self.apply(
-            queued.provider.as_ref(),
-            queued.model.as_deref(),
-            queued.effort,
-        );
     }
 }
 
