@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use super::credentials::CredId;
 use super::record::{
-    ConfigRecord, Header, Meta, ProviderRef, Record, ScanLine, StateRecord, Totals, first_text,
+    Header, ProviderRef, Record, ScanLine, StateRecord, StoredPart, Totals, first_text,
 };
 use crate::protocol::{Effort, Origin, Reason, SessionState};
 
@@ -99,32 +99,57 @@ impl Summary {
     pub(super) fn apply(&mut self, record: &Record) {
         match record {
             Record::Header(r) => self.at(&r.at),
-            Record::Config(r) => self.fold_config(r),
-            Record::Meta(r) => self.fold_meta(r),
-            Record::State(r) => self.fold_state(r),
+            Record::Config(r) => {
+                self.at(&r.at);
+                self.provider = r.provider.clone();
+                self.model.clone_from(&r.model);
+                self.effort = r.effort;
+                self.note_cred(r.provider.cred());
+            }
+            Record::Meta(r) => {
+                self.at(&r.at);
+                if let Some(title) = &r.title {
+                    self.title = Some(title.clone());
+                }
+                if let Some(compaction) = r.compaction {
+                    self.compaction = compaction;
+                }
+            }
+            Record::State(r) => {
+                self.at(&r.at);
+                if r.state == SessionState::Killed {
+                    self.pending.clear();
+                }
+                self.last_state = Some(r.clone());
+            }
             Record::Queued(r) => {
                 self.at(&r.at);
-                let pending = PendingInput {
-                    q: r.q,
-                    origin: r.origin,
-                    child: r.child.clone(),
-                    child_turn: r.child_turn,
-                    provider: r.provider.clone(),
-                    model: r.model.clone(),
-                    effort: r.effort,
-                    cred: r.provider.as_ref().and_then(ProviderRef::cred),
-                };
-                self.queued(pending, first_text(&r.content));
+                self.max_q = self.max_q.max(r.q);
+                let cred = r.provider.as_ref().and_then(ProviderRef::cred);
+                self.note_cred(cred);
+                self.input(r.origin, r.child.as_deref().zip(r.child_turn), &r.content);
+                // A fold resumed from its fold position can apply a `queued` record twice.
+                if !self.is_pending(r.q) {
+                    self.pending.push(PendingInput {
+                        q: r.q,
+                        origin: r.origin,
+                        child: r.child.clone(),
+                        child_turn: r.child_turn,
+                        provider: r.provider.clone(),
+                        model: r.model.clone(),
+                        effort: r.effort,
+                        cred,
+                    });
+                }
             }
             Record::User(r) => {
-                self.at(&r.at);
-                self.user(
-                    r.id,
-                    r.origin,
-                    &r.q,
-                    r.child.as_deref().zip(r.child_turn),
-                    first_text(&r.content),
-                );
+                self.item(r.id, &r.at);
+                self.context_item |= r.id == 1;
+                if let Some(&max) = r.q.iter().max() {
+                    self.max_q = self.max_q.max(max);
+                    self.pending.retain(|p| !r.q.contains(&p.q));
+                }
+                self.input(r.origin, r.child.as_deref().zip(r.child_turn), &r.content);
             }
             Record::Assistant(r) => {
                 self.item(r.id, &r.at);
@@ -137,37 +162,14 @@ impl Summary {
     }
 
     pub(super) fn apply_scan(&mut self, line: &ScanLine, at: &str) {
-        self.at(at);
         match line {
-            ScanLine::Header(_) | ScanLine::Clear => {}
-            ScanLine::Config(r) => self.fold_config(r),
-            ScanLine::Meta(r) => self.fold_meta(r),
-            ScanLine::State(r) => self.fold_state(r),
-            ScanLine::Queued(r) => {
-                let pending = PendingInput {
-                    q: r.q,
-                    origin: r.origin,
-                    child: r.child.clone(),
-                    child_turn: r.child_turn,
-                    provider: r.provider.clone(),
-                    model: r.model.clone(),
-                    effort: r.effort,
-                    cred: r.provider.as_ref().and_then(ProviderRef::cred),
-                };
-                self.queued(pending, r.text());
-            }
-            ScanLine::User(r) => self.user(
-                r.id,
-                r.origin,
-                &r.q,
-                r.child.as_deref().zip(r.child_turn),
-                r.text(),
-            ),
+            ScanLine::Record(record) => self.apply(record),
             ScanLine::Assistant(r) => {
                 self.item(r.id, at);
                 self.note_cred(r.cred);
             }
             ScanLine::Item(id) => self.item(*id, at),
+            ScanLine::Clear => self.at(at),
         }
     }
 
@@ -177,65 +179,15 @@ impl Summary {
         }
     }
 
-    fn fold_config(&mut self, r: &ConfigRecord) {
-        self.at(&r.at);
-        self.provider = r.provider.clone();
-        self.model.clone_from(&r.model);
-        self.effort = r.effort;
-        self.note_cred(r.provider.cred());
-    }
-
-    fn fold_meta(&mut self, r: &Meta) {
-        self.at(&r.at);
-        if let Some(title) = &r.title {
-            self.title = Some(title.clone());
+    /// The wake-up and the preview an input's record carries.
+    fn input(&mut self, origin: Origin, wake: Option<(&str, u64)>, content: &[StoredPart]) {
+        if let Some((child, turn)) = wake {
+            let delivered = self.delivered.entry(child.to_owned()).or_default();
+            *delivered = (*delivered).max(turn);
         }
-        if let Some(compaction) = r.compaction {
-            self.compaction = compaction;
+        if self.preview.is_none() && origin == Origin::Client {
+            self.preview = first_text(content).map(preview);
         }
-    }
-
-    fn fold_state(&mut self, r: &StateRecord) {
-        self.at(&r.at);
-        if r.state == SessionState::Killed {
-            self.pending.clear();
-        }
-        self.last_state = Some(r.clone());
-    }
-
-    fn queued(&mut self, pending: PendingInput, text: Option<&str>) {
-        self.max_q = self.max_q.max(pending.q);
-        self.note_cred(pending.cred);
-        if let Some((child, turn)) = pending.child.as_deref().zip(pending.child_turn) {
-            self.deliver(child, turn);
-        }
-        self.preview_from(pending.origin, text);
-        // A fold resumed from its fold position can apply a `queued` record twice.
-        if !self.is_pending(pending.q) {
-            self.pending.push(pending);
-        }
-    }
-
-    fn user(
-        &mut self,
-        id: u64,
-        origin: Origin,
-        consumed: &[u64],
-        child: Option<(&str, u64)>,
-        text: Option<&str>,
-    ) {
-        self.last_item = self.last_item.max(id);
-        if id == 1 {
-            self.context_item = true;
-        }
-        if let Some(&max) = consumed.iter().max() {
-            self.max_q = self.max_q.max(max);
-            self.pending.retain(|p| !consumed.contains(&p.q));
-        }
-        if let Some((child, turn)) = child {
-            self.deliver(child, turn);
-        }
-        self.preview_from(origin, text);
     }
 
     fn item(&mut self, id: u64, at: &str) {
@@ -248,20 +200,6 @@ impl Summary {
     pub(super) fn note_item(&mut self, id: Option<u64>) {
         if let Some(id) = id {
             self.last_item = self.last_item.max(id);
-        }
-    }
-
-    fn deliver(&mut self, child: &str, turn: u64) {
-        let delivered = self.delivered.entry(child.to_owned()).or_default();
-        *delivered = (*delivered).max(turn);
-    }
-
-    fn preview_from(&mut self, origin: Origin, text: Option<&str>) {
-        if self.preview.is_none()
-            && origin == Origin::Client
-            && let Some(text) = text
-        {
-            self.preview = Some(preview(text));
         }
     }
 

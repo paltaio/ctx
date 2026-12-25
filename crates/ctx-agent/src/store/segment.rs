@@ -223,14 +223,10 @@ fn fold_segment(
 ) -> io::Result<(Option<Summary>, Vec<SkippedLine>)> {
     let mut first = Vec::new();
     let end = reader.read_until(b'\n', &mut first)? as u64;
-    let header = match first.split_last() {
-        Some((b'\n', line)) => match ScanLine::parse(line) {
-            Some((ScanLine::Header(header), _)) => header,
-            _ => return Ok((None, Vec::new())),
-        },
-        _ => return Ok((None, Vec::new())),
+    let Some(Record::Header(header)) = first.strip_suffix(b"\n").and_then(Record::parse) else {
+        return Ok((None, Vec::new()));
     };
-    let mut summary = header_summary(*header, 1, end);
+    let mut summary = header_summary(header, 1, end);
     let mut skips = Vec::new();
     each_line(reader, end, 1, |number, offset, line| {
         if !fold_line(&mut summary, number, offset, line) {

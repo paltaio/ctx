@@ -518,59 +518,6 @@ impl Record {
     }
 }
 
-/// A content part as the index scan reads it: only text matters there.
-#[derive(Deserialize)]
-pub(super) struct ScanPart {
-    #[serde(default)]
-    text: Option<String>,
-}
-
-fn scan_text(content: &[ScanPart]) -> Option<&str> {
-    content.iter().find_map(|part| part.text.as_deref())
-}
-
-#[derive(Deserialize)]
-pub(super) struct ScanQueued {
-    pub(super) q: u64,
-    pub(super) origin: Origin,
-    content: Vec<ScanPart>,
-    #[serde(default)]
-    pub(super) provider: Option<ProviderRef>,
-    #[serde(default)]
-    pub(super) model: Option<String>,
-    #[serde(default)]
-    pub(super) effort: Option<Effort>,
-    #[serde(default)]
-    pub(super) child: Option<String>,
-    #[serde(default)]
-    pub(super) child_turn: Option<u64>,
-}
-
-impl ScanQueued {
-    pub(super) fn text(&self) -> Option<&str> {
-        scan_text(&self.content)
-    }
-}
-
-#[derive(Deserialize)]
-pub(super) struct ScanUser {
-    pub(super) id: u64,
-    pub(super) origin: Origin,
-    content: Vec<ScanPart>,
-    #[serde(default)]
-    pub(super) q: Vec<u64>,
-    #[serde(default)]
-    pub(super) child: Option<String>,
-    #[serde(default)]
-    pub(super) child_turn: Option<u64>,
-}
-
-impl ScanUser {
-    pub(super) fn text(&self) -> Option<&str> {
-        scan_text(&self.content)
-    }
-}
-
 #[derive(Deserialize)]
 pub(super) struct ScanAssistant {
     pub(super) id: u64,
@@ -578,16 +525,11 @@ pub(super) struct ScanAssistant {
     pub(super) cred: Option<CredId>,
 }
 
-/// A line as the index scan reads it. User items keep what the index lists,
-/// assistant items their id and `cred`, other items only their id; the
-/// records the index folds are read in full.
+/// A line as the index scan reads it: assistant items keep their id and
+/// `cred`, tool results and compactions only their id, and a `clear`
+/// record nothing.
 pub(super) enum ScanLine {
-    Header(Box<Header>),
-    Config(ConfigRecord),
-    Meta(Meta),
-    State(StateRecord),
-    Queued(ScanQueued),
-    User(ScanUser),
+    Record(Box<Record>),
     Assistant(ScanAssistant),
     Item(u64),
     Clear,
@@ -599,15 +541,10 @@ impl ScanLine {
     pub(super) fn parse(line: &[u8]) -> Option<(Self, String)> {
         let probe = Probe::read(line)?;
         let scanned = match probe.kind {
-            Kind::Header => Self::Header(serde_json::from_slice(line).ok()?),
-            Kind::Config => Self::Config(serde_json::from_slice(line).ok()?),
-            Kind::Meta => Self::Meta(serde_json::from_slice(line).ok()?),
-            Kind::State => Self::State(serde_json::from_slice(line).ok()?),
-            Kind::Queued => Self::Queued(serde_json::from_slice(line).ok()?),
-            Kind::User => Self::User(serde_json::from_slice(line).ok()?),
             Kind::Assistant => Self::Assistant(serde_json::from_slice(line).ok()?),
             Kind::ToolResult | Kind::Compaction => Self::Item(probe.id?),
             Kind::Clear => Self::Clear,
+            kind => Self::Record(Box::new(Record::parse_kind(kind, line)?)),
         };
         Some((scanned, probe.at.into_owned()))
     }
