@@ -29,10 +29,6 @@ wire_enum! {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 /// The first request on every connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -45,7 +41,7 @@ pub struct Hello {
     pub client: Option<ClientInfo>,
     /// Whether the connection receives `agent.text` and
     /// `agent.reasoning` deltas.
-    #[serde(default = "default_true", deserialize_with = "field::or_true")]
+    #[serde(default = "crate::protocol::yes", deserialize_with = "field::or_true")]
     pub deltas: bool,
 }
 
@@ -144,10 +140,10 @@ pub struct SessionCreate {
     /// Absolute path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
-    #[serde(default = "default_true", deserialize_with = "field::or_true")]
+    #[serde(default = "crate::protocol::yes", deserialize_with = "field::or_true")]
     pub compaction: bool,
     /// Whether the agent gets the `agent_*` tools.
-    #[serde(default = "default_true", deserialize_with = "field::or_true")]
+    #[serde(default = "crate::protocol::yes", deserialize_with = "field::or_true")]
     pub subagents: bool,
     #[serde(default, deserialize_with = "callback_tools")]
     pub tools: Vec<CallbackTool>,
@@ -160,7 +156,7 @@ pub struct SessionCreate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Content>,
     /// Attach the creating connection to the new session.
-    #[serde(default = "default_true", deserialize_with = "field::or_true")]
+    #[serde(default = "crate::protocol::yes", deserialize_with = "field::or_true")]
     pub attach: bool,
 }
 
