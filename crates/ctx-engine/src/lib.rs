@@ -160,12 +160,21 @@ pub trait Engine: Send + Sync {
         self.context_window(model)
     }
 
-    /// The engine's cap on a single input's size, in characters, when
-    /// its CLI rejects oversized inputs regardless of token counts.
-    /// Binds independently of the token budget on the carry delivery
-    /// path; `None` means no per-input cap.
-    fn input_char_cap(&self) -> Option<u64> {
+    /// The engine's cap on the text of a single input, when its CLI
+    /// rejects or cuts a larger one regardless of token counts. The
+    /// session manager refuses or cuts text above it and sizes a carry
+    /// under it; `None` means no per-input cap.
+    fn input_cap(&self) -> Option<InputCap> {
         None
+    }
+
+    /// Whether the prompt of a turn that starts a fresh conversation
+    /// opens with the definition's
+    /// [`system_prompt_extra`](TurnSpec::system_prompt_extra) and a blank
+    /// line. The session manager then keeps that much of
+    /// [`Engine::input_cap`] free in every input of the agent.
+    fn extra_in_prompt(&self) -> bool {
+        false
     }
 
     /// The per-call shell ceiling, in seconds, the adapter attests it
@@ -390,6 +399,65 @@ pub struct SteerAdvert {
     pub main: Option<SteerClass>,
     /// The engine's native nodes.
     pub native: Option<SteerClass>,
+}
+
+/// The most text an engine takes in one input, in the unit its CLI counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputCap {
+    /// Unicode scalar values.
+    Chars(u64),
+    /// Bytes of UTF-8.
+    Bytes(u64),
+}
+
+impl InputCap {
+    /// The figure of the cap.
+    pub fn limit(self) -> u64 {
+        match self {
+            Self::Chars(limit) | Self::Bytes(limit) => limit,
+        }
+    }
+
+    /// The name of the unit, in the plural.
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::Chars(_) => "characters",
+            Self::Bytes(_) => "bytes",
+        }
+    }
+
+    /// The size of a text in the cap's unit.
+    pub fn measure(self, text: &str) -> u64 {
+        let size = match self {
+            Self::Chars(_) => text.chars().count(),
+            Self::Bytes(_) => text.len(),
+        };
+        u64::try_from(size).unwrap_or(u64::MAX)
+    }
+
+    /// Whether a text is within the cap.
+    pub fn holds(self, text: &str) -> bool {
+        self.measure(text) <= self.limit()
+    }
+
+    /// The cap that is left once `used` units of it are taken.
+    #[must_use]
+    pub fn less(self, used: u64) -> Self {
+        match self {
+            Self::Chars(limit) => Self::Chars(limit.saturating_sub(used)),
+            Self::Bytes(limit) => Self::Bytes(limit.saturating_sub(used)),
+        }
+    }
+
+    /// The longest start of a text the cap holds, whole characters only.
+    pub fn head(self, text: &str) -> &str {
+        let limit = usize::try_from(self.limit()).unwrap_or(usize::MAX);
+        let end = match self {
+            Self::Chars(_) => text.char_indices().nth(limit).map(|(at, _)| at),
+            Self::Bytes(_) => Some(text.floor_char_boundary(limit)),
+        };
+        &text[..end.unwrap_or(text.len())]
+    }
 }
 
 /// A steer delivery class, in engine-layer vocabulary.
@@ -1566,7 +1634,29 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::line_echoes_value;
+    use super::{InputCap, line_echoes_value};
+
+    #[test]
+    fn an_input_cap_counts_and_cuts_in_its_own_unit() {
+        let text = "a\u{e9}\u{1f600}z";
+        for (limit, chars, bytes) in [
+            (0, "", ""),
+            (1, "a", "a"),
+            (2, "a\u{e9}", "a"),
+            (3, "a\u{e9}\u{1f600}", "a\u{e9}"),
+            (6, text, "a\u{e9}"),
+            (7, text, "a\u{e9}\u{1f600}"),
+            (u64::MAX, text, text),
+        ] {
+            assert_eq!(InputCap::Chars(limit).head(text), chars, "{limit}");
+            assert_eq!(InputCap::Bytes(limit).head(text), bytes, "{limit}");
+        }
+        assert_eq!(InputCap::Chars(0).measure(text), 4);
+        assert_eq!(InputCap::Bytes(0).measure(text), 8);
+        assert!(InputCap::Chars(4).holds(text) && !InputCap::Chars(3).holds(text));
+        assert!(InputCap::Bytes(8).holds(text) && !InputCap::Bytes(7).holds(text));
+        assert_eq!(InputCap::Bytes(8).less(9), InputCap::Bytes(0));
+    }
 
     #[test]
     fn line_echoes_value_normalizes_the_submitted_value() {

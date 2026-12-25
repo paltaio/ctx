@@ -326,6 +326,7 @@ fn the_prompt_rides_stdin_and_stdin_closes_after_it() {
 #[test]
 fn the_definition_extra_prepends_only_to_fresh_session_prompts() {
     let engine = OpencodeEngine::new();
+    assert!(engine.extra_in_prompt());
     let fresh = TurnSpec {
         system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
         ..spec(None)
@@ -551,7 +552,7 @@ fn window_and_cap_surfaces_attest_none() {
     let engine = OpencodeEngine::new();
     assert!(!engine.runtime_window());
     assert_eq!(engine.context_window(MODEL), None);
-    assert_eq!(engine.input_char_cap(), None);
+    assert_eq!(engine.input_cap(), None);
     assert_eq!(engine.shell_ceiling_s(120), None);
 }
 

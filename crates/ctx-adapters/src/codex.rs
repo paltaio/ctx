@@ -35,11 +35,11 @@ use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
-    IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome,
-    LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion, OverloadSignal,
-    Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SilenceDeadline, SteerAdvert,
-    SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    credentials_mtime, degraded, error_message, failed, line_echoes_value, now_unix_ms,
+    InputCap, IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs,
+    LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
+    OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, SilenceDeadline,
+    SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
+    UsageInfo, credentials_mtime, degraded, error_message, failed, line_echoes_value, now_unix_ms,
     oauth_status, proxy_env, read_credentials_json, remove_credentials_file, rfc3339_utc,
     run_login_scaffold, unsupported, uuid_v4,
 };
@@ -252,7 +252,7 @@ const MODELS_MAX_PAGES: usize = 16;
 
 /// Codex rejects a single input over this many characters, regardless
 /// of its token count.
-const INPUT_CHAR_CAP: u64 = 1_048_576;
+const INPUT_CAP: InputCap = InputCap::Chars(1_048_576);
 
 /// The rollout root under the session's engine-state dir: codex's
 /// `sessions/` date tree, one JSONL rollout per thread.
@@ -533,8 +533,12 @@ impl Engine for CodexEngine {
         cache_usable_window(&bytes, model)
     }
 
-    fn input_char_cap(&self) -> Option<u64> {
-        Some(INPUT_CHAR_CAP)
+    fn input_cap(&self) -> Option<InputCap> {
+        Some(INPUT_CAP)
+    }
+
+    fn extra_in_prompt(&self) -> bool {
+        true
     }
 
     fn session_files(
@@ -1029,9 +1033,9 @@ fn carry_items(text: &str) -> Value {
 /// Checks inject items against the one shape a carry may take, naming
 /// the first failed check: exactly one `user` `message` item holding
 /// exactly one `input_text` part whose text is non-empty, equal to the
-/// carry, and within `cap` bytes. codex acknowledges items it then
+/// carry, and within `cap`. codex acknowledges items it then
 /// drops, so nothing else is ever sent.
-fn check_carry_items(items: &Value, carry: &str, cap: Option<u64>) -> Result<(), &'static str> {
+fn check_carry_items(items: &Value, carry: &str, cap: InputCap) -> Result<(), &'static str> {
     let [item] = items.as_array().map(Vec::as_slice).unwrap_or_default() else {
         return Err("not exactly one item");
     };
@@ -1059,7 +1063,7 @@ fn check_carry_items(items: &Value, carry: &str, cap: Option<u64>) -> Result<(),
     if text != carry {
         return Err("the text differs from the carry");
     }
-    if cap.is_some_and(|cap| u64::try_from(text.len()).unwrap_or(u64::MAX) > cap) {
+    if !cap.holds(text) {
         return Err("the text exceeds the input cap");
     }
     Ok(())
@@ -2640,7 +2644,7 @@ impl CodexAppServerParser {
                     return Vec::new();
                 };
                 let items = carry_items(&carry.text);
-                if let Err(check) = check_carry_items(&items, &carry.text, Some(INPUT_CHAR_CAP)) {
+                if let Err(check) = check_carry_items(&items, &carry.text, INPUT_CAP) {
                     return self
                         .carry_fallback(thread, &format!("carry inject check failed: {check}"));
                 }

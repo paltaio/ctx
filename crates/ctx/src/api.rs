@@ -1486,8 +1486,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns an error for a killed session or one without a live task
-    /// in this process.
+    /// Returns an error for a killed session, one without a live task in
+    /// this process, or a text above the engine's input limit.
     pub async fn send(&self, text: &str) -> Result<(), CtxError> {
         self.inner
             .manager
@@ -1502,8 +1502,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns an error for a killed session or one without a live task
-    /// in this process.
+    /// Returns an error for a killed session, one without a live task in
+    /// this process, or a text above the engine's input limit.
     pub async fn send_with_model(
         &self,
         text: &str,
@@ -1537,8 +1537,9 @@ impl Session {
     /// # Errors
     ///
     /// Returns an error for a killed session or one without a live task
-    /// in this process, an engine that is not registered or has no
-    /// profile named at creation, or an engine that resolves no model.
+    /// in this process, a text above the engine's input limit, an engine
+    /// that is not registered or has no profile named at creation, or an
+    /// engine that resolves no model.
     pub async fn send_with_engine(
         &self,
         text: &str,

@@ -207,6 +207,7 @@ fn the_prompt_rides_stdin_behind_the_dash() {
 #[test]
 fn the_definition_extra_prepends_only_to_fresh_thread_prompts() {
     let engine = CodexEngine::new();
+    assert!(engine.extra_in_prompt());
     // A first turn starts a fresh thread and carries the extra; codex
     // has no per-agent system-prompt surface, so the prompt is it.
     let fresh = TurnSpec {
@@ -2845,6 +2846,24 @@ fn a_carry_failing_the_inject_check_goes_in_the_prompt_without_an_inject() {
         );
         assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Prompt));
     }
+}
+
+#[test]
+fn the_inject_check_counts_characters_like_the_cap() {
+    let spec = carrying_spec(Some("th-1"), &"\u{e9}".repeat(1_048_576));
+    let mut parser = CodexAppServerParser::new(&spec);
+    let (events, frames) = open_thread(&mut parser);
+    assert_eq!(warnings(&events), [""; 0]);
+    assert_eq!(frames[0]["method"], "thread/inject_items");
+
+    let spec = carrying_spec(Some("th-1"), &"\u{e9}".repeat(1_048_577));
+    let mut parser = CodexAppServerParser::new(&spec);
+    let (events, frames) = open_thread(&mut parser);
+    assert_eq!(
+        warnings(&events),
+        ["carry inject check failed: the text exceeds the input cap; the carry goes in the prompt"]
+    );
+    assert_eq!(frames[0]["method"], "turn/start");
 }
 
 #[test]

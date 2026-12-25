@@ -220,6 +220,7 @@ fn the_rules_flag_composes_prologue_and_extra() {
 
     // The definition's per-agent extra appends after the session's own
     // text inside the same value, on every exec.
+    assert!(!engine.extra_in_prompt());
     let both = TurnSpec {
         prologue: Some("harness instructions".to_owned()),
         system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),
@@ -383,7 +384,7 @@ fn the_window_is_the_static_catalog_figure_for_every_model() {
     assert_eq!(engine.context_window(MODEL), Some(500_000));
     assert_eq!(engine.context_window("grok-4.6"), Some(500_000));
     assert!(!engine.runtime_window());
-    assert_eq!(engine.input_char_cap(), None);
+    assert_eq!(engine.input_cap(), None);
     assert_eq!(engine.shell_ceiling_s(120), None);
 }
 

@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use ctx::engine::fake::{FakeParser, SCRIPT_ENV, plant_fork_prefix, resolve_fork_transcript};
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
-    LoginCtx, LoginFlow, ModelInfo, NativeOp, PermissionHook, Profile, ProfileAuth, Sandbox,
-    SessionFile, SteerAdvert, SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec,
+    InputCap, LoginCtx, LoginFlow, ModelInfo, NativeOp, PermissionHook, Profile, ProfileAuth,
+    Sandbox, SessionFile, SteerAdvert, SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec,
     TurnUsage, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
@@ -58,6 +58,8 @@ pub(crate) struct ScriptEngine {
     /// Texts the parsers' steer channels received; native texts record
     /// as `<key>:<text>`.
     steered_texts: Arc<Mutex<Vec<String>>>,
+    /// The ladder steps handed to the parsers, which take none of them.
+    steps: Arc<Mutex<Vec<String>>>,
     /// Whether the parsers' `steer_text` channel refuses every text, as
     /// a turn whose engine cannot take input mid-turn after all.
     refuses_steer: bool,
@@ -78,9 +80,12 @@ pub(crate) struct ScriptEngine {
     /// The tool-restriction surface the engine claims; `None` mirrors an
     /// engine with no per-invocation restriction mechanism.
     surface: Option<ToolSurface>,
-    /// The per-input character cap the engine claims; `None` mirrors an
-    /// engine with no input-channel cap.
-    char_cap: Option<u64>,
+    /// The per-input cap the engine claims; `None` mirrors an engine with
+    /// no input-channel cap.
+    input_cap: Option<InputCap>,
+    /// Whether the engine claims to put a definition's extra ahead of the
+    /// first prompt of a conversation.
+    extra_in_prompt: bool,
     /// The per-call shell ceiling the engine attests; `None` mirrors an
     /// engine with no verified shell-timeout knob.
     shell_ceiling: Option<u64>,
@@ -133,13 +138,15 @@ impl ScriptEngine {
             settings: None,
             steer_advert: SteerAdvert::default(),
             steered_texts: Arc::new(Mutex::new(Vec::new())),
+            steps: Arc::new(Mutex::new(Vec::new())),
             refuses_steer: false,
             question_resolutions: Arc::new(Mutex::new(Vec::new())),
             parser: None,
             app_server: false,
             runtime_window: false,
             surface: None,
-            char_cap: None,
+            input_cap: None,
+            extra_in_prompt: false,
             shell_ceiling: None,
             reports_cost: true,
             reports_totals: false,
@@ -180,11 +187,17 @@ impl ScriptEngine {
         self
     }
 
-    /// Adds a per-input character cap, so a test can watch the carry
-    /// budget clamp under the cap; call on a freshly built engine,
-    /// before it is shared.
-    pub(crate) fn with_char_cap(mut self: Arc<Self>, char_cap: u64) -> Arc<Self> {
-        Arc::get_mut(&mut self).unwrap().char_cap = Some(char_cap);
+    /// Adds a per-input cap; call on a freshly built engine, before it is
+    /// shared.
+    pub(crate) fn with_input_cap(mut self: Arc<Self>, cap: InputCap) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().input_cap = Some(cap);
+        self
+    }
+
+    /// Claims to put a definition's extra ahead of the first prompt of a
+    /// conversation; call on a freshly built engine, before it is shared.
+    pub(crate) fn with_extra_in_prompt(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().extra_in_prompt = true;
         self
     }
 
@@ -284,6 +297,11 @@ impl ScriptEngine {
     /// The texts the parsers' `steer_text` channel received so far.
     pub(crate) fn steered_texts(&self) -> Vec<String> {
         self.steered_texts.lock().unwrap().clone()
+    }
+
+    /// The ladder steps handed to the parsers so far.
+    pub(crate) fn steps(&self) -> Vec<String> {
+        self.steps.lock().unwrap().clone()
     }
 
     /// The question resolutions the parsers received, in order.
@@ -481,6 +499,7 @@ impl Engine for ScriptEngine {
             None => Box::new(SteerRecordingParser {
                 inner: FakeParser::default(),
                 steered: Arc::clone(&self.steered_texts),
+                steps: Arc::clone(&self.steps),
                 refuses: self.refuses_steer,
                 resolutions: Arc::clone(&self.question_resolutions),
                 reports_totals: self.reports_totals,
@@ -518,8 +537,12 @@ impl Engine for ScriptEngine {
         self.surface
     }
 
-    fn input_char_cap(&self) -> Option<u64> {
-        self.char_cap
+    fn input_cap(&self) -> Option<InputCap> {
+        self.input_cap
+    }
+
+    fn extra_in_prompt(&self) -> bool {
+        self.extra_in_prompt
     }
 
     fn shell_ceiling_s(&self, _tool_timeout_s: u64) -> Option<u64> {
@@ -646,6 +669,7 @@ impl Engine for ScriptEngine {
 struct SteerRecordingParser {
     inner: FakeParser,
     steered: Arc<Mutex<Vec<String>>>,
+    steps: Arc<Mutex<Vec<String>>>,
     refuses: bool,
     resolutions: Arc<Mutex<Vec<String>>>,
     reports_totals: bool,
@@ -663,6 +687,11 @@ impl TurnParser for SteerRecordingParser {
 
     fn occupancy(&self) -> Option<u64> {
         self.inner.occupancy()
+    }
+
+    fn steer(&mut self, _step: u64, message: &str) -> bool {
+        self.steps.lock().unwrap().push(message.to_owned());
+        false
     }
 
     fn steer_text(&mut self, text: &str) -> bool {
@@ -1626,6 +1655,20 @@ pub(crate) fn rig_fault(scripts: &[String]) -> FaultRig {
 }
 
 impl Rig {
+    /// The rig over another manager, its own one gone with every task it ran.
+    pub(crate) fn with_manager(self, manager: Arc<SessionManager>) -> Self {
+        let harness = Arc::new(HarnessServer::new(
+            Arc::clone(&manager),
+            Arc::clone(&self.store) as Arc<dyn Store>,
+            HarnessConfig::default(),
+        ));
+        Self {
+            manager,
+            harness,
+            ..self
+        }
+    }
+
     /// The rig's state directory.
     pub(crate) fn state_dir(&self) -> &std::path::Path {
         self.dir.path()

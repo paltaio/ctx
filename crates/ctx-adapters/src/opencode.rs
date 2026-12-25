@@ -393,6 +393,10 @@ impl Engine for OpencodeEngine {
         self.windows.get(model).copied().or(self.default_window)
     }
 
+    fn extra_in_prompt(&self) -> bool {
+        true
+    }
+
     fn reports_cost(&self) -> bool {
         // Every `step_finish` carries a `cost` the usage fold sums into
         // `cost_usd`.

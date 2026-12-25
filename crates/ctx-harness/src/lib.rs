@@ -1125,6 +1125,9 @@ impl HarnessServer {
             Ok(args) => args,
             Err(response) => return response,
         };
+        if let Err(e) = self.manager.check_send(sid, &args.agent, &args.text).await {
+            return session_err(&e);
+        }
         if let Some(response) = self
             .gate_op(
                 sid,
@@ -1288,6 +1291,9 @@ impl HarnessServer {
             prompt: args.prompt,
             agent: args.agent,
         };
+        if let Err(e) = self.manager.check_spawn(sid, &spec).await {
+            return session_err(&e);
+        }
         let approval_args = json!({
             "engine": spec.engine,
             "model": spec.model,

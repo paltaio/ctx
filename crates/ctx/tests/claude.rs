@@ -278,6 +278,7 @@ fn the_prologue_rides_append_system_prompt() {
 #[test]
 fn the_definition_extra_appends_after_the_prologue() {
     let engine = ClaudeEngine::new();
+    assert!(!engine.extra_in_prompt());
     let turn = TurnSpec {
         prologue: Some("harness instructions".to_owned()),
         system_prompt_extra: Some("PER-AGENT EXTRA".to_owned()),

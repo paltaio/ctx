@@ -42,6 +42,7 @@ use ctx_wire::wire::{
     SessionState, SessionStateChange, SessionSteerOk, SteerCapability, ToolSpec, error_chain,
 };
 
+mod input;
 mod locks;
 mod prologue;
 mod reaper;
@@ -87,6 +88,15 @@ pub enum SessionError {
     RebindInvalid { detail: String },
     #[error("invalid prompt: empty")]
     EmptyPrompt,
+    #[error("invalid text: it has {size} {unit}; engine {engine} takes at most {limit} here")]
+    InputTooLarge {
+        engine: String,
+        size: u64,
+        limit: u64,
+        unit: &'static str,
+    },
+    #[error("invalid agent definition: {detail}")]
+    ExtraTooLarge { detail: String },
     #[error("agent {agent} not found")]
     AgentNotFound { agent: String },
     #[error("no agent definition {name}")]
@@ -203,6 +213,8 @@ impl SessionError {
             | Self::EngineUnnamed
             | Self::RebindInvalid { .. }
             | Self::EmptyPrompt
+            | Self::InputTooLarge { .. }
+            | Self::ExtraTooLarge { .. }
             | Self::ObserveOnly { .. }
             | Self::NotSteerable { .. }
             | Self::ToolsUnsupported { .. }
@@ -879,9 +891,10 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty prompt, when the engine is unknown,
-    /// no profile or model is named for it, or the store rejects the
-    /// session.
+    /// Returns an error for an empty prompt or one above the engine's
+    /// input cap, a definition whose `system_prompt_extra` leaves too
+    /// little of its engine's cap, when the engine is unknown, no profile
+    /// or model is named for it, or the store rejects the session.
     pub async fn create_session(&self, spec: SessionCreate) -> Result<String, SessionError> {
         self.create_session_owned(spec, None).await
     }
@@ -944,6 +957,7 @@ impl SessionManager {
         let kit = self.resolve_kit(spec.kit.as_deref()).await?;
         let engine = self.resolve_engine(&spec.engine, &spec)?;
         let model = self.resolve_model(&spec.engine, spec.model.as_deref())?;
+        input::check_text(engine.as_ref(), None, &spec.prompt)?;
         let engine_name = spec.engine.clone();
         // The pin per profiled engine, resolved once here: every sandbox
         // the session ever creates mounts these versions.
@@ -1630,9 +1644,10 @@ impl SessionManager {
     ///
     /// Returns an error for a missing session or agent, a killed or
     /// cap-exceeded agent, a killed session, a finished root agent
-    /// without `reopen`, or an engine rebind whose target is not
-    /// registered, has no profile named at creation, or resolves no
-    /// model.
+    /// without `reopen`, a text above the input limit of the engine it is
+    /// bound to, or an engine rebind whose target is not registered, has
+    /// no profile named at creation, resolves no model, or has too little
+    /// of its input cap left by the agent's `system_prompt_extra`.
     #[expect(
         clippy::too_many_arguments,
         reason = "the parameters mirror the wire request's fields"
@@ -1685,8 +1700,8 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns an error for a missing session or agent, a killed or
-    /// cap-exceeded agent, a killed session, or a finished root agent
-    /// without `reopen`.
+    /// cap-exceeded agent, a killed session, a finished root agent
+    /// without `reopen`, or a batch with a text [`Self::send`] refuses.
     #[expect(
         clippy::too_many_arguments,
         reason = "the parameters mirror the wire request's fields"
@@ -1739,9 +1754,9 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns an error for a missing or killed session, an empty text,
-    /// an unknown agent, a finished target, a native target whose engine
-    /// advertises no native steer path, or a native target with no
-    /// in-flight turn.
+    /// one above the target's input limit, an unknown agent, a finished
+    /// target, a native target whose engine advertises no native steer
+    /// path, or a native target with no in-flight turn.
     pub async fn steer(
         &self,
         sid: &str,
@@ -1792,9 +1807,10 @@ impl SessionManager {
     /// # Errors
     ///
     /// Returns a distinct error per violated spawn cap, and errors for an
-    /// empty prompt, a missing or finished parent, an unknown engine or
-    /// definition, a spawn naming no engine, a definition `tools` list
-    /// the effective engine cannot honor, or a missing profile or model.
+    /// empty prompt or one above the child's input limit, a missing or
+    /// finished parent, an unknown engine or definition, a spawn naming
+    /// no engine, a definition `tools` list the effective engine cannot
+    /// honor, or a missing profile or model.
     pub async fn spawn_agent(
         &self,
         sid: &str,
@@ -1805,6 +1821,7 @@ impl SessionManager {
             return Err(SessionError::EmptyPrompt);
         }
         let spec = self.resolve_spawn(sid, spec).await?;
+        self.check_spawn_size(&spec)?;
         let engine = {
             let engines = self.engines_lock();
             engines.get(&spec.engine).cloned()
@@ -1821,6 +1838,47 @@ impl SessionManager {
             reply,
         })
         .await
+    }
+
+    /// Refuses a send whose text is above the target's input limit, ahead
+    /// of an approval that would record it. Anything else wrong with the
+    /// send is left to [`Self::send`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for such a text or a missing session.
+    pub async fn check_send(&self, sid: &str, agent: &str, text: &str) -> Result<(), SessionError> {
+        self.command(sid, |reply| Cmd::CheckSend {
+            agent: agent.to_owned(),
+            text: text.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Refuses a spawn whose prompt or definition is too large, ahead of
+    /// an approval that would record it. Anything else wrong with the
+    /// spawn is left to [`Self::spawn_agent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a prompt above the child's input limit, or a
+    /// definition that leaves too little of it.
+    pub async fn check_spawn(&self, sid: &str, spec: &SpawnSpec) -> Result<(), SessionError> {
+        match self.resolve_spawn(sid, spec.clone()).await {
+            Ok(spec) => self.check_spawn_size(&spec),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn check_spawn_size(&self, spec: &ResolvedSpawn) -> Result<(), SessionError> {
+        let Some(engine) = self.engine(&spec.engine) else {
+            return Ok(());
+        };
+        let extra = spec.system_prompt_extra.as_deref();
+        input::check_extra(engine.as_ref(), extra)
+            .map_err(|detail| SessionError::ExtraTooLarge { detail })?;
+        input::check_text(engine.as_ref(), extra, &spec.prompt)
     }
 
     /// Applies the spawn's named agent definition, when one is given:
@@ -1923,6 +1981,12 @@ impl SessionManager {
             }
             if def.max_turns == Some(0) {
                 return invalid(format!("{name}.max_turns must be positive"));
+            }
+            if let Some(engine) = def.engine.as_deref().and_then(|name| self.engine(name))
+                && let Err(detail) =
+                    input::check_extra(engine.as_ref(), def.system_prompt_extra.as_deref())
+            {
+                return invalid(format!("{name}.{detail}"));
             }
             if let Some(tools) = &def.tools {
                 let Some(engine) = &def.engine else {

@@ -85,8 +85,11 @@ struct Turn {
 }
 
 fn steer(text: &str) -> TurnCtl {
-    let text = text.to_owned();
-    TurnCtl::Inject { text, seq: 7 }
+    TurnCtl::Inject {
+        text: text.to_owned(),
+        seq: 7,
+        report: None,
+    }
 }
 
 /// How a turn ended, how long it took, what its parser said, and the

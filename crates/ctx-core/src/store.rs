@@ -232,9 +232,10 @@ pub struct RetryMeta {
     /// `rate_waited_s` or `overload_waited_s`, refunded when an
     /// interrupt cancels it.
     pub charged_s: u64,
-    /// How many entries at the head of the agent's `queue` the retry sends
-    /// in place of the nudge, because they never reached the engine. Zero,
-    /// also when absent, is a nudge.
+    /// How many entries at the head of the agent's `queue` never reached
+    /// the engine. The retry sends as many of them as fit one input in
+    /// place of the nudge, and the rest follows as queued input. Zero, also
+    /// when absent, is a nudge.
     #[serde(default, skip_serializing_if = "is_default")]
     pub undelivered: usize,
     /// The nudge the retry repeats, because it never reached the engine:
@@ -261,10 +262,18 @@ pub struct QueuedInput {
     /// binding entries and on entries from metas written without seqs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<u64>,
-    /// The binding the entry's turn runs on, resolved at accept; absent
-    /// means the entry runs on whatever binding its batch runs on.
+    /// The binding the entry's turn runs on, resolved at accept, or that of
+    /// the batch under `rest`; absent means the entry runs on whatever
+    /// binding its batch runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<Binding>,
+    /// Whether the entry is left over from a split batch, one that did not
+    /// fit one input whole. It holds the binding the batch ran on, however
+    /// it was accepted. An operator who interrupts the agent, or moves it
+    /// off an engine that failed it, takes such entries along as if the
+    /// batch had stayed whole.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub rest: bool,
 }
 
 impl QueuedInput {

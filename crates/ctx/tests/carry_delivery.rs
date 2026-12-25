@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 
 use ctx::carry::{CarryFraming, CarryOutput};
-use ctx::engine::{SteerAdvert, SteerClass};
+use ctx::engine::{InputCap, SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::{AgentMeta, SessionMeta, Store};
@@ -920,7 +920,7 @@ async fn a_lost_stored_session_at_switch_back_retries_with_a_full_replay() {
 }
 
 #[tokio::test]
-async fn the_carry_budget_clamps_under_the_engines_input_char_cap() {
+async fn the_carry_budget_clamps_to_what_the_send_leaves_of_the_input_cap() {
     let alpha = ScriptEngine::configured_windowed(
         "alpha",
         ALPHA_WINDOW,
@@ -934,7 +934,7 @@ async fn the_carry_budget_clamps_under_the_engines_input_char_cap() {
     // A huge window whose fraction dwarfs the input-channel cap: the
     // cap, not the window, must size the render.
     let gamma = ScriptEngine::configured_windowed("gamma", 400_000, &[lines(&[EXIT_OK])])
-        .with_char_cap(1_200);
+        .with_input_cap(InputCap::Chars(1_200));
     let rig = two_engine_rig(
         &alpha,
         &gamma,
@@ -969,8 +969,8 @@ async fn the_carry_budget_clamps_under_the_engines_input_char_cap() {
     assert_eq!(carried[0].window, 400_000, "the window is the adapter's");
     assert!(!carried[0].fallback);
     assert_eq!(
-        carried[0].budget, 400,
-        "the budget clamps to floor(cap / 3), far under window / 4"
+        carried[0].budget, 398,
+        "a third of the cap less the send and its separator, far under window / 4"
     );
     assert!(carried[0].tokens <= carried[0].budget);
     assert_eq!(carried[0].elision, CarryElision::default());

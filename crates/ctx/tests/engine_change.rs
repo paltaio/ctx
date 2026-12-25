@@ -1703,6 +1703,7 @@ async fn queued_bindings_to_an_unregistered_engine_are_dropped_at_adoption() {
                 model: "g-1".to_owned(),
                 effort: None,
             }),
+            ..QueuedInput::default()
         },
     );
     rig.store.create_session("s-ghost", &meta).unwrap();

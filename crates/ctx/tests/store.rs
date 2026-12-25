@@ -272,6 +272,7 @@ fn queue_entries_round_trip_their_seq_and_binding() {
             text: "bound".into(),
             seq: Some(7),
             binding: Some(codex.clone()),
+            ..QueuedInput::default()
         },
         QueuedInput {
             binding: Some(claude.clone()),
@@ -284,7 +285,13 @@ fn queue_entries_round_trip_their_seq_and_binding() {
         QueuedInput {
             text: "unbound".into(),
             seq: Some(10),
-            binding: None,
+            ..QueuedInput::default()
+        },
+        QueuedInput {
+            text: "left".into(),
+            seq: Some(11),
+            binding: Some(claude.clone()),
+            rest: true,
         },
     ];
     meta.agents.insert("a1".into(), agent);
@@ -301,6 +308,8 @@ fn queue_entries_round_trip_their_seq_and_binding() {
             {"text": "", "binding": {"engine": "claude", "model": "haiku"}},
             {"text": "", "seq": 9},
             {"text": "unbound", "seq": 10},
+            {"text": "left", "seq": 11, "rest": true,
+             "binding": {"engine": "claude", "model": "haiku"}},
         ]),
         "absent fields never serialize: a binding entry, a tombstone, an unbound entry"
     );

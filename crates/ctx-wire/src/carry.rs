@@ -87,10 +87,10 @@ fn scale(window: u64, fraction: f64) -> u64 {
     }
 }
 
-/// Rendered UTF-8 bytes charged per token. Callers clamping under an
-/// engine's input-channel character cap divide the cap by this: a
-/// render fitting floor(cap / [`BYTES_PER_TOKEN`]) tokens charges at
-/// most cap bytes, and UTF-8 bytes bound characters.
+/// Rendered UTF-8 bytes charged per token. Callers clamping to the room
+/// left under an engine's input cap divide the room by this: a render
+/// fitting floor(room / [`BYTES_PER_TOKEN`]) tokens charges at most room
+/// bytes, and UTF-8 bytes bound characters.
 pub const BYTES_PER_TOKEN: u64 = 3;
 
 /// The per-message cap is the budget divided by this.
