@@ -90,22 +90,38 @@ fn stamp(meta: &Metadata) -> (i128, u64) {
     (ns, meta.size())
 }
 
+/// Where a file stands in [`Ledger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum State {
+    Unread,
+    Current,
+    Stale,
+}
+
 impl Ledger {
     pub(super) fn record(&mut self, meta: &Metadata) {
         self.files.insert(key(meta), stamp(meta));
     }
 
+    pub(super) fn state(&self, meta: &Metadata) -> State {
+        match self.files.get(&key(meta)) {
+            None => State::Unread,
+            Some(seen) if *seen != stamp(meta) => State::Stale,
+            Some(_) => State::Current,
+        }
+    }
+
     /// Refuses a change to a file not read in this session, or changed on
     /// disk since.
     pub(super) fn check(&self, path: &str, meta: &Metadata) -> Result<(), String> {
-        match self.files.get(&key(meta)) {
-            None => Err(format!(
+        match self.state(meta) {
+            State::Unread => Err(format!(
                 "{path} has not been read in this session. Read it before editing."
             )),
-            Some(seen) if *seen != stamp(meta) => Err(format!(
+            State::Stale => Err(format!(
                 "{path} changed on disk since it was last read. Read it again before editing."
             )),
-            Some(_) => Ok(()),
+            State::Current => Ok(()),
         }
     }
 }

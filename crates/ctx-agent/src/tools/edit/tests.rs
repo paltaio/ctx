@@ -2,8 +2,8 @@ use std::fs;
 use std::os::unix::fs::symlink;
 
 use super::*;
-use crate::tools::args::ReadArgs;
-use crate::tools::read;
+use crate::tools::args::{ReadArgs, WriteArgs};
+use crate::tools::{read, write};
 
 struct Dir {
     tmp: tempfile::TempDir,
@@ -305,7 +305,7 @@ fn checks_before_matching_have_their_own_texts() {
     );
     fs::write(dir.path().join("unread"), "a").expect("write");
     assert_eq!(
-        dir.edit("unread", "a", "b", false),
+        dir.edit("unread", "a", "b", true),
         Err("unread has not been read in this session. Read it before editing.".into())
     );
     dir.file("a.txt", "abc");
@@ -345,4 +345,41 @@ fn an_edit_through_a_symlink_replaces_the_target_and_updates_the_ledger() {
         Ok("Edited real.txt: 1 replacement(s) at line(s) 1".into())
     );
     assert_eq!(dir.content("real.txt"), "three\n");
+}
+
+#[test]
+fn an_unread_exact_unique_edit_runs_without_unlocking_write_or_fuzzy_passes() {
+    let mut dir = Dir::new();
+    fs::write(dir.path().join("u.txt"), "one\ntwo  \nthree\n").expect("write");
+    assert_eq!(
+        dir.edit("u.txt", "one", "1", false),
+        Ok("Edited u.txt: 1 replacement(s) at line(s) 1".into())
+    );
+    assert_eq!(dir.content("u.txt"), "1\ntwo  \nthree\n");
+    assert_eq!(
+        dir.edit("u.txt", "two\n", "2\n", false),
+        Err("u.txt has not been read in this session. Read it before editing.".into())
+    );
+    assert_eq!(
+        dir.edit("u.txt", "three", "3", true),
+        Err("u.txt has not been read in this session. Read it before editing.".into())
+    );
+    assert_eq!(
+        write::run(
+            &WriteArgs {
+                path: "u.txt".into(),
+                content: "wiped".into(),
+            },
+            dir.tmp.path(),
+            &mut dir.ledger,
+        ),
+        Err("u.txt has not been read in this session. Read it before editing.".into())
+    );
+    // Staleness still rejects edits after the file changes on disk.
+    dir.file("s.txt", "alpha\nbeta\n");
+    fs::write(dir.path().join("s.txt"), "alpha\nbeta\ngamma\n").expect("modify");
+    assert_eq!(
+        dir.edit("s.txt", "alpha", "a", false),
+        Err("s.txt changed on disk since it was last read. Read it again before editing.".into())
+    );
 }

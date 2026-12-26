@@ -8,7 +8,8 @@ use std::path::Path;
 
 use super::args::EditArgs;
 use super::file::{
-    Ledger, MAX_FILE_BYTES, Target, dangling, lines, open_nonblocking, read_all, resolve, store,
+    Ledger, MAX_FILE_BYTES, State, Target, dangling, lines, open_nonblocking, read_all, resolve,
+    store,
 };
 
 /// At most this many line numbers are listed.
@@ -77,7 +78,10 @@ pub(super) fn run(args: &EditArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{shown} is not valid UTF-8; edit it with shell"))?;
-    ledger.check(shown, &meta)?;
+    let state = ledger.state(&meta);
+    if state == State::Stale || (state == State::Unread && args.replace_all) {
+        ledger.check(shown, &meta)?;
+    }
     if args.old_string == args.new_string {
         return Err("old_string and new_string are identical; nothing to change.".to_owned());
     }
@@ -104,6 +108,9 @@ pub(super) fn run(args: &EditArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
         }
         return Err(message);
     }
+    if state == State::Unread && pass != Pass::Exact {
+        ledger.check(shown, &meta)?;
+    }
     let after = pass
         .name()
         .map(|name| format!(" after {name} normalization"))
@@ -124,7 +131,9 @@ pub(super) fn run(args: &EditArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
     let (edited, starts) = apply(body, chosen);
     let content = format!("{bom}{edited}");
     let written = store(shown, &Target::Existing { path, meta }, content.as_bytes())?;
-    ledger.record(&written);
+    if state == State::Current {
+        ledger.record(&written);
+    }
     let mut result = format!(
         "Edited {shown}: {} replacement(s) at line(s) {}",
         chosen.len(),
