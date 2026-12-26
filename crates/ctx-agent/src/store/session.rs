@@ -38,7 +38,7 @@ pub enum NewProvider {
 
 /// An image or file part's bytes and the `<n>` and `<name>` of its path,
 /// `files/<item>-<n>-<name>` or `files/q<q>-<n>-<name>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Attachment {
     pub n: u32,
     pub name: String,
@@ -46,7 +46,7 @@ pub struct Attachment {
 }
 
 /// A content part of an accepted input, attachments decoded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum InputPart {
     Text(String),
     Image {

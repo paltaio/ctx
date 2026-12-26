@@ -54,6 +54,8 @@ pub(super) struct Calls {
     list: VecDeque<PendingCall>,
     /// The calls started so far.
     started: usize,
+    /// When the last of them started.
+    began: Instant,
     /// Length cut a call: the note follows the last result.
     cut_call: bool,
     shell: Option<Box<Shell>>,
@@ -68,6 +70,7 @@ impl Calls {
             step,
             list: calls.into(),
             started: 0,
+            began: Instant::now(),
             cut_call,
             shell: None,
             callback: None,
@@ -216,6 +219,7 @@ impl Worker {
             return self.calls_done();
         };
         calls.started += 1;
+        calls.began = Instant::now();
         let (turn, step, number) = (calls.turn, calls.step, calls.started);
         self.emit(&Event::ToolStarted(ToolStarted {
             agent_id: self.sid.clone(),
@@ -474,11 +478,13 @@ impl Worker {
         spill: Option<String>,
         counted: bool,
     ) -> Result<(), StoreError> {
+        let ran = self.calls().map_or(Duration::ZERO, |c| c.began.elapsed());
         let Some(turn) = self.turn.as_mut() else {
             return Ok(());
         };
         let detection = if counted {
-            turn.loops.push(call_key(&call.name, &call.args))
+            let key = call_key(&call.name, &call.args, &parts, spill.as_deref());
+            turn.loops.push(key, ran)
         } else {
             Detection::None
         };

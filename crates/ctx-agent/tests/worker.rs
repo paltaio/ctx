@@ -3486,7 +3486,7 @@ fn a_call_repeated_five_times_is_warned_and_a_sixth_ends_the_turn() {
                "message": "the same tool calls repeated after a loop warning"})
     );
     assert_eq!(finished["data"]["stop"], "tool_use");
-    let note = "\n\n[ctx-agent: this call and its arguments repeated 5 times in a row. Stop repeating it; check whether it makes progress and change approach.]";
+    let note = "\n\n[ctx-agent: this call returned the same result 5 times in a row. Stop repeating it; check whether it makes progress and change approach.]";
     let results = result_texts(&setup);
     assert_eq!(results.len(), 7);
     for (i, (id, ok, text)) in results.iter().enumerate().take(6) {
@@ -3507,6 +3507,24 @@ fn a_call_repeated_five_times_is_warned_and_a_sixth_ends_the_turn() {
             .is_some_and(|t| t.ends_with(note))
     );
     assert_eq!(setup.last_state()["reason"], "loop_detected");
+}
+
+/// A build in the background, polled with one command more often than a
+/// loop may go on.
+#[test]
+fn polling_a_build_whose_output_changes_does_not_end_the_turn() {
+    let setup = setup(Some("go"));
+    let poll = r#"{"command": "echo step >> build.log; wc -l < build.log"}"#;
+    let mut replies: Vec<Reply> = (1..=12)
+        .map(|i| tool_step(&[(format!("p{i}").as_str(), "shell", poll)]))
+        .collect();
+    replies.push(text("built"));
+    let fake = FakeProvider::start(replies);
+    let (finished, _) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let results = result_texts(&setup);
+    assert_eq!(results.len(), 12);
+    assert_eq!(results[11].2, "12\n[exit code: 0]");
 }
 
 #[expect(clippy::similar_names, reason = "step and stop name the record fields")]
