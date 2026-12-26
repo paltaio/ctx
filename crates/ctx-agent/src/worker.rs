@@ -39,12 +39,12 @@ use crate::log;
 use crate::protocol::{
     self, ContextUsage, Effort, ErrorCode, ErrorReason, Event, EventFrame, Frame, Origin,
     ProviderSpec, Reason, ReqFrame, ResFrame, SessionCompact, SessionSend, SessionSendOk,
-    SessionState, SessionStateChanged, SessionTarget, SessionUpdate, Snapshot, Stop, Thinking,
-    TurnCause, TurnFinished, TurnInterrupted, TurnStarted, Usage, WireError,
+    SessionState, SessionStateChanged, SessionTarget, SessionUpdate, Snapshot, Stop, TurnCause,
+    TurnFinished, TurnInterrupted, TurnStarted, Usage, WireError,
 };
 use crate::provider::ToolDef;
 use crate::provider::http::AttemptEvent;
-use crate::provider::{Accounting, check_binding};
+use crate::provider::{Accounting, ThinkingFix, check_binding};
 use crate::store::{
     ConfigRecord, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput, SpillCaps,
     StateDir, StateRecord, StoreError, UserRecord, WorkerSession,
@@ -267,8 +267,9 @@ struct Worker {
     attempts: u64,
     /// Provider events that arrived while a cancel waited in the queue.
     deferred: VecDeque<(u64, AttemptEvent)>,
-    /// Thinking modes providers asked for, by model.
-    thinking: HashMap<String, Thinking>,
+    /// The changes to a model's thinking that providers asked for, the
+    /// latest last.
+    thinking: Vec<(String, ThinkingFix)>,
     accounting: Accounting,
     /// The binding of the last step counted in `accounting`.
     counted: Option<BindingKey>,
@@ -341,7 +342,7 @@ impl Worker {
             conversation,
             attempts: 0,
             deferred: VecDeque::new(),
-            thinking: HashMap::new(),
+            thinking: Vec::new(),
             accounting: Accounting::default(),
             counted: None,
             context: None,

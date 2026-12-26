@@ -17,7 +17,7 @@ use ctx_agent::config::{CacheTtl, Compaction, Limits, Retry};
 use ctx_agent::internal::{self, Init, InitConfig, ResolvedProvider};
 use ctx_agent::protocol::{
     CallbackTool, Capabilities, Dialect, Effort, Frame as WireFrame, InlineProvider, Origin,
-    Secret, SessionState, Stop, Usage,
+    Secret, SessionState, Stop, Thinking, Usage,
 };
 use ctx_agent::store::{
     AssistantRecord, InputPart, Item, Meta, Native, NeutralPart, NewProvider, NewSession,
@@ -3913,6 +3913,98 @@ fn a_32k_window_clears_read_tool_output_and_keeps_the_unread() {
     assert_eq!(sent_result(&second, "t1c1"), CLEARED);
     assert_eq!(sent_result(&second, "t1c2"), CLEARED);
     assert!(sent_result(&second, "new").contains("fresh"));
+}
+
+/// The answer of a model that binds thinking to the messages before it, to
+/// a request that changed one of them.
+fn bound() -> Reply {
+    Reply::json(
+        400,
+        &anthropic_error(
+            "invalid_request_error",
+            "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.",
+        ),
+    )
+}
+
+/// The signatures of the thinking blocks `body` sends.
+fn signatures(body: &Value) -> Vec<Value> {
+    messages(body)
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "thinking")
+        .map(|b| b["signature"].clone())
+        .collect()
+}
+
+/// Runs a turn on a model taken for one that does not bind thinking. Its
+/// second step clears the output of the first, and `replies` answer the
+/// requests that follow.
+fn turn_that_clears_before_thinking(replies: Vec<Reply>) -> (Value, Vec<Value>, FakeProvider) {
+    let setup = setup(Some("go"));
+    let step = |signature: &str, id: &str, command: &str, input: u64| {
+        let args = json!({ "command": command }).to_string();
+        Reply::sse(anthropic_stream(
+            &[
+                Block::thinking(&["plan"], signature),
+                Block::call(id, "shell", &[&args]),
+            ],
+            "tool_use",
+            usage_of(input, 10),
+        ))
+    };
+    let mut script = vec![
+        step("sig-1", "c1", "head -c 30000 /dev/zero | tr '\\0' a", 100),
+        step("sig-2", "c2", "echo fresh", 21_000),
+    ];
+    script.extend(replies);
+    let fake = FakeProvider::start(script);
+    let mut provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    if let Some(caps) = &mut provider.provider.capabilities {
+        caps.thinking = Some(Thinking::Adaptive);
+    }
+    let compaction = Compaction {
+        keep_tool_results: 0,
+        ..Compaction::default()
+    };
+    let (finished, frames) = run_turn(&setup, &init_compaction(&setup, provider, &compaction));
+    (finished, frames, fake)
+}
+
+#[test]
+fn a_model_that_turns_out_to_bind_thinking_gets_the_step_again_without_it() {
+    let (finished, frames, fake) =
+        turn_that_clears_before_thinking(vec![bound(), answer("ok", 100)]);
+    assert_eq!(finished["data"]["status"], "completed", "{finished:#}");
+    assert_eq!(data_of(&frames, "agent.compacted").len(), 1);
+    assert_eq!(
+        retry_events(&frames),
+        [
+            json!({"type": "provider.retrying", "attempt": 2, "delay_ms": 0,
+                "reason": "thinking_mode", "discard_partial": false})
+        ]
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4);
+    let (refused, sent) = (&requests[2], &requests[3]);
+    assert_eq!(sent_result(&refused.json(), "c1"), CLEARED);
+    assert_eq!(signatures(&refused.json()), ["sig-1", "sig-2"]);
+    assert_eq!(refused.header("anthropic-beta"), None);
+    // The block before the cleared output still holds.
+    assert_eq!(signatures(&sent.json()), ["sig-1"]);
+    assert!(sent.header("anthropic-beta").is_some());
+    assert_eq!(
+        sent.json()["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+        "drop_block"
+    );
+}
+
+#[test]
+fn thinking_refused_as_bound_twice_ends_the_turn() {
+    let (finished, _, fake) = turn_that_clears_before_thinking(vec![bound(), bound()]);
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(finished["data"]["error"]["kind"], "provider");
+    assert_eq!(fake.requests().len(), 4);
 }
 
 #[test]

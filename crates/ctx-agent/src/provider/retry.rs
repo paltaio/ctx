@@ -27,9 +27,9 @@ pub enum FailureKind {
     Retryable(RetryReason),
     /// The request does not fit the model's context.
     Overflow,
-    /// The model takes another thinking mode; the step is sent again once
-    /// with this one.
-    Thinking(Thinking),
+    /// The model takes thinking in another form; the step is sent again
+    /// once with this change.
+    Thinking(ThinkingFix),
     /// Spend or quota limits.
     Billing,
     Auth,
@@ -37,6 +37,14 @@ pub enum FailureKind {
     Refusal,
     /// Any other error: the turn fails with the provider's message.
     Other,
+}
+
+/// How a request has to change for a model that refused its thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingFix {
+    Mode(Thinking),
+    /// The model binds thinking blocks to the messages before them.
+    Bound,
 }
 
 /// The time a `retry-after` header points to.
@@ -258,14 +266,17 @@ fn classify(status: u16, json: &Value, message: &str, has_retry_after: bool) -> 
     {
         return FailureKind::Refusal;
     }
+    if status == 400 && message.contains("bound to a different conversation") {
+        return FailureKind::Thinking(ThinkingFix::Bound);
+    }
     if is_overflow(status, message, error_type, code, router_type) {
         return FailureKind::Overflow;
     }
     if status == 400 && message.starts_with("\"thinking.type.enabled\" is not supported") {
-        return FailureKind::Thinking(Thinking::Adaptive);
+        return FailureKind::Thinking(ThinkingFix::Mode(Thinking::Adaptive));
     }
     if status == 400 && message.contains("adaptive thinking is not supported on this model") {
-        return FailureKind::Thinking(Thinking::Budget);
+        return FailureKind::Thinking(ThinkingFix::Mode(Thinking::Budget));
     }
     if let Some(reason) = router_retry(router_type) {
         return FailureKind::Retryable(reason);
@@ -682,7 +693,7 @@ mod tests {
         );
         assert_eq!(
             http(400, &enabled).kind,
-            FailureKind::Thinking(Thinking::Adaptive)
+            FailureKind::Thinking(ThinkingFix::Mode(Thinking::Adaptive))
         );
         let adaptive = anthropic(
             "invalid_request_error",
@@ -690,7 +701,15 @@ mod tests {
         );
         assert_eq!(
             http(400, &adaptive).kind,
-            FailureKind::Thinking(Thinking::Budget)
+            FailureKind::Thinking(ThinkingFix::Mode(Thinking::Budget))
+        );
+        let bound = anthropic(
+            "invalid_request_error",
+            "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". Content before this block differs from when it was created, first at `messages.2.content.0`.",
+        );
+        assert_eq!(
+            http(400, &bound).kind,
+            FailureKind::Thinking(ThinkingFix::Bound)
         );
     }
 

@@ -514,8 +514,8 @@ impl Worker {
         };
         match failure.kind.clone() {
             FailureKind::Retryable(reason) => self.retry(failure, reason, false),
-            FailureKind::Thinking(mode) => {
-                if self.thinking_retry(mode, false)? {
+            FailureKind::Thinking(fix) => {
+                if self.thinking_retry(fix, false)? {
                     Ok(())
                 } else {
                     self.end_with(&failed)

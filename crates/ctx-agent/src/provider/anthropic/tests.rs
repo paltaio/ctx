@@ -16,7 +16,9 @@ use crate::provider::test_support::{
     DOTTED_WIRE, LONG_WIRE, NAME, NATIVE_ID, call_part, caps, failed, foreign_ids, output, result,
     sent_json, text, tools, user,
 };
-use crate::provider::{FailureKind, Message, Outcome, ToolDef, request_fields, test_support};
+use crate::provider::{
+    FailureKind, Message, Outcome, ThinkingFix, ToolDef, request_fields, test_support,
+};
 
 fn provider(base_url: &str) -> InlineProvider {
     test_support::provider(Dialect::Anthropic, base_url)
@@ -453,7 +455,7 @@ fn error_responses_are_classified_with_their_status_and_retry_after() {
     let (_, outcome, _fake) = run(Reply::json(400, &thinking));
     assert_eq!(
         failed(outcome).kind,
-        FailureKind::Thinking(Thinking::Adaptive)
+        FailureKind::Thinking(ThinkingFix::Mode(Thinking::Adaptive))
     );
 }
 

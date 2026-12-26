@@ -18,13 +18,13 @@ use crate::prompt;
 use crate::protocol::{
     AgentReasoning, AgentText, CompactionTrigger, ContextUsage, ContextUsageReport, Dialect,
     Effort, Event, Inflight, InlineProvider, ItemAdded, Log, LogLevel, Origin, ProviderRetrying,
-    RateLimitAction, RateLimited, Reason, RetryReason, Thinking, Usage, UsageReport,
+    RateLimitAction, RateLimited, Reason, RetryReason, Usage, UsageReport,
 };
 use crate::provider::http::{self, Attempt, AttemptEvent, HttpRequest};
 use crate::provider::{
     CapabilitySet, Emit, Estimate, Failure, FailureKind, Messages, Projection, RequestFields,
-    RequestInput, Response, StepId, StepOutput, StepStop, ToolChoice, anthropic, chat, random_draw,
-    request_fields, request_overhead, responses, retry_delay,
+    RequestInput, Response, StepId, StepOutput, StepStop, ThinkingFix, ToolChoice, anthropic, chat,
+    random_draw, request_fields, request_overhead, responses, retry_delay,
 };
 use crate::store::{
     AssistantRecord, CredId, Item, NeutralPart, StoreError, StoredPart, UserRecord,
@@ -105,8 +105,8 @@ pub(super) struct Attempts {
     counted: u32,
     /// Retries made after retryable failures.
     retries: u32,
-    /// Thinking modes the request was sent again with.
-    thinking_tried: Vec<Thinking>,
+    /// The changes to its thinking the request was sent again with.
+    thinking_tried: Vec<ThinkingFix>,
     phase: Phase,
 }
 
@@ -406,12 +406,16 @@ impl Worker {
         })
     }
 
-    /// The capability set of the turn's model, with the thinking mode a
-    /// provider asked for applied.
+    /// The capability set of the turn's model, with the changes to its
+    /// thinking a provider asked for applied.
     pub(super) fn caps(&self, binding: &Resolved) -> CapabilitySet {
         let mut caps = CapabilitySet::resolve((&binding.provider).into(), &binding.model);
-        if let Some(mode) = self.thinking.get(&binding.model) {
-            caps.thinking = *mode;
+        for (model, fix) in &self.thinking {
+            match fix {
+                _ if *model != binding.model => {}
+                ThinkingFix::Mode(mode) => caps.thinking = *mode,
+                ThinkingFix::Bound => caps.binding = true,
+            }
         }
         caps
     }
@@ -701,8 +705,8 @@ impl Worker {
         };
         match failure.kind.clone() {
             FailureKind::Retryable(reason) => self.retry(failure, reason, discard),
-            FailureKind::Thinking(mode) => {
-                if self.thinking_retry(mode, discard)? {
+            FailureKind::Thinking(fix) => {
+                if self.thinking_retry(fix, discard)? {
                     Ok(())
                 } else {
                     self.end_with(&failed(Reason::Provider))
@@ -719,12 +723,12 @@ impl Worker {
         }
     }
 
-    /// Sends the request in progress again once with the thinking `mode` a
-    /// provider asked for. Returns false, sending nothing, when it was sent
-    /// with that mode already.
+    /// Sends the request in progress again once with the change to its
+    /// thinking a provider asked for. Returns false, sending nothing, when
+    /// it was sent with that change already.
     pub(super) fn thinking_retry(
         &mut self,
-        mode: Thinking,
+        fix: ThinkingFix,
         discard: bool,
     ) -> Result<bool, StoreError> {
         let Some(model) = self.binding().map(|b| b.model.clone()) else {
@@ -733,12 +737,14 @@ impl Worker {
         let Some(attempts) = self.attempts_mut() else {
             return Ok(true);
         };
-        if attempts.thinking_tried.contains(&mode) {
+        if attempts.thinking_tried.contains(&fix) {
             return Ok(false);
         }
-        attempts.thinking_tried.push(mode);
+        attempts.thinking_tried.push(fix);
         let attempt = attempts.attempt + 1;
-        self.thinking.insert(model, mode);
+        let known = (model, fix);
+        self.thinking.retain(|k| *k != known);
+        self.thinking.push(known);
         self.emit_retrying(attempt, Duration::ZERO, RetryReason::ThinkingMode, discard);
         self.send_attempt(false)?;
         Ok(true)
