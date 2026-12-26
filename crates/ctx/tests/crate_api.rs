@@ -1423,6 +1423,19 @@ async fn an_opencode_turn_reports_context_usage_from_the_configured_window() {
     );
 }
 
+/// The `config.toml` of a codex session without settings, a kit, or an
+/// env-kind profile.
+const CODEX_CONFIG: &str = "web_search = \"cached\"\n\
+    model_reasoning_summary = \"detailed\"\n\
+    allow_login_shell = false\n\
+    \n\
+    [features]\n\
+    unbounded_connection_retries = false\n\
+    instant_interrupt = false\n\
+    goals = false\n\
+    omit_skill_descriptions = false\n\
+    plugins = false\n";
+
 #[tokio::test]
 async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
     let dir = tempfile::tempdir().unwrap();
@@ -1447,11 +1460,7 @@ async fn codex_session_files_land_at_creation_and_rewrite_on_tool_register() {
         .join("engine/codex");
     assert_eq!(
         std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
-        "web_search = \"cached\"\n\
-         model_reasoning_summary = \"detailed\"\n\
-         \n\
-         [features]\n\
-         unbounded_connection_retries = false\n"
+        CODEX_CONFIG
     );
     let agents = std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap();
     assert!(
@@ -1609,24 +1618,21 @@ headers = { Authorization = "Bearer mcp-token" }
         .join("engine/codex");
     assert_eq!(
         std::fs::read_to_string(engine_dir.join("config.toml")).unwrap(),
-        "web_search = \"cached\"\n\
-         model_reasoning_summary = \"detailed\"\n\
-         \n\
-         [features]\n\
-         unbounded_connection_retries = false\n\
-         \n\
-         [mcp_servers.context7]\n\
-         command = \"npx\"\n\
-         args = [\"-y\", \"@upstash/context7-mcp\"]\n\
-         \n\
-         [mcp_servers.context7.env]\n\
-         API_KEY = \"ctx7-key\"\n\
-         \n\
-         [mcp_servers.search]\n\
-         url = \"https://mcp.example.com/mcp\"\n\
-         \n\
-         [mcp_servers.search.http_headers]\n\
-         Authorization = \"Bearer mcp-token\"\n"
+        format!(
+            "{CODEX_CONFIG}\n\
+             [mcp_servers.context7]\n\
+             command = \"npx\"\n\
+             args = [\"-y\", \"@upstash/context7-mcp\"]\n\
+             \n\
+             [mcp_servers.context7.env]\n\
+             API_KEY = \"ctx7-key\"\n\
+             \n\
+             [mcp_servers.search]\n\
+             url = \"https://mcp.example.com/mcp\"\n\
+             \n\
+             [mcp_servers.search.http_headers]\n\
+             Authorization = \"Bearer mcp-token\"\n"
+        )
     );
     let skills = engine_dir.join("skills");
     assert_eq!(
@@ -1849,6 +1855,9 @@ fn tree(root: &Path, path: &Path, into: &mut BTreeMap<PathBuf, Node>) {
     into.insert(path.strip_prefix(root).unwrap().to_owned(), node);
 }
 
+/// The files an engine shadows beyond those of the release state.
+const SHADOWED_SINCE: [(&str, &str); 1] = [("codex", "turn_metadata_1.sqlite")];
+
 #[tokio::test]
 async fn new_profiles_and_sessions_have_the_release_layout() {
     // The stored modes are the ones this umask leaves.
@@ -1895,11 +1904,18 @@ async fn new_profiles_and_sessions_have_the_release_layout() {
             })
             .collect();
         let mut targets = BTreeMap::new();
-        for (link, target) in &release.links {
+        let added = SHADOWED_SINCE
+            .iter()
+            .filter(|(owner, _)| *owner == engine)
+            .map(|(_, name)| {
+                let target = Path::new("/ctx/engine").join(engine).join(name);
+                (profile.join(name), target)
+            });
+        for (link, target) in release.links.clone().into_iter().chain(added) {
             let Ok(name) = link.strip_prefix(&profile) else {
                 continue;
             };
-            planted.insert(name.to_owned(), Node::Link(target.clone()));
+            planted.insert(name.to_owned(), Node::Link(target));
             // The release state leaves out the empty file targets, and two
             // engines tightened their `sessions` directory as they ran.
             let node = match release.dirs.get(&stored.join(name)) {

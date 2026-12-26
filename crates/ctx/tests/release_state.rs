@@ -30,7 +30,7 @@ use ctx::engine::{
     ShadowEntry, TurnParser, TurnSpec, TurnUsage, UsageInfo,
 };
 use ctx::history::{self, PageQuery};
-use ctx::image::cache::BinaryCache;
+use ctx::image::cache::{BinaryCache, CODEX_PIN};
 use ctx::kits::ResolvedKit;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::server::{ServeError, Server};
@@ -581,10 +581,10 @@ const SESSIONS: [(&str, &str, &str); 6] = [
 const ALL: [&str; 6] = ["s1", "s2", "s3", "s4", FORK, KEYED];
 
 /// Per engine, a minimum above what the fixture ran and the version pinned
-/// for new sessions.
+/// for new sessions. The codex adapter ships with that minimum.
 const RAISED: [(&str, &str, &str); 4] = [
     ("claude", "3.0.0", "3.1.0"),
-    ("codex", "1.0.0", "1.0.0"),
+    ("codex", CODEX_PIN, CODEX_PIN),
     ("opencode", "1.18.35", "1.19.0"),
     ("grok", "1.0.100", "1.0.116"),
 ];
@@ -911,6 +911,36 @@ async fn old_pin_sessions_refuse_and_fork() {
 }
 
 #[tokio::test]
+async fn the_shipped_codex_adapter_refuses_a_session_of_its_previous_pin_and_forks_it() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    materialize(&state_dir);
+    hold_retry(&state_dir);
+    cache_binary(&state_dir, "codex", CODEX_PIN);
+    let daemon = start(&state_dir, dir.path().join("ctx.sock")).await;
+    let mut host = client(&daemon, None).await;
+    let (sid, engine, previous) = ENGINE_SESSIONS[1];
+    let profile = state_dir.join("profiles/codex/default");
+    let metadata = profile.join("turn_metadata_1.sqlite");
+    assert!(fs::symlink_metadata(&metadata).is_err());
+
+    assert_refused(
+        request(&mut host, &send(sid, false)).await,
+        &refusal_naming(sid, engine, previous, CODEX_PIN),
+    );
+    let forked: SessionForkOk = payload(request(&mut host, &fork(sid)).await);
+    assert_eq!(forked.mechanism, ForkMechanism::Carry);
+    let store = FsStore::open(&state_dir).unwrap();
+    let meta = store.read_meta(&forked.session).unwrap();
+    assert_eq!(meta.pins[engine], CODEX_PIN);
+    // The profile gets the link that the previous version had no use for.
+    assert_eq!(
+        fs::read_link(&metadata).unwrap(),
+        Path::new("/ctx/engine/codex/turn_metadata_1.sqlite")
+    );
+}
+
+#[tokio::test]
 async fn old_pin_sessions_stay_readable() {
     let dir = TempDir::new().unwrap();
     let state_dir = dir.path().join("state");
@@ -1196,7 +1226,7 @@ async fn an_orphan_with_an_old_pin_can_be_reaped() {
 }
 
 /// Starts a daemon whose adapter for `outdated` alone has a raised
-/// minimum, over a state where `s2` on codex and [`KEYED`] on claude have a
+/// minimum and the others none, over a state where `s2` on codex and [`KEYED`] on claude have a
 /// retry pending. Returns the sessions adopted and the warnings logged.
 async fn start_two_retries(outdated: &str) -> (Vec<String>, Vec<String>) {
     let dir = TempDir::new().unwrap();
@@ -1211,12 +1241,17 @@ async fn start_two_retries(outdated: &str) -> (Vec<String>, Vec<String>) {
         root.status = None;
         root.retry = keyed;
     });
-    let engines = raised(&state_dir);
+    let engines = raised(&state_dir).into_iter().zip(ENGINE_SESSIONS).map(
+        |(raised, (_, engine, version))| {
+            if engine == outdated {
+                raised
+            } else {
+                Pinned::new(engine, None, version)
+            }
+        },
+    );
     let setup = Setup {
-        engines: engines
-            .into_iter()
-            .filter(|engine| engine.id().as_str() == outdated)
-            .collect(),
+        engines: engines.collect(),
         ..Setup::default()
     };
     let log = dir.path().join("log");

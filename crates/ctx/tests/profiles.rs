@@ -47,6 +47,7 @@ const CODEX_FILES: &[&str] = &[
     "memories_1.sqlite",
     "queue_1.sqlite",
     "thread_history_1.sqlite",
+    "turn_metadata_1.sqlite",
 ];
 
 /// The engine-home entries opencode redirects into session-owned

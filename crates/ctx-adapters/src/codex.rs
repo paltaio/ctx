@@ -6,10 +6,11 @@
 //! the ctx sandbox is the containment. The prompt rides on stdin behind
 //! the trailing `-` argument, never argv. First turns pass `--cd
 //! /workspace`; a resume must not (`codex exec resume` rejects the
-//! flag) and runs in the recorded session's cwd. The harness prologue
-//! has no exec flag: it rides the session-owned `CODEX_HOME/AGENTS.md`,
-//! which codex merges as global instructions ahead of any workspace
-//! `AGENTS.md`. The turn caps in [`TurnSpec`] have no `codex exec`
+//! flag) and runs in the recorded session's cwd. Exec turns run without
+//! subagents, and a thread that ran one never gets them back. The
+//! harness prologue has no exec flag: it rides the session-owned
+//! `CODEX_HOME/AGENTS.md`, which codex merges as global instructions
+//! ahead of any workspace `AGENTS.md`. The turn caps in [`TurnSpec`] have no `codex exec`
 //! surface and stay off the argv.
 //!
 //! A turn a context-budget ladder watches runs `codex app-server`
@@ -43,6 +44,7 @@ use ctx_engine::{
     line_echoes_value, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
     remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
+use ctx_image::cache::CODEX_PIN;
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId, hostwrite};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
@@ -86,6 +88,7 @@ const SHADOW: &[ShadowEntry] = &[
     ShadowEntry::file("memories_1.sqlite"),
     ShadowEntry::file("queue_1.sqlite"),
     ShadowEntry::file("thread_history_1.sqlite"),
+    ShadowEntry::file("turn_metadata_1.sqlite"),
     ShadowEntry::dir("thread-writer-locks"),
 ];
 
@@ -124,8 +127,9 @@ const SETTINGS_KEYS: [&str; 8] = [
 /// `update_plan_enabled` renders as `[tools] update_plan.enabled`;
 /// `background_terminal_max_timeout` is
 /// codex's top-level key of the same name, in milliseconds; the four
-/// `agents` knobs render into one `[agents]` table. Absent keys leave
-/// the authored file unchanged.
+/// `agents` knobs render into one `[agents]` table, and `codex exec`
+/// turns run without subagents whatever it says. Absent keys leave the
+/// authored file unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexSettings {
     web_search: Option<String>,
@@ -247,6 +251,26 @@ const MODELS_CACHE_FILE: &str = "models_cache.json";
 /// The hosts a login flow's device or key exchange may reach: the
 /// disposable login sandbox's whole egress allowlist.
 const AUTH_DOMAINS: [&str; 3] = ["auth.openai.com", "api.openai.com", "chatgpt.com"];
+
+/// The `[features]` table of the authored `config.toml`: what codex has on
+/// by default and a turn runs without.
+///
+/// - `unbounded_connection_retries` never ends a turn behind an
+///   unreachable endpoint or a refused proxy.
+/// - `instant_interrupt` drops the answer in progress, whose text is
+///   already on the stream, when a steer arrives.
+/// - `goals` keeps `codex exec` running past the turn's end.
+/// - `omit_skill_descriptions` lists kit skills by name alone.
+/// - `plugins` contacts github.com, api.github.com, and chatgpt.com at
+///   every start and writes `.tmp` into the profile.
+const FEATURES: &str = "
+[features]
+unbounded_connection_retries = false
+instant_interrupt = false
+goals = false
+omit_skill_descriptions = false
+plugins = false
+";
 
 /// What the operator is told alongside the device-auth URL and code.
 const DEVICE_INSTRUCTIONS: &str =
@@ -464,6 +488,12 @@ impl Engine for CodexEngine {
         EngineId::new(ENGINE_ID)
     }
 
+    /// The built-in pin itself: the argv, the authored config, and the
+    /// shadow entries fit that version and no older one.
+    fn min_version(&self) -> Option<&'static str> {
+        Some(CODEX_PIN)
+    }
+
     fn steer_advert(&self) -> SteerAdvert {
         // Both target kinds ride `turn/steer` on the app-server drive:
         // the watched thread for the main agent, the child's own thread
@@ -513,12 +543,19 @@ impl Engine for CodexEngine {
         argv.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
         argv.push("--model".to_owned());
         argv.push(t.model.clone());
-        // `-c` values parse as TOML; the quotes pin a string value.
-        // Codex accepts none|minimal|low|medium|high|xhigh|max|ultra|
-        // persistent and passes any other string through as a custom effort.
+        // Codex knows none|minimal|low|medium|high|xhigh|max|ultra|
+        // persistent and passes any other name through as a custom effort.
         if let Some(effort) = &t.effort {
-            argv.push("-c".to_owned());
-            argv.push(format!("model_reasoning_effort=\"{effort}\""));
+            argv.extend(["--effort".to_owned(), effort.clone()]);
+        }
+        // `codex exec` exits with the model's answer and drops the results
+        // of subagents that still run, so it gets no agent tools. The
+        // thread keeps that choice on every later turn, on either drive.
+        // `exec resume` rejects the flag but takes the config key.
+        if t.engine_session.is_some() {
+            argv.extend(["-c", "agents.enabled=false"].map(str::to_owned));
+        } else {
+            argv.push("--no-subagents".to_owned());
         }
         // The trailing `-` takes the prompt from stdin.
         argv.push("-".to_owned());
@@ -873,10 +910,10 @@ fn provider_entry(
 
 /// The authored `config.toml`: the `web_search` and
 /// `model_reasoning_summary` modes (the settings surface's, else the
-/// adapter defaults) and any settings-set top-level keys, the
-/// provider selection and its `[model_providers.ctx]` table for an
-/// env-kind profile, the `[features]` table bounding connection
-/// retries, the settings surface's `[agents]` and `[tools]`
+/// adapter defaults), the login-shell switch, any settings-set
+/// top-level keys, the provider selection and its
+/// `[model_providers.ctx]` table for an env-kind profile, the
+/// `[features]` table, the settings surface's `[agents]` and `[tools]`
 /// tables, then one `mcp_servers` table per kit MCP server in
 /// manifest order - the stdio shape (`command`/`args`/`env`) or the
 /// streamable-http shape (`url`/`http_headers`), matching codex's
@@ -903,6 +940,8 @@ fn config_toml(
                 .unwrap_or(REASONING_SUMMARY_DEFAULT)
         )
     );
+    // A login shell reads /etc/profile, which sets `PATH` anew.
+    out.push_str("allow_login_shell = false\n");
     if let Some(ms) = settings.background_terminal_max_timeout {
         let _ = writeln!(out, "background_terminal_max_timeout = {ms}");
     }
@@ -913,9 +952,7 @@ fn config_toml(
         let _ = writeln!(out, "env_key = {}", toml_string(&provider.env_key));
         out.push_str("wire_api = \"responses\"\n");
     }
-    // Codex otherwise retries a failed model connection forever, so a
-    // turn behind an unreachable endpoint or a refused proxy never ends.
-    out.push_str("\n[features]\nunbounded_connection_retries = false\n");
+    out.push_str(FEATURES);
     settings.write_tables(&mut out);
     let Some(kit) = kit else {
         return out;

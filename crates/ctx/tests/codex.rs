@@ -90,6 +90,7 @@ fn a_first_turn_builds_the_headless_exec() {
         "--dangerously-bypass-approvals-and-sandbox",
         "--model",
         "gpt-5.1-codex",
+        "--no-subagents",
         "-",
     ];
     assert_eq!(argv, expected.map(str::to_owned).to_vec());
@@ -155,42 +156,40 @@ fn a_resume_turn_resumes_the_stored_thread_without_cd() {
         "--dangerously-bypass-approvals-and-sandbox",
         "--model",
         "gpt-5.1-codex",
+        "--effort",
+        "high",
         "-c",
-        "model_reasoning_effort=\"high\"",
+        "agents.enabled=false",
         "-",
     ];
     assert_eq!(argv, expected.map(str::to_owned).to_vec());
-    assert!(
-        !argv.iter().any(|a| a == "--cd"),
-        "`exec resume` rejects --cd; the recorded session carries the cwd"
-    );
+    for flag in ["--cd", "--no-subagents"] {
+        assert!(
+            !argv.iter().any(|a| a == flag),
+            "`exec resume` rejects {flag}"
+        );
+    }
 }
 
 #[test]
-fn the_effort_override_appears_only_when_set() {
+fn the_effort_flag_appears_only_when_set() {
     let engine = CodexEngine::new();
-    let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
-    assert_eq!(
-        flag_value(&argv, "-c"),
-        None,
-        "no -c override rides the argv when effort is unset"
-    );
+    for session in [None, Some("th-1")] {
+        let argv = sandbox_exec(engine.turn_command(&spec(session))).argv;
+        assert_eq!(flag_value(&argv, "--effort"), None);
 
-    let turn = TurnSpec {
-        effort: Some("xhigh".to_owned()),
-        ..spec(None)
-    };
-    let argv = sandbox_exec(engine.turn_command(&turn)).argv;
-    let at = argv
-        .iter()
-        .position(|a| a == "model_reasoning_effort=\"xhigh\"")
-        .expect("the effort override rides a -c");
-    assert_eq!(argv[at - 1], "-c");
-    assert_eq!(
-        argv.last().map(String::as_str),
-        Some("-"),
-        "the override slots before the stdin marker"
-    );
+        let turn = TurnSpec {
+            effort: Some("xhigh".to_owned()),
+            ..spec(session)
+        };
+        let argv = sandbox_exec(engine.turn_command(&turn)).argv;
+        assert_eq!(flag_value(&argv, "--effort"), Some("xhigh"));
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("-"),
+            "the flag goes ahead of the stdin marker"
+        );
+    }
 }
 
 #[test]
@@ -267,9 +266,14 @@ fn session_files_pin_settings_and_carry_the_prologue() {
         config.content,
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          \n\
          [features]\n\
-         unbounded_connection_retries = false\n"
+         unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n"
     );
     assert_eq!(agents.name, "AGENTS.md");
     assert_eq!(agents.content, "harness instructions\nwith lines");
@@ -330,9 +334,14 @@ fn kit_mcp_servers_author_native_stdio_and_http_tables() {
         config.content,
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          \n\
          [features]\n\
          unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n\
          \n\
          [mcp_servers.context7]\n\
          command = \"npx\"\n\
@@ -364,9 +373,14 @@ fn a_kit_without_mcp_servers_authors_the_pinned_config_alone() {
         config.content,
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          \n\
          [features]\n\
-         unbounded_connection_retries = false\n"
+         unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n"
     );
 }
 
@@ -395,9 +409,14 @@ fn an_empty_settings_table_leaves_the_authored_config_unchanged() {
         files[0].content,
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          \n\
          [features]\n\
-         unbounded_connection_retries = false\n"
+         unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n"
     );
 }
 
@@ -410,10 +429,15 @@ fn settings_keys_render_into_the_authored_config() {
         files[0].content,
         "web_search = \"live\"\n\
          model_reasoning_summary = \"none\"\n\
+         allow_login_shell = false\n\
          background_terminal_max_timeout = 60000\n\
          \n\
          [features]\n\
          unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n\
          \n\
          [agents]\n\
          enabled = false\n\
@@ -438,9 +462,14 @@ fn the_settings_web_search_mode_replaces_the_default_line() {
         files[0].content,
         "web_search = \"disabled\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          \n\
          [features]\n\
-         unbounded_connection_retries = false\n"
+         unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n"
     );
 }
 
@@ -456,9 +485,14 @@ fn the_settings_reasoning_summary_mode_replaces_the_default_line() {
         files[0].content,
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"none\"\n\
+         allow_login_shell = false\n\
          \n\
          [features]\n\
-         unbounded_connection_retries = false\n"
+         unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n"
     );
 }
 
@@ -488,6 +522,7 @@ fn settings_tables_sit_between_the_provider_entry_and_kit_tables() {
         files[0].content,
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          model_provider = \"ctx\"\n\
          \n\
          [model_providers.ctx]\n\
@@ -498,6 +533,10 @@ fn settings_tables_sit_between_the_provider_entry_and_kit_tables() {
          \n\
          [features]\n\
          unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n\
          \n\
          [agents]\n\
          enabled = false\n\
@@ -626,6 +665,7 @@ fn provider_config(env_key: &str, base_url: &str) -> String {
     format!(
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          model_provider = \"ctx\"\n\
          \n\
          [model_providers.ctx]\n\
@@ -635,7 +675,11 @@ fn provider_config(env_key: &str, base_url: &str) -> String {
          wire_api = \"responses\"\n\
          \n\
          [features]\n\
-         unbounded_connection_retries = false\n"
+         unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n"
     )
 }
 
@@ -715,9 +759,14 @@ fn an_oauth_profile_authors_no_provider_entry_even_with_a_base_url() {
         config_for(&auth),
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          \n\
          [features]\n\
-         unbounded_connection_retries = false\n"
+         unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n"
     );
 }
 

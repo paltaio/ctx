@@ -242,6 +242,7 @@ fn provider_config(env_key: &str, base_url: &str) -> String {
     format!(
         "web_search = \"cached\"\n\
          model_reasoning_summary = \"detailed\"\n\
+         allow_login_shell = false\n\
          model_provider = \"ctx\"\n\
          \n\
          [model_providers.ctx]\n\
@@ -251,7 +252,11 @@ fn provider_config(env_key: &str, base_url: &str) -> String {
          wire_api = \"responses\"\n\
          \n\
          [features]\n\
-         unbounded_connection_retries = false\n"
+         unbounded_connection_retries = false\n\
+         instant_interrupt = false\n\
+         goals = false\n\
+         omit_skill_descriptions = false\n\
+         plugins = false\n"
     )
 }
 
