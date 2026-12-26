@@ -3525,11 +3525,17 @@ printf '%s %s %s %s %s %s %s\n' "$$" "$pgid" "$sid" "$tty" "$tty_err" "$GIT_EDIT
     let fields: Vec<&str> = line.split(' ').collect();
     assert_eq!(fields.len(), 7, "{out}");
     let pid: i32 = fields[0].parse().expect("pid");
-    let pgid: i32 = fields[1].parse().expect("pgid");
-    let sid: i32 = fields[2].parse().expect("sid");
-    assert_eq!(pgid, pid, "shell leads its own process group: {out}");
-    assert_ne!(sid, parent_sid, "worker detached into its own session: {out}");
-    assert_ne!(sid, pgid, "shell group is distinct from worker session: {out}");
+    let group: i32 = fields[1].parse().expect("pgid");
+    let session: i32 = fields[2].parse().expect("sid");
+    assert_eq!(group, pid, "shell leads its own process group: {out}");
+    assert_ne!(
+        session, parent_sid,
+        "worker detached into its own session: {out}"
+    );
+    assert_ne!(
+        session, group,
+        "shell group is distinct from worker session: {out}"
+    );
     assert_eq!(fields[3], "0", "no controlling terminal: {out}");
     assert_eq!(fields[4], "fail", "/dev/tty must fail at once: {out}");
     assert_eq!(fields[5], "true");

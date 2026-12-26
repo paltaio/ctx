@@ -339,7 +339,7 @@ mod tests {
             "/bin/sh -c 'echo $$ > \"$OUT\"; exec sleep 30' & wait",
         );
         let background: i32 = line.parse().expect("background pid");
-        assert_ne!(background, id as i32);
+        assert_ne!(background, id.cast_signed());
         let mask = blocked_mask(background);
         for signal in [Signal::SIGTERM, Signal::SIGINT] {
             assert_eq!(

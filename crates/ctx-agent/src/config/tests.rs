@@ -66,7 +66,10 @@ fn missing_file_gives_the_defaults() {
         err,
         ConfigError::Read { ref source, .. } if source.kind() == io::ErrorKind::NotFound
     );
-    assert!(err.to_string().contains(&*absent.to_string_lossy()), "{err}");
+    assert!(
+        err.to_string().contains(&*absent.to_string_lossy()),
+        "{err}"
+    );
 }
 
 #[test]
@@ -365,7 +368,12 @@ fn capability_numbers_and_values_are_checked_per_key() {
     ] {
         assert_eq!(invalid(&caps(body)).0, key, "{body}");
     }
-    assert!(load(&caps("window = 9007199254740991\nmax_tokens = 1\ncompact_at = 0")).is_ok());
+    assert!(
+        load(&caps(
+            "window = 9007199254740991\nmax_tokens = 1\ncompact_at = 0"
+        ))
+        .is_ok()
+    );
     let loaded = load(&caps("compact_at = 200000")).expect("compact_at");
     assert_eq!(
         loaded.live.providers["a"]

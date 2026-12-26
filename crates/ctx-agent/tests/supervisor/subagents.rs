@@ -568,10 +568,7 @@ fn subagents_are_off_by_default_and_follow_config_and_request() {
     let env = Env::new("");
     let (mut sup, mut client) = stdio(&env, Hold::None);
     env.fake.push(text_step("default off"));
-    let off = client.ok(
-        "session.create",
-        &json!({"cwd": env.work(), "input": "go"}),
-    )["session"]
+    let off = client.ok("session.create", &json!({"cwd": env.work(), "input": "go"}))["session"]
         .as_str()
         .expect("sid")
         .to_owned();

@@ -106,6 +106,7 @@ struct Install {
 impl Install {
     fn new() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
+        fs::write(dir.path().join("config.toml"), "").expect("empty config");
         let bin = dir.path().join("bin");
         fs::create_dir(&bin).expect("bin dir");
         let binary = bin.join("ctx-agent");

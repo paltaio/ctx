@@ -339,7 +339,7 @@ impl fmt::Display for BindingError {
 
 impl std::error::Error for BindingError {}
 
-/// Whether `base_url` names OpenAI's API host.
+/// Whether `base_url` names `api.openai.com`.
 pub(crate) fn is_openai_host(base_url: &str) -> bool {
     address(base_url).is_some_and(|(host, _)| host == OPENAI_HOST)
 }
@@ -1084,7 +1084,8 @@ mod tests {
 
     #[test]
     fn compact_at_defaults_by_model_and_zero_turns_it_off() {
-        let cap = |model| resolve(Dialect::Anthropic, "https://api.anthropic.com", model).compact_at;
+        let cap =
+            |model| resolve(Dialect::Anthropic, "https://api.anthropic.com", model).compact_at;
         for model in [
             "claude-opus-5-6",
             "claude-sonnet-5-6",

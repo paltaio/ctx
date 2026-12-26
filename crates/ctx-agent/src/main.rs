@@ -126,9 +126,10 @@ fn version() -> ExitCode {
 }
 
 fn help() -> ExitCode {
-    let config = ConfigFile::locate(None, Reader::Supervisor)
-        .map(|file| file.path().display().to_string())
-        .unwrap_or_else(|_| "~/.config/ctx-agent/config.toml".to_owned());
+    let config = ConfigFile::locate(None, Reader::Supervisor).map_or_else(
+        |_| "~/.config/ctx-agent/config.toml".to_owned(),
+        |file| file.path().display().to_string(),
+    );
     let text = help_text(&config);
     match std::io::stdout().write_all(text.as_bytes()) {
         Ok(()) => ExitCode::SUCCESS,
