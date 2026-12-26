@@ -3496,6 +3496,61 @@ fn the_shell_gets_its_three_streams_its_environment_and_the_working_directory() 
 }
 
 #[test]
+fn a_shell_runs_without_a_terminal_and_sets_git_defaults_only_when_unset() {
+    let parent_sid = nix::unistd::getsid(None).expect("parent sid").as_raw();
+    let command = r#"
+read -r _ rest < /proc/$$/stat
+rest=${rest##*) }
+set -- $rest
+tty=$5
+pgid=$3
+sid=$4
+tty_err=ok
+if (read -r _ </dev/tty) 2>/dev/null; then tty_err=read; else tty_err=fail; fi
+printf '%s %s %s %s %s %s %s\n' "$$" "$pgid" "$sid" "$tty" "$tty_err" "$GIT_EDITOR" "$GIT_TERMINAL_PROMPT"
+"#;
+    let args = json!({"command": command}).to_string();
+
+    let defaults = setup(Some("go"));
+    let fake = FakeProvider::start([tool_step(&[("s1", "shell", args.as_str())]), text("done")]);
+    let mut worker = spawn_with(&defaults, |cmd| {
+        cmd.env_remove("GIT_EDITOR")
+            .env_remove("GIT_TERMINAL_PROMPT");
+    });
+    worker.init(&init_for(&defaults, &fake));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    let out = &result_texts(&defaults)[0].2;
+    let line = out.lines().next().expect("output line");
+    let fields: Vec<&str> = line.split(' ').collect();
+    assert_eq!(fields.len(), 7, "{out}");
+    let pid: i32 = fields[0].parse().expect("pid");
+    let pgid: i32 = fields[1].parse().expect("pgid");
+    let sid: i32 = fields[2].parse().expect("sid");
+    assert_eq!(pgid, pid, "shell leads its own process group: {out}");
+    assert_ne!(sid, parent_sid, "worker detached into its own session: {out}");
+    assert_ne!(sid, pgid, "shell group is distinct from worker session: {out}");
+    assert_eq!(fields[3], "0", "no controlling terminal: {out}");
+    assert_eq!(fields[4], "fail", "/dev/tty must fail at once: {out}");
+    assert_eq!(fields[5], "true");
+    assert_eq!(fields[6], "0");
+
+    let custom = setup(Some("go"));
+    let fake = FakeProvider::start([tool_step(&[("s1", "shell", args.as_str())]), text("done")]);
+    let mut worker = spawn_with(&custom, |cmd| {
+        cmd.env("GIT_EDITOR", "custom-editor")
+            .env("GIT_TERMINAL_PROMPT", "1");
+    });
+    worker.init(&init_for(&custom, &fake));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    let out = &result_texts(&custom)[0].2;
+    let fields: Vec<&str> = out.lines().next().expect("line").split(' ').collect();
+    assert_eq!(fields[5], "custom-editor");
+    assert_eq!(fields[6], "1");
+}
+
+#[test]
 fn a_shell_past_its_timeout_is_killed_with_its_group() {
     let setup = setup(Some("go"));
     let args = json!({"command": "echo before; sleep 30 & sleep 30", "timeout_s": 1}).to_string();

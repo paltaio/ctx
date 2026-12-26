@@ -285,6 +285,11 @@ impl Worker {
                 .env("TERM", "dumb")
                 .env("NO_COLOR", "1")
                 .env("CTX_AGENT_SESSION", &self.sid);
+            for (var, value) in [("GIT_EDITOR", "true"), ("GIT_TERMINAL_PROMPT", "0")] {
+                if std::env::var_os(var).is_none() {
+                    command.env(var, value);
+                }
+            }
             self.groups.start(&mut command)
         });
         let pgid = match started {

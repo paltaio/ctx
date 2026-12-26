@@ -332,8 +332,14 @@ mod tests {
     fn a_group_gets_sigterm_even_when_the_caller_blocks_it() {
         let blocked = Blocked::stop_signals();
         let mut groups = Groups::default();
-        let (id, line) = start(&mut groups, "sleep 30 & echo $! > \"$OUT\"; wait");
+        // Have the child report its own pid after exec so `/proc/<pid>/status`
+        // is not read while `sh` still has `posix_spawn`'s full signal mask.
+        let (id, line) = start(
+            &mut groups,
+            "/bin/sh -c 'echo $$ > \"$OUT\"; exec sleep 30' & wait",
+        );
         let background: i32 = line.parse().expect("background pid");
+        assert_ne!(background, id as i32);
         let mask = blocked_mask(background);
         for signal in [Signal::SIGTERM, Signal::SIGINT] {
             assert_eq!(

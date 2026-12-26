@@ -52,8 +52,17 @@ fn worker(args: cli::Worker) -> ExitCode {
         report("ctx-agent worker: stdin is a terminal; a supervisor starts workers");
         return ExitCode::from(2);
     }
+    detach_terminal();
     raise_oom_score_adj();
     ctx_agent::worker::run(args.state_dir, args.session)
+}
+
+/// Starts a new session so the worker and its tool processes have no
+/// controlling terminal to stop on, and lead their own process group.
+fn detach_terminal() {
+    if let Err(e) = nix::unistd::setsid() {
+        ctx_agent::log::warn(format_args!("cannot detach from terminal with setsid: {e}"));
+    }
 }
 
 /// Puts the worker first in line for the OOM killer, ahead of the
