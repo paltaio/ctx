@@ -3205,7 +3205,7 @@ fn token_usage_feeds_occupancy_the_runtime_window_and_the_turn_usage() {
     assert_eq!(parser.occupancy(), None);
     assert_eq!(parser.context_window(), None);
     assert!(parser.feed_line(
-        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"tu-1","tokenUsage":{"total":{"totalTokens":9889,"inputTokens":9873,"cachedInputTokens":4480,"outputTokens":16,"reasoningOutputTokens":8},"last":{"totalTokens":9889,"inputTokens":9873,"cachedInputTokens":4480,"outputTokens":16,"reasoningOutputTokens":8},"modelContextWindow":258400}}}"#,
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"tu-1","tokenUsage":{"total":{"totalTokens":19850,"inputTokens":19818,"cachedInputTokens":8960,"outputTokens":32,"reasoningOutputTokens":16},"last":{"totalTokens":9889,"inputTokens":9873,"cachedInputTokens":4480,"outputTokens":16,"reasoningOutputTokens":8},"modelContextWindow":258400}}}"#,
     ).is_empty());
     assert_eq!(parser.occupancy(), Some(9889));
     assert_eq!(parser.context_window(), Some(258_400));
@@ -3219,6 +3219,33 @@ fn token_usage_feeds_occupancy_the_runtime_window_and_the_turn_usage() {
     let usage = outcome.usage.unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (9873, 16));
     assert_eq!(usage.cost_usd, None);
+}
+
+#[test]
+fn the_gauge_is_the_size_of_the_latest_request_and_drops_after_a_compaction() {
+    let mut parser = started_drive();
+    for (total, last, what) in [
+        (240_000, 240_000, "the first request"),
+        (490_050, 250_050, "the second request"),
+        (491_100, 1_050, "the request that writes the summary"),
+        (491_100, 4_614, "the estimate after the compaction"),
+        (496_300, 5_200, "the first request after the compaction"),
+    ] {
+        let frame = serde_json::json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "th-1",
+                "turnId": "tu-1",
+                "tokenUsage": {
+                    "total": {"totalTokens": total},
+                    "last": {"totalTokens": last},
+                    "modelContextWindow": 258_400,
+                },
+            },
+        });
+        parser.feed_line(&frame.to_string());
+        assert_eq!(parser.occupancy(), Some(last), "{what}");
+    }
 }
 
 #[test]
@@ -4083,7 +4110,7 @@ fn a_spawned_child_thread_derives_a_native_node() {
 
     // The gauge keys the main thread alone: the child's 10719-token
     // snapshot never lands on it.
-    assert_eq!(run.gauge, vec![10673, 25406, 40230, 55154]);
+    assert_eq!(run.gauge, vec![10673, 14733, 14824, 14924]);
 
     // The spawn and wait calls map to tool events on the watched
     // thread; the child's conversation stays off its typed stream.
@@ -4167,7 +4194,7 @@ fn a_child_still_open_at_the_parent_turn_end_gets_no_engine_close() {
     assert_eq!(name.as_deref(), Some("Reply with the single word: done."));
     assert_eq!(started.status.as_deref(), Some("pendingInit"));
 
-    assert_eq!(run.gauge, vec![10679, 23202, 35775]);
+    assert_eq!(run.gauge, vec![10679, 12523, 12573]);
 }
 
 #[test]
@@ -4375,7 +4402,7 @@ fn a_send_input_re_drive_reopens_a_fresh_child_node() {
     assert_eq!(send_input["agents_states"][CHILD]["message"], "red");
 
     // The gauge keys the main thread alone across both child turns.
-    assert_eq!(run.gauge, vec![10717, 25697, 40771, 56011, 71339, 86722]);
+    assert_eq!(run.gauge, vec![10717, 14980, 15074, 15240, 15328, 15383]);
 
     assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
     assert_eq!(run.outcome.final_text.as_deref(), Some("done"));

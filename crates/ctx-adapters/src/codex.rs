@@ -2817,9 +2817,10 @@ impl CodexAppServerParser {
         })]
     }
 
-    /// An occupancy snapshot: the thread total is the conversation's
-    /// context, `modelContextWindow` the runtime window, and the last
-    /// request's tokens become the turn's usage at its end.
+    /// An occupancy snapshot: the tokens of the thread's last request are
+    /// the conversation's context, and the turn's usage at its end.
+    /// `total` adds up every request of the thread, so it is not read.
+    /// `modelContextWindow` is the runtime window.
     fn on_token_usage(&mut self, params: Option<&Map<String, Value>>) {
         let Some(usage) = params
             .and_then(|p| p.get("tokenUsage"))
@@ -2830,17 +2831,13 @@ impl CodexAppServerParser {
         if let Some(turn) = params.and_then(|p| p.get("turnId")).and_then(Value::as_str) {
             self.turn = Some(turn.to_owned());
         }
-        if let Some(total) = usage
-            .get("total")
-            .and_then(|t| t.get("totalTokens"))
-            .and_then(Value::as_u64)
-        {
-            self.occupancy = Some(total);
-        }
         if let Some(window) = usage.get("modelContextWindow").and_then(Value::as_u64) {
             self.window = Some(window);
         }
         if let Some(last) = usage.get("last").and_then(Value::as_object) {
+            if let Some(tokens) = last.get("totalTokens").and_then(Value::as_u64) {
+                self.occupancy = Some(tokens);
+            }
             self.last_usage = Some(TurnUsage {
                 input_tokens: last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
                 cached_input_tokens: last.get("cachedInputTokens").and_then(Value::as_u64),

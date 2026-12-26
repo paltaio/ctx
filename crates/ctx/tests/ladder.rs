@@ -907,10 +907,11 @@ fn app_handshake(thread: &str, turn: &str) -> Vec<String> {
     ]
 }
 
-/// A tokenUsage notification reporting the occupancy and runtime window.
-fn app_token_usage(thread: &str, turn: &str, total: u64, window: u64) -> String {
+/// A tokenUsage notification: the tokens of all requests of the thread,
+/// the tokens of the latest one, and the runtime window.
+fn app_token_usage(thread: &str, turn: &str, total: u64, last: u64, window: u64) -> String {
     format!(
-        r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"{thread}","turnId":"{turn}","tokenUsage":{{"total":{{"totalTokens":{total},"inputTokens":{total},"cachedInputTokens":0,"outputTokens":10,"reasoningOutputTokens":0}},"last":{{"totalTokens":{total},"inputTokens":{total},"cachedInputTokens":0,"outputTokens":10,"reasoningOutputTokens":0}},"modelContextWindow":{window}}}}}}}"#
+        r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"{thread}","turnId":"{turn}","tokenUsage":{{"total":{{"totalTokens":{total},"inputTokens":{total},"cachedInputTokens":0,"outputTokens":10,"reasoningOutputTokens":0}},"last":{{"totalTokens":{last},"inputTokens":{last},"cachedInputTokens":0,"outputTokens":10,"reasoningOutputTokens":0}},"modelContextWindow":{window}}}}}}}"#
     )
 }
 
@@ -921,10 +922,12 @@ fn app_turn_completed(turn: &str, status: &str) -> String {
 }
 
 /// One driven turn's script: handshake, a usage snapshot, an optional
-/// pause with extra lines, then the terminal signal.
-fn app_turn_script(total: u64, middle: &[String], status: &str) -> String {
+/// pause with extra lines, then the terminal signal. Earlier requests of
+/// the thread have used more than the whole window.
+fn app_turn_script(tokens: u64, middle: &[String], status: &str) -> String {
     let mut parts = app_handshake("th-1", "tu-1");
-    parts.push(app_token_usage("th-1", "tu-1", total, WINDOW));
+    let total = WINDOW + tokens;
+    parts.push(app_token_usage("th-1", "tu-1", total, tokens, WINDOW));
     parts.extend(middle.iter().cloned());
     parts.push(app_turn_completed("tu-1", status));
     lines(&parts)
@@ -959,6 +962,35 @@ async fn a_driven_turn_scales_the_ladder_from_the_runtime_window() {
     let usage = context_usage(&events);
     assert!(!usage.is_empty(), "the runtime window feeds the gauge");
     assert_eq!(usage[0], (430, WINDOW, 500));
+}
+
+#[tokio::test]
+async fn the_requests_of_a_driven_thread_do_not_add_up_on_the_ladder() {
+    // Three requests, each far below the first step near 425. Their sum
+    // is past the backstop at 510.
+    let mut parts = app_handshake("th-1", "tu-1");
+    for (total, last) in [(200, 200), (430, 230), (690, 260)] {
+        parts.push(app_token_usage("th-1", "tu-1", total, last, WINDOW));
+        parts.push(sleep_line(50));
+    }
+    parts.push(app_turn_completed("tu-1", "completed"));
+    let rig = rig(ScriptEngine::app_server(&[
+        lines(&parts),
+        app_turn_script(10, &[], "completed"),
+    ]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("call the model three times"))
+        .await
+        .unwrap();
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(
+        context_usage(&events),
+        [200, 230, 260, 260].map(|tokens| (tokens, WINDOW, 500)),
+        "each request, then the turn's end"
+    );
+    assert_eq!(rig.engine.specs().len(), 1, "no step and no backstop fires");
 }
 
 #[tokio::test]
@@ -1049,7 +1081,7 @@ async fn a_refused_engine_interrupt_still_lands_the_backstop() {
         // reports an interrupted end; the drive ends the turn itself.
         {
             let mut parts = app_handshake("th-1", "tu-1");
-            parts.push(app_token_usage("th-1", "tu-1", 520, WINDOW));
+            parts.push(app_token_usage("th-1", "tu-1", WINDOW + 520, 520, WINDOW));
             parts.push(sleep_line(400));
             parts.push(r#"{"id":9,"error":{"code":-32600,"message":"turn not found"}}"#.to_owned());
             lines(&parts)
@@ -1084,7 +1116,7 @@ async fn an_unanswered_engine_interrupt_is_cancelled_after_the_grace() {
             // running; the grace cancel terminates the process.
             {
                 let mut parts = app_handshake("th-1", "tu-1");
-                parts.push(app_token_usage("th-1", "tu-1", 520, WINDOW));
+                parts.push(app_token_usage("th-1", "tu-1", WINDOW + 520, 520, WINDOW));
                 parts.push(sleep_line(30_000));
                 lines(&parts)
             },
