@@ -301,6 +301,8 @@ struct Worker {
     groups: Groups,
     /// The tools every request offers.
     tools: Vec<ToolDef>,
+    /// Whether this session offers the subagent tools.
+    subagents: bool,
     /// Files read in this worker's life, for the read-before-edit check.
     ledger: Ledger,
     spill: Spill,
@@ -361,6 +363,7 @@ impl Worker {
             turn: None,
             groups: Groups::default(),
             tools,
+            subagents,
             ledger: Ledger::default(),
             spill,
             shell_seq: 0,

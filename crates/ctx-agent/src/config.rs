@@ -254,6 +254,7 @@ pub struct Live {
     /// `$HOME` when absent; its existence is checked when a request uses it.
     pub default_cwd: Option<PathBuf>,
     pub show_reasoning: bool,
+    pub subagents: bool,
     pub cache_ttl: CacheTtl,
     pub retry: Retry,
     pub compaction: Compaction,
@@ -266,6 +267,7 @@ impl Default for Live {
             default_provider: None,
             default_cwd: None,
             show_reasoning: true,
+            subagents: false,
             cache_ttl: CacheTtl::FiveMinutes,
             retry: Retry::default(),
             compaction: Compaction::default(),

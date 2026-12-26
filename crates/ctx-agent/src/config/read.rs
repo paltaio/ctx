@@ -58,6 +58,7 @@ pub(super) fn config(table: Table) -> Result<Config> {
             "default_provider" => default_provider = Some(string(&path, value)?),
             "default_cwd" => config.live.default_cwd = Some(absolute_path(&path, value)?),
             "show_reasoning" => config.live.show_reasoning = boolean(&path, value)?,
+            "subagents" => config.live.subagents = boolean(&path, value)?,
             "resume_on_start" => config.start.resume_on_start = boolean(&path, value)?,
             "cache_ttl" => config.live.cache_ttl = cache_ttl(&path, value)?,
             "listen" => config.start.listen = listen(&path, value)?,

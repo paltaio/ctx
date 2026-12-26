@@ -80,7 +80,7 @@ impl Family {
             resp.base_url()
         );
         Self {
-            env: Env::with_tables("", limits, &tables),
+            env: Env::with_tables("subagents = true", limits, &tables),
             chat,
             resp,
         }
@@ -540,15 +540,67 @@ fn agent_calls_meet_the_caps_and_the_subagent_checks() {
     let not_child = format!("{stranger} is not a subagent of this session");
     assert_eq!(result("c5")["error"], not_child.as_str());
     assert_eq!(result("c6")["error"], not_child.as_str());
-    let tools: Vec<String> = family.chat.wait_requests(1, WAIT)[0].json()["tools"]
+    let child_req = family.chat.wait_requests(1, WAIT)[0].json();
+    let tools: Vec<String> = child_req["tools"]
         .as_array()
         .expect("tools")
         .iter()
         .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(tools, ["read", "write", "edit", "shell"]);
-    let parent_tools = env.fake.requests()[0].json()["tools"].to_string();
+    let child_system = child_req["messages"][0]["content"]
+        .as_str()
+        .expect("child system");
+    assert!(!child_system.contains("agent_spawn") && !child_system.contains("subagent"));
+    let parent_req = env.fake.requests()[0].json();
+    let parent_tools = parent_req["tools"].to_string();
     assert!(parent_tools.contains("agent_spawn"));
+    let parent_system = parent_req["system"][0]["text"]
+        .as_str()
+        .expect("parent system");
+    assert!(parent_system.contains("agent_spawn"));
+    client.close_stdin();
+    assert!(wait_exit(&mut sup).success());
+}
+
+#[test]
+fn subagents_are_off_by_default_and_follow_config_and_request() {
+    let env = Env::new("");
+    let (mut sup, mut client) = stdio(&env, Hold::None);
+    env.fake.push(text_step("default off"));
+    let off = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "input": "go"}),
+    )["session"]
+        .as_str()
+        .expect("sid")
+        .to_owned();
+    client.until("off turn", is_turn_end(&off, 1));
+    env.fake.push(text_step("explicit on"));
+    let on = client.ok(
+        "session.create",
+        &json!({"cwd": env.work(), "subagents": true, "input": "go"}),
+    )["session"]
+        .as_str()
+        .expect("sid")
+        .to_owned();
+    client.until("on turn", is_turn_end(&on, 1));
+    let requests = env.fake.requests();
+    assert_eq!(requests.len(), 2);
+    let off_req = requests[0].json();
+    let off_tools: Vec<&str> = off_req["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(off_tools, ["read", "write", "edit", "shell"]);
+    let off_sys = off_req["system"][0]["text"].as_str().expect("system");
+    assert!(!off_sys.contains("agent_spawn") && !off_sys.contains("subagent"));
+    let on_req = requests[1].json();
+    assert!(on_req["tools"].to_string().contains("agent_spawn"));
+    let on_sys = on_req["system"][0]["text"].as_str().expect("system");
+    assert!(on_sys.contains("agent_spawn"));
     client.close_stdin();
     assert!(wait_exit(&mut sup).success());
 }

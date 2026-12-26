@@ -142,9 +142,9 @@ pub struct SessionCreate {
     pub cwd: Option<PathBuf>,
     #[serde(default = "crate::protocol::yes", deserialize_with = "field::or_true")]
     pub compaction: bool,
-    /// Whether the agent gets the `agent_*` tools.
-    #[serde(default = "crate::protocol::yes", deserialize_with = "field::or_true")]
-    pub subagents: bool,
+    /// Whether the agent gets the `agent_*` tools; absent uses the config default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<bool>,
     #[serde(default, deserialize_with = "callback_tools")]
     pub tools: Vec<CallbackTool>,
     /// Creates a child of this session.
@@ -604,7 +604,8 @@ mod tests {
         else {
             unreachable!("decoded as session.create");
         };
-        assert!(create.compaction && create.subagents && create.attach);
+        assert!(create.compaction && create.attach);
+        assert_eq!(create.subagents, None);
         assert!(create.tools.is_empty());
         assert_eq!(create.provider, None);
         assert_eq!(create.input, None);

@@ -54,6 +54,7 @@ fn missing_file_gives_the_defaults() {
     assert_eq!(config.start.limits.thread_stack_bytes, 262_144);
     assert_eq!(config.start.limits.history_readers, None);
     assert_eq!(config.live.cache_ttl, CacheTtl::FiveMinutes);
+    assert!(!config.live.subagents);
     assert_eq!(config.live.compaction.percent, 85);
     assert_eq!(config.live.retry.max_attempts, 10);
     assert_eq!(config.update.public_key_warning(), None);
@@ -75,6 +76,7 @@ state_dir = "/userdata/ctx-agent"
 default_provider = "anthropic"
 default_cwd = "/root"
 show_reasoning = false
+subagents = true
 resume_on_start = true
 cache_ttl = "1h"
 

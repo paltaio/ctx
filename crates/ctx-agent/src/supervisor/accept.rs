@@ -183,7 +183,7 @@ pub(super) fn create(
         system,
         cwd,
         compaction: create.compaction,
-        subagents: create.subagents,
+        subagents: create.subagents.unwrap_or(live.subagents),
         tools: create.tools,
         title: create.title,
         input,
@@ -385,6 +385,39 @@ mod tests {
             Some("k")
         );
         assert_eq!(accepted.input, Some(vec![InputPart::Text("hi".into())]));
+        assert!(!accepted.subagents);
+        let explicit_on = create(
+            decode_create(json!({"subagents": true})),
+            &live(),
+            Some(home()),
+            config_path(),
+        )
+        .expect("explicit true");
+        assert!(explicit_on.subagents);
+        let config_on = Live {
+            subagents: true,
+            ..live()
+        };
+        assert!(
+            create(
+                decode_create(json!({})),
+                &config_on,
+                Some(home()),
+                config_path(),
+            )
+            .expect("config default")
+            .subagents
+        );
+        assert!(
+            !create(
+                decode_create(json!({"subagents": false})),
+                &config_on,
+                Some(home()),
+                config_path(),
+            )
+            .expect("explicit false wins")
+            .subagents
+        );
     }
 
     #[test]

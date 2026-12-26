@@ -568,7 +568,7 @@ impl Worker {
     }
 
     pub(super) fn system(&self) -> String {
-        prompt::system(&self.session.summary().header().system)
+        prompt::system(&self.session.summary().header().system, self.subagents)
     }
 
     /// The estimate of the next step's whole request on `dialect`.
