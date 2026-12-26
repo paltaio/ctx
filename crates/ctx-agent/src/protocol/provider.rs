@@ -166,6 +166,13 @@ pub struct Capabilities {
         skip_serializing_if = "Option::is_none"
     )]
     pub window: Option<u64>,
+    /// Compaction ceiling cap in tokens; `0` turns the cap off.
+    #[serde(
+        default,
+        deserialize_with = "field::safe_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub compact_at: Option<u64>,
     /// Provider output ceiling, in tokens.
     #[serde(
         default,

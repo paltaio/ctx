@@ -232,9 +232,10 @@ impl Projection {
     }
 }
 
-/// The projected size above which a session compacts: `percent` of the
-/// window, and at most the window less the output cap the request sends
-/// for `effort` and `CEILING_RESERVE`. No output cap counts as 0.
+/// The projected size above which a session compacts: the lower of
+/// `percent` of the window and `caps.compact_at` (when set), and at most
+/// the window less the output cap the request sends for `effort` and
+/// `CEILING_RESERVE`. No output cap counts as 0.
 pub fn ceiling(
     dialect: Dialect,
     caps: &CapabilitySet,
@@ -246,7 +247,11 @@ pub fn ceiling(
         .window
         .saturating_sub(sent_max_tokens(dialect, caps, effort).unwrap_or(0))
         .saturating_sub(CEILING_RESERVE);
-    share.min(room)
+    let limit = match caps.compact_at {
+        Some(at) if at > 0 => share.min(at),
+        _ => share,
+    };
+    limit.min(room)
 }
 
 /// A provider's usage object as one step's usage. Missing counts are 0,
@@ -534,8 +539,16 @@ mod tests {
         caps.max_tokens = Some(32_000);
         assert_eq!(anthropic(&caps, None, 85), 850_000);
         assert_eq!(anthropic(&caps, None, 100), 1_000_000 - 32_000 - 4096);
+        caps.compact_at = Some(370_000);
+        assert_eq!(anthropic(&caps, None, 85), 370_000);
+        assert_eq!(anthropic(&caps, None, 20), 200_000);
+        caps.compact_at = Some(0);
+        assert_eq!(anthropic(&caps, None, 85), 850_000);
         caps.window = 32_768;
         caps.max_tokens = Some(8192);
+        caps.compact_at = Some(370_000);
+        assert_eq!(anthropic(&caps, None, 85), 32_768 - 8192 - 4096);
+        caps.compact_at = None;
         assert_eq!(anthropic(&caps, None, 85), 32_768 - 8192 - 4096);
         let mut budget = caps.clone();
         budget.thinking = Thinking::Budget;

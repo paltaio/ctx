@@ -62,6 +62,8 @@ const NONE_LOW_TO_MAX: &[Effort] = &[
 pub struct CapabilitySet {
     /// Context window, in tokens.
     pub window: u64,
+    /// Compaction ceiling cap, in tokens; none when absent.
+    pub compact_at: Option<u64>,
     /// Provider output ceiling, in tokens; unknown when absent.
     pub max_output: Option<u64>,
     /// Output cap sent per request; Chat sends none when absent.
@@ -118,6 +120,7 @@ impl CapabilitySet {
     pub fn defaults(dialect: Dialect) -> Self {
         Self {
             window: 128_000,
+            compact_at: None,
             max_output: None,
             max_tokens: match dialect {
                 Dialect::Anthropic | Dialect::Responses => Some(8192),
@@ -181,6 +184,11 @@ impl CapabilitySet {
             }
         }
         set(&mut self.window, caps.window);
+        match caps.compact_at {
+            Some(0) => self.compact_at = None,
+            Some(at) => self.compact_at = Some(at),
+            None => {}
+        }
         self.max_output = caps.max_output.or(self.max_output);
         self.max_tokens = caps.max_tokens.or(self.max_tokens);
         set(&mut self.thinking, caps.thinking);
@@ -383,6 +391,7 @@ fn host_row(dialect: Dialect, host: &str, port: Option<u16>) -> Option<Capabilit
 struct ModelRow {
     globs: &'static [&'static str],
     window: Option<u64>,
+    compact_at: Option<u64>,
     max_output: Option<u64>,
     /// Anthropic thinking control: `thinking`, `thinking_off`, `binding`.
     thinking: Option<(Thinking, ThinkingOff, bool)>,
@@ -391,10 +400,14 @@ struct ModelRow {
 }
 
 const ROW_MAX_TOKENS: u64 = 32_000;
+const CLAUDE_1M_COMPACT_AT: u64 = 370_000;
+const HAIKU_5_5_COMPACT_AT: u64 = 90_000;
+const GPT_6_COMPACT_AT: u64 = 250_000;
 
 const fn claude(
     globs: &'static [&'static str],
     window: u64,
+    compact_at: Option<u64>,
     max_output: u64,
     thinking: (Thinking, ThinkingOff, bool),
     efforts: &'static [Effort],
@@ -402,6 +415,7 @@ const fn claude(
     ModelRow {
         globs,
         window: Some(window),
+        compact_at,
         max_output: Some(max_output),
         thinking: Some(thinking),
         efforts,
@@ -412,6 +426,7 @@ const fn claude(
 const fn gpt(
     globs: &'static [&'static str],
     limits: Option<(u64, u64)>,
+    compact_at: Option<u64>,
     efforts: &'static [Effort],
     chat_tools: ChatTools,
 ) -> ModelRow {
@@ -422,6 +437,7 @@ const fn gpt(
     ModelRow {
         globs,
         window,
+        compact_at,
         max_output,
         thinking: None,
         efforts,
@@ -442,6 +458,7 @@ const MODEL_ROWS: &[ModelRow] = &[
     claude(
         &["claude-*"],
         1_000_000,
+        Some(CLAUDE_1M_COMPACT_AT),
         128_000,
         (ADAPTIVE, NEVER, true),
         MINIMAL_TO_MAX,
@@ -449,6 +466,7 @@ const MODEL_ROWS: &[ModelRow] = &[
     claude(
         &["claude-sonnet-5-5*"],
         1_000_000,
+        Some(CLAUDE_1M_COMPACT_AT),
         128_000,
         (ADAPTIVE, BETWEEN_TOOLS, true),
         Effort::ALL,
@@ -456,6 +474,7 @@ const MODEL_ROWS: &[ModelRow] = &[
     claude(
         &["claude-haiku-5-5*"],
         1_000_000,
+        Some(HAIKU_5_5_COMPACT_AT),
         128_000,
         (ADAPTIVE, DISABLED, true),
         Effort::ALL,
@@ -465,6 +484,7 @@ const MODEL_ROWS: &[ModelRow] = &[
     claude(
         &["claude-opus-5", "claude-opus-5-20*"],
         1_000_000,
+        Some(CLAUDE_1M_COMPACT_AT),
         128_000,
         (ADAPTIVE, DISABLED, false),
         Effort::ALL,
@@ -472,6 +492,7 @@ const MODEL_ROWS: &[ModelRow] = &[
     claude(
         &["claude-sonnet-5", "claude-sonnet-5-20*"],
         1_000_000,
+        Some(CLAUDE_1M_COMPACT_AT),
         128_000,
         (ADAPTIVE, NEVER, false),
         MINIMAL_TO_MAX,
@@ -484,6 +505,7 @@ const MODEL_ROWS: &[ModelRow] = &[
             "claude-sonnet-4-6*",
         ],
         1_000_000,
+        Some(CLAUDE_1M_COMPACT_AT),
         128_000,
         (ADAPTIVE, DISABLED, false),
         Effort::ALL,
@@ -491,20 +513,35 @@ const MODEL_ROWS: &[ModelRow] = &[
     claude(
         &["claude-*-4-5*", "claude-opus-4*", "claude-sonnet-4*"],
         200_000,
+        None,
         64_000,
         (BUDGET, DISABLED, false),
         Effort::ALL,
     ),
-    gpt(&["gpt-6*"], GPT_6, LOW_TO_MAX, ChatTools::No),
+    gpt(
+        &["gpt-6*"],
+        GPT_6,
+        Some(GPT_6_COMPACT_AT),
+        LOW_TO_MAX,
+        ChatTools::No,
+    ),
     gpt(
         &["gpt-6-sol*", "gpt-6-luna*"],
         GPT_6,
+        Some(GPT_6_COMPACT_AT),
         NONE_LOW_TO_MAX,
         ChatTools::EffortNone,
     ),
-    gpt(&["gpt-6.1-terra*"], GPT_6, NONE_LOW_TO_MAX, ChatTools::No),
+    gpt(
+        &["gpt-6.1-terra*"],
+        GPT_6,
+        Some(GPT_6_COMPACT_AT),
+        NONE_LOW_TO_MAX,
+        ChatTools::No,
+    ),
     gpt(
         &["gpt-5.4*", "gpt-5.5*", "gpt-5.6*"],
+        None,
         None,
         Effort::ALL,
         ChatTools::EffortNone,
@@ -520,6 +557,7 @@ impl ModelRow {
         };
         Capabilities {
             window: self.window,
+            compact_at: self.compact_at,
             max_output: self.max_output,
             max_tokens: Some(ROW_MAX_TOKENS),
             thinking,
@@ -1041,6 +1079,74 @@ mod tests {
                 window: 40_000,
                 max_tokens: 31_744 + 4096,
             })
+        );
+    }
+
+    #[test]
+    fn compact_at_defaults_by_model_and_zero_turns_it_off() {
+        let cap = |model| resolve(Dialect::Anthropic, "https://api.anthropic.com", model).compact_at;
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-5",
+            "claude-opus-5",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+        ] {
+            assert_eq!(cap(model), Some(370_000), "{model}");
+        }
+        assert_eq!(cap("claude-haiku-5-5"), Some(90_000));
+        assert_eq!(cap("claude-haiku-5-5-20261001"), Some(90_000));
+        assert_eq!(cap("claude-sonnet-4-5"), None);
+        assert_eq!(cap("claude-opus-4"), None);
+        for model in ["gpt-6-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.1-terra"] {
+            assert_eq!(
+                resolve(Dialect::Responses, "https://api.openai.com/v1", model).compact_at,
+                Some(250_000),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            resolve(Dialect::Responses, "https://api.openai.com/v1", "gpt-5.6").compact_at,
+            None
+        );
+        assert_eq!(
+            resolve(Dialect::Chat, "https://api.deepseek.com", "deepseek-flash").compact_at,
+            None
+        );
+        let off = Capabilities {
+            compact_at: Some(0),
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            CapabilitySet::resolve(
+                source(
+                    Dialect::Anthropic,
+                    "https://api.anthropic.com",
+                    Some(&off),
+                    &BTreeMap::new(),
+                ),
+                "claude-opus-5-6",
+            )
+            .compact_at,
+            None
+        );
+        let custom = Capabilities {
+            compact_at: Some(150_000),
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            CapabilitySet::resolve(
+                source(
+                    Dialect::Anthropic,
+                    "https://api.anthropic.com",
+                    Some(&custom),
+                    &BTreeMap::new(),
+                ),
+                "claude-opus-5-6",
+            )
+            .compact_at,
+            Some(150_000)
         );
     }
 }
