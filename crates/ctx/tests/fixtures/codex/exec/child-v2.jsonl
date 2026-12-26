@@ -1,0 +1,21 @@
+{"type":"thread.started","thread_id":"01a2ab22-8dd4-7301-852d-2caedda8a7fd"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"collab_tool_call","tool":"spawn_agent","sender_thread_id":"01a2ab22-8dd4-7301-852d-2caedda8a7fd","receiver_thread_ids":["01a2ab22-8e84-72d2-9d5d-3b195112fddd"],"prompt":null,"agents_states":{},"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"collab_tool_call","tool":"spawn_agent","sender_thread_id":"01a2ab22-8dd4-7301-852d-2caedda8a7fd","receiver_thread_ids":["01a2ab22-8e84-72d2-9d5d-3b195112fddd"],"prompt":null,"agents_states":{},"status":"completed"}}
+{"type":"item.started","item":{"id":"item_1","type":"collab_tool_call","tool":"wait","sender_thread_id":"01a2ab22-8dd4-7301-852d-2caedda8a7fd","receiver_thread_ids":[],"prompt":null,"agents_states":{},"status":"in_progress"}}
+{"type":"item.started","item":{"id":"item_2","type":"sub_agent_activity","kind":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"sub_agent_activity","kind":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"collab_tool_call","tool":"wait","sender_thread_id":"01a2ab22-8dd4-7301-852d-2caedda8a7fd","receiver_thread_ids":[],"prompt":null,"agents_states":{},"status":"completed"}}
+{"type":"item.started","item":{"id":"item_3","type":"sub_agent_activity","kind":"interacted"}}
+{"type":"item.completed","item":{"id":"item_3","type":"sub_agent_activity","kind":"interacted"}}
+{"type":"item.started","item":{"id":"item_4","type":"collab_tool_call","tool":"wait","sender_thread_id":"01a2ab22-8dd4-7301-852d-2caedda8a7fd","receiver_thread_ids":[],"prompt":null,"agents_states":{},"status":"in_progress"}}
+{"type":"item.started","item":{"id":"item_5","type":"sub_agent_activity","kind":"completed"}}
+{"type":"item.completed","item":{"id":"item_5","type":"sub_agent_activity","kind":"completed"}}
+{"type":"item.completed","item":{"id":"item_4","type":"collab_tool_call","tool":"wait","sender_thread_id":"01a2ab22-8dd4-7301-852d-2caedda8a7fd","receiver_thread_ids":[],"prompt":null,"agents_states":{},"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_6","type":"tool_call","tool":"collaborationlist_agents"}}
+{"type":"item.started","item":{"id":"item_7","type":"sub_agent_activity","kind":"interacted"}}
+{"type":"item.completed","item":{"id":"item_7","type":"sub_agent_activity","kind":"interacted"}}
+{"type":"item.started","item":{"id":"item_8","type":"sub_agent_activity","kind":"interrupted"}}
+{"type":"item.completed","item":{"id":"item_8","type":"sub_agent_activity","kind":"interrupted"}}
+{"type":"item.completed","item":{"id":"item_9","type":"agent_message","text":"root done"}}
+{"type":"turn.completed","usage":{"input_tokens":8000,"cached_input_tokens":3200,"cache_write_input_tokens":0,"output_tokens":400,"reasoning_output_tokens":56}}

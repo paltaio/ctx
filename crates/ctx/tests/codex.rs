@@ -17,14 +17,15 @@ use ctx::engine::codex::{
     stderr_event,
 };
 use ctx::engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
-    NativeEnd, NativeOp, NativeQuestion, ProfileAuth, TurnCarry, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, TurnUsage,
+    AccountInfo, AuthStatus, Compaction, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs,
+    LoginSink, NativeEnd, NativeOp, NativeQuestion, ProfileAuth, TurnCarry, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::sandbox::SandboxDriver;
 use ctx::wire::{CarryDelivery, Event, QuestionOption, QuestionSpec, TaskPhase, TaskUsage};
+use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -1072,32 +1073,217 @@ fn a_reroute_complaint_without_a_reason_stays_a_log() {
     assert!(log.message.contains("model rerouted"));
 }
 
+/// The captures in a directory under `tests/fixtures/codex`, by the path
+/// the replay helpers take.
+fn captures(dir: &str) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(common_turn::fixture_path("codex", dir))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .map(|path| Path::new(dir).join(path.file_name().unwrap()))
+        .map(|name| name.to_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
-fn no_fixture_line_degrades() {
-    for name in [
-        "basic.jsonl",
-        "command-execution.jsonl",
-        "failing-turn.jsonl",
-        "file-change.jsonl",
-        "interrupt.jsonl",
-        "overloaded-turn-synthetic.jsonl",
-        "rate-limited-turn.jsonl",
-        "rate-limited-turn-typographic.jsonl",
-        "reasoning.jsonl",
-        "resume-after-interrupt.jsonl",
-        "resume.jsonl",
-        "web-search.jsonl",
+fn no_capture_line_degrades() {
+    let mut old = captures("");
+    old.retain(|name| !name.starts_with("native-child") && name != "async-question.jsonl");
+    for (names, watched) in [
+        (old, false),
+        (captures("exec"), false),
+        (captures("app-server"), true),
     ] {
-        let (events, _) = parse_fixture(name);
-        for event in &events {
-            if let Event::Log(log) = event {
+        assert!(!names.is_empty());
+        for name in names {
+            let spec = TurnSpec {
+                watched,
+                ..spec(None)
+            };
+            for message in warnings(&parse_turn(&spec, &name).0) {
                 assert!(
-                    !log.message.contains("unrecognized engine output"),
-                    "a line in {name} degraded: {log:?}"
+                    !message.contains("unrecognized engine output"),
+                    "a line in {name} degraded: {message}"
                 );
             }
         }
     }
+}
+
+/// The tool calls of a stream in the order they began: tool, call id, and
+/// how each ended.
+fn tool_calls(events: &[Event]) -> Vec<(&str, &str, Option<bool>)> {
+    let mut calls: Vec<(&str, &str, Option<bool>)> = Vec::new();
+    for event in events {
+        match event {
+            Event::ToolStarted(e) => calls.push((&e.tool, &e.call_id, None)),
+            Event::ToolFinished(e) => {
+                let call = calls.iter_mut().find(|call| call.1 == e.call_id);
+                call.expect("the call began").2 = Some(e.ok);
+            }
+            _ => {}
+        }
+    }
+    calls
+}
+
+/// The result and error a call ended with.
+fn call_end<'a>(
+    events: &'a [Event],
+    call_id: &str,
+) -> (Option<&'a serde_json::Value>, Option<&'a str>) {
+    let end = events.iter().find_map(|event| match event {
+        Event::ToolFinished(e) if e.call_id == call_id => Some(e),
+        _ => None,
+    });
+    let end = end.expect("the call ended");
+    (end.result.as_ref(), end.error.as_deref())
+}
+
+#[test]
+fn exec_tool_items_map_to_tool_events_without_the_code_mode_wrapper() {
+    let (events, outcome) = parse_fixture("exec/tools.jsonl");
+    // Five `exec` calls wrap what the model ran in code mode. A
+    // `tool_call` names its tool and nothing else.
+    assert_eq!(
+        tool_calls(&events),
+        [
+            ("edit", "item_1", Some(true)),
+            ("mcp__kit__echo", "item_4", Some(true)),
+            ("mcp__kit__bad", "item_6", Some(false)),
+            ("clocksleep", "item_7", Some(true)),
+            ("request_user_input_async", "item_9", Some(true)),
+            ("list_agent_models", "item_10", Some(true)),
+        ]
+    );
+    assert_eq!(call_end(&events, "item_7"), (None, None));
+    assert_eq!(outcome.final_text.as_deref(), Some("done"));
+
+    let (events, _) = parse_fixture("exec/command-fails.jsonl");
+    assert_eq!(tool_calls(&events), [("bash", "item_1", Some(false))]);
+    assert_eq!(call_end(&events, "item_1").0.unwrap()["exit_code"], 3);
+}
+
+#[test]
+fn mcp_calls_read_the_same_on_both_drives() {
+    let (exec, _) = parse_fixture("exec/tools.jsonl");
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let (app, _) = parse_turn(&watched, "app-server/tools.jsonl");
+    for (tool, ok, text) in [
+        ("mcp__kit__echo", true, "echo:hey"),
+        ("mcp__kit__bad", false, "failed text"),
+    ] {
+        for (drive, events) in [("exec", &exec), ("app-server", &app)] {
+            let calls = tool_calls(events);
+            let call = calls.iter().find(|call| call.0 == tool).unwrap();
+            assert_eq!(call.2, Some(ok), "{drive} {tool}");
+            let (result, error) = call_end(events, call.1);
+            if ok {
+                let result = result.unwrap().as_object().unwrap();
+                assert_eq!(result["content"][0]["text"], text, "{drive}");
+                assert_eq!(result.get("structuredContent"), Some(&json!(null)));
+                assert!(!result.contains_key("structured_content"), "{drive}");
+                assert_eq!(error, None, "{drive}");
+            } else {
+                assert_eq!((result, error), (None, Some(text)), "{drive}");
+            }
+        }
+    }
+}
+
+#[test]
+fn exec_agent_calls_map_to_tool_events() {
+    const CHILD: &str = "01a2ab22-8f25-7bb2-8d8d-0c26e6a726d3";
+    let (events, outcome) = parse_fixture("exec/child-v1.jsonl");
+    assert_eq!(
+        tool_calls(&events),
+        [
+            ("spawn_agent", "item_0", Some(true)),
+            ("wait", "item_1", Some(true)),
+            ("send_input", "item_2", Some(true)),
+            ("wait", "item_3", Some(true)),
+            ("close_agent", "item_4", Some(true)),
+        ]
+    );
+    let started = events.iter().find_map(|event| match event {
+        Event::ToolStarted(e) => Some(&e.args),
+        _ => None,
+    });
+    assert_eq!(started.unwrap()["prompt"], "Say hi\nsecond line");
+    let spawned = call_end(&events, "item_0").0.unwrap();
+    assert_eq!(spawned["receiver_thread_ids"], json!([CHILD]));
+    let waited = call_end(&events, "item_1").0.unwrap();
+    assert_eq!(waited["agents_states"][CHILD]["message"], "kid reply 1");
+    assert_eq!(outcome.final_text.as_deref(), Some("root done"));
+
+    // A `sub_agent_activity` item carries its kind alone, so it adds
+    // nothing to the calls.
+    let (events, _) = parse_fixture("exec/child-v2.jsonl");
+    assert_eq!(
+        tool_calls(&events),
+        [
+            ("spawn_agent", "item_0", Some(true)),
+            ("wait", "item_1", Some(true)),
+            ("wait", "item_4", Some(true)),
+            ("collaborationlist_agents", "item_6", Some(true)),
+        ]
+    );
+}
+
+#[test]
+fn a_codex_compaction_reports_the_context_before_and_after() {
+    let resumed = TurnSpec {
+        watched: true,
+        ..spec(Some("th-1"))
+    };
+    let (events, compactions, outcome) = common_turn::parse_fixture_with_compactions(
+        CodexEngine::new().turn_parser(&resumed),
+        "codex",
+        "app-server/compaction.jsonl",
+    );
+    // After the compaction codex reports an estimate of the new context.
+    assert_eq!(
+        compactions,
+        [Compaction {
+            tokens_before: 250_050,
+            tokens_after: 10_787,
+            trigger: None,
+        }]
+    );
+    assert!(tool_calls(&events).is_empty());
+    assert_eq!(outcome.final_text.as_deref(), Some("reply 3"));
+
+    // Neither figure is known without a usage report.
+    let mut parser = started_drive();
+    let marker = |phase: &str| {
+        json!({
+            "method": format!("item/{phase}"),
+            "params": {"threadId": "th-1", "turnId": "tu-1", "item": {"type": "contextCompaction", "id": "c-1"}},
+        })
+        .to_string()
+    };
+    assert!(parser.feed_line(&marker("started")).is_empty());
+    let events = parser.feed_line(&marker("completed"));
+    assert!(warnings(&events)[0].contains("unrecognized engine output"));
+    assert!(parser.take_compactions().is_empty());
+}
+
+#[test]
+fn a_watched_sleep_is_silent() {
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let (events, _) = parse_turn(&watched, "app-server/sleep.jsonl");
+    assert!(
+        events.iter().all(|e| matches!(e, Event::AgentText(_))),
+        "{events:?}"
+    );
 }
 
 #[test]

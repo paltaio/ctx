@@ -34,12 +34,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
-    InputCap, IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow, LoginInputs,
-    LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
-    OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, ShadowEntry,
-    SilenceDeadline, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded, error_message, failed,
+    AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, ForkPrefix,
+    HealthReport, InputCap, IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow,
+    LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp,
+    NativeQuestion, OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile,
+    ShadowEntry, SilenceDeadline, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded, error_message, failed,
     line_echoes_value, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
     remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
@@ -1927,11 +1927,11 @@ fn base64url_decode(s: &str) -> Option<Vec<u8>> {
 /// Items arrive as `item.started`/`item.completed` envelopes, with
 /// `item.updated` tolerated as a started refresh. Agent messages and
 /// reasoning surface once, from the completed item; command executions,
-/// file changes, and web searches map onto normalized tool events, a
-/// completed item backfilling the started event when the stream never
-/// announced one. `turn.completed` ends the turn and reports the totals
-/// of the whole thread, from which the turn's usage is taken;
-/// `turn.failed` and top-level `error` events end it failed. Codex
+/// file changes, web searches, MCP and agent calls map onto normalized
+/// tool events, a completed item backfilling the started event when the
+/// stream never announced one. `turn.completed` ends the turn and
+/// reports the totals of the whole thread, from which the turn's usage
+/// is taken; `turn.failed` and top-level `error` events end it failed. Codex
 /// reports an interrupt by silently truncating the stream, so once
 /// `turn.started` has been seen, a stream that ends without a terminal
 /// event classifies interrupted rather than engine death. An
@@ -2219,12 +2219,19 @@ impl CodexParser {
                 }
                 events
             }
+            Some("mcp_tool_call") => self.on_mcp_item(item, id, phase),
+            Some("collab_tool_call") => self.on_collab_item(item, id, phase),
+            Some("tool_call") => self.on_tool_call(item, id, phase),
             Some("error") => {
                 if phase == ItemPhase::Started {
                     return Vec::new();
                 }
                 self.on_error_item(item)
             }
+            // These carry nothing to show: the kind of an agent event with
+            // no agent named, a prompt a hook added, and the output of a
+            // call that has an item of its own.
+            Some("sub_agent_activity" | "hook_prompt" | "function_call_output") => Vec::new(),
             _ => vec![degraded(line)],
         }
     }
@@ -2327,6 +2334,114 @@ impl CodexParser {
                     error: None,
                 }));
             }
+        }
+        events
+    }
+
+    /// A kit MCP server's tool call, named `mcp__<server>__<tool>` in
+    /// lowercase. A failed call's `error` is often null with the
+    /// complaint in the result's text content, which then stands as the
+    /// error; a failure with no text anywhere keeps its result payload.
+    fn on_mcp_item(&mut self, item: &Map<String, Value>, id: &str, phase: ItemPhase) -> Vec<Event> {
+        let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
+        let args = item.get("arguments").cloned().unwrap_or(Value::Null);
+        let name = format!("mcp__{server}__{tool}").to_lowercase();
+        let mut events = self.start_tool(id, &name, args);
+        if phase == ItemPhase::Started || id.is_empty() {
+            return events;
+        }
+        let mut result = item.get("result").filter(|r| !r.is_null()).cloned();
+        // The exec stream spells this one key of the result its own way.
+        if let Some(Value::Object(fields)) = &mut result
+            && let Some(structured) = fields.remove("structured_content")
+        {
+            fields.insert("structuredContent".to_owned(), structured);
+        }
+        let finished = if item.get("status").and_then(Value::as_str) == Some("completed") {
+            ToolFinished {
+                call_id: id.to_owned(),
+                ok: true,
+                result,
+                error: None,
+            }
+        } else {
+            let error = item
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    let text: Vec<&str> = result
+                        .as_ref()
+                        .and_then(|r| r.get("content"))
+                        .and_then(Value::as_array)?
+                        .iter()
+                        .filter_map(|block| block.get("text").and_then(Value::as_str))
+                        .collect();
+                    (!text.is_empty()).then(|| text.join("\n"))
+                });
+            ToolFinished {
+                call_id: id.to_owned(),
+                ok: false,
+                result: result.filter(|_| error.is_none()),
+                error,
+            }
+        };
+        events.push(Event::ToolFinished(finished));
+        events
+    }
+
+    /// A call of an agent tool, such as `spawn_agent` or `wait`.
+    fn on_collab_item(
+        &mut self,
+        item: &Map<String, Value>,
+        id: &str,
+        phase: ItemPhase,
+    ) -> Vec<Event> {
+        let field = |key| item.get(key).cloned().unwrap_or(Value::Null);
+        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("collab");
+        let mut events = self.start_tool(
+            id,
+            &collab_tool(tool),
+            json!({"tool": tool, "prompt": field("prompt"), "model": field("model")}),
+        );
+        if phase == ItemPhase::Completed && !id.is_empty() {
+            events.push(Event::ToolFinished(ToolFinished {
+                call_id: id.to_owned(),
+                ok: item.get("status").and_then(Value::as_str) != Some("failed"),
+                result: Some(json!({
+                    "receiver_thread_ids": field("receiver_thread_ids"),
+                    "agents_states": field("agents_states"),
+                })),
+                error: None,
+            }));
+        }
+        events
+    }
+
+    /// A call of a tool that has no item type of its own. The item holds
+    /// the tool's name alone: whether the call failed is not in the
+    /// stream, so it always ends ok. `exec` is code mode, whose commands,
+    /// edits, and MCP calls have items of their own.
+    fn on_tool_call(
+        &mut self,
+        item: &Map<String, Value>,
+        id: &str,
+        phase: ItemPhase,
+    ) -> Vec<Event> {
+        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+        if tool == "exec" {
+            return Vec::new();
+        }
+        let mut events = self.start_tool(id, tool, json!({}));
+        if phase == ItemPhase::Completed && !id.is_empty() {
+            events.push(Event::ToolFinished(ToolFinished {
+                call_id: id.to_owned(),
+                ok: true,
+                result: None,
+                error: None,
+            }));
         }
         events
     }
@@ -2452,6 +2567,10 @@ pub struct CodexAppServerParser {
     pending_stdin: Vec<String>,
     occupancy: Option<u64>,
     window: Option<u64>,
+    /// The occupancy when the running compaction began.
+    compacting: Option<u64>,
+    /// Compactions observed on the stream and not yet taken.
+    compactions: Vec<Compaction>,
     steered: u64,
     /// `session.steer` injections written so far; numbers their
     /// request ids above [`INJECT_ID_BASE`].
@@ -2520,6 +2639,8 @@ impl CodexAppServerParser {
             pending_stdin: Vec::new(),
             occupancy: None,
             window: None,
+            compacting: None,
+            compactions: Vec::new(),
             steered: 0,
             injects: 0,
             over: false,
@@ -2999,71 +3120,17 @@ impl CodexAppServerParser {
             return vec![degraded(line)];
         };
         match item.get("type").and_then(Value::as_str) {
-            // The turn's own input echoed back: the prompt and steered
-            // messages carry no new information.
-            Some("userMessage") => return Vec::new(),
-            // The collaboration surface's tool item is app-server-only;
-            // it never reaches the exec mapper.
-            Some("collabAgentToolCall") => return self.on_collab_item(item, phase),
-            Some("mcpToolCall") => return self.on_mcp_item(item, phase),
+            // The turn's own input echoed back, and a pause the model asked
+            // for, carry no new information.
+            Some("userMessage" | "sleep") => return Vec::new(),
+            Some("contextCompaction") => return self.on_compaction(line, phase),
+            Some("collabAgentToolCall") => self.track_children(item),
             _ => {}
         }
         match exec_shaped_item(item) {
             Some(mapped) => self.exec.on_item(&mapped, line, phase),
             None => vec![degraded(line)],
         }
-    }
-
-    /// A kit MCP server's tool call, named `mcp__<server>__<tool>` in
-    /// lowercase. A failed call's `error` is often null with the
-    /// complaint in the result's text content, which then stands as the
-    /// error; a failure with no text anywhere keeps its result payload.
-    fn on_mcp_item(&mut self, item: &Map<String, Value>, phase: ItemPhase) -> Vec<Event> {
-        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-        let server = item.get("server").and_then(Value::as_str).unwrap_or("");
-        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
-        let args = item.get("arguments").cloned().unwrap_or(Value::Null);
-        let name = format!("mcp__{server}__{tool}").to_lowercase();
-        let mut events = self.exec.start_tool(id, &name, args);
-        if phase == ItemPhase::Started || id.is_empty() {
-            return events;
-        }
-        let result = item.get("result").filter(|r| !r.is_null());
-        let finished = if item.get("status").and_then(Value::as_str) == Some("completed") {
-            ToolFinished {
-                call_id: id.to_owned(),
-                ok: true,
-                result: result.cloned(),
-                error: None,
-            }
-        } else {
-            let error = item
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    let text: Vec<&str> = result
-                        .and_then(|r| r.get("content"))
-                        .and_then(Value::as_array)?
-                        .iter()
-                        .filter_map(|block| block.get("text").and_then(Value::as_str))
-                        .collect();
-                    (!text.is_empty()).then(|| text.join("\n"))
-                });
-            ToolFinished {
-                call_id: id.to_owned(),
-                ok: false,
-                result: if error.is_some() {
-                    None
-                } else {
-                    result.cloned()
-                },
-                error,
-            }
-        };
-        events.push(Event::ToolFinished(finished));
-        events
     }
 
     /// The thread a frame belongs to, when it is not the watched one.
@@ -3221,15 +3288,36 @@ impl CodexAppServerParser {
         self.push_child_close(thread, &status, message, end);
     }
 
-    /// A `collabAgentToolCall` on the watched thread: the collaboration
-    /// surface's tool item (`spawnAgent`, `wait`, and peers). It maps to
-    /// normalized tool events like the other tool-shaped items, and its
+    /// A compaction of the conversation. Codex reports the size of the new
+    /// context before the item completes; without a figure on each side
+    /// there is nothing to report.
+    fn on_compaction(&mut self, line: &str, phase: ItemPhase) -> Vec<Event> {
+        if phase == ItemPhase::Started {
+            self.compacting = self.occupancy;
+            return Vec::new();
+        }
+        let (Some(tokens_before), Some(tokens_after)) = (self.compacting.take(), self.occupancy)
+        else {
+            return vec![degraded(line)];
+        };
+        self.compactions.push(Compaction {
+            tokens_before,
+            tokens_after,
+            trigger: None,
+        });
+        Vec::new()
+    }
+
+    /// The children named by a `collabAgentToolCall` on the watched
+    /// thread (`spawnAgent`, `wait`, and peers). Its
     /// `receiverThreadIds`/`agentsStates` payload is the authoritative
     /// child announcement - the child thread id first appears here.
-    fn on_collab_item(&mut self, item: &Map<String, Value>, phase: ItemPhase) -> Vec<Event> {
-        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-        let tool = item.get("tool").and_then(Value::as_str).unwrap_or("collab");
-        let call_id = (!id.is_empty()).then_some(id);
+    fn track_children(&mut self, item: &Map<String, Value>) {
+        let tool = item.get("tool").and_then(Value::as_str);
+        let call_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
         let prompt = item.get("prompt").and_then(Value::as_str);
         let model = item.get("model").and_then(Value::as_str);
         let states = item.get("agentsStates").and_then(Value::as_object);
@@ -3259,7 +3347,7 @@ impl CodexAppServerParser {
         // is the child's pre-send snapshot, never a receipt, and must
         // not close a running node.
         if let Some(states) = states
-            && tool != "sendInput"
+            && tool != Some("sendInput")
         {
             for (thread, entry) in states {
                 if opened.contains(&thread.as_str())
@@ -3294,28 +3382,6 @@ impl CodexAppServerParser {
                 }
             }
         }
-        let mut events = self.exec.start_tool(
-            id,
-            &collab_tool(tool),
-            json!({
-                "tool": tool,
-                "prompt": item.get("prompt").cloned().unwrap_or(Value::Null),
-                "model": item.get("model").cloned().unwrap_or(Value::Null),
-            }),
-        );
-        if phase == ItemPhase::Completed && !id.is_empty() {
-            events.push(Event::ToolFinished(ToolFinished {
-                call_id: id.to_owned(),
-                ok: item.get("status").and_then(Value::as_str) != Some("failed"),
-                result: Some(json!({
-                    "receiver_thread_ids":
-                        item.get("receiverThreadIds").cloned().unwrap_or(Value::Null),
-                    "agents_states": item.get("agentsStates").cloned().unwrap_or(Value::Null),
-                })),
-                error: None,
-            }));
-        }
-        events
     }
 
     /// Tracks a child thread on first sighting, opening its native node
@@ -3429,8 +3495,8 @@ fn child_name(prompt: &str) -> Option<String> {
 }
 
 /// The normalized tool name for a collaboration operation: the item's
-/// camelCase `tool` field in snake case, the model-facing tools'
-/// spelling (`spawnAgent` maps to `spawn_agent`).
+/// `tool` field in snake case, the model-facing tools' spelling.
+/// App-server spells it in camel case (`spawnAgent`).
 fn collab_tool(tool: &str) -> String {
     let mut out = String::with_capacity(tool.len() + 2);
     for c in tool.chars() {
@@ -3557,6 +3623,10 @@ impl TurnParser for CodexAppServerParser {
         self.exec.take_questions()
     }
 
+    fn take_compactions(&mut self) -> Vec<Compaction> {
+        std::mem::take(&mut self.compactions)
+    }
+
     fn take_stdin(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_stdin)
     }
@@ -3590,6 +3660,8 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
         "fileChange" => "file_change",
         "webSearch" => "web_search",
         "imageView" => "image_view",
+        "mcpToolCall" => "mcp_tool_call",
+        "collabAgentToolCall" => "collab_tool_call",
         "error" => "error",
         _ => return None,
     };
@@ -3610,6 +3682,15 @@ fn exec_shaped_item(item: &Map<String, Value>) -> Option<Map<String, Value>> {
         ("results", "results"),
         ("path", "path"),
         ("message", "message"),
+        ("server", "server"),
+        ("tool", "tool"),
+        ("arguments", "arguments"),
+        ("result", "result"),
+        ("error", "error"),
+        ("prompt", "prompt"),
+        ("model", "model"),
+        ("receiverThreadIds", "receiver_thread_ids"),
+        ("agentsStates", "agents_states"),
     ] {
         if let Some(value) = item.get(from) {
             out.insert(to.to_owned(), value.clone());

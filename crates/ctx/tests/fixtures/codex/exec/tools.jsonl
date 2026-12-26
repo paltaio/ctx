@@ -1,0 +1,22 @@
+{"type":"thread.started","thread_id":"01a2ab24-9309-74c1-98a7-b5d01e2cd5a1"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_1","type":"file_change","changes":[{"path":"/workspace/a.txt","kind":"add"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"/workspace/a.txt","kind":"add"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_0","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_4","type":"mcp_tool_call","server":"kit","tool":"echo","arguments":{"text":"hey"},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_4","type":"mcp_tool_call","server":"kit","tool":"echo","arguments":{"text":"hey"},"result":{"content":[{"type":"text","text":"echo:hey"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_5","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_6","type":"mcp_tool_call","server":"kit","tool":"bad","arguments":{},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_6","type":"mcp_tool_call","server":"kit","tool":"bad","arguments":{},"result":{"content":[{"type":"text","text":"failed text"}],"structured_content":null},"error":null,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_5","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_7","type":"tool_call","tool":"clocksleep"}}
+{"type":"item.completed","item":{"id":"item_8","type":"agent_message","text":"Pick one\n- A\n- B","phase":"final_answer"}}
+{"type":"item.completed","item":{"id":"item_9","type":"tool_call","tool":"request_user_input_async"}}
+{"type":"item.completed","item":{"id":"item_10","type":"tool_call","tool":"list_agent_models"}}
+{"type":"item.completed","item":{"id":"item_11","type":"agent_message","text":"done"}}
+{"type":"turn.completed","usage":{"input_tokens":8000,"cached_input_tokens":3200,"cache_write_input_tokens":0,"output_tokens":400,"reasoning_output_tokens":56}}
