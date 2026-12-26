@@ -331,6 +331,11 @@ impl fmt::Display for BindingError {
 
 impl std::error::Error for BindingError {}
 
+/// Whether `base_url` names OpenAI's API host.
+pub(crate) fn is_openai_host(base_url: &str) -> bool {
+    address(base_url).is_some_and(|(host, _)| host == OPENAI_HOST)
+}
+
 /// The host of `base_url`, lowercased, and its explicit port.
 fn address(base_url: &str) -> Option<(String, Option<u16>)> {
     let uri: Uri = base_url.parse().ok()?;

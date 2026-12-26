@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use super::attachment::Attachments;
 use super::body::{self, Array, Attachment, DataUrl, TextBlock, Texts};
+use super::capability::is_openai_host;
 use super::codec::{bearer_request, content_filter_stop, event, refusal_stop, tool_choice};
 use super::http::HttpRequest;
 use super::message::{
@@ -33,9 +34,12 @@ const ENTRY_SEPARATOR: &str = "\n\n";
 pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     let endpoint = input.endpoint();
     let attachments = Attachments::new(input.messages, input.dir, input.caps, Dialect::Responses);
+    let developer_system = !input.system.is_empty() && is_openai_host(&input.provider.base_url);
     let body = body::to_vec(&Body {
         input,
+        developer_system,
         items: Items {
+            system: developer_system.then_some(input.system),
             messages: input.messages,
             to: &endpoint,
             ids: ResultIds::new(input.messages, &endpoint),
@@ -48,6 +52,7 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
 
 struct Body<'a> {
     input: &'a RequestInput<'a>,
+    developer_system: bool,
     items: Items<'a>,
     tools: Option<Vec<Value>>,
 }
@@ -57,7 +62,7 @@ impl Serialize for Body<'_> {
         let input = self.input;
         let mut body = serializer.serialize_map(None)?;
         body.serialize_entry("model", input.model)?;
-        if !input.system.is_empty() {
+        if !input.system.is_empty() && !self.developer_system {
             body.serialize_entry("instructions", input.system)?;
         }
         body.serialize_entry("input", &self.items)?;
@@ -104,6 +109,7 @@ pub(super) fn tools(tools: &[ToolDef]) -> Vec<Value> {
 /// encrypted content is left out, since a server that stores nothing
 /// cannot use it.
 struct Items<'a> {
+    system: Option<&'a str>,
     messages: Messages<'a>,
     to: &'a Endpoint,
     ids: ResultIds<'a>,
@@ -113,6 +119,13 @@ struct Items<'a> {
 impl Serialize for Items<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_seq(None)?;
+        if let Some(system) = self.system {
+            out.serialize_element(&DeveloperItem {
+                content: system,
+                role: "developer",
+                r#type: "message",
+            })?;
+        }
         for message in self.messages.iter() {
             match message {
                 Sent::User(parts) => out.serialize_element(&UserItem {
@@ -159,6 +172,13 @@ fn replayable(item: &Value) -> bool {
         || item["encrypted_content"]
             .as_str()
             .is_some_and(|content| !content.is_empty())
+}
+
+#[derive(Serialize)]
+struct DeveloperItem<'a> {
+    content: &'a str,
+    role: &'static str,
+    r#type: &'static str,
 }
 
 #[derive(Serialize)]

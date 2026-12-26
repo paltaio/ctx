@@ -34,19 +34,19 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
     fields.insert("model".into(), input.model.into());
     fields.insert("stream".into(), true.into());
     let cache = input.caps.cache == CacheMode::Anthropic;
-    let prefix_breakpoint = match input.cache_ttl {
+    let breakpoint = match input.cache_ttl {
         CacheTtl::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
         CacheTtl::FiveMinutes => json!({"type": "ephemeral"}),
     };
     let mut tools = tools(input.tools);
     if input.system.is_empty() {
         if cache && let Some(last) = tools.last_mut() {
-            last["cache_control"] = prefix_breakpoint;
+            last["cache_control"] = breakpoint.clone();
         }
     } else {
         let mut block = json!({"type": "text", "text": input.system});
         if cache {
-            block["cache_control"] = prefix_breakpoint;
+            block["cache_control"] = breakpoint.clone();
         }
         fields.insert("system".into(), json!([block]));
     }
@@ -57,7 +57,7 @@ pub fn request(input: &RequestInput<'_>) -> HttpRequest {
         }
     }
     if cache {
-        fields.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        fields.insert("cache_control".into(), breakpoint);
     }
     let attachments = Attachments::new(input.messages, input.dir, input.caps, Dialect::Anthropic);
     let conversation = Conversation {

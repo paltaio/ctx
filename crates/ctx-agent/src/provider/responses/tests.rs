@@ -911,7 +911,8 @@ fn the_request_sends_its_keys_in_order_with_the_conversation() {
         ]
     );
     let expected = [
-        r#"{"model":"gpt-6-luna","instructions":"be brief","input":["#,
+        r#"{"model":"gpt-6-luna","input":["#,
+        r#"{"content":"be brief","role":"developer","type":"message"},"#,
         r#"{"content":"hi","role":"user","type":"message"},"#,
         r#"{"content":"reading","role":"assistant"},"#,
         r#"{"arguments":"{\"path\": \"b\"}","call_id":"toolu_9","name":"read","type":"function_call"},"#,
@@ -977,6 +978,35 @@ fn the_default_reasoning_asks_for_a_summary() {
     ));
     assert_eq!(body["reasoning"], json!({"summary": "auto"}));
     assert!(body.get("instructions").is_none());
+    assert_eq!(body["input"].as_array().expect("input").len(), 1);
+}
+
+#[test]
+fn system_text_is_a_developer_message_on_openai_and_instructions_elsewhere() {
+    let openai = sent_json(&build(
+        &provider("https://API.OPENAI.COM/v1"),
+        "gpt-6-luna",
+        "be brief",
+        &[user("hi")],
+        None,
+    ));
+    assert!(openai.get("instructions").is_none());
+    assert_eq!(
+        openai["input"][0],
+        json!({"content": "be brief", "role": "developer", "type": "message"})
+    );
+    assert_eq!(openai["input"][1]["role"], "user");
+
+    let other = sent_json(&build(
+        &provider("https://openrouter.ai/api/v1"),
+        "gpt-6-luna",
+        "be brief",
+        &[user("hi")],
+        None,
+    ));
+    assert_eq!(other["instructions"], "be brief");
+    assert_eq!(other["input"].as_array().expect("input").len(), 1);
+    assert_eq!(other["input"][0]["role"], "user");
 }
 
 #[test]

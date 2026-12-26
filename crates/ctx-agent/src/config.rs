@@ -274,7 +274,7 @@ impl Default for Live {
     }
 }
 
-/// The Anthropic system prompt cache breakpoint lifetime.
+/// The Anthropic prompt cache breakpoint lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CacheTtl {
     #[serde(rename = "5m")]

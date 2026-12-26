@@ -634,7 +634,10 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
         json!([{"type": "text", "text": "be brief",
                 "cache_control": {"type": "ephemeral", "ttl": "1h"}}])
     );
-    assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(
+        body["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
     assert_eq!(
         body["tools"],
         json!([
