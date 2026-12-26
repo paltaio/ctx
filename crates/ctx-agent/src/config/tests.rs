@@ -49,7 +49,7 @@ fn missing_file_gives_the_defaults() {
     assert_eq!(config.start.limits.history_readers, None);
     assert_eq!(config.live.cache_ttl, CacheTtl::FiveMinutes);
     assert_eq!(config.live.compaction.percent, 85);
-    assert_eq!(config.live.retry.max_attempts, 6);
+    assert_eq!(config.live.retry.max_attempts, 10);
     assert_eq!(config.update.public_key_warning(), None);
 }
 

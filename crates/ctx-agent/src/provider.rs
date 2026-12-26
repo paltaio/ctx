@@ -37,7 +37,7 @@ pub use message::{
 };
 pub use response::{Outcome, Response};
 pub(crate) use retry::cut;
-pub use retry::{Failure, FailureKind, RetryAfter, ThinkingFix, random_draw, retry_delay};
+pub use retry::{Failure, FailureKind, Reach, Retries, RetryAfter, ThinkingFix, random_draw};
 pub use tokens::{
     Accounting, Estimate, Projection, ceiling, item_estimate, normalize_usage, request_overhead,
 };

@@ -104,6 +104,13 @@ impl Conversation {
         &self.entries
     }
 
+    /// Whether an assistant item came from the provider at `base_url`.
+    pub(super) fn answered_by(&self, base_url: &str) -> bool {
+        self.messages
+            .iter()
+            .any(|message| matches!(message, Message::Assistant(a) if a.from.base_url == base_url))
+    }
+
     /// Whether a tool result for call `call_id` is among the items.
     pub(super) fn has_result(&self, call_id: &str) -> bool {
         self.messages

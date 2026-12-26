@@ -22,16 +22,23 @@ use crate::protocol::{
 };
 use crate::provider::http::{self, Attempt, AttemptEvent, HttpRequest};
 use crate::provider::{
-    CapabilitySet, Emit, Estimate, Failure, FailureKind, Messages, Projection, RequestFields,
-    RequestInput, Response, StepId, StepOutput, StepStop, ThinkingFix, ToolChoice, anthropic, chat,
-    random_draw, request_fields, request_overhead, responses, retry_delay,
+    CapabilitySet, Emit, Estimate, Failure, FailureKind, Messages, Projection, Reach,
+    RequestFields, RequestInput, Response, Retries, StepId, StepOutput, StepStop, ThinkingFix,
+    ToolChoice, anthropic, chat, random_draw, request_fields, request_overhead, responses,
 };
 use crate::store::{
     AssistantRecord, CredId, Item, NeutralPart, StoreError, StoredPart, UserRecord,
 };
 
 /// An attempt that receives nothing for this long fails.
-const IDLE: Duration = Duration::from_mins(1);
+const IDLE: Duration = Duration::from_mins(3);
+/// The wait for the first byte is a second longer for each of these in the
+/// request body, which a slow uplink takes long to send.
+const UPLOAD_BYTES_PER_S: usize = 32 << 10;
+/// Test hooks, read from the worker's environment: the milliseconds that
+/// stand for [`IDLE`], and for each second of a wait before a retry.
+const TEST_IDLE_VAR: &str = "CTX_AGENT_TEST_IDLE_MS";
+const TEST_RETRY_VAR: &str = "CTX_AGENT_TEST_RETRY_MS";
 /// `inflight.text` and `inflight.reasoning` keep this many bytes at most.
 const INFLIGHT_BYTES: usize = 64 << 10;
 /// Sent to the model after a Length stop cut one of its tool calls.
@@ -97,14 +104,16 @@ pub(super) struct Step {
 /// The attempts of one request: a step's, or a summary request's.
 #[derive(Debug)]
 pub(super) struct Attempts {
-    /// When the first attempt started.
+    /// When the first attempt started, moved on by the time responses
+    /// streamed: `retry.max_total_s` counts from here.
     started: Instant,
     /// The number of the last attempt sent.
     pub(super) attempt: u32,
-    /// Attempts sent that count toward `retry.max_attempts`.
-    counted: u32,
-    /// Retries made after retryable failures.
-    retries: u32,
+    retries: Retries,
+    /// The last attempt to end had received output.
+    output: bool,
+    /// Why the last attempt that is sent again failed.
+    failure: Option<String>,
     /// The changes to its thinking the request was sent again with.
     thinking_tried: Vec<ThinkingFix>,
     phase: Phase,
@@ -127,6 +136,12 @@ struct Live {
     attempt: Attempt,
     response: Response,
     last_byte: Instant,
+    /// How long after `last_byte` the attempt fails.
+    idle: Duration,
+    /// When a 200 head arrived.
+    streaming: Option<Instant>,
+    /// Part of its body arrived.
+    output: bool,
     /// A text or reasoning frame went out for this attempt.
     emitted: bool,
     /// The estimate of the request's input tokens.
@@ -138,8 +153,9 @@ impl Attempts {
         Self {
             started: Instant::now(),
             attempt: 0,
-            counted: 0,
-            retries: 0,
+            retries: Retries::default(),
+            output: false,
+            failure: None,
             thinking_tried: Vec::new(),
             phase: Phase::Settling,
         }
@@ -154,7 +170,7 @@ impl Attempts {
 
     fn deadline(&self) -> Option<Instant> {
         match &self.phase {
-            Phase::Live(live) => Some(live.last_byte + IDLE),
+            Phase::Live(live) => Some(live.last_byte + live.idle),
             Phase::Waiting { until } => Some(*until),
             Phase::Settling => None,
         }
@@ -182,6 +198,10 @@ fn tail(text: String) -> (String, u64) {
     (text[start..].to_owned(), start as u64)
 }
 
+fn idle() -> Duration {
+    crate::test_ms(TEST_IDLE_VAR).unwrap_or(IDLE)
+}
+
 /// The usage of a response, estimated when its stream reported none: the
 /// request's estimate as input, the output's native JSON as output.
 /// Returns whether it was estimated.
@@ -201,7 +221,7 @@ pub(super) fn response_usage(input_tokens: u64, output: &StepOutput) -> (Usage, 
 
 enum Due {
     Timeout,
-    Idle { emitted: bool },
+    Idle { idle: Duration, emitted: bool },
     Send,
 }
 
@@ -290,7 +310,8 @@ impl Worker {
             Some(Due::Timeout)
         } else {
             match attempts.map(|attempts| &attempts.phase) {
-                Some(Phase::Live(live)) if now >= live.last_byte + IDLE => Some(Due::Idle {
+                Some(Phase::Live(live)) if now >= live.last_byte + live.idle => Some(Due::Idle {
+                    idle: live.idle,
                     emitted: live.emitted,
                 }),
                 Some(Phase::Waiting { until }) if now >= *until => Some(Due::Send),
@@ -300,14 +321,19 @@ impl Worker {
         let done = match due {
             None => self.shell_progress().and_then(|()| self.callback_due()),
             Some(Due::Timeout) => {
+                let cause = attempts.and_then(|attempts| match &attempts.phase {
+                    Phase::Waiting { .. } => attempts.failure.clone(),
+                    Phase::Live(live) if live.streaming.is_none() => attempts.failure.clone(),
+                    _ => None,
+                });
                 let limit_s = self.limits.turn_max_s;
-                self.end_with(&End::Timeout { limit_s })
+                self.end_with(&End::Timeout { limit_s, cause })
             }
-            Some(Due::Idle { emitted }) => {
+            Some(Due::Idle { idle, emitted }) => {
                 self.take_live();
-                self.step_failed(&Failure::idle(IDLE), emitted)
+                self.step_failed(&Failure::idle(idle), emitted)
             }
-            Some(Due::Send) => self.send_attempt(true),
+            Some(Due::Send) => self.send_attempt(),
         };
         match done {
             Ok(()) => Flow::Continue,
@@ -365,6 +391,10 @@ impl Worker {
         match std::mem::replace(&mut attempts.phase, Phase::Settling) {
             Phase::Live(live) => {
                 live.attempt.abandon();
+                attempts.output = live.output;
+                if let Some(since) = live.streaming {
+                    attempts.started += since.elapsed();
+                }
                 Some(live)
             }
             other => {
@@ -452,7 +482,7 @@ impl Worker {
         let number = turn.next_step;
         turn.next_step += 1;
         turn.step = Some(Step::new(number));
-        self.send_attempt(true)
+        self.send_attempt()
     }
 
     /// The fields the binding's requests carry; `None` after ending the turn
@@ -478,11 +508,10 @@ impl Worker {
     }
 
     /// Sends the request in progress on a new attempt thread: the summary
-    /// request while the turn compacts, else the step's. `counted`: the
-    /// attempt counts toward `retry.max_attempts`.
-    pub(super) fn send_attempt(&mut self, counted: bool) -> Result<(), StoreError> {
+    /// request while the turn compacts, else the step's.
+    pub(super) fn send_attempt(&mut self) -> Result<(), StoreError> {
         if self.compacting() {
-            return self.send_summary(counted);
+            return self.send_summary();
         }
         let (Some(binding), Some(step_id)) = (self.binding().cloned(), self.step_id()) else {
             return Ok(());
@@ -535,13 +564,7 @@ impl Worker {
         };
         let request = encode(&input);
         let input_tokens = self.request_estimate(binding.provider.dialect).tokens();
-        self.launch(
-            request,
-            binding.provider.dialect,
-            step_id,
-            input_tokens,
-            counted,
-        )
+        self.launch(request, binding.provider.dialect, step_id, input_tokens)
     }
 
     pub(super) fn system(&self) -> String {
@@ -564,12 +587,12 @@ impl Worker {
         dialect: Dialect,
         step_id: StepId,
         input_tokens: u64,
-        counted: bool,
     ) -> Result<(), StoreError> {
         self.attempts += 1;
         let id = self.attempts;
         let tx = self.tx.clone();
         let stack = usize::try_from(self.limits.thread_stack_bytes).unwrap_or(usize::MAX);
+        let upload = Duration::from_secs((request.body.len() / UPLOAD_BYTES_PER_S) as u64);
         let attempt = match http::start(request, stack, move |event| {
             tx.send(Msg::Provider { attempt: id, event }).is_ok()
         }) {
@@ -581,14 +604,14 @@ impl Worker {
         };
         if let Some(attempts) = self.attempts_mut() {
             attempts.attempt += 1;
-            if counted {
-                attempts.counted += 1;
-            }
             attempts.phase = Phase::Live(Box::new(Live {
                 id,
                 attempt,
                 response: Response::new(dialect, step_id),
                 last_byte: Instant::now(),
+                idle: idle() + upload,
+                streaming: None,
+                output: false,
                 emitted: false,
                 input_tokens,
             }));
@@ -607,6 +630,14 @@ impl Worker {
         };
         if matches!(event, AttemptEvent::Head(_) | AttemptEvent::Chunk(_)) {
             live.last_byte = Instant::now();
+            live.idle = idle();
+        }
+        match &event {
+            AttemptEvent::Head(head) if head.status == 200 => {
+                live.streaming = Some(live.last_byte);
+            }
+            AttemptEvent::Chunk(_) => live.output = live.streaming.is_some(),
+            _ => {}
         }
         let mut out = Vec::new();
         let outcome = live.response.on_event(event, &mut out);
@@ -670,6 +701,7 @@ impl Worker {
         attempt: u32,
         delay: Duration,
         reason: RetryReason,
+        failure: &Failure,
         discard: bool,
     ) {
         self.emit(&Event::ProviderRetrying(ProviderRetrying {
@@ -678,6 +710,7 @@ impl Worker {
             delay_ms: u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
             reason,
             discard_partial: discard,
+            message: Some(failure.message.clone()),
         }));
     }
 
@@ -705,8 +738,9 @@ impl Worker {
         };
         match failure.kind.clone() {
             FailureKind::Retryable(reason) => self.retry(failure, reason, discard),
+            FailureKind::Unreached => self.retry(failure, RetryReason::Network, discard),
             FailureKind::Thinking(fix) => {
-                if self.thinking_retry(fix, discard)? {
+                if self.thinking_retry(fix, failure, discard)? {
                     Ok(())
                 } else {
                     self.end_with(&failed(Reason::Provider))
@@ -729,6 +763,7 @@ impl Worker {
     pub(super) fn thinking_retry(
         &mut self,
         fix: ThinkingFix,
+        failure: &Failure,
         discard: bool,
     ) -> Result<bool, StoreError> {
         let Some(model) = self.binding().map(|b| b.model.clone()) else {
@@ -745,8 +780,14 @@ impl Worker {
         let known = (model, fix);
         self.thinking.retain(|k| *k != known);
         self.thinking.push(known);
-        self.emit_retrying(attempt, Duration::ZERO, RetryReason::ThinkingMode, discard);
-        self.send_attempt(false)?;
+        self.emit_retrying(
+            attempt,
+            Duration::ZERO,
+            RetryReason::ThinkingMode,
+            failure,
+            discard,
+        );
+        self.send_attempt()?;
         Ok(true)
     }
 
@@ -771,6 +812,7 @@ impl Worker {
             attempt,
             Duration::ZERO,
             RetryReason::ContextOverflow,
+            failure,
             discard,
         );
         let Some(dialect) = self.binding().map(|b| b.provider.dialect) else {
@@ -785,6 +827,18 @@ impl Worker {
         )
     }
 
+    /// Whether the turn's endpoint has answered in this session. A turn that
+    /// goes on after a restart takes it as so: after a reboot the network
+    /// and the clock can come up later than the agent.
+    fn endpoint_known(&self) -> bool {
+        let Some(url) = self.binding().map(|b| &b.provider.base_url) else {
+            return false;
+        };
+        self.turn.as_ref().is_some_and(|turn| turn.resumed)
+            || self.counted.as_ref().is_some_and(|k| k.base_url == *url)
+            || self.conversation.answered_by(url)
+    }
+
     /// Waits and sends the request in progress again, or gives up when the
     /// attempts, the time for the request or the provider's `retry-after`
     /// run out.
@@ -795,23 +849,39 @@ impl Worker {
         discard: bool,
     ) -> Result<(), StoreError> {
         let retry = self.config.retry.clone();
+        let unreached = failure.kind == FailureKind::Unreached;
+        let known = unreached && self.endpoint_known();
         let now = Instant::now();
         let Some(attempts) = self.attempts_mut() else {
             return Ok(());
         };
+        let lost = matches!(reason, RetryReason::Network | RetryReason::IdleTimeout);
+        let reach = if unreached {
+            Reach::Nowhere { known }
+        } else if discard || (lost && attempts.output) {
+            Reach::Output
+        } else {
+            Reach::Provider
+        };
         let after = failure.retry_after.map(|r| r.delay);
-        let delay = retry_delay(attempts.retries, after, random_draw);
         let too_long = after.is_some_and(|a| a > Duration::from_secs(retry.max_wait_s.into()));
-        let past_total =
-            now + delay > attempts.started + Duration::from_secs(retry.max_total_s.into());
-        if attempts.counted >= retry.max_attempts || too_long || past_total {
+        let left = attempts.started + Duration::from_secs(retry.max_total_s.into());
+        let delay = attempts
+            .retries
+            .next(reach, retry.max_attempts, after, random_draw)
+            .map(|delay| match crate::test_ms(TEST_RETRY_VAR) {
+                Some(second) => second * u32::try_from(delay.as_millis()).unwrap_or(0) / 1000,
+                None => delay,
+            })
+            .filter(|delay| !too_long && now + *delay <= left);
+        let Some(delay) = delay else {
             let sent = attempts.attempt;
             return self.give_up(failure, sent);
-        }
-        attempts.retries += 1;
+        };
+        attempts.failure = Some(failure.message.clone());
         attempts.phase = Phase::Waiting { until: now + delay };
         let attempt = attempts.attempt + 1;
-        self.emit_retrying(attempt, delay, reason, discard);
+        self.emit_retrying(attempt, delay, reason, failure, discard);
         if failure.is_rate_limit() {
             self.emit_rate_limited(RateLimitAction::Waiting, failure);
         }

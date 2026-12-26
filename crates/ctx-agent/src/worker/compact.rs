@@ -386,13 +386,13 @@ impl Worker {
                 after,
             }));
         }
-        self.send_summary(true)
+        self.send_summary()
     }
 
     /// Sends the summary request, its oldest groups left out until it fits
     /// the window with room to answer. When none fits, the summary is a
     /// fixed text and no request is sent.
-    pub(super) fn send_summary(&mut self, counted: bool) -> Result<(), StoreError> {
+    pub(super) fn send_summary(&mut self) -> Result<(), StoreError> {
         let (Some(binding), Some(turn)) = (
             self.binding().cloned(),
             self.turn.as_ref().map(|t| t.number),
@@ -443,7 +443,7 @@ impl Worker {
         };
         let http = encode(&input);
         let step = StepId { turn, step: 0 };
-        self.launch(http, binding.provider.dialect, step, tokens, counted)
+        self.launch(http, binding.provider.dialect, step, tokens)
     }
 
     /// A summary response completed. Its text is the summary; with no text,
@@ -500,7 +500,7 @@ impl Worker {
             });
         }
         summarize.tool_choice = ToolChoice::None;
-        self.send_summary(false)
+        self.send_summary()
     }
 
     /// A summary request attempt failed. Retryable failures are retried
@@ -514,14 +514,15 @@ impl Worker {
         };
         match failure.kind.clone() {
             FailureKind::Retryable(reason) => self.retry(failure, reason, false),
+            FailureKind::Unreached => self.retry(failure, RetryReason::Network, false),
             FailureKind::Thinking(fix) => {
-                if self.thinking_retry(fix, false)? {
+                if self.thinking_retry(fix, failure, false)? {
                     Ok(())
                 } else {
                     self.end_with(&failed)
                 }
             }
-            FailureKind::Overflow => self.summary_overflow(&failed),
+            FailureKind::Overflow => self.summary_overflow(failure, &failed),
             FailureKind::Refusal => self.summary_refused(failure.message.clone(), failure.status),
             FailureKind::Billing => {
                 self.emit_rate_limited(RateLimitAction::Failing, failure);
@@ -531,7 +532,7 @@ impl Worker {
         }
     }
 
-    fn summary_overflow(&mut self, failed: &End) -> Result<(), StoreError> {
+    fn summary_overflow(&mut self, failure: &Failure, failed: &End) -> Result<(), StoreError> {
         let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_mut()) else {
             return Ok(());
         };
@@ -544,8 +545,14 @@ impl Worker {
             return self.complete_summary(TOO_LARGE.to_owned());
         }
         let attempt = summarize.attempts.attempt + 1;
-        self.emit_retrying(attempt, Duration::ZERO, RetryReason::ContextOverflow, false);
-        self.send_summary(false)
+        self.emit_retrying(
+            attempt,
+            Duration::ZERO,
+            RetryReason::ContextOverflow,
+            failure,
+            false,
+        );
+        self.send_summary()
     }
 
     /// Rotates the transcript to a segment holding the summary and the
@@ -636,7 +643,7 @@ impl Worker {
     fn after_compaction(&mut self, after: After) -> Result<(), StoreError> {
         match after {
             After::Step => self.begin_step(),
-            After::Resend => self.send_attempt(false),
+            After::Resend => self.send_attempt(),
             After::EndTurn => self.end_with(&End::Completed),
         }
     }

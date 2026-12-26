@@ -1,6 +1,8 @@
 //! Turn pieces that do not depend on the worker's state: the end records
 //! and the binding a turn runs with.
 
+use std::fmt::Write as _;
+
 use crate::protocol::{Effort, Reason, SessionState, TurnError, TurnStatus};
 use crate::store::{BindingRef, ProviderRef};
 
@@ -17,6 +19,8 @@ pub(super) enum End {
     /// The turn ran longer than `turn_max_s`.
     Timeout {
         limit_s: u32,
+        /// The last failure of the provider request it was waiting for.
+        cause: Option<String>,
     },
     /// A client or the supervisor interrupted it.
     Interrupted,
@@ -70,11 +74,17 @@ impl End {
                 message: message.clone(),
                 http_status: *http_status,
             }),
-            Self::Timeout { limit_s } => Some(TurnError {
-                kind: Reason::TurnTimeout,
-                message: format!("the turn ran longer than turn_max_s ({limit_s} s)"),
-                http_status: None,
-            }),
+            Self::Timeout { limit_s, cause } => {
+                let mut message = format!("the turn ran longer than turn_max_s ({limit_s} s)");
+                if let Some(cause) = cause {
+                    let _ = write!(message, "; the last provider attempt failed: {cause}");
+                }
+                Some(TurnError {
+                    kind: Reason::TurnTimeout,
+                    message,
+                    http_status: None,
+                })
+            }
             _ => None,
         }
     }

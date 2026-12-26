@@ -73,7 +73,9 @@ pub enum AttemptEvent {
     Chunk(Vec<u8>),
     /// The body ended; for an error status, after its first 64 KiB.
     End,
-    /// Connecting, TLS, sending or reading failed.
+    /// No connection was made, so nothing was sent.
+    Unreached(String),
+    /// The server's certificate was refused, or sending or reading failed.
     Failed(String),
 }
 
@@ -81,7 +83,11 @@ pub enum AttemptEvent {
 #[derive(Debug)]
 enum Socket {
     Connecting,
-    Open(TcpStream),
+    /// Connected over TCP; `ready` once requests can be sent.
+    Open {
+        stream: TcpStream,
+        ready: bool,
+    },
     Abandoned,
 }
 
@@ -101,7 +107,7 @@ impl Attempt {
     /// and the thread exits; one still connecting exits once it connects.
     pub fn abandon(&self) {
         let mut socket = lock(&self.socket);
-        if let Socket::Open(stream) = &*socket {
+        if let Socket::Open { stream, .. } = &*socket {
             let _ = stream.shutdown(Shutdown::Both);
         }
         *socket = Socket::Abandoned;
@@ -166,6 +172,7 @@ fn run(
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .output_buffer_size(OUTPUT_BUFFER.max(longest + 64))
         .build();
+    let socket = Arc::clone(&connector.socket);
     let agent = Agent::with_parts(config, connector, DefaultResolver::default());
     let mut builder = agent.post(&request.url);
     for (name, value) in &request.headers {
@@ -174,7 +181,13 @@ fn run(
     let response = match builder.send(&request.body[..]) {
         Ok(response) => response,
         Err(e) => {
-            deliver(AttemptEvent::Failed(error_text(&e)));
+            let sent = matches!(*lock(&socket), Socket::Open { ready: true, .. });
+            let text = error_text(&e);
+            deliver(if sent || refused_certificate(&e) {
+                AttemptEvent::Failed(text)
+            } else {
+                AttemptEvent::Unreached(text)
+            });
             return;
         }
     };
@@ -242,6 +255,12 @@ impl ProviderConnector {
             None => log::debug(format_args!("connection to {host}: {how}")),
         }
     }
+
+    fn ready(&self) {
+        if let Socket::Open { ready, .. } = &mut *lock(&self.socket) {
+            *ready = true;
+        }
+    }
 }
 
 impl Connector for ProviderConnector {
@@ -277,7 +296,10 @@ impl Connector for ProviderConnector {
                 let _ = stream.shutdown(Shutdown::Both);
                 return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
             }
-            *socket = Socket::Open(stream.try_clone()?);
+            *socket = Socket::Open {
+                stream: stream.try_clone()?,
+                ready: false,
+            };
         }
         let config = details.config;
         let buffers = || LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size());
@@ -289,6 +311,7 @@ impl Connector for ProviderConnector {
         };
         if !details.needs_tls() {
             self.log(host, format_args!("no TLS"));
+            self.ready();
             return Ok(Some(Either::A(transport(stream))));
         }
         let tls = crate::tls::client_config()?;
@@ -312,6 +335,7 @@ impl Connector for ProviderConnector {
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
         handshake.map_err(|e| handshake_error(e, reason))?;
+        self.ready();
         Ok(Some(Either::B(TlsTransport {
             buffers: buffers(),
             stream: StreamOwned {
@@ -467,6 +491,15 @@ pub(crate) fn error_text(e: &ureq::Error) -> String {
     e.to_string()
 }
 
+/// Whether the handshake failed on the server's certificate, the clock
+/// aside: trying again does not help.
+fn refused_certificate(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(e) if matches!(
+        e.get_ref().and_then(|inner| inner.downcast_ref()),
+        Some(rustls::Error::InvalidCertificate(_))
+    ))
+}
+
 /// A socket timeout surfaces as `WouldBlock` or `TimedOut`.
 fn timed(e: io::Error, reason: Timeout) -> ureq::Error {
     match e.kind() {
@@ -583,8 +616,10 @@ mod tests {
             .downcast_ref::<ClockBehind>()
             .expect("the clock error");
         assert_eq!(error_text(&e), clock.to_string());
+        assert!(!refused_certificate(&e));
         let e = handshake_error(rustls(rustls::CertificateError::Expired), Timeout::Connect);
         assert_matches!(e, ureq::Error::Io(_));
+        assert!(refused_certificate(&e));
         let e = handshake_error(io::ErrorKind::TimedOut.into(), Timeout::Connect);
         assert_matches!(e, ureq::Error::Timeout(Timeout::Connect));
     }

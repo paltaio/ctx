@@ -613,7 +613,10 @@ mod tests {
             "[not run: the turn was interrupted]"
         );
         assert_eq!(
-            not_run(&End::Timeout { limit_s: 1 }),
+            not_run(&End::Timeout {
+                limit_s: 1,
+                cause: None
+            }),
             "[not run: the turn timed out]"
         );
         assert_eq!(

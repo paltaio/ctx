@@ -190,6 +190,9 @@ pub struct ProviderRetrying {
     pub reason: RetryReason,
     /// Clients drop the step's streamed text.
     pub discard_partial: bool,
+    /// Why the attempt failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -403,7 +406,7 @@ mod tests {
             ("agent.model", format!(r#"{{{a},"model":"claude-sonnet-5-5","provider":"anthropic"}}"#)),
             (
                 "provider.retrying",
-                format!(r#"{{{a},"attempt":2,"delay_ms":2400,"reason":"overloaded","discard_partial":true}}"#),
+                format!(r#"{{{a},"attempt":2,"delay_ms":2400,"reason":"overloaded","discard_partial":true,"message":"Overloaded"}}"#),
             ),
             (
                 "rate.limited",

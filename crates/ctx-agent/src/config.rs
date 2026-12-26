@@ -269,17 +269,19 @@ pub enum CacheTtl {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retry {
-    /// 1 means no retry.
+    /// Attempts that reach the provider; 1 means no retry.
     pub max_attempts: u32,
+    /// For one request, the time its responses stream aside.
     pub max_total_s: u32,
+    /// The longest `retry-after` waited out.
     pub max_wait_s: u32,
 }
 
 impl Default for Retry {
     fn default() -> Self {
         Self {
-            max_attempts: 6,
-            max_total_s: 180,
+            max_attempts: 10,
+            max_total_s: 21_600,
             max_wait_s: 120,
         }
     }

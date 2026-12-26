@@ -61,7 +61,12 @@ impl Shared {
 impl FakeProvider {
     /// Listens on a loopback port with `replies` scripted in order.
     pub(crate) fn start(replies: impl IntoIterator<Item = Reply>) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
+        Self::start_at(SocketAddr::from(([127, 0, 0, 1], 0)), replies)
+    }
+
+    /// [`FakeProvider::start`] on `addr`, such as that of an earlier one.
+    pub(crate) fn start_at(addr: SocketAddr, replies: impl IntoIterator<Item = Reply>) -> Self {
+        let listener = TcpListener::bind(addr).expect("the address");
         listener
             .set_nonblocking(true)
             .expect("a nonblocking listener");

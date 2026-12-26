@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::http::{AttemptEvent, Head};
 use super::message::{Emit, StepId, StepOutput};
-use super::retry::Failure;
+use super::retry::{Failure, FailureKind};
 use super::sse::{MAX_EVENT_BYTES, SseReader};
 use super::{anthropic, chat, responses};
 use crate::protocol::Dialect;
@@ -146,6 +146,10 @@ impl Response {
             }
             AttemptEvent::Chunk(bytes) => self.chunk(&bytes, out),
             AttemptEvent::End => Some(self.end(out)),
+            AttemptEvent::Unreached(message) => Some(Err(Failure {
+                kind: FailureKind::Unreached,
+                ..Failure::network(message)
+            })),
             AttemptEvent::Failed(message) => Some(Err(Failure::network(message))),
         };
         if outcome.is_some()

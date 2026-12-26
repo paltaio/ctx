@@ -11,6 +11,13 @@ use crate::protocol::{RetryReason, Thinking};
 const MESSAGE_BYTES: usize = 2048;
 /// The longest wait between two attempts, `retry-after` aside.
 const MAX_BACKOFF: Duration = Duration::from_mins(1);
+/// The first wait before connecting again to an endpoint that has answered.
+const RECONNECT: Duration = Duration::from_secs(5);
+/// Attempts at an endpoint that never answered and cannot be reached: a
+/// mistyped host shows within half a minute.
+const FIRST_CONTACT: u32 = 6;
+/// Retries of a request whose output began. Providers charge for each.
+const MAX_CUTS: u32 = 3;
 
 /// Why an attempt failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +32,8 @@ pub struct Failure {
 pub enum FailureKind {
     /// The step is sent again after a delay.
     Retryable(RetryReason),
+    /// No connection was made; the step is sent again after a delay.
+    Unreached,
     /// The request does not fit the model's context.
     Overflow,
     /// The model takes thinking in another form; the step is sent again
@@ -419,18 +428,66 @@ fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
     era * 146_097 + doe - 719_468
 }
 
-/// The wait before retry `n`, the first retry being 0: at least
-/// `retry_after`, else a uniform draw from zero to `2^n` seconds, at most
-/// 60 s. `draw(max)` returns a number from 0 to `max` milliseconds.
-pub fn retry_delay(
-    n: u32,
-    retry_after: Option<Duration>,
-    draw: impl FnOnce(u64) -> u64,
-) -> Duration {
-    let backoff = Duration::from_secs(1u64.checked_shl(n).unwrap_or(u64::MAX)).min(MAX_BACKOFF);
-    let max = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX);
-    let jitter = Duration::from_millis(draw(max).min(max));
-    retry_after.map_or(jitter, |after| after.max(jitter))
+/// How far a failed attempt came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// It never connected. `known`: the endpoint has answered before.
+    Nowhere { known: bool },
+    /// It was refused or lost before any output.
+    Provider,
+    /// Its output had begun.
+    Output,
+}
+
+/// The failed attempts of one request.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Retries {
+    /// Those `retry.max_attempts` counts.
+    failed: u32,
+    /// Those whose output had begun.
+    cut: u32,
+    /// Attempts in a row that did not reach a known endpoint.
+    unreached: u32,
+}
+
+impl Retries {
+    /// Counts an attempt that came as far as `reach`, and returns the wait
+    /// before the next one, `None` when none is made. `retry_after` is the
+    /// least wait; `draw(max)` returns a number from 0 to `max`.
+    pub fn next(
+        &mut self,
+        reach: Reach,
+        max_attempts: u32,
+        retry_after: Option<Duration>,
+        draw: impl FnOnce(u64) -> u64,
+    ) -> Option<Duration> {
+        if reach == (Reach::Nowhere { known: true }) && max_attempts > 1 {
+            let wait = backoff(RECONNECT, self.unreached);
+            self.unreached += 1;
+            return Some(wait);
+        }
+        self.unreached = 0;
+        self.failed += 1;
+        self.cut += u32::from(reach == Reach::Output);
+        let most = match reach {
+            Reach::Nowhere { .. } => max_attempts.min(FIRST_CONTACT),
+            Reach::Provider | Reach::Output => max_attempts,
+        };
+        if self.failed >= most || self.cut > MAX_CUTS {
+            return None;
+        }
+        let wait = backoff(Duration::from_secs(1), self.failed - 1);
+        let half = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX) / 2;
+        let wait = Duration::from_millis(half + draw(half).min(half));
+        Some(retry_after.map_or(wait, |after| after.max(wait)))
+    }
+}
+
+/// `first` doubled `n` times, at most [`MAX_BACKOFF`].
+fn backoff(first: Duration, n: u32) -> Duration {
+    first
+        .saturating_mul(1u32.checked_shl(n).unwrap_or(u32::MAX))
+        .min(MAX_BACKOFF)
 }
 
 /// A uniform draw from 0 to `max`.
@@ -833,23 +890,71 @@ mod tests {
         );
     }
 
+    /// The waits in seconds until no attempt is made, at most 100, each
+    /// attempt coming as far as `reach`.
+    fn waits(reach: Reach, max_attempts: u32, draw: fn(u64) -> u64) -> Vec<f32> {
+        let mut retries = Retries::default();
+        std::iter::from_fn(|| retries.next(reach, max_attempts, None, draw))
+            .map(|wait| wait.as_secs_f32())
+            .take(100)
+            .collect()
+    }
+
     #[test]
-    fn retry_delays_grow_to_a_minute_and_honor_retry_after() {
-        let top = |n| retry_delay(n, None, |max| max);
-        assert_eq!(top(0), Duration::from_secs(1));
-        assert_eq!(top(1), Duration::from_secs(2));
-        assert_eq!(top(5), Duration::from_secs(32));
-        assert_eq!(top(6), Duration::from_mins(1));
-        assert_eq!(top(80), Duration::from_mins(1));
-        assert_eq!(retry_delay(3, None, |_| 0), Duration::ZERO);
+    fn a_refused_request_is_sent_ten_times_with_waits_from_half_a_step_up() {
         assert_eq!(
-            retry_delay(0, Some(Duration::from_secs(5)), |max| max),
-            Duration::from_secs(5)
+            waits(Reach::Provider, 10, |max| max),
+            [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0, 60.0, 60.0]
         );
+        assert_eq!(waits(Reach::Provider, 3, |_| 0), [0.5, 1.0]);
+        assert!(waits(Reach::Provider, 1, |max| max).is_empty());
+    }
+
+    #[test]
+    fn a_request_cut_after_its_output_began_is_sent_again_three_times() {
+        assert_eq!(waits(Reach::Output, 10, |max| max), [1.0, 2.0, 4.0]);
+        assert_eq!(waits(Reach::Output, 2, |max| max), [1.0]);
+        let mut mixed = Retries::default();
+        for _ in 0..3 {
+            assert!(mixed.next(Reach::Output, 10, None, |max| max).is_some());
+            assert!(mixed.next(Reach::Provider, 10, None, |max| max).is_some());
+        }
+        assert_eq!(mixed.next(Reach::Output, 10, None, |max| max), None);
+    }
+
+    #[test]
+    fn a_known_endpoint_out_of_reach_is_tried_without_end_and_a_new_one_six_times() {
+        let known = waits(Reach::Nowhere { known: true }, 10, |max| max);
+        assert_eq!(known[..5], [5.0, 10.0, 20.0, 40.0, 60.0]);
+        assert_eq!((known.len(), known[99]), (100, 60.0));
+        assert!(waits(Reach::Nowhere { known: true }, 1, |max| max).is_empty());
+        let new = waits(Reach::Nowhere { known: false }, 10, |max| max);
+        assert_eq!(new, [1.0, 2.0, 4.0, 8.0, 16.0]);
+    }
+
+    #[test]
+    fn an_outage_takes_no_attempt_from_the_requests_that_arrive() {
+        let mut retries = Retries::default();
+        let mut next = |reach| retries.next(reach, 3, None, |max| max);
+        assert!(next(Reach::Provider).is_some());
+        for _ in 0..50 {
+            assert!(next(Reach::Nowhere { known: true }).is_some());
+        }
+        assert_eq!(next(Reach::Provider), Some(Duration::from_secs(2)));
         assert_eq!(
-            retry_delay(4, Some(Duration::from_secs(5)), |max| max),
-            Duration::from_secs(16)
+            next(Reach::Nowhere { known: true }),
+            Some(Duration::from_secs(5))
         );
+        assert_eq!(next(Reach::Provider), None);
+    }
+
+    #[test]
+    fn a_wait_is_at_least_the_retry_after() {
+        let wait = |after| {
+            Retries::default().next(Reach::Provider, 10, Some(Duration::from_secs(after)), |m| m)
+        };
+        assert_eq!(wait(5), Some(Duration::from_secs(5)));
+        assert_eq!(wait(0), Some(Duration::from_secs(1)));
         for _ in 0..100 {
             assert!(random_draw(1000) <= 1000);
         }

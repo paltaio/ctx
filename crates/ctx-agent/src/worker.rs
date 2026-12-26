@@ -174,6 +174,8 @@ struct Turn {
     /// The provider the turn runs with, once resolved.
     binding: Option<Resolved>,
     step: Option<Step>,
+    /// It goes on after a worker restart.
+    resumed: bool,
     /// A summarize in progress; no step starts meanwhile.
     compaction: Option<Box<Summarize>>,
     /// The keys of the turn's last tool calls.
@@ -194,6 +196,7 @@ impl Turn {
             stop: None,
             binding: None,
             step: None,
+            resumed: false,
             compaction: None,
             loops: Window::default(),
             slot_wait: false,
@@ -907,6 +910,7 @@ impl Worker {
             usage: open.usage,
             next_step: open.last_step + 1,
             stop: open.stop,
+            resumed: true,
             ..Turn::new(open.turn, self.limits.turn_max_s)
         });
         if open.waiting {

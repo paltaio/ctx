@@ -1651,6 +1651,199 @@ fn a_retry_after_above_max_wait_ends_the_turn() {
     assert_eq!(retries[0]["action"], "failing");
 }
 
+/// The environment that makes each second of a wait before a retry last
+/// `ms` milliseconds.
+fn quick_retries(ms: u32) -> impl FnOnce(&mut Command) {
+    move |command| {
+        command.env("CTX_AGENT_TEST_RETRY_MS", ms.to_string());
+    }
+}
+
+/// A worker whose provider answered one step and is gone before the next,
+/// and the address it was at.
+fn provider_lost(
+    setup: &Setup,
+    limits: Limits,
+    configure: impl FnOnce(&mut Command),
+) -> (Worker, std::net::SocketAddr) {
+    let wait = r#"{"command": "until [ -e gone ]; do sleep 0.02; done"}"#;
+    let fake = FakeProvider::start([tool_step(&[("w1", "shell", wait)])]);
+    let mut worker = spawn_with(setup, configure);
+    let provider = profile(&fake.base_url());
+    worker.init(&init_frame(setup, Some(provider), None, limits));
+    worker.until("the shell call", is_event("tool.started"));
+    let addr = fake.base_url().trim_start_matches("http://").parse();
+    drop(fake);
+    fs::write(setup.tmp.path().join("gone"), "").expect("the marker");
+    (worker, addr.expect("an address"))
+}
+
+#[test]
+fn an_outage_of_a_provider_that_has_answered_is_waited_out() {
+    let setup = setup(Some("go"));
+    let (mut worker, addr) = provider_lost(&setup, limits(), quick_retries(2));
+    for n in 2..=13 {
+        let (retrying, _) = worker.until("a retry", is_event("provider.retrying"));
+        let data = &retrying["data"];
+        assert_eq!(
+            (&data["attempt"], &data["reason"]),
+            (&json!(n), &json!("network"))
+        );
+        let message = data["message"].as_str().expect("the cause");
+        assert!(message.contains("refused"), "{message}");
+    }
+    let fake = FakeProvider::start_at(addr, [text("back")]);
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[test]
+fn a_provider_that_never_answered_and_refuses_ends_the_turn_after_six_attempts() {
+    let setup = setup(Some("go"));
+    let mut worker = spawn_with(&setup, quick_retries(1));
+    worker.init(&init_frame(&setup, Some(unreached()), None, limits()));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["error"]["kind"], "provider");
+    let message = finished["data"]["error"]["message"].as_str().expect("text");
+    assert!(message.starts_with("after 6 attempts: "), "{message}");
+    assert!(message.contains("refused"), "{message}");
+}
+
+#[test]
+fn a_turn_that_times_out_in_an_outage_names_the_failure() {
+    let setup = setup(Some("go"));
+    let limits = Limits {
+        turn_max_s: 1,
+        ..limits()
+    };
+    let (mut worker, _) = provider_lost(&setup, limits, |_| {});
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["error"]["kind"], "turn_timeout");
+    let message = finished["data"]["error"]["message"].as_str().expect("text");
+    let start = "the turn ran longer than turn_max_s (1 s); the last provider attempt failed: ";
+    assert!(
+        message.starts_with(start) && message.contains("refused"),
+        "{message}"
+    );
+}
+
+#[test]
+fn an_interrupt_cuts_the_wait_for_a_connection_and_for_a_first_byte() {
+    let interrupted = |mut worker: Worker, sid: &str| {
+        let sent = Instant::now();
+        worker.request("i1", "session.interrupt", &json!({"session": sid}));
+        let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+        assert_eq!(finished["data"]["status"], "interrupted");
+        assert!(
+            sent.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            sent.elapsed()
+        );
+    };
+    let lost = setup(Some("go"));
+    let (mut worker, _) = provider_lost(&lost, limits(), |_| {});
+    let (retrying, _) = worker.until("a retry", is_event("provider.retrying"));
+    assert_eq!(retrying["data"]["delay_ms"], 5000);
+    interrupted(worker, &lost.sid);
+
+    let silent = setup(Some("go"));
+    let fake = FakeProvider::start([text("late").delay(LONG)]);
+    let mut worker = spawn(&silent);
+    worker.init(&init_for(&silent, &fake));
+    assert_eq!(fake.wait_requests(1, WAIT).len(), 1);
+    interrupted(worker, &silent.sid);
+}
+
+#[test]
+fn a_stream_longer_than_max_total_s_that_breaks_is_sent_again() {
+    let setup = setup(Some("go"));
+    let mut broken = anthropic_stream(&[Block::text(&["partial"])], "end_turn", TOKENS);
+    broken.truncate(4);
+    broken.push(Frame::pause(Duration::from_millis(1500)));
+    let fake = FakeProvider::start([Reply::sse(broken).cut_after(1 << 20), text("whole")]);
+    let retry = Retry {
+        max_total_s: 1,
+        ..Retry::default()
+    };
+    let mut worker = spawn_with(&setup, quick_retries(1));
+    worker.init(&init_retry(&setup, profile(&fake.base_url()), &retry));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
+fn a_stream_that_stalls_after_its_output_began_is_sent_again_three_times() {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start((0..6).map(|_| held(LONG)));
+    let mut worker = spawn_with(&setup, |command| {
+        quick_retries(1)(command);
+        command.env("CTX_AGENT_TEST_IDLE_MS", "100");
+    });
+    worker.init(&init_for(&setup, &fake));
+    let (finished, before) = worker.until("turn end", is_event("turn.finished"));
+    let message = finished["data"]["error"]["message"].as_str().expect("text");
+    assert!(
+        message.starts_with("after 4 attempts: the provider sent nothing"),
+        "{message}"
+    );
+    let retries = retry_events(&before);
+    assert_eq!(retries.len(), 3);
+    assert!(
+        retries
+            .iter()
+            .all(|r| r["reason"] == "idle_timeout" && r["discard_partial"] == true)
+    );
+}
+
+#[test]
+fn a_large_request_gets_time_to_upload_before_its_first_byte_is_due() {
+    let late = || text("late").delay(Duration::from_millis(700));
+    for (input, attempts) in [("go".to_owned(), 2), ("x".repeat(70_000), 1)] {
+        let setup = setup(Some(&input));
+        let fake = FakeProvider::start([late(), text("at once")]);
+        let mut worker = spawn_with(&setup, |command| {
+            quick_retries(1)(command);
+            command.env("CTX_AGENT_TEST_IDLE_MS", "300");
+        });
+        worker.init(&init_for(&setup, &fake));
+        let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+        assert_eq!(finished["data"]["status"], "completed", "{finished}");
+        assert_eq!(fake.requests().len(), attempts);
+    }
+}
+
+/// A device that boots with its clock behind: the resumed turn's requests
+/// fail on the certificate until the clock is set.
+#[test]
+fn a_turn_resumed_before_the_clock_is_set_goes_on_once_it_is() {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([held(LONG), text("resumed")]);
+    let mut first = spawn(&setup);
+    first.init(&init_for(&setup, &fake));
+    first.streaming();
+    first.kill();
+
+    let target = fake.base_url().trim_start_matches("http://").to_owned();
+    let front = TlsFront::early(target, 12);
+    let mut worker = spawn_with(&setup, |command| {
+        quick_retries(1)(command);
+        command.env("SSL_CERT_FILE", fixture("test-ca.pem"));
+    });
+    let https = profile(&format!("https://localhost:{}", front.port));
+    worker.init(&resume_frame(&setup, https));
+    let (finished, before) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let retries = retry_events(&before);
+    assert_eq!(retries.len(), 12);
+    assert!(retries.iter().all(|r| {
+        r["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("the system clock reads"))
+    }));
+}
+
 #[test]
 fn errors_that_are_not_retried_end_the_turn_by_class() {
     let refusal = Reply::sse([
@@ -1749,7 +1942,8 @@ fn a_thinking_mode_error_is_sent_again_once_with_the_mode_it_names() {
         retries,
         [
             json!({"type": "provider.retrying", "attempt": 2, "delay_ms": 0,
-                "reason": "thinking_mode", "discard_partial": false})
+                "reason": "thinking_mode", "discard_partial": false,
+                "message": "\"thinking.type.enabled\" is not supported for this model"})
         ]
     );
     let requests = fake.requests();
@@ -1994,28 +2188,39 @@ struct TlsFront {
 
 impl TlsFront {
     fn start(target: String) -> Self {
-        let certs: Vec<CertificateDer<'static>> =
-            CertificateDer::pem_file_iter(fixture("test-server-cert.pem"))
+        Self::early(target, 0)
+    }
+
+    /// The first `early` connections get a certificate that is valid from
+    /// the year 2100: the client's clock is behind until then.
+    fn early(target: String, early: usize) -> Self {
+        let config = |cert: &str| {
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(fixture(cert))
                 .expect("cert file")
                 .map(|c| c.expect("cert"))
                 .collect();
-        let key = PrivateKeyDer::from_pem_file(fixture("test-server-key.pem")).expect("key");
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("versions")
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server config");
-        let config = Arc::new(config);
+            let key = PrivateKeyDer::from_pem_file(fixture("test-server-key.pem")).expect("key");
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .expect("server config");
+            Arc::new(config)
+        };
+        let configs = [
+            config("test-server-cert.pem"),
+            config("test-server-cert-2100.pem"),
+        ];
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("a loopback port");
         let port = listener.local_addr().expect("address").port();
         thread::spawn(move || {
-            for stream in listener.incoming() {
+            for (at, stream) in listener.incoming().enumerate() {
                 let Ok(stream) = stream else {
                     return;
                 };
-                let config = Arc::clone(&config);
+                let config = Arc::clone(&configs[usize::from(at < early)]);
                 let target = target.clone();
                 thread::spawn(move || {
                     let Ok(conn) = ServerConnection::new(config) else {
@@ -3999,7 +4204,8 @@ fn a_model_that_turns_out_to_bind_thinking_gets_the_step_again_without_it() {
         retry_events(&frames),
         [
             json!({"type": "provider.retrying", "attempt": 2, "delay_ms": 0,
-                "reason": "thinking_mode", "discard_partial": false})
+                "reason": "thinking_mode", "discard_partial": false,
+                "message": "messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."})
         ]
     );
     let requests = fake.requests();
@@ -4191,7 +4397,8 @@ fn a_step_that_overflows_after_its_summarize_fails_the_turn() {
         retries,
         [
             json!({"type": "provider.retrying", "attempt": 2, "delay_ms": 0,
-                "reason": "context_overflow", "discard_partial": false})
+                "reason": "context_overflow", "discard_partial": false,
+                "message": "prompt is too long: 40000 tokens > 32768 maximum"})
         ]
     );
     let logs = data_of(&frames, "log");
@@ -4371,7 +4578,8 @@ fn an_overflowed_summary_request_is_sent_again_with_half_its_span() {
         retry_events(&frames),
         [
             json!({"type": "provider.retrying", "attempt": 2, "delay_ms": 0,
-                "reason": "context_overflow", "discard_partial": false})
+                "reason": "context_overflow", "discard_partial": false,
+                "message": "prompt is too long: 40000 tokens > 32768 maximum"})
         ]
     );
     let requests = fake.requests();
