@@ -1073,10 +1073,8 @@ fn no_capture_line_degrades() {
                 ..spec(None)
             };
             for message in warnings(&parse_turn(&spec, &name).0) {
-                // The app-server's error reports stay on the log whole.
                 assert!(
-                    !message.contains("unrecognized engine output")
-                        || message.contains(r#""method":"error""#),
+                    !message.contains("unrecognized engine output"),
                     "a line in {name} degraded: {message}"
                 );
             }
@@ -3865,7 +3863,7 @@ fn a_transient_error_notification_flags_on_its_usage_limit_copy_alone() {
         let line = serde_json::json!({
             "method": "error",
             "params": {
-                "error": {"message": message, "codexErrorInfo": "other"},
+                "error": {"message": message, "codexErrorInfo": null},
                 "willRetry": true,
                 "threadId": "th-1",
                 "turnId": "tu-1",
@@ -3881,6 +3879,78 @@ fn a_transient_error_notification_flags_on_its_usage_limit_copy_alone() {
             .expect("the copy arms the rate-limit policy");
         assert_eq!(signal.detail, message);
     }
+}
+
+/// A provider that refuses a request can quote it, and with it any text.
+#[test]
+fn an_error_counts_as_a_limit_by_its_type_or_by_how_its_text_starts() {
+    const CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
+    const QUOTA: &str = "Quota exceeded. Check your plan and billing details.";
+    const SPEND: &str = "Your API key has reached its spend limit.";
+    let untyped = json!({"httpConnectionFailed": {"httpStatusCode": null}});
+    let compaction = |text: &str| format!("Error running remote compact task: {text}");
+    let quoted = |text: &str| format!("Invalid input[3]: '{text}'");
+    let body = |text: &str| json!({"error": {"message": text}}).to_string();
+    for (text, info, limited) in [
+        (quoted(CAPACITY), None, false),
+        (quoted(QUOTA), None, false),
+        (quoted(SPEND), None, false),
+        (quoted("rate limit exceeded: x"), Some(&untyped), false),
+        (
+            quoted("exceeded retry limit, last status: 429"),
+            None,
+            false,
+        ),
+        (body(CAPACITY), None, false),
+        (compaction(&body(QUOTA)), None, false),
+        (CAPACITY.to_owned(), Some(&json!("other")), false),
+        (QUOTA.to_owned(), Some(&json!("modelNotFound")), false),
+        (CAPACITY.to_owned(), None, true),
+        (QUOTA.to_owned(), None, true),
+        (SPEND.to_owned(), None, true),
+        (SPEND.to_owned(), Some(&untyped), true),
+        (compaction(CAPACITY), None, true),
+        (compaction("rate limit exceeded: slow down"), None, true),
+        (compaction(QUOTA), Some(&untyped), true),
+    ] {
+        // Only the app-server sends a type.
+        let mut drive = started_drive();
+        let error = json!({"message": text, "codexErrorInfo": info});
+        drive.feed_line(&failed_turn(&error.to_string()));
+        let mut outcomes = vec![("app-server", Box::new(drive).finish())];
+        if info.is_none() {
+            let failed = json!({"type": "turn.failed", "error": {"message": text}});
+            outcomes.push(("exec", parse_lines(&[&failed.to_string()]).1));
+        }
+        for (drive, outcome) in outcomes {
+            assert_eq!(outcome.end, Some(TurnEnd::Failed), "{drive}: {text}");
+            assert_eq!(
+                outcome.rate_limit.is_some() || outcome.overload.is_some(),
+                limited,
+                "{drive}: {text} as {info:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_error_report_that_says_nothing_stays_on_the_log() {
+    for params in [
+        json!({"threadId": "th-1", "willRetry": false}),
+        json!({"threadId": "th-1", "willRetry": true}),
+        json!({"threadId": "th-1", "error": {"codexErrorInfo": {"other": {}}}}),
+    ] {
+        let line = json!({"method": "error", "params": params}).to_string();
+        let events = started_drive().feed_line(&line);
+        assert!(warnings(&events)[0].contains(&line), "{events:?}");
+    }
+    let typed = json!({"threadId": "th-1", "error": {"codexErrorInfo": "modelNotFound"}});
+    let line = json!({"method": "error", "params": typed}).to_string();
+    let events = started_drive().feed_line(&line);
+    assert!(
+        matches!(&events[..], [Event::Log(log)] if log.message == "codex turn failed: modelNotFound"),
+        "{events:?}"
+    );
 }
 
 /// An async message whose question form repeats an option label, so it
@@ -3990,17 +4060,90 @@ fn an_ordinary_message_wins_over_an_unmapped_async_one_in_either_order() {
 
 const RETRIED_RATE_LIMIT: &str = r#"{"method":"error","params":{"error":{"message":"rate limit exceeded: Rate limit reached for requests","codexErrorInfo":"rateLimitExceeded"},"willRetry":true,"threadId":"th-1","turnId":"tu-1"}}"#;
 
+/// A turn that fails for another reason than the one codex was waiting out.
 #[test]
-fn a_retried_rate_limit_error_does_not_flag_the_turn() {
+fn a_retried_rate_limit_error_does_not_label_a_later_failure() {
     let mut parser = started_drive();
     parser.feed_line(RETRIED_RATE_LIMIT);
     assert!(!parser.turn_over(), "a retried error does not end the turn");
+    parser.feed_line(&failed_turn(
+        r#"{"message":"The model `x` does not exist","codexErrorInfo":"modelNotFound"}"#,
+    ));
     let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, None);
-    assert_eq!(
-        outcome.rate_limit, None,
-        "a retry that succeeds must not label a later failure"
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.rate_limit, None);
+}
+
+/// The app-server's report of a failed request.
+fn error_report(report: &str, info: &str, cause: Option<&str>) -> String {
+    let info: serde_json::Value = serde_json::from_str(info).unwrap();
+    json!({
+        "method": "error",
+        "params": {
+            "error": {"message": report, "codexErrorInfo": info, "additionalDetails": cause},
+            "willRetry": cause.is_some(),
+            "threadId": "th-1",
+            "turnId": "tu-1",
+        },
+    })
+    .to_string()
+}
+
+#[test]
+fn a_wait_ends_with_new_output_of_the_model_and_nothing_else() {
+    let item = |phase: &str, kind: &str, id: &str| {
+        json!({
+            "method": format!("item/{phase}"),
+            "params": {"threadId": "th-1", "turnId": "tu-1", "item": {"type": kind, "id": id}},
+        })
+        .to_string()
+    };
+    let usage = |thread: &str, turn: &str| {
+        let total = json!({"totalTokens": 12, "inputTokens": 10, "outputTokens": 2});
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {"threadId": thread, "turnId": turn, "tokenUsage": {"total": total}},
+        })
+        .to_string()
+    };
+    let limited = error_report(
+        "Reconnecting... 1/5",
+        r#"{"responseStreamDisconnected":{"httpStatusCode":429}}"#,
+        Some("exceeded retry limit, last status: 429 Too Many Requests"),
     );
+    let dropped = error_report(
+        "Reconnecting... 2/5",
+        r#"{"responseStreamDisconnected":{"httpStatusCode":null}}"#,
+        Some("stream disconnected before completion: error sending request"),
+    );
+    let refused = error_report("The model `x` does not exist", r#""modelNotFound""#, None);
+    for (what, line, waits) in [
+        ("the same report", limited.clone(), true),
+        (
+            "the end of a running command",
+            item("completed", "commandExecution", "call_1"),
+            true,
+        ),
+        ("a steer", item("started", "userMessage", "um-2"), true),
+        ("the usage of a child", usage("ch-1", "tu-9"), true),
+        ("a retry for another reason", dropped, false),
+        ("a final error", refused, false),
+        ("reasoning", item("started", "reasoning", "rs-1"), false),
+        ("a message", item("started", "agentMessage", "m-1"), false),
+        (
+            "a new command",
+            item("started", "commandExecution", "call_2"),
+            false,
+        ),
+        ("the usage of the request", usage("th-1", "tu-1"), false),
+    ] {
+        let mut parser = started_drive();
+        parser.feed_line(&item("started", "commandExecution", "call_1"));
+        parser.feed_line(&limited);
+        parser.feed_line(&line);
+        let limit = Box::new(parser).finish().rate_limit;
+        assert_eq!(limit.is_some(), waits, "{what}");
+    }
 }
 
 #[test]

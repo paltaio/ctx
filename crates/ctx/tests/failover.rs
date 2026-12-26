@@ -417,6 +417,48 @@ async fn a_failover_waits_for_the_other_turns_and_then_runs_under_the_fallback()
     assert_eq!(mounted, ["default", "default", "backup", "backup"]);
 }
 
+/// A codex process that dies while it waits out a provider's `Retry-After`
+/// never said that the turn failed.
+#[tokio::test]
+async fn a_codex_wait_cut_short_is_held_until_the_switch() {
+    let turn = |frames: &[&str]| {
+        let mut script = vec![
+            r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#,
+            r#"{"id":3,"result":{"turn":{"id":"tu-1"}}}"#,
+        ];
+        script.extend_from_slice(frames);
+        lines(&script)
+    };
+    let text = |text: &str| {
+        format!(
+            r#"{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","id":"m-1","text":"{text}"}}}}}}"#
+        )
+    };
+    let ended =
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#;
+    let waiting = r#"{"method":"error","params":{"error":{"message":"Reconnecting... 1/5","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":429}},"additionalDetails":"exceeded retry limit, last status: 429 Too Many Requests"},"willRetry":true}}"#;
+    let scripts = [
+        turn(&[&text("root"), &gate_line("root"), ended]),
+        turn(&[waiting, "#exit 1"]),
+        turn(&[&text("helped"), ended]),
+        turn(&[&text("noted"), ended]),
+    ];
+    let world = World::new(&[ScriptEngine::app_server(&scripts)]);
+    let sid = world.rooted(create_spec("orchestrate")).await;
+    world.spawn(&sid, spawn_spec("help out")).await;
+    let row = world.waits_for(&sid, "a2", "failover").await;
+    assert_eq!(row.retry.unwrap().charged_s, 0);
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(world.prompts(0), ["orchestrate", "help out"]);
+
+    world.runner.open_gate("root");
+    let events = wait_state(&world.store, &sid, SessionState::Completed).await;
+    assert_eq!(limits(&events).len(), 1);
+    assert_eq!(switches(&events), [("fake", "backup")]);
+    let mounted = world.container.profiles();
+    assert_eq!(mounted, ["default", "default", "backup", "backup"]);
+}
+
 #[tokio::test]
 async fn a_limit_under_the_fallback_profile_is_waited_out() {
     let later = unix_now() + 3600;

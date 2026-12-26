@@ -1997,9 +1997,19 @@ pub struct CodexParser {
     /// Whether the turn resumes a thread with no stored totals and has
     /// not logged that yet.
     note_missing_baseline: bool,
+    /// The limit that codex waits out before it repeats a request, with its
+    /// text. It counts only for a turn that ends during that wait.
+    waiting: Option<(Limit, String)>,
     /// A fixed clock in unix seconds for reading a usage-limit reset;
     /// `None` reads the wall clock.
     now: Option<i64>,
+}
+
+/// What a provider failure asks the session to wait for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Rate,
+    Capacity,
 }
 
 /// Which item envelope a line carried; `item.updated` reads as a
@@ -2035,7 +2045,7 @@ impl TurnParser for CodexParser {
                 Vec::new()
             }
             Some("turn.completed") => {
-                self.outcome.end = Some(TurnEnd::Completed);
+                self.settle(TurnEnd::Completed);
                 let usage = record.get("usage").and_then(Value::as_object);
                 usage.map_or_else(Vec::new, |usage| {
                     self.on_thread_totals(token_usage(
@@ -2048,16 +2058,15 @@ impl TurnParser for CodexParser {
                 let message = record
                     .get("error")
                     .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .map(decode_error_message);
-                self.fail(message)
+                    .and_then(Value::as_str);
+                self.fail(message, None)
             }
             Some("error") => {
-                let message = record
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(decode_error_message);
-                self.fail(message)
+                let message = record.get("message").and_then(Value::as_str);
+                match message.and_then(retry_report) {
+                    Some((report, cause)) => self.on_retry(report, cause, None),
+                    None => self.fail(message, None),
+                }
             }
             Some("item.started" | "item.updated") => {
                 match record.get("item").and_then(Value::as_object) {
@@ -2167,7 +2176,36 @@ impl CodexParser {
         self.outcome.overload = Some(OverloadSignal { detail });
     }
 
-    fn into_outcome(self) -> TurnOutcome {
+    fn flag(&mut self, limit: Limit, detail: String) {
+        match limit {
+            Limit::Rate => self.flag_rate_limit(detail),
+            Limit::Capacity => self.flag_overload(detail),
+        }
+    }
+
+    /// Codex reported how the turn ended, so no wait of its own counts.
+    fn settle(&mut self, end: TurnEnd) {
+        self.waiting = None;
+        self.outcome.end = Some(end);
+    }
+
+    /// Codex repeats a request that failed for `cause`, after a wait it
+    /// does not state and that can outlast the stall timeout. Each report
+    /// replaces the one before it.
+    fn on_retry(&mut self, report: &str, cause: &str, info: Option<&Value>) -> Vec<Event> {
+        let text = decode_error_message(cause);
+        let message = format!("codex: {report} ({text})");
+        self.waiting = limit_in(info, cause).map(|limit| (limit, text));
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message,
+        })]
+    }
+
+    fn into_outcome(mut self) -> TurnOutcome {
+        if let Some((limit, detail)) = self.waiting.take() {
+            self.flag(limit, detail);
+        }
         let mut outcome = self.outcome;
         // Codex also logs a thread as not found when it stops and can no
         // longer record it. A thread the stream opened was there to resume.
@@ -2178,28 +2216,34 @@ impl CodexParser {
         outcome
     }
 
-    /// Ends the turn failed on an engine-reported error: logs the decoded
-    /// message once across the `error`/`turn.failed` pair, and flags a
-    /// failure whose text names a lost engine session, a reached usage
-    /// limit, or a model at capacity.
-    fn fail(&mut self, message: Option<String>) -> Vec<Event> {
-        self.outcome.end = Some(TurnEnd::Failed);
-        let Some(message) = message else {
+    /// Ends the turn failed on an engine-reported error.
+    fn fail(&mut self, message: Option<&str>, info: Option<&Value>) -> Vec<Event> {
+        self.settle(TurnEnd::Failed);
+        self.on_failure(message, info)
+    }
+
+    /// Reads an error that codex does not retry: logs the decoded message
+    /// once across the reports of one failure, and flags one that names a
+    /// lost engine session, a reached limit, or a provider at capacity.
+    /// `info` is its typed `codexErrorInfo`, which stands in for a missing
+    /// message.
+    fn on_failure(&mut self, message: Option<&str>, info: Option<&Value>) -> Vec<Event> {
+        self.waiting = None;
+        let Some(raw) = message.or_else(|| info.and_then(Value::as_str)) else {
             return Vec::new();
         };
-        if is_lost_session(&message) {
+        if is_lost_session(raw) {
             self.outcome.lost_session = true;
         }
         // An exec turn that fails reports no usage, so its text is the only
         // sign of the reset. A compaction at the provider that does not fit
         // has a prefix in front of the text and resets nothing.
-        if message.starts_with(CONTEXT_WINDOW_FULL) {
+        if raw.starts_with(CONTEXT_WINDOW_FULL) {
             self.on_counters_reset();
         }
-        if message.contains(MODEL_AT_CAPACITY) {
-            self.flag_overload(message.clone());
-        } else if is_rate_limit_text(&message) {
-            self.flag_rate_limit(message.clone());
+        let message = decode_error_message(raw);
+        if let Some(limit) = limit_in(info, raw) {
+            self.flag(limit, message.clone());
         }
         if self.fatal_logged.as_deref() == Some(message.as_str()) {
             return Vec::new();
@@ -2214,7 +2258,17 @@ impl CodexParser {
 
     fn on_item(&mut self, item: &Map<String, Value>, line: &str, phase: ItemPhase) -> Vec<Event> {
         let id = item.get("id").and_then(Value::as_str).unwrap_or("");
-        match item.get("type").and_then(Value::as_str) {
+        let kind = item.get("type").and_then(Value::as_str);
+        // Anything new from the model means that its request went through. A
+        // call that ran before the wait can end during it.
+        if !matches!(
+            kind,
+            None | Some("error" | "sub_agent_activity" | "hook_prompt" | "function_call_output")
+        ) && !self.tools_started.iter().any(|seen| seen == id)
+        {
+            self.waiting = None;
+        }
+        match kind {
             Some("agent_message") => {
                 if phase == ItemPhase::Started {
                     return Vec::new();
@@ -2773,19 +2827,16 @@ impl CodexAppServerParser {
 
     /// Ends the turn failed and over: the server stays up after an
     /// error, so the caller must still shut it down.
-    fn fatal(&mut self, message: Option<String>) -> Vec<Event> {
+    fn fatal(&mut self, message: Option<&str>, info: Option<&Value>) -> Vec<Event> {
         self.over = true;
-        self.exec.fail(message)
+        self.exec.fail(message, info)
     }
 
     /// One JSON-RPC response, matched to the request ctx wrote by its
     /// deterministic id.
     fn on_response(&mut self, id: u64, record: &Map<String, Value>, line: &str) -> Vec<Event> {
         if let Some(error) = record.get("error") {
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .map(decode_error_message);
+            let message = error.get("message").and_then(Value::as_str);
             return match id {
                 // A rejected inject is the accept-time race resolving:
                 // the target's turn ended first. Steer is best-effort,
@@ -2800,12 +2851,12 @@ impl CodexAppServerParser {
                 // server down instead of letting the turn burn on.
                 INTERRUPT_REQ_ID => {
                     self.over = true;
-                    self.exec.outcome.end = Some(TurnEnd::Interrupted);
+                    self.exec.settle(TurnEnd::Interrupted);
                     vec![Event::Log(Log {
                         level: "warn".to_owned(),
                         message: format!(
                             "codex turn/interrupt failed: {}; ending the turn",
-                            message.unwrap_or_default()
+                            decode_error_message(message.unwrap_or_default())
                         ),
                     })]
                 }
@@ -2819,14 +2870,14 @@ impl CodexAppServerParser {
                         &thread,
                         &format!(
                             "codex thread/inject_items failed: {}",
-                            message.unwrap_or_default()
+                            decode_error_message(message.unwrap_or_default())
                         ),
                     )
                 }
                 // Handshake, thread, and turn/start failures end the
                 // turn; a lost thread on resume rides the same text
                 // classifier as the exec path.
-                _ => self.fatal(message),
+                _ => self.fatal(message, None),
             };
         }
         let result = record.get("result");
@@ -2839,7 +2890,7 @@ impl CodexAppServerParser {
                     .and_then(Value::as_str)
                     .filter(|t| !t.is_empty())
                 else {
-                    return self.fatal(Some("thread response carried no id".to_owned()));
+                    return self.fatal(Some("thread response carried no id"), None);
                 };
                 self.exec.outcome.engine_session = Some(thread.to_owned());
                 let Some(CarryInject::Owed(carry)) = self.inject.take() else {
@@ -2969,26 +3020,7 @@ impl CodexAppServerParser {
             }
             "turn/completed" => self.on_turn_completed(params),
             "turn/failed" => self.fail_error(params.and_then(|p| p.get("error")), None),
-            // A server error report: transient when `willRetry` (the
-            // server retries and the turn keeps running), with a
-            // terminal failure still arriving via `turn/completed`.
-            // Only the limit and capacity classification is consumed
-            // here - it flags the turn for the rate-limit policy or the
-            // capacity backoff - and the frame otherwise rides the
-            // degraded path like any shape the session does not consume.
-            "error" => {
-                let error = params.and_then(|p| p.get("error"));
-                let message = error
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .map(decode_error_message);
-                let will_retry = params
-                    .and_then(|p| p.get("willRetry"))
-                    .and_then(Value::as_bool)
-                    == Some(true);
-                self.classify_error(error, message.as_deref(), will_retry);
-                vec![degraded(line)]
-            }
+            "error" => self.on_error_report(params, line),
             "account/rateLimits/updated" => self.on_rate_limits(params),
             "configWarning" => warning_log(params, "summary", line),
             "warning" => warning_log(params, "message", line),
@@ -3061,6 +3093,7 @@ impl CodexAppServerParser {
         let total = usage.get("total").and_then(Value::as_object);
         match total {
             Some(total) if turn.is_some() && turn == self.turn.as_deref() => {
+                self.exec.waiting = None;
                 self.exec.on_thread_totals(token_usage(
                     total,
                     ["inputTokens", "cachedInputTokens", "outputTokens"],
@@ -3081,66 +3114,51 @@ impl CodexAppServerParser {
         match status {
             "completed" => {
                 self.over = true;
-                self.exec.outcome.end = Some(TurnEnd::Completed);
+                self.exec.settle(TurnEnd::Completed);
                 Vec::new()
             }
             "interrupted" => {
                 self.over = true;
-                self.exec.outcome.end = Some(TurnEnd::Interrupted);
+                self.exec.settle(TurnEnd::Interrupted);
                 Vec::new()
             }
             other => self.fail_error(
                 turn.and_then(|t| t.get("error")),
-                Some(format!("turn ended with status {other:?}")),
+                Some(&format!("turn ended with status {other:?}")),
             ),
         }
     }
 
-    /// Ends the turn failed on the engine's error object; a usage-limit
-    /// classification flags the turn with the rate-limit signal and a
-    /// capacity one with the overload signal. The typed classification
-    /// runs after the message copy's, so the type decides.
-    fn fail_error(&mut self, error: Option<&Value>, fallback: Option<String>) -> Vec<Event> {
+    /// A failed request: codex repeats it when `willRetry`, and else ends
+    /// the turn with a `turn/completed` that repeats the error.
+    fn on_error_report(&mut self, params: Option<&Map<String, Value>>, line: &str) -> Vec<Event> {
+        let error = params.and_then(|p| p.get("error"));
+        let text = |key| error.and_then(|e| e.get(key)).and_then(Value::as_str);
+        let info = error.and_then(|e| e.get("codexErrorInfo"));
+        let message = text("message").or_else(|| info.and_then(Value::as_str));
+        let Some(message) = message else {
+            return vec![degraded(line)];
+        };
+        if params
+            .and_then(|p| p.get("willRetry"))
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return self.exec.on_failure(Some(message), info);
+        }
+        match text("additionalDetails") {
+            Some(cause) => self.exec.on_retry(message, cause, info),
+            None => self.exec.on_retry("Reconnecting", message, info),
+        }
+    }
+
+    /// Ends the turn failed on the engine's error object.
+    fn fail_error(&mut self, error: Option<&Value>, fallback: Option<&str>) -> Vec<Event> {
         let message = error
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
-            .map(decode_error_message)
             .or(fallback);
-        let events = self.fatal(message.clone());
-        self.classify_error(error, message.as_deref(), false);
-        events
-    }
-
-    /// Flags the turn when an error object names a model at capacity or
-    /// a reached usage or rate limit, by its typed `codexErrorInfo` or
-    /// its message copy. A `serverOverloaded` the server will retry flags
-    /// nothing, and one it will not flags the overload signal alone. A
-    /// `rateLimitExceeded` the server will retry flags neither by type
-    /// nor by its "rate limit exceeded: " copy: the retry may succeed,
-    /// and a later failure that exhausts the retries reports it again.
-    fn classify_error(&mut self, error: Option<&Value>, message: Option<&str>, will_retry: bool) {
-        let info = error
-            .and_then(|e| e.get("codexErrorInfo"))
-            .and_then(Value::as_str);
-        if info == Some("serverOverloaded") {
-            if !will_retry {
-                let detail = message.unwrap_or(MODEL_AT_CAPACITY).to_owned();
-                self.exec.flag_overload(detail);
-            }
-            return;
-        }
-        let typed = match info {
-            Some("usageLimitExceeded") => true,
-            Some("rateLimitExceeded") => !will_retry,
-            _ => false,
-        };
-        let copy = message.is_some_and(|m| {
-            is_usage_limit_text(m) || (!will_retry && m.starts_with(RATE_LIMIT_EXCEEDED))
-        });
-        if typed || copy {
-            let detail = message.map_or_else(|| "usage limit exceeded".to_owned(), str::to_owned);
-            self.exec.flag_rate_limit(detail);
-        }
+        self.fatal(message, error.and_then(|e| e.get("codexErrorInfo")))
     }
 
     /// A rolling rate-limit snapshot: a routine usage update carries
@@ -3929,53 +3947,122 @@ fn is_lost_session(message: &str) -> bool {
             .any(|needle| message.contains(needle))
 }
 
-/// The prefix of the engine's provider rate-limit failure copy.
-const RATE_LIMIT_EXCEEDED: &str = "rate limit exceeded: ";
+/// What codex puts in front of the text of an error that did not come from
+/// a request of the turn itself: the compaction at the provider, and the
+/// websocket it gives up.
+const ERROR_PREFIXES: [&str; 2] = [
+    "Error running remote compact task: ",
+    "Falling back from WebSockets to HTTPS transport. ",
+];
 
-/// The leading sentence of the engine's model-at-capacity failure copy,
-/// "Selected model is at capacity. Please try a different model.".
-const MODEL_AT_CAPACITY: &str = "Selected model is at capacity";
+/// Splits an engine text into its [`ERROR_PREFIXES`] entry, if it has one,
+/// and the error.
+fn split_prefix(text: &str) -> (&str, &str) {
+    let prefix = ERROR_PREFIXES.iter().find(|p| text.starts_with(**p));
+    text.split_at(prefix.map_or(0, |p| p.len()))
+}
+
+/// How the engine's texts for a provider at capacity start.
+const AT_CAPACITY: [&str; 3] = [
+    "Selected model is at capacity",
+    "Policy-restricted capacity is unavailable",
+    "unexpected status 529",
+];
+
+/// How the engine's texts for a reached limit start: a usage limit with
+/// either apostrophe, the workspace credits and spend cap, a quota-coded
+/// 429, a provider rate limit, and a retry run exhausted by 429s.
+const LIMIT_REACHED: [&str; 7] = [
+    "You've hit your usage limit",
+    "You\u{2019}ve hit your usage limit",
+    "Your workspace is out of credits",
+    "You hit your spend cap",
+    "Quota exceeded. Check your plan and billing details.",
+    "rate limit exceeded: ",
+    "exceeded retry limit, last status: 429",
+];
+
+/// The limit an engine error names. A typed `codexErrorInfo`, which only
+/// the app-server sends, decides by itself; one that holds an HTTP status
+/// decides by that, and without one the text does. A text counts by how it
+/// starts, since a provider's own message can quote any other. A 503 that
+/// names no capacity is a plain failure.
+fn limit_in(info: Option<&Value>, text: &str) -> Option<Limit> {
+    match info.and_then(Value::as_str) {
+        Some("serverOverloaded" | "policyCapacityUnavailable") => return Some(Limit::Capacity),
+        Some(
+            "usageLimitExceeded"
+            | "rateLimitExceeded"
+            | "organizationSpendLimitExceeded"
+            | "projectSpendLimitExceeded"
+            | "apiKeySpendLimitExceeded"
+            | "gatewaySpendLimitExceeded",
+        ) => return Some(Limit::Rate),
+        Some(_) => return None,
+        None => {}
+    }
+    let status = info
+        .and_then(Value::as_object)
+        .and_then(|info| info.values().next())
+        .and_then(|cause| cause.get("httpStatusCode"))
+        .and_then(Value::as_u64);
+    match status {
+        Some(429) => return Some(Limit::Rate),
+        Some(529) => return Some(Limit::Capacity),
+        _ => {}
+    }
+    let (_, text) = split_prefix(text);
+    let starts = |copies: &[&str]| copies.iter().any(|copy| text.starts_with(copy));
+    if starts(&AT_CAPACITY) {
+        Some(Limit::Capacity)
+    } else {
+        let spend = text.starts_with("Your API ") && text.contains(" has reached its spend limit");
+        (spend || starts(&LIMIT_REACHED)).then_some(Limit::Rate)
+    }
+}
+
+/// The parts of an exec `error` event that reports a repeated request:
+/// `Reconnecting... <n>/<of>` and, in brackets, the cause. The turn goes
+/// on.
+fn retry_report(message: &str) -> Option<(&str, &str)> {
+    let (report, cause) = message.split_once(" (")?;
+    let cause = cause.strip_suffix(')')?;
+    report
+        .starts_with("Reconnecting... ")
+        .then_some((report, cause))
+}
 
 /// The start of the engine's copy for a request that does not fit the
 /// context window.
 const CONTEXT_WINDOW_FULL: &str = "Codex ran out of room in the model's context window";
-
-/// Whether an engine error text carries the backend's usage-limit copy
-/// or a provider rate-limit failure.
-fn is_rate_limit_text(error: &str) -> bool {
-    error.starts_with(RATE_LIMIT_EXCEEDED) || is_usage_limit_text(error)
-}
-
-/// Whether an engine error text carries the backend's usage-limit copy:
-/// the "You've hit your usage limit" family with either apostrophe, the
-/// workspace credits/spend-cap variants, a quota-coded 429, or a retry
-/// run exhausted by 429s.
-fn is_usage_limit_text(error: &str) -> bool {
-    error.contains("You've hit your usage limit")
-        || error.contains("You\u{2019}ve hit your usage limit")
-        || error.contains("Your workspace is out of credits")
-        || error.contains("You hit your spend cap")
-        || error.contains("Quota exceeded. Check your plan and billing details.")
-        || error.contains("exceeded retry limit, last status: 429")
-}
 
 /// Month abbreviations as the usage-limit copy spells them, lowercased.
 const MONTHS: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
 ];
 
-/// The reset a usage-limit copy states after "try again at " (any
-/// case), up to a `.` or the end of the text, as unix seconds: `H:MM AM`
-/// on `now`'s UTC date, or `Mon D[st|nd|rd|th], YYYY H:MM AM`, read as
-/// UTC. Codex prints the time without its seconds, so the reset is the
-/// end of the stated minute. Any other shape, a date its month does not
-/// have, or a reset at or before `now` yields none.
+/// The reset a limit's copy states after "try again at " (any case), up
+/// to a `.` or the end of the text, as unix seconds. All forms are read as
+/// UTC: `H:MM AM` on `now`'s date, `Mon D[st|nd|rd|th], YYYY H:MM AM`, and
+/// `YYYY-MM-DD HH:MM:SS UTC`. The first two leave out the seconds, so
+/// their reset is the end of the stated minute; codex rounds the third up
+/// to a whole second. Any other shape, a date its month does not have, or a reset at or
+/// before `now` yields none, and the session picks the wait. A later one is
+/// taken as stated however far away it is.
 fn retry_reset(text: &str, now: i64) -> Option<i64> {
     let text = text.to_ascii_lowercase();
     let (_, after) = text.split_once("try again at ")?;
     let stamp = after.split_once('.').map_or(after, |(stamp, _)| stamp);
-    let instant = match stamp.split(' ').collect::<Vec<_>>()[..] {
-        [clock, meridiem] => now.div_euclid(86_400) * 86_400 + clock_secs(clock, meridiem)?,
+    let reset = match stamp.split(' ').collect::<Vec<_>>()[..] {
+        [clock, meridiem] => now.div_euclid(86_400) * 86_400 + clock_secs(clock, meridiem)? + 60,
+        [date, clock, "utc"] => {
+            let [year, month, day] = numbers(date, '-', [4, 2, 2])?;
+            let [hour, minute, second] = numbers(clock, ':', [2, 2, 2])?;
+            if hour > 23 || minute > 59 || second > 59 {
+                return None;
+            }
+            date_secs(year, month, day)? + hour * 3_600 + minute * 60 + second
+        }
         [month, day, year, clock, meridiem] => {
             let month = (1..).zip(MONTHS).find(|(_, m)| *m == month)?.0;
             let day = day.strip_suffix(',')?;
@@ -3985,15 +4072,28 @@ fn retry_reset(text: &str, now: i64) -> Option<i64> {
                 .unwrap_or(day);
             let day = digits(day, 1..=2)?;
             let year = digits(year, 4..=4)?;
-            if !(1..=days_in_month(year, month)).contains(&day) {
-                return None;
-            }
-            days_from_civil(year, month, day) * 86_400 + clock_secs(clock, meridiem)?
+            date_secs(year, month, day)? + clock_secs(clock, meridiem)? + 60
         }
         _ => return None,
     };
-    let reset = instant + 60;
     (reset > now).then_some(reset)
+}
+
+/// The start of a Gregorian day in unix seconds; `None` for one its month
+/// does not have.
+fn date_secs(year: i64, month: i64, day: i64) -> Option<i64> {
+    ((1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day))
+        .then(|| days_from_civil(year, month, day) * 86_400)
+}
+
+/// Three numbers of the given widths with `by` between them.
+fn numbers(text: &str, by: char, widths: [usize; 3]) -> Option<[i64; 3]> {
+    let mut parts = text.split(by);
+    let mut found = [0; 3];
+    for (number, width) in found.iter_mut().zip(widths) {
+        *number = digits(parts.next()?, width..=width)?;
+    }
+    parts.next().is_none().then_some(found)
 }
 
 /// Seconds into the day of a lowercased 12-hour `H:MM` and `am`/`pm`.
@@ -4545,6 +4645,33 @@ mod tests {
             Some(1_791_201_660)
         );
         assert_eq!(retry_reset("Try again at 12:00 PM.", NOW + 60), None);
+    }
+
+    #[test]
+    fn retry_reset_reads_a_utc_timestamp() {
+        const COPY: &str = "exceeded retry limit, last status: 429 Too Many Requests. \
+                            Try again at 2026-12-25 02:59:15 UTC.";
+        let reset = 1_798_167_555;
+        assert_eq!(retry_reset(COPY, reset - 60), Some(reset));
+        assert_eq!(retry_reset(COPY, reset - 1), Some(reset));
+        // One in the past is none, and the session picks the wait.
+        assert_eq!(retry_reset(COPY, reset), None);
+        // One far away is taken as stated.
+        let far = "Try again at 9999-12-31 23:59:59 UTC.";
+        assert_eq!(retry_reset(far, reset), Some(253_402_300_799));
+        for text in [
+            // A time of day without a date could be on either side of
+            // midnight.
+            "Try again at 02:59:15 UTC.",
+            "Try again at 2026-12-25 02:59:15.",
+            "Try again at 2026-12-25 02:59 UTC.",
+            "Try again at 2026-12-25 24:00:00 UTC.",
+            "Try again at 2026-02-29 02:59:15 UTC.",
+            "Try again at 2026-13-01 02:59:15 UTC.",
+            "Try again at 2026-00-01 02:59:15 UTC.",
+        ] {
+            assert_eq!(retry_reset(text, 0), None, "{text}");
+        }
     }
 
     #[test]

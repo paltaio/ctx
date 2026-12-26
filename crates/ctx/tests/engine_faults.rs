@@ -1,0 +1,352 @@
+//! What a session makes of a turn whose provider or network fails, on
+//! every way an engine runs a turn. The streams are captures of the engine
+//! against a failing provider. They play through the engine's own parser
+//! and end as the engine did: with its exit code, or silent until the
+//! stall timeout.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ctx::engine::codex::CodexEngine;
+use ctx::engine::{Engine, ProfileAuth};
+use ctx::harness::HarnessConfig;
+use ctx::session::ManagerConfig;
+use ctx::wire::{
+    AgentStatus, Caps, EngineDeathPolicy, Event, Policies, RateLimited, RateLimitedAction,
+};
+use futures_util::future::join_all;
+use serde::Deserialize;
+use serde_json::Value;
+
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
+#[path = "common/turn.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_turn;
+
+use common_fake::{Rig, ScriptEngine, create_spec, rig_with, wait_until};
+
+/// How long a turn may stay silent here: longer than a loaded machine takes
+/// to start one.
+const STALL: Duration = Duration::from_secs(3);
+
+/// One way an engine runs a turn.
+struct Drive {
+    name: &'static str,
+    /// The captures: one JSON object per case.
+    faults: &'static str,
+    /// An engine that parses its turns as this drive does.
+    engine: fn(&[String]) -> Arc<ScriptEngine>,
+    /// What the session makes of each case.
+    expected: &'static [(End, &'static [&'static str])],
+}
+
+/// How the session settles a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Completed,
+    /// It waits for a rate, usage, or spend limit.
+    Limited,
+    /// It waits for a provider at capacity.
+    Overloaded,
+    /// An engine death, which the session resumes at once.
+    Died,
+}
+
+const CODEX_LIMITS: &[&str] = &[
+    "usage_reset_far",
+    "usage_noreset",
+    "quota",
+    "credit",
+    "org_spend",
+    "proj_spend",
+    "key_spend",
+    "h429",
+    "h429_ra",
+    "s_rate",
+    "slow503",
+    // The compaction that a login profile gets runs at the provider, and
+    // its errors have a prefix of their own.
+    "compact_429",
+    "compact_rate",
+    // Codex is still waiting for a `Retry-After` as the turn stalls.
+    "h429_ra_long",
+    "h429_mid_long",
+];
+
+const CODEX_OVERLOADS: &[&str] = &[
+    "overload503",
+    "overload503_ra",
+    "policycap",
+    "e529",
+    "compact_overload",
+    "compact_529",
+];
+
+/// Failures that name no limit. Codex prints nothing while it waits for a
+/// long `Retry-After` of a provider at capacity, so that case looks like a
+/// silent provider.
+const CODEX_DEATHS: &[&str] = &[
+    "h429_then_model",
+    "e503",
+    "e500",
+    "e401",
+    "flex",
+    "reset",
+    "reset_mid",
+    "silent",
+    "overload503_ra_long",
+    "proxy403",
+    "refused",
+    "compact_503",
+];
+
+const DRIVES: &[Drive] = &[
+    Drive {
+        name: "codex exec",
+        faults: "codex/provider-faults/exec.jsonl",
+        engine: ScriptEngine::codex_parsed,
+        expected: &[
+            (End::Completed, &["h429_recovers"]),
+            (End::Limited, CODEX_LIMITS),
+            (End::Overloaded, CODEX_OVERLOADS),
+            // The gateway words this limit itself, and exec sends no type.
+            (End::Died, &["usage_spend"]),
+            (End::Died, CODEX_DEATHS),
+        ],
+    },
+    Drive {
+        name: "codex app-server",
+        faults: "codex/provider-faults/app-server.jsonl",
+        engine: ScriptEngine::app_server,
+        expected: &[
+            (End::Completed, &["h429_recovers"]),
+            (End::Limited, &["usage_spend"]),
+            (End::Limited, CODEX_LIMITS),
+            (End::Overloaded, CODEX_OVERLOADS),
+            (End::Died, CODEX_DEATHS),
+        ],
+    },
+];
+
+/// One captured turn.
+#[derive(Deserialize)]
+struct Fault {
+    case: String,
+    /// The exit code; `None` when the engine was still waiting.
+    exit: Option<i32>,
+    stream: Vec<Value>,
+}
+
+impl Fault {
+    /// The turn as a script of the fake engine.
+    fn script(&self) -> String {
+        let mut script = String::new();
+        for line in &self.stream {
+            writeln!(script, "{line}").unwrap();
+        }
+        match self.exit {
+            Some(code) => writeln!(script, "#exit {code}").unwrap(),
+            None => script.push_str("#sleep 600000\n"),
+        }
+        script
+    }
+}
+
+fn faults(path: &str) -> BTreeMap<String, Fault> {
+    let text = fs::read_to_string(common_turn::fixture_path(".", path)).unwrap();
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|fault: Fault| (fault.case.clone(), fault))
+        .collect()
+}
+
+fn policies() -> Policies {
+    Policies {
+        engine_death: Some(EngineDeathPolicy { resume_attempts: 0 }),
+        ..Policies::default()
+    }
+}
+
+/// Runs the scripts as the turns of one session, its waits cut to a
+/// thousandth, until `done`.
+async fn run(
+    drive: &Drive,
+    scripts: &[String],
+    caps: Option<Caps>,
+    done: impl Fn(&[Event]) -> bool,
+) -> (Rig, Vec<Event>) {
+    let rig = rig_with(
+        (drive.engine)(scripts),
+        ManagerConfig {
+            rate_limit_unit: Duration::from_millis(1),
+            stall_timeout: STALL,
+            ..ManagerConfig::default()
+        },
+        HarnessConfig::default(),
+    );
+    let mut spec = create_spec("work");
+    spec.policies = Some(policies());
+    spec.caps = caps;
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_until(&rig.store, &sid, done).await;
+    (rig, events)
+}
+
+/// How the turns of a log ended, in order.
+fn ends(events: &[Event]) -> Vec<End> {
+    let ends = events.iter().filter_map(|event| match event {
+        Event::RateLimited(_) => Some(End::Limited),
+        Event::EngineRetrying(_) => Some(End::Overloaded),
+        Event::EngineDied(_) => Some(End::Died),
+        Event::AgentFinished(f) if f.status == AgentStatus::Completed => Some(End::Completed),
+        _ => None,
+    });
+    ends.collect()
+}
+
+fn limits(events: &[Event]) -> Vec<&RateLimited> {
+    let limits = events.iter().filter_map(|event| match event {
+        Event::RateLimited(limit) => Some(limit),
+        _ => None,
+    });
+    limits.collect()
+}
+
+fn logs<'a>(events: &'a [Event], level: &str) -> Vec<&'a str> {
+    let logs = events.iter().filter_map(|event| match event {
+        Event::Log(log) if log.level == level => Some(log.message.as_str()),
+        _ => None,
+    });
+    logs.collect()
+}
+
+#[tokio::test]
+async fn provider_faults_map_per_engine() {
+    for drive in DRIVES {
+        let faults = faults(drive.faults);
+        let expected: BTreeMap<&str, End> = drive
+            .expected
+            .iter()
+            .flat_map(|(end, cases)| cases.iter().map(|case| (*case, *end)))
+            .collect();
+        let listed: Vec<&str> = expected.keys().copied().collect();
+        let captured: Vec<&str> = faults.keys().map(String::as_str).collect();
+        assert_eq!(listed, captured, "{}", drive.name);
+
+        join_all(faults.iter().map(async |(case, fault)| {
+            let (_rig, events) = run(drive, &[fault.script()], None, |events| {
+                !ends(events).is_empty()
+            })
+            .await;
+            let end = ends(&events)[0];
+            assert_eq!(
+                end,
+                expected[case.as_str()],
+                "{} {case}: {events:#?}",
+                drive.name
+            );
+            for message in logs(&events, "warn") {
+                assert!(
+                    !message.contains("unrecognized engine output"),
+                    "{} {case}: {message}",
+                    drive.name
+                );
+            }
+            if end == End::Completed {
+                assert_eq!(logs(&events, "error"), [""; 0], "{} {case}", drive.name);
+                let retries = logs(&events, "warn");
+                assert_eq!(
+                    retries,
+                    [
+                        "codex: Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too \
+                      Many Requests)"
+                    ],
+                    "{} {case}",
+                    drive.name
+                );
+            }
+        }))
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn proxy_refusal_per_engine() {
+    // The key without which codex retries an unreachable host for good.
+    let files = CodexEngine::new().session_files(None, None, &ProfileAuth::default());
+    assert!(
+        files[0]
+            .content
+            .contains("unbounded_connection_retries = false\n")
+    );
+
+    for drive in DRIVES {
+        let faults = faults(drive.faults);
+        for case in ["proxy403", "refused"] {
+            let script = faults[case].script();
+            let (_rig, events) =
+                run(drive, &[script], None, |events| !ends(events).is_empty()).await;
+            assert_eq!(ends(&events), [End::Died], "{} {case}", drive.name);
+            let cause = "Connection failed: error sending request";
+            let retries: Vec<String> = (1..=5)
+                .map(|n| format!("codex: Reconnecting... {n}/5 ({cause})"))
+                .collect();
+            assert_eq!(logs(&events, "warn"), retries, "{} {case}", drive.name);
+            assert_eq!(
+                logs(&events, "error"),
+                [format!("codex turn failed: {cause}")],
+                "{} {case}",
+                drive.name
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wait_the_engine_was_in_does_not_outlive_its_turn() {
+    for drive in DRIVES {
+        let mut faults = faults(drive.faults);
+        // The turn after it dies without a word.
+        faults.get_mut("silent").unwrap().exit = Some(1);
+        let scripts = ["h429_ra_long", "silent"].map(|case| faults[case].script());
+        let (rig, events) = run(drive, &scripts, None, |events| ends(events).len() == 2).await;
+        assert_eq!(ends(&events), [End::Limited, End::Died], "{}", drive.name);
+        assert_eq!(rig.engine.specs().len(), 2, "{}", drive.name);
+        let limit = limits(&events)[0];
+        assert_eq!(limit.action, RateLimitedAction::Waiting, "{}", drive.name);
+        assert_eq!(limit.reset_at, None, "codex states no time while it waits");
+        assert!(limit.retry_at.is_some(), "{}", drive.name);
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_wait_under_a_spent_cap_finishes_the_agent() {
+    for drive in DRIVES {
+        let caps = Caps {
+            max_turns_per_agent: Some(1),
+            ..Caps::default()
+        };
+        for case in ["h429_ra_long", "overload503_ra"] {
+            let script = faults(drive.faults)[case].script();
+            let finished = |events: &[Event]| {
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::AgentFinished(f) if f.status == AgentStatus::CapExceeded))
+            };
+            let (rig, events) = run(drive, &[script], Some(caps.clone()), finished).await;
+            assert_eq!(ends(&events), [], "{} {case}", drive.name);
+            assert_eq!(rig.engine.specs().len(), 1, "{} {case}", drive.name);
+        }
+    }
+}
