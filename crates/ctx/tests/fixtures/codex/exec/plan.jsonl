@@ -1,0 +1,10 @@
+{"type":"thread.started","thread_id":"01a2b0db-8fc2-77f2-8130-b9716b180df4"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"todo_list","items":[{"text":"look","completed":false},{"text":"fix","completed":false}]}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"update_plan"}}
+{"type":"item.started","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.updated","item":{"id":"item_0","type":"todo_list","items":[{"text":"look","completed":true},{"text":"fix","completed":false}]}}
+{"type":"item.completed","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"planned"}}
+{"type":"item.completed","item":{"id":"item_0","type":"todo_list","items":[{"text":"look","completed":true},{"text":"fix","completed":false}]}}
+{"type":"turn.completed","usage":{"input_tokens":3000,"cached_input_tokens":1200,"cache_write_input_tokens":0,"output_tokens":150,"reasoning_output_tokens":21}}

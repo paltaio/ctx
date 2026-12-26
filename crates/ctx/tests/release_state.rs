@@ -1226,8 +1226,9 @@ async fn an_orphan_with_an_old_pin_can_be_reaped() {
 }
 
 /// Starts a daemon whose adapter for `outdated` alone has a raised
-/// minimum and the others none, over a state where `s2` on codex and [`KEYED`] on claude have a
-/// retry pending. Returns the sessions adopted and the warnings logged.
+/// minimum and the others none, over a state where `s2` on codex and
+/// [`KEYED`] on claude have a retry pending. Returns the sessions adopted
+/// and the warnings logged.
 async fn start_two_retries(outdated: &str) -> (Vec<String>, Vec<String>) {
     let dir = TempDir::new().unwrap();
     let state_dir = dir.path().join("state");

@@ -10,8 +10,8 @@
 //! subagents, and a thread that ran one never gets them back. The
 //! harness prologue has no exec flag: it rides the session-owned
 //! `CODEX_HOME/AGENTS.md`, which codex merges as global instructions
-//! ahead of any workspace `AGENTS.md`. The turn caps in [`TurnSpec`] have no `codex exec`
-//! surface and stay off the argv.
+//! ahead of any workspace `AGENTS.md`. The turn caps in [`TurnSpec`]
+//! have no `codex exec` surface and stay off the argv.
 //!
 //! A turn a context-budget ladder watches runs `codex app-server`
 //! instead: newline-delimited JSON-RPC 2.0 over stdio, spawned per turn
@@ -1968,10 +1968,10 @@ fn base64url_decode(s: &str) -> Option<Vec<u8>> {
 /// tool events, a completed item backfilling the started event when the
 /// stream never announced one. `turn.completed` ends the turn and
 /// reports the totals of the whole thread, from which the turn's usage
-/// is taken; `turn.failed` and top-level `error` events end it failed. Codex
-/// reports an interrupt by silently truncating the stream, so once
-/// `turn.started` has been seen, a stream that ends without a terminal
-/// event classifies interrupted rather than engine death. An
+/// is taken; `turn.failed` and top-level `error` events end it failed.
+/// Codex reports an interrupt by silently truncating the stream, so
+/// once `turn.started` has been seen, a stream that ends without a
+/// terminal event classifies interrupted rather than engine death. An
 /// engine-reported model reroute surfaces once per turn as
 /// `agent.model_diverged`.
 #[derive(Debug, Default)]
@@ -2293,9 +2293,11 @@ impl CodexParser {
                 self.on_error_item(item)
             }
             // These carry nothing to show: the kind of an agent event with
-            // no agent named, a prompt a hook added, and the output of a
-            // call that has an item of its own.
-            Some("sub_agent_activity" | "hook_prompt" | "function_call_output") => Vec::new(),
+            // no agent named, a prompt a hook added, the output of a call
+            // that has an item of its own, and the model's plan.
+            Some("sub_agent_activity" | "hook_prompt" | "function_call_output" | "todo_list") => {
+                Vec::new()
+            }
             _ => vec![degraded(line)],
         }
     }
@@ -3001,6 +3003,7 @@ impl CodexAppServerParser {
             | "remoteControl/status/changed"
             | "account/updated"
             | "turn/diff/updated"
+            | "turn/plan/updated"
             | "item/reasoning/summaryPartAdded"
             | "item/reasoning/summaryTextDelta" => Vec::new(),
             _ => vec![degraded(line)],

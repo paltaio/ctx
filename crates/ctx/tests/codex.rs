@@ -3605,6 +3605,19 @@ fn a_repeated_reset_restarts_the_count_of_a_turn_with_an_older_baseline() {
 }
 
 #[test]
+fn plan_updates_are_silent() {
+    for (drive, watched) in [("exec", false), ("app-server", true)] {
+        let spec = TurnSpec {
+            watched,
+            ..spec(None)
+        };
+        let (events, outcome) = parse_turn(&spec, &format!("{drive}/plan.jsonl"));
+        assert_eq!(warnings(&events), [""; 0], "{drive}");
+        assert_eq!(outcome.final_text.as_deref(), Some("planned"), "{drive}");
+    }
+}
+
+#[test]
 fn the_turn_after_one_that_reported_no_usage_counts_both_and_says_so() {
     // An exec turn reports usage at its end alone.
     let (_, cut) = parse_turn(&spec(None), "exec/cut.jsonl");
