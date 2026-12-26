@@ -12,6 +12,7 @@ pub(crate) enum Command {
     Send(Send),
     Update(Update),
     Version,
+    Help,
     Worker(Worker),
 }
 
@@ -142,6 +143,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, U
                 arg,
             }),
             None => Ok(Command::Version),
+        },
+        "help" | "--help" | "-h" => match args.next() {
+            Some(arg) => Err(UsageError::UnknownArgument {
+                command: "help",
+                arg,
+            }),
+            None => Ok(Command::Help),
         },
         "worker" => parse_worker(Args::new("worker", args)).map(Command::Worker),
         _ => Err(UsageError::UnknownSubcommand(name)),
@@ -401,6 +409,20 @@ mod tests {
             let err = run(args).expect_err("a usage error").to_string();
             assert!(!err.contains("secret"), "{err}");
         }
+    }
+
+    #[test]
+    fn help_flags_and_subcommand_take_no_arguments() {
+        for flag in ["help", "--help", "-h"] {
+            assert_eq!(run(&[flag]), Ok(Command::Help), "{flag}");
+        }
+        assert_eq!(
+            run(&["help", "serve"]),
+            Err(UsageError::UnknownArgument {
+                command: "help",
+                arg: "serve".into()
+            })
+        );
     }
 
     #[test]

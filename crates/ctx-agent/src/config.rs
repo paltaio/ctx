@@ -1,8 +1,9 @@
 //! The configuration file: location, validation, reload, command-line
 //! overrides and provider key resolution.
 //!
-//! A missing file is valid and yields the defaults. A file error names the
-//! file, and a value error names its dotted key path.
+//! A missing default file is valid and yields the defaults; an explicit
+//! `--config` must exist. A file error names the file, and a value error
+//! names its dotted key path.
 
 mod check;
 mod read;
@@ -46,6 +47,7 @@ pub enum Reader {
 pub struct ConfigFile {
     path: PathBuf,
     reader: Reader,
+    explicit: bool,
 }
 
 impl ConfigFile {
@@ -54,11 +56,18 @@ impl ConfigFile {
     /// `$XDG_CONFIG_HOME/ctx-agent/config.toml` or
     /// `~/.config/ctx-agent/config.toml`.
     pub fn locate(flag: Option<&Path>, reader: Reader) -> Result<Self, ConfigError> {
-        let path = match flag {
-            Some(path) => absolute("--config", path)?,
-            None => default_location(is_root(), |var| std::env::var_os(var), &DEFAULT_CONFIG)?,
+        let (path, explicit) = match flag {
+            Some(path) => (absolute("--config", path)?, true),
+            None => (
+                default_location(is_root(), |var| std::env::var_os(var), &DEFAULT_CONFIG)?,
+                false,
+            ),
         };
-        Ok(Self { path, reader })
+        Ok(Self {
+            path,
+            reader,
+            explicit,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -70,11 +79,27 @@ impl ConfigFile {
         self.path.parent().unwrap_or(Path::new("/"))
     }
 
-    /// Reads and validates the whole file.
+    /// Reads and validates the whole file. A missing default file yields
+    /// the defaults; a missing explicit `--config` fails.
     pub fn load(&self) -> Result<Config, ConfigError> {
+        self.load_inner(!self.explicit)
+    }
+
+    /// Reads the file again and replaces `live` with its reload settings.
+    /// Start settings in the new file are validated and otherwise ignored.
+    /// On error `live` keeps the last good settings and the error is the
+    /// warning to log.
+    pub fn reload(&self, live: &mut Live) -> Result<(), ConfigError> {
+        *live = self.load_inner(true)?.live;
+        Ok(())
+    }
+
+    fn load_inner(&self, missing_ok: bool) -> Result<Config, ConfigError> {
         let text = match File::open(&self.path) {
             Ok(file) => self.read(file)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && missing_ok => {
+                return Ok(Config::default());
+            }
             Err(source) => return Err(self.read_error(source)),
         };
         let table: toml::Table =
@@ -84,15 +109,6 @@ impl ConfigFile {
             key: e.0,
             reason: e.1,
         })
-    }
-
-    /// Reads the file again and replaces `live` with its reload settings.
-    /// Start settings in the new file are validated and otherwise ignored.
-    /// On error `live` keeps the last good settings and the error is the
-    /// warning to log.
-    pub fn reload(&self, live: &mut Live) -> Result<(), ConfigError> {
-        *live = self.load()?.live;
-        Ok(())
     }
 
     fn read(&self, mut file: File) -> Result<String, ConfigError> {

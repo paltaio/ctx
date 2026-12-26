@@ -536,6 +536,10 @@ impl Hub {
         self.file.dir()
     }
 
+    pub(super) fn config_path(&self) -> &Path {
+        self.file.path()
+    }
+
     /// Reads the config file again; a failure keeps the last good settings
     /// and is announced to every connection.
     pub(super) fn reload_config(&mut self) {

@@ -2,7 +2,7 @@
 //! bindings, models, working directories, callback tools and input.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -123,14 +123,17 @@ pub(super) fn create(
     create: SessionCreate,
     live: &Live,
     home: Option<PathBuf>,
+    config_path: &Path,
 ) -> Result<NewInput, WireError> {
-    let spec =
-        match create.provider {
-            Some(spec) => spec,
-            None => ProviderSpec::Profile(live.default_provider.clone().ok_or_else(|| {
-                invalid("no provider given and no default_provider is configured")
-            })?),
-        };
+    let spec = match create.provider {
+        Some(spec) => spec,
+        None => ProviderSpec::Profile(live.default_provider.clone().ok_or_else(|| {
+            invalid(format!(
+                "no provider given and no default_provider is configured in {}",
+                config_path.display()
+            ))
+        })?),
+    };
     let bound = bind(&spec, live)?;
     let model = create
         .model
@@ -359,10 +362,19 @@ mod tests {
         std::env::temp_dir()
     }
 
+    fn config_path() -> &'static Path {
+        Path::new("/etc/ctx-agent/config.toml")
+    }
+
     #[test]
     fn create_takes_the_default_provider_and_its_model() {
-        let accepted =
-            create(decode_create(json!({"input": "hi"})), &live(), Some(home())).expect("accepted");
+        let accepted = create(
+            decode_create(json!({"input": "hi"})),
+            &live(),
+            Some(home()),
+            config_path(),
+        )
+        .expect("accepted");
         assert_eq!(accepted.model, "fake-model");
         let (provider, resolved) = accepted.bound.into_parts();
         assert_eq!(provider, NewProvider::Profile("fake".into()));
@@ -378,7 +390,7 @@ mod tests {
     #[test]
     fn create_refusals() {
         let refused = |data: Value| {
-            create(decode_create(data), &live(), Some(home()))
+            create(decode_create(data), &live(), Some(home()), config_path())
                 .expect_err("refused")
                 .message
         };
@@ -414,15 +426,25 @@ mod tests {
             default_provider: None,
             ..live()
         };
-        let err =
-            create(decode_create(json!({})), &no_default, Some(home())).expect_err("no provider");
+        let err = create(
+            decode_create(json!({})),
+            &no_default,
+            Some(home()),
+            config_path(),
+        )
+        .expect_err("no provider");
         assert_eq!(err.code, ErrorCode::Invalid);
+        assert!(
+            err.message.contains("/etc/ctx-agent/config.toml"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
     fn callback_tools_are_checked() {
         let refused = |data: Value| {
-            create(decode_create(data), &live(), Some(home()))
+            create(decode_create(data), &live(), Some(home()), config_path())
                 .expect_err("refused")
                 .message
         };
@@ -437,7 +459,8 @@ mod tests {
             create(
                 decode_create(json!({"tools": [tool(&"n".repeat(64))]})),
                 &live(),
-                Some(home())
+                Some(home()),
+                config_path(),
             )
             .is_ok()
         );
@@ -460,20 +483,36 @@ mod tests {
         for bad in [json!(0), json!(86_401), json!(-1), json!(1_u64 << 40)] {
             assert_eq!(refused(timed(bad)), "tools[1].timeout_s must be 1 to 86400");
         }
-        assert!(create(decode_create(timed(json!(86_400))), &live(), Some(home())).is_ok());
+        assert!(
+            create(
+                decode_create(timed(json!(86_400))),
+                &live(),
+                Some(home()),
+                config_path(),
+            )
+            .is_ok()
+        );
         let many: Vec<Value> = (0..33).map(|i| tool(&format!("t{i}"))).collect();
         assert_eq!(
             refused(json!({"tools": many})),
             "tools has 33 entries; at most 32 callback tools are allowed"
         );
         let most: Vec<Value> = (0..32).map(|i| tool(&format!("t{i}"))).collect();
-        assert!(create(decode_create(json!({"tools": most})), &live(), Some(home())).is_ok());
+        assert!(
+            create(
+                decode_create(json!({"tools": most})),
+                &live(),
+                Some(home()),
+                config_path(),
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn create_checks_the_model_capabilities() {
         let refused = |data: Value| {
-            create(decode_create(data), &live(), Some(home()))
+            create(decode_create(data), &live(), Some(home()), config_path())
                 .expect_err("refused")
                 .message
         };
@@ -512,8 +551,13 @@ mod tests {
                 ..Capabilities::default()
             },
         )]);
-        let err = create(decode_create(json!({})), &profile_limits, Some(home()))
-            .expect_err("the profile's window is too small");
+        let err = create(
+            decode_create(json!({})),
+            &profile_limits,
+            Some(home()),
+            config_path(),
+        )
+        .expect_err("the profile's window is too small");
         assert!(err.message.contains("window 8192"), "{}", err.message);
         let accepted = create(
             decode_create(
@@ -522,6 +566,7 @@ mod tests {
             ),
             &live(),
             Some(home()),
+            config_path(),
         );
         assert!(
             accepted.is_ok(),

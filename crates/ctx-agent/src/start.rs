@@ -126,8 +126,14 @@ mod tests {
     use super::*;
 
     fn serve_args(dir: &Path, extra: impl FnOnce(&mut Serve)) -> Serve {
+        let config = dir.join("etc/config.toml");
+        if !config.exists() {
+            fs::create_dir_all(config.parent().expect("etc dir")).expect("mkdir");
+            fs::write(&config, "").expect("empty config");
+            fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
         let mut args = Serve {
-            config: Some(dir.join("etc/config.toml")),
+            config: Some(config),
             state_dir: Some(dir.join("state")),
             ..Serve::default()
         };
@@ -238,6 +244,24 @@ mod tests {
         assert_matches!(
             stdio(&args),
             Err(StartError::Config(ConfigError::Invalid { .. }))
+        );
+
+        let missing = tmp.path().join("missing.toml");
+        let err = serve(&Serve {
+            config: Some(missing.clone()),
+            state_dir: Some(tmp.path().join("state")),
+            ..Serve::default()
+        })
+        .expect_err("missing explicit --config");
+        assert_matches!(err, StartError::Config(ConfigError::Read { .. }));
+        assert!(err.to_string().contains("missing.toml"), "{err}");
+        assert_matches!(
+            stdio(&Stdio {
+                config: Some(missing),
+                state_dir: None,
+                log_level: None,
+            }),
+            Err(StartError::Config(ConfigError::Read { .. }))
         );
     }
 }

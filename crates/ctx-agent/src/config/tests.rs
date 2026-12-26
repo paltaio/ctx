@@ -38,9 +38,13 @@ fn invalid(text: &str) -> (String, String) {
 #[test]
 fn missing_file_gives_the_defaults() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let config = file(&dir.path().join("absent/config.toml"), Reader::Supervisor)
-        .load()
-        .expect("missing file is valid");
+    let absent = dir.path().join("absent/config.toml");
+    let implicit = ConfigFile {
+        path: absent.clone(),
+        reader: Reader::Supervisor,
+        explicit: false,
+    };
+    let config = implicit.load().expect("missing default file is valid");
     assert_eq!(config, Config::default());
     assert_eq!(config.start.listen.addr.to_string(), "127.0.0.1:7420");
     assert!(config.start.listen.enabled && !config.start.listen.external);
@@ -53,6 +57,15 @@ fn missing_file_gives_the_defaults() {
     assert_eq!(config.live.compaction.percent, 85);
     assert_eq!(config.live.retry.max_attempts, 10);
     assert_eq!(config.update.public_key_warning(), None);
+
+    let err = file(&absent, Reader::Supervisor)
+        .load()
+        .expect_err("explicit --config must exist");
+    assert_matches!(
+        err,
+        ConfigError::Read { ref source, .. } if source.kind() == io::ErrorKind::NotFound
+    );
+    assert!(err.to_string().contains(&*absent.to_string_lossy()), "{err}");
 }
 
 #[test]

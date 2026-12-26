@@ -10,6 +10,7 @@ use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use cli::{Command, UsageError};
+use ctx_agent::config::{ConfigFile, Reader};
 use ctx_agent::update::{Report, Request};
 
 #[global_allocator]
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         Ok(Command::Send(args)) => return send(&args),
         Ok(Command::Update(args)) => return update(&args),
         Ok(Command::Version) => return version(),
+        Ok(Command::Help) => return help(),
         Ok(Command::Worker(args)) => return worker(args),
         Err(err) => {
             report(&err.to_string());
@@ -123,6 +125,81 @@ fn version() -> ExitCode {
     }
 }
 
+fn help() -> ExitCode {
+    let config = ConfigFile::locate(None, Reader::Supervisor)
+        .map(|file| file.path().display().to_string())
+        .unwrap_or_else(|_| "~/.config/ctx-agent/config.toml".to_owned());
+    let text = help_text(&config);
+    match std::io::stdout().write_all(text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn help_text(config_path: &str) -> String {
+    format!(
+        "\
+Usage: ctx-agent <subcommand> [flags]
+
+Subcommands:
+  serve    Run the WebSocket/connect-out supervisor
+             [--config PATH] [--state-dir DIR] [--listen ADDR]
+             [--listen-external] [--no-listen] [--connect URL] [--log-level LEVEL]
+  stdio    Run the JSONL supervisor on stdin and stdout
+             [--config PATH] [--state-dir DIR] [--log-level LEVEL]
+  send     Give one message to a session of the running serve
+             [--config PATH] [--] <session> <text | ->
+  update   Check or install a binary update
+             [--config PATH] [--url URL] [--check | --force]
+  version  Print the version and target
+  help     Print this message
+
+Config file: {config_path} (override with --config; mode 0600)
+
+Sample config:
+  default_provider = \"anthropic\"
+
+  [providers.anthropic]
+  dialect = \"anthropic\"
+  base_url = \"https://api.anthropic.com\"
+  api_key_env = \"ANTHROPIC_API_KEY\"
+  default_model = \"claude-sonnet-5-5\"
+"
+    )
+}
+
 fn report(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_lists_subcommands_config_path_and_valid_sample() {
+        let text = help_text("/etc/ctx-agent/config.toml");
+        for word in ["serve", "stdio", "send", "update", "version", "help"] {
+            assert!(text.contains(word), "missing {word}: {text}");
+        }
+        assert!(text.contains("/etc/ctx-agent/config.toml"), "{text}");
+        let sample = text
+            .split_once("Sample config:\n")
+            .expect("sample section")
+            .1
+            .lines()
+            .map(|line| line.strip_prefix("  ").unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, sample).expect("write");
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("chmod");
+        let config = ConfigFile::locate(Some(&path), Reader::Supervisor)
+            .expect("locate")
+            .load()
+            .expect("sample config must parse and validate");
+        assert_eq!(config.live.default_provider.as_deref(), Some("anthropic"));
+    }
 }

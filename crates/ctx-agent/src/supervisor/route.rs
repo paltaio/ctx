@@ -239,7 +239,7 @@ impl Hub {
             Some(Err(e)) => return self.fail(conn, id, e),
         };
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let accepted = match accept::create(create, &self.live, home) {
+        let accepted = match accept::create(create, &self.live, home, self.config_path()) {
             Ok(accepted) => accepted,
             Err(e) => return self.fail(conn, id, e),
         };

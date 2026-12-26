@@ -332,13 +332,27 @@ mod tests {
 
     #[test]
     fn usage_errors_are_the_config_and_the_manifest_url() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let empty = dir.path().join("empty.toml");
+        std::fs::write(&empty, "").expect("write");
         let request = |url| Request {
-            config: Some(Path::new("/nonexistent/ctx-agent/config.toml")),
+            config: Some(&empty),
             url,
             mode: Mode::Check,
         };
         let mut warnings = Vec::new();
         let mut warn = |w: &str| warnings.push(w.to_owned());
+        let err = run(
+            &Request {
+                config: Some(Path::new("/nonexistent/ctx-agent/config.toml")),
+                url: Some("https://example.com/m.json"),
+                mode: Mode::Check,
+            },
+            &mut warn,
+        )
+        .expect_err("missing explicit config");
+        assert_matches!(err, UpdateError::Config(ConfigError::Read { .. }));
+        assert!(err.is_usage());
         let err = run(&request(None), &mut warn).expect_err("no URL");
         assert_eq!(err.to_string(), "no update URL configured");
         assert!(err.is_usage());
@@ -358,7 +372,6 @@ mod tests {
             "{err}"
         );
 
-        let dir = tempfile::tempdir().expect("temp dir");
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "[update\nurl = 1\n").expect("write");
         let request = Request {
