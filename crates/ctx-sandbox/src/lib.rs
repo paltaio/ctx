@@ -283,11 +283,28 @@ pub trait ExecHandle: Send {
         Err(SandboxError::NoStdin)
     }
 
-    /// Waits for the process to exit and returns its exit code. An
-    /// interactive exec's stdin is closed first, so a process reading
-    /// it sees EOF. Unread output is drained and discarded.
+    /// Closes an interactive exec's stdin, so a process reading it sees
+    /// EOF after the bytes written so far. Does not wait for the process
+    /// to get them. Output can still be read; a later write fails.
     ///
-    /// The process's descendants are looked up before stdin closes, and
+    /// The process's descendants are not looked up here. If the process
+    /// ends before [`wait`](Self::wait) or [`kill`](Self::kill) looks them
+    /// up, those it leaves can be missed and keep running. In a container
+    /// that lives on, call one of the two right after the close.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the exec is not interactive or its stdin
+    /// is gone.
+    fn close_stdin(&mut self) -> Result<(), SandboxError> {
+        Err(SandboxError::NoStdin)
+    }
+
+    /// Waits for the process to exit and returns its exit code. An
+    /// interactive exec's stdin is closed first if it is still open, so a
+    /// process reading it sees EOF. Unread output is drained and discarded.
+    ///
+    /// The process's descendants are looked up before this closes stdin, and
     /// those left after the exit are killed. The lookup follows parent
     /// links, so it misses the descendants of a process that ended before
     /// it, the exec's own process included.

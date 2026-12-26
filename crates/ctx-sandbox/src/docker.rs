@@ -621,6 +621,13 @@ impl ExecHandle for DockerExec {
             .map_err(|_| SandboxError::NoStdin)
     }
 
+    fn close_stdin(&mut self) -> Result<(), SandboxError> {
+        match self.stdin_tx.take() {
+            Some(tx) if !tx.is_closed() => Ok(()),
+            _ => Err(SandboxError::NoStdin),
+        }
+    }
+
     async fn wait(&mut self) -> Result<i64, SandboxError> {
         // The descendants are out of reach once the process has exited, so
         // they are looked up while an interactive stdin still holds it.

@@ -20,6 +20,11 @@
 //! credentials:
 //! `cargo test -p ctx --test login_live c_live -- --ignored --test-threads 1`
 //!
+//! The codex API-key test feeds a made-up key to a real `codex login
+//! --with-api-key`, which stores it without asking the provider. It needs
+//! the docker daemon but no human and no credentials:
+//! `cargo test -p ctx --test login_live e_live -- --ignored --test-threads 1`
+//!
 //! The grok test drives a real `grok login --device-auth` to
 //! completion into a scratch profile: the relayed verification URL and
 //! one-time code print to the test log (grep for `GROK DEVICE AUTH:`),
@@ -41,7 +46,10 @@ use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
-use ctx::engine::{AuthStatus, Engine, EngineError, LoginCtx, LoginEnv, LoginInputs, LoginSink};
+use ctx::engine::{
+    AuthStatus, Engine, EngineError, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginInputs,
+    LoginSink,
+};
 use ctx::image::cache::{BinaryCache, CLAUDE_PIN, CODEX_PIN, GROK_PIN};
 use ctx::profiles;
 use ctx::sandbox::{DeploymentScope, DockerDriver, STATE_DIR_LABEL, SandboxDriver};
@@ -416,6 +424,87 @@ async fn b_live_codex_device_auth_completes_and_authenticates() {
     );
 
     let digest = DeploymentScope::resolve(state.path()).digest;
+    let leftovers = driver
+        .list(&[
+            "ctx.login=codex".to_owned(),
+            format!("{STATE_DIR_LABEL}={digest}"),
+        ])
+        .await
+        .unwrap();
+    assert!(
+        leftovers.is_empty(),
+        "login sandboxes leaked: {leftovers:?}"
+    );
+    let run_dirs = std::fs::read_dir(state.path().join("login")).map(Iterator::count);
+    assert_eq!(run_dirs.unwrap_or(0), 0, "login run dirs leaked");
+    proxy.shutdown();
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn e_live_codex_api_key_login_ends_and_stores_the_key() {
+    const KEY: &str = "sk-made-up-key-0123456789";
+    build_test_image().await;
+    let state = tempfile::tempdir().unwrap();
+    seed_engine_cache(state.path(), "codex", CODEX_PIN).await;
+    let profile = profiles::ensure(
+        state.path(),
+        "codex",
+        "default",
+        CodexEngine::new().shadow_entries(),
+    )
+    .unwrap();
+
+    let driver: Arc<dyn SandboxDriver> =
+        Arc::new(DockerDriver::connect().expect("the daemon endpoint should parse"));
+    let proxy = Arc::new(EgressProxy::new());
+    let digest = DeploymentScope::resolve(state.path()).digest;
+    let engine = CodexEngine::new().with_login(LoginEnv {
+        driver: Arc::clone(&driver),
+        image: TEST_TAG.to_owned(),
+        binaries: Arc::new(BinaryCache::new(state.path())),
+        version: CODEX_PIN.to_owned(),
+        proxy: Arc::clone(&proxy),
+        state_dir: state.path().to_owned(),
+        state_dir_digest: digest.clone(),
+    });
+
+    let (prompt_tx, mut prompts) = mpsc::channel(4);
+    let (input_tx, input_rx) = mpsc::channel(4);
+    let flow = engine
+        .login(LoginCtx {
+            profile: &profile,
+            method: "api-key",
+            cancel: CancellationToken::new(),
+            events: LoginSink::new(prompt_tx),
+            input: LoginInputs::new(input_rx),
+        })
+        .await
+        .expect("the login flow should start");
+    let task = tokio::spawn(flow.task);
+
+    timeout(WAIT, prompts.recv())
+        .await
+        .expect("a prompt in time")
+        .expect("a prompt");
+    input_tx
+        .send(KEY.to_owned())
+        .await
+        .expect("the flow accepts the pasted key");
+    let result = timeout(LOGIN_SILENCE_TIMEOUT / 2, task)
+        .await
+        .expect("the login ends well before the silence limit")
+        .unwrap();
+    assert_eq!(result.expect("codex takes any key"), None);
+
+    let auth = std::fs::read(profile.dir.join("auth.json")).unwrap();
+    let auth: serde_json::Value = serde_json::from_slice(&auth).unwrap();
+    assert_eq!(auth["OPENAI_API_KEY"], KEY, "the key without its newline");
+    assert_eq!(
+        engine.auth_status(&profile).await.unwrap(),
+        AuthStatus::Authenticated
+    );
+
     let leftovers = driver
         .list(&[
             "ctx.login=codex".to_owned(),

@@ -1744,10 +1744,11 @@ enum ApiKeyIoEnd {
 }
 
 /// Drives the API-key login: prompts for the key, writes the one pasted
-/// value to the process's stdin, and waits for process EOF. The key
-/// never appears in the reported line. The silence deadline arms once
-/// the key is written - until then the flow waits on the human,
-/// unbounded - and every received chunk resets it.
+/// value to the process's stdin, closes it, and waits for process EOF.
+/// The CLI reads its input to the end, so it does nothing with the key
+/// while stdin is open. The key never appears in the reported line. The
+/// silence deadline arms once the key is written - until then the flow
+/// waits on the human, unbounded - and every received chunk resets it.
 async fn drive_api_key(
     handle: &mut dyn ExecHandle,
     events: &LoginSink,
@@ -1785,6 +1786,7 @@ async fn drive_api_key(
             }
             IoStep::Input(Some(key)) => {
                 handle.write_stdin(format!("{key}\n").as_bytes()).await?;
+                handle.close_stdin()?;
                 submitted = Some(key);
                 deadline.reset();
             }
@@ -3939,6 +3941,7 @@ mod tests {
 
     use super::*;
     use crate::login_rig::{OneExecDriver, ScriptedLoginExec, login_channels, test_login_env};
+    use ctx_sandbox::ExecChunk;
 
     const THREAD_ID: &str = "0d9a2088-7e19-4bb3-a735-6e35a0deb7cd";
 
@@ -4054,6 +4057,39 @@ mod tests {
         assert!(message.contains("killed"), "{message}");
         assert!(killed.load(Ordering::SeqCst), "the process was not killed");
         assert!(started.elapsed() >= LOGIN_SILENCE_TIMEOUT);
+    }
+
+    /// A login exec that takes a write and has no stdin left to close.
+    struct LostStdin;
+
+    #[async_trait]
+    impl ExecHandle for LostStdin {
+        async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
+            std::future::pending().await
+        }
+
+        async fn write_stdin(&mut self, _bytes: &[u8]) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        async fn wait(&mut self) -> Result<i64, SandboxError> {
+            std::future::pending().await
+        }
+
+        async fn kill(&mut self) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_api_key_login_whose_stdin_does_not_close_fails_at_once() {
+        let mut ch = login_channels();
+        ch.input_tx
+            .send("sk-test-key".to_owned())
+            .await
+            .expect("the key should send");
+        let started = tokio::time::Instant::now();
+        let end = drive_api_key(&mut LostStdin, &ch.sink, &mut ch.inputs, &ch.cancel).await;
+        assert!(matches!(end, Err(SandboxError::NoStdin)));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]

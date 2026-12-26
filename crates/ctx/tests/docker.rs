@@ -27,7 +27,8 @@ use ctx::engine::ExecSpec;
 use ctx::engine::fake::SCRIPT_ENV;
 use ctx::profiles;
 use ctx::sandbox::{
-    BindMount, DockerDriver, MountMode, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec,
+    BindMount, DockerDriver, MountMode, SESSION_LABEL, SandboxDriver, SandboxError, SandboxId,
+    SandboxSpec,
 };
 use ctx::session::{
     LocalProcessRunner, ProcessError, ProcessRunner, RunningProcess, SandboxProcessRunner,
@@ -36,6 +37,7 @@ use futures_util::FutureExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
+use tokio::time::timeout;
 
 #[path = "common/exec.rs"]
 #[expect(dead_code, reason = "this binary uses only the drain helper")]
@@ -204,6 +206,39 @@ async fn an_interactive_exec_accepts_stdin_writes_until_wait_closes_it() {
         assert_eq!(seen, expected);
         // wait closes the interactive stdin, so cat sees EOF and exits.
         assert_eq!(handle.wait().await.expect("the exit code should report"), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_closed_stdin_ends_a_process_that_reads_to_the_end_of_input() {
+    with_sandbox(test_spec(&test_sid()), |driver, id| async move {
+        let mut spec = sh("input=$(cat); echo \"read $input\"; exit 3");
+        if let ExecSpec::Sandbox { interactive, .. } = &mut spec {
+            *interactive = true;
+        }
+        let mut handle = driver
+            .exec(&id, &spec)
+            .await
+            .expect("the exec should start");
+        handle
+            .write_stdin(b"a key\n")
+            .await
+            .expect("an interactive stdin should accept writes");
+        let early = timeout(Duration::from_secs(1), handle.next_chunk()).await;
+        assert!(early.is_err(), "an open stdin holds the process: {early:?}");
+
+        handle.close_stdin().expect("an open stdin should close");
+        assert!(matches!(
+            handle.write_stdin(b"more").await,
+            Err(SandboxError::NoStdin)
+        ));
+        assert!(matches!(handle.close_stdin(), Err(SandboxError::NoStdin)));
+        let output = timeout(Duration::from_secs(10), drain(handle.as_mut()));
+        let (stdout, _) = output.await.expect("the process should end");
+        assert_eq!(stdout, b"read a key\n");
+        assert_eq!(handle.wait().await.expect("the exit code should report"), 3);
     })
     .await;
 }

@@ -1,5 +1,5 @@
 //! The scripted login rig the adapters' paused-time login tests drive:
-//! a scripted exec handle, a one-shot driver, and the channel and env
+//! a scripted exec handle, a driver with one exec, and the channel and env
 //! plumbing a login flow runs against.
 
 use std::collections::VecDeque;
@@ -58,6 +58,10 @@ impl ExecHandle for ScriptedLoginExec {
     }
 
     async fn write_stdin(&mut self, _bytes: &[u8]) -> Result<(), SandboxError> {
+        Ok(())
+    }
+
+    fn close_stdin(&mut self) -> Result<(), SandboxError> {
         Ok(())
     }
 

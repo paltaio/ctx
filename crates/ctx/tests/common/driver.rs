@@ -18,7 +18,7 @@ use ctx::sandbox::{
     SandboxSpec,
 };
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
@@ -220,6 +220,18 @@ impl ExecHandle for InstantExit {
     async fn kill(&mut self) {}
 }
 
+/// Reads an output that is still open, and waits forever on one that has
+/// ended.
+async fn read_open(
+    output: &mut Option<impl AsyncRead + Unpin>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    match output {
+        Some(output) => output.read(buf).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// A local child process adapted to the exec-handle stream.
 struct ChildExec {
     child: Child,
@@ -239,22 +251,21 @@ impl ExecHandle for ChildExec {
             .map_err(|_| SandboxError::NoStdin)
     }
 
+    fn close_stdin(&mut self) -> Result<(), SandboxError> {
+        match self.stdin_tx.take() {
+            Some(tx) if !tx.is_closed() => Ok(()),
+            _ => Err(SandboxError::NoStdin),
+        }
+    }
+
     async fn next_chunk(&mut self) -> Result<Option<ExecChunk>, SandboxError> {
-        loop {
-            let Some(stdout) = self.stdout.as_mut() else {
-                return Ok(None);
-            };
+        // Like Docker's, the stream ends once both outputs have ended.
+        while self.stdout.is_some() || self.stderr.is_some() {
             let mut out = vec![0u8; 4096];
             let mut err = vec![0u8; 4096];
-            let read_err = async {
-                match self.stderr.as_mut() {
-                    Some(stderr) => stderr.read(&mut err).await,
-                    None => std::future::pending().await,
-                }
-            };
             let (stream, mut bytes, read) = tokio::select! {
-                read = stdout.read(&mut out) => (ExecStream::Stdout, out, read),
-                read = read_err => (ExecStream::Stderr, err, read),
+                read = read_open(&mut self.stdout, &mut out) => (ExecStream::Stdout, out, read),
+                read = read_open(&mut self.stderr, &mut err) => (ExecStream::Stderr, err, read),
             };
             let n = read.map_err(|_| SandboxError::NoExitCode)?;
             if n > 0 {
@@ -266,6 +277,7 @@ impl ExecHandle for ChildExec {
                 ExecStream::Stderr => self.stderr = None,
             }
         }
+        Ok(None)
     }
 
     async fn wait(&mut self) -> Result<i64, SandboxError> {
