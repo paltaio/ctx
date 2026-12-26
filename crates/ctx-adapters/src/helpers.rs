@@ -1,8 +1,9 @@
 //! Helpers used by more than one adapter: JSON-RPC frames, terminal
-//! output lines, and dates.
+//! output lines, per-turn usage, and dates.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ctx_engine::TurnUsage;
 use serde_json::{Map, Value, json};
 
 /// One JSON-RPC frame as a wire line.
@@ -89,4 +90,41 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// One turn's usage from the session's reported totals and the totals
+/// at the previous settled turn: the field-wise difference. With no
+/// baseline, or when any reported figure or the uncached part of the
+/// input is lower than the baseline's (the engine restarted its count),
+/// the report is taken whole. A cost on the report with none on the
+/// baseline is taken whole too. A cached part missing on either side is
+/// absent: the session's whole figure can exceed the turn's input.
+pub(crate) fn turn_usage(reported: TurnUsage, baseline: Option<&TurnUsage>) -> TurnUsage {
+    let Some(base) = baseline else {
+        return reported;
+    };
+    let cached = reported.cached_input_tokens.zip(base.cached_input_tokens);
+    let lower_cost = matches!(
+        (reported.cost_usd, base.cost_usd),
+        (Some(now), Some(before)) if now < before
+    );
+    if reported.input_tokens < base.input_tokens
+        || cached.is_some_and(|(now, before)| {
+            now < before
+                || reported.input_tokens.saturating_sub(now)
+                    < base.input_tokens.saturating_sub(before)
+        })
+        || reported.output_tokens < base.output_tokens
+        || lower_cost
+    {
+        return reported;
+    }
+    TurnUsage {
+        input_tokens: reported.input_tokens - base.input_tokens,
+        cached_input_tokens: cached.map(|(now, before)| now - before),
+        output_tokens: reported.output_tokens - base.output_tokens,
+        cost_usd: reported
+            .cost_usd
+            .map(|now| now - base.cost_usd.unwrap_or(0.0)),
+    }
 }

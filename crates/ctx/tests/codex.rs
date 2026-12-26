@@ -19,7 +19,7 @@ use ctx::engine::codex::{
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs, LoginSink,
     NativeEnd, NativeOp, NativeQuestion, ProfileAuth, TurnCarry, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec,
+    TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -3217,7 +3217,11 @@ fn token_usage_feeds_occupancy_the_runtime_window_and_the_turn_usage() {
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (9873, 16));
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (19_818, 32),
+        "every request of the turn counts"
+    );
     assert_eq!(usage.cost_usd, None);
 }
 
@@ -3249,16 +3253,10 @@ fn the_gauge_is_the_size_of_the_latest_request_and_drops_after_a_compaction() {
 }
 
 #[test]
-fn a_watched_turn_reports_the_cached_input_of_its_last_request() {
-    let usage = drive_fixture("native-child.jsonl").outcome.usage.unwrap();
-    assert_eq!(
-        (usage.input_tokens, usage.cached_input_tokens),
-        (14_919, Some(14_720))
-    );
-
+fn a_watched_turn_without_a_cached_figure_reports_none() {
     let mut parser = started_drive();
     for line in [
-        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"tu-1","tokenUsage":{"total":{"totalTokens":12,"cachedInputTokens":4},"last":{"inputTokens":10,"outputTokens":2}}}}"#,
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"tu-1","tokenUsage":{"total":{"totalTokens":12,"inputTokens":10,"outputTokens":2},"last":{"totalTokens":12,"inputTokens":10,"cachedInputTokens":4,"outputTokens":2}}}}"#,
         r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
     ] {
         parser.feed_line(line);
@@ -3267,8 +3265,153 @@ fn a_watched_turn_reports_the_cached_input_of_its_last_request() {
     assert_eq!(
         (usage.input_tokens, usage.cached_input_tokens),
         (10, None),
-        "the thread total never stands in for the request's figure"
+        "the last request's figure never stands in for the turn's"
     );
+}
+
+/// What `requests` model calls cost in the captures with two calls per
+/// turn: each reports 1000 input tokens, 400 of them cached, and 50
+/// output tokens.
+fn spent(requests: u64) -> TurnUsage {
+    TurnUsage {
+        input_tokens: 1000 * requests,
+        cached_input_tokens: Some(400 * requests),
+        output_tokens: 50 * requests,
+        cost_usd: None,
+    }
+}
+
+/// Runs a capture through the parser of the drive that `spec` selects.
+fn parse_turn(spec: &TurnSpec, name: &str) -> (Vec<Event>, TurnOutcome) {
+    common_turn::parse_fixture(CodexEngine::new().turn_parser(spec), "codex", name)
+}
+
+/// The first lines of a capture, through the first one that has `text`.
+fn feed_through(parser: &mut CodexAppServerParser, name: &str, text: &str) {
+    let capture = fs::read_to_string(common_turn::fixture_path("codex", name)).unwrap();
+    for line in capture.lines() {
+        parser.feed_line(line);
+        if line.contains(text) {
+            return;
+        }
+    }
+    panic!("{name} has no line with {text}");
+}
+
+/// One thread over four turns. Codex reports the total of the whole
+/// thread on each of them.
+#[test]
+fn every_turn_of_a_thread_reports_its_own_usage_on_either_drive() {
+    let mut baseline = None;
+    let mut thread = None;
+    let mut usage = Vec::new();
+    let mut totals = Vec::new();
+    for (name, watched) in [
+        ("exec/chain-1.jsonl", false),
+        ("exec/chain-2-resume.jsonl", false),
+        ("app-server/chain-3-resume.jsonl", true),
+        ("exec/chain-4-resume.jsonl", false),
+    ] {
+        let spec = TurnSpec {
+            watched,
+            usage_baseline: baseline.take(),
+            ..spec(thread.as_deref())
+        };
+        let (events, outcome) = parse_turn(&spec, name);
+        usage.push(outcome.usage.unwrap());
+        totals.push(outcome.reported_totals.clone());
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Log(l) if l.message.contains("baseline"))),
+            "{name}: {events:?}"
+        );
+        baseline = outcome.reported_totals;
+        thread = outcome.engine_session;
+    }
+    assert_eq!(usage, [2, 2, 2, 2].map(spent));
+    assert_eq!(totals, [2, 4, 6, 8].map(|total| Some(spent(total))));
+}
+
+#[test]
+fn a_cut_watched_turn_reports_the_requests_that_finished() {
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let mut parser = CodexAppServerParser::new(&watched);
+    feed_through(
+        &mut parser,
+        "app-server/two-requests.jsonl",
+        "thread/tokenUsage/updated",
+    );
+    let cut = Box::new(parser).finish();
+    assert_eq!(cut.end, None);
+    assert_eq!(cut.usage, Some(spent(1)));
+    assert_eq!(cut.reported_totals, Some(spent(1)));
+
+    // The thread goes on with two more requests.
+    let next = TurnSpec {
+        usage_baseline: cut.reported_totals,
+        ..spec(Some("th-1"))
+    };
+    let (_, outcome) = parse_turn(&next, "exec/resume-after-cut.jsonl");
+    assert_eq!(outcome.usage, Some(spent(2)));
+}
+
+#[test]
+fn a_watched_resume_cut_before_its_first_request_reports_nothing() {
+    let resumed = TurnSpec {
+        watched: true,
+        usage_baseline: Some(spent(4)),
+        ..spec(Some("th-1"))
+    };
+    let mut parser = CodexAppServerParser::new(&resumed);
+    // Codex repeats the thread's figures, under the id of its last turn,
+    // ahead of the answer to `turn/start`.
+    feed_through(
+        &mut parser,
+        "app-server/chain-3-resume.jsonl",
+        "thread/tokenUsage/updated",
+    );
+    assert_eq!(parser.occupancy(), Some(1050));
+    assert!(!parser.steer_text("wait"), "that turn is over");
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.usage, None);
+    assert_eq!(outcome.reported_totals, None);
+}
+
+#[test]
+fn the_turn_after_one_that_reported_no_usage_counts_both_and_says_so() {
+    // An exec turn reports usage at its end alone.
+    let (_, cut) = parse_turn(&spec(None), "exec/cut.jsonl");
+    assert_eq!(cut.end, Some(TurnEnd::Interrupted));
+    assert_eq!((cut.usage, cut.reported_totals), (None, None));
+
+    for (name, watched, total) in [
+        ("exec/resume-after-cut.jsonl", false, 3),
+        ("app-server/chain-3-resume.jsonl", true, 6),
+    ] {
+        let next = TurnSpec {
+            watched,
+            ..spec(cut.engine_session.as_deref())
+        };
+        let (events, outcome) = parse_turn(&next, name);
+        assert_eq!(outcome.usage, Some(spent(total)), "{name}");
+        let warned: Vec<&str> = warnings(&events)
+            .into_iter()
+            .filter(|message| message.contains("baseline"))
+            .collect();
+        let thread = outcome.engine_session.unwrap();
+        assert_eq!(
+            warned,
+            [format!(
+                "codex thread {thread} has no stored usage baseline; the reported thread \
+                 totals are taken as this turn's usage"
+            )],
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -4156,11 +4299,15 @@ fn a_spawned_child_thread_derives_a_native_node() {
         run.outcome.engine_session.as_deref(),
         Some("019f9021-6fa0-7f03-8c5c-b6aa94ef0752")
     );
-    let usage = run.outcome.usage.unwrap();
     assert_eq!(
-        (usage.input_tokens, usage.output_tokens),
-        (14919, 5),
-        "the turn's usage is the main thread's last request, never the child's"
+        run.outcome.usage,
+        Some(TurnUsage {
+            input_tokens: 54_880,
+            cached_input_tokens: Some(43_520),
+            output_tokens: 274,
+            cost_usd: None,
+        }),
+        "the turn's usage is every request of the main thread, never the child's"
     );
 }
 
@@ -4411,7 +4558,7 @@ fn a_send_input_re_drive_reopens_a_fresh_child_node() {
         Some("019f90eb-99f2-7ea2-b708-8c38dcc14828")
     );
     let usage = run.outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (15378, 5));
+    assert_eq!((usage.input_tokens, usage.output_tokens), (86_364, 358));
 
     // The current-turn-id tracking, replayed line by line: each child
     // turn/started sets it, each matching turn/completed clears it.

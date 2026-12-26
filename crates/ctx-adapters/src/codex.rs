@@ -54,7 +54,7 @@ use ctx_wire::wire::{
 };
 
 use crate::helpers::{
-    days_from_civil, drain_lines, frame, now_unix_secs, strip_ansi, verification_url,
+    days_from_civil, drain_lines, frame, now_unix_secs, strip_ansi, turn_usage, verification_url,
 };
 
 pub const ENGINE_ID: &str = "codex";
@@ -540,7 +540,7 @@ impl Engine for CodexEngine {
         if t.watched {
             Box::new(CodexAppServerParser::new(t))
         } else {
-            self.parser()
+            Box::new(CodexParser::new(t))
         }
     }
 
@@ -1929,7 +1929,8 @@ fn base64url_decode(s: &str) -> Option<Vec<u8>> {
 /// reasoning surface once, from the completed item; command executions,
 /// file changes, and web searches map onto normalized tool events, a
 /// completed item backfilling the started event when the stream never
-/// announced one. `turn.completed` ends the turn with its usage;
+/// announced one. `turn.completed` ends the turn and reports the totals
+/// of the whole thread, from which the turn's usage is taken;
 /// `turn.failed` and top-level `error` events end it failed. Codex
 /// reports an interrupt by silently truncating the stream, so once
 /// `turn.started` has been seen, a stream that ends without a terminal
@@ -1954,6 +1955,11 @@ pub struct CodexParser {
     async_text: Option<String>,
     /// Async questions mapped from the stream and not yet taken.
     questions: Vec<NativeQuestion>,
+    /// The thread's totals when its last turn that reported any ended.
+    usage_baseline: Option<TurnUsage>,
+    /// Whether the turn resumes a thread with no stored totals and has
+    /// not logged that yet.
+    note_missing_baseline: bool,
     /// A fixed clock in unix seconds for reading a usage-limit reset;
     /// `None` reads the wall clock.
     now: Option<i64>,
@@ -1992,26 +1998,14 @@ impl TurnParser for CodexParser {
                 Vec::new()
             }
             Some("turn.completed") => {
-                self.outcome.usage =
-                    record
-                        .get("usage")
-                        .and_then(Value::as_object)
-                        .map(|usage| TurnUsage {
-                            input_tokens: usage
-                                .get("input_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            cached_input_tokens: usage
-                                .get("cached_input_tokens")
-                                .and_then(Value::as_u64),
-                            output_tokens: usage
-                                .get("output_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0),
-                            cost_usd: None,
-                        });
                 self.outcome.end = Some(TurnEnd::Completed);
-                Vec::new()
+                let usage = record.get("usage").and_then(Value::as_object);
+                usage.map_or_else(Vec::new, |usage| {
+                    self.on_thread_totals(token_usage(
+                        usage,
+                        ["input_tokens", "cached_input_tokens", "output_tokens"],
+                    ))
+                })
             }
             Some("turn.failed") => {
                 let message = record
@@ -2065,6 +2059,34 @@ impl TurnParser for CodexParser {
 }
 
 impl CodexParser {
+    fn new(t: &TurnSpec) -> Self {
+        Self {
+            usage_baseline: t.usage_baseline.clone(),
+            note_missing_baseline: t.engine_session.is_some() && t.usage_baseline.is_none(),
+            ..Self::default()
+        }
+    }
+
+    /// Takes the thread's totals so far. They include every earlier turn,
+    /// so the turn spent what they exceed the baseline by. A resumed
+    /// thread without a baseline is logged: its last turn ended before it
+    /// reported any totals, and its cost counts here.
+    fn on_thread_totals(&mut self, totals: TurnUsage) -> Vec<Event> {
+        self.outcome.usage = Some(turn_usage(totals.clone(), self.usage_baseline.as_ref()));
+        self.outcome.reported_totals = Some(totals);
+        if !std::mem::take(&mut self.note_missing_baseline) {
+            return Vec::new();
+        }
+        let thread = self.outcome.engine_session.as_deref().unwrap_or("?");
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!(
+                "codex thread {thread} has no stored usage baseline; the reported thread \
+                 totals are taken as this turn's usage"
+            ),
+        })]
+    }
+
     /// Flags the turn for the rate-limit policy, keeping the reset an
     /// earlier signal carried, else taking the one `detail` states.
     fn flag_rate_limit(&mut self, detail: String) {
@@ -2366,6 +2388,18 @@ fn command_finished(item: &Map<String, Value>, id: &str) -> Event {
     })
 }
 
+/// The token counts of a usage report, read under the keys of its input,
+/// cached input, and output figures.
+fn token_usage(report: &Map<String, Value>, [input, cached, output]: [&str; 3]) -> TurnUsage {
+    let count = |key| report.get(key).and_then(Value::as_u64);
+    TurnUsage {
+        input_tokens: count(input).unwrap_or(0),
+        cached_input_tokens: count(cached),
+        output_tokens: count(output).unwrap_or(0),
+        cost_usd: None,
+    }
+}
+
 /// The `(requested, served)` pair of an exec-stream reroute complaint:
 /// an `error` item whose message reads
 /// `model rerouted: <from> -> <to> (<reason>)`, the parenthesized
@@ -2418,9 +2452,6 @@ pub struct CodexAppServerParser {
     pending_stdin: Vec<String>,
     occupancy: Option<u64>,
     window: Option<u64>,
-    /// The latest request's token usage, reported as the turn's usage at
-    /// its end.
-    last_usage: Option<TurnUsage>,
     steered: u64,
     /// `session.steer` injections written so far; numbers their
     /// request ids above [`INJECT_ID_BASE`].
@@ -2481,7 +2512,7 @@ impl CodexAppServerParser {
             .filter(|_| fresh_thread_extra(t).is_none())
             .map(CarryInject::Owed);
         Self {
-            exec: CodexParser::default(),
+            exec: CodexParser::new(t),
             prompt: effective_prompt(t),
             model: t.model.clone(),
             effort: t.effort.clone(),
@@ -2489,7 +2520,6 @@ impl CodexAppServerParser {
             pending_stdin: Vec::new(),
             occupancy: None,
             window: None,
-            last_usage: None,
             steered: 0,
             injects: 0,
             over: false,
@@ -2732,10 +2762,7 @@ impl CodexAppServerParser {
                     r#final: Some(false),
                 })]
             }
-            "thread/tokenUsage/updated" => {
-                self.on_token_usage(params);
-                Vec::new()
-            }
+            "thread/tokenUsage/updated" => self.on_token_usage(params),
             // The engine's reroute report: the serving model differed
             // from the requested one. The typed event carries the
             // record's own id pair; the reason stays raw-log-only.
@@ -2819,36 +2846,39 @@ impl CodexAppServerParser {
         })]
     }
 
-    /// An occupancy snapshot: the tokens of the thread's last request are
-    /// the conversation's context, and the turn's usage at its end.
-    /// `total` adds up every request of the thread, so it is not read.
-    /// `modelContextWindow` is the runtime window.
-    fn on_token_usage(&mut self, params: Option<&Map<String, Value>>) {
+    /// A usage report, sent after every request. `last` is that request,
+    /// whose tokens are the conversation's context, and `total` adds up
+    /// every request of the thread. A resume repeats the report of the
+    /// thread's last turn under that turn's id: it sets the gauge, and the
+    /// running turn spent none of it. `modelContextWindow` is the runtime
+    /// window.
+    fn on_token_usage(&mut self, params: Option<&Map<String, Value>>) -> Vec<Event> {
         let Some(usage) = params
             .and_then(|p| p.get("tokenUsage"))
             .and_then(Value::as_object)
         else {
-            return;
+            return Vec::new();
         };
-        if let Some(turn) = params.and_then(|p| p.get("turnId")).and_then(Value::as_str) {
-            self.turn = Some(turn.to_owned());
-        }
         if let Some(window) = usage.get("modelContextWindow").and_then(Value::as_u64) {
             self.window = Some(window);
         }
-        if let Some(last) = usage.get("last").and_then(Value::as_object) {
-            if let Some(tokens) = last.get("totalTokens").and_then(Value::as_u64) {
-                self.occupancy = Some(tokens);
+        if let Some(tokens) = usage
+            .get("last")
+            .and_then(|last| last.get("totalTokens"))
+            .and_then(Value::as_u64)
+        {
+            self.occupancy = Some(tokens);
+        }
+        let turn = params.and_then(|p| p.get("turnId")).and_then(Value::as_str);
+        let total = usage.get("total").and_then(Value::as_object);
+        match total {
+            Some(total) if turn.is_some() && turn == self.turn.as_deref() => {
+                self.exec.on_thread_totals(token_usage(
+                    total,
+                    ["inputTokens", "cachedInputTokens", "outputTokens"],
+                ))
             }
-            self.last_usage = Some(TurnUsage {
-                input_tokens: last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
-                cached_input_tokens: last.get("cachedInputTokens").and_then(Value::as_u64),
-                output_tokens: last
-                    .get("outputTokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                cost_usd: None,
-            });
+            _ => Vec::new(),
         }
     }
 
@@ -2860,7 +2890,6 @@ impl CodexAppServerParser {
             .and_then(|t| t.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        self.exec.outcome.usage.clone_from(&self.last_usage);
         match status {
             "completed" => {
                 self.over = true;

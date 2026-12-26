@@ -49,6 +49,8 @@ use ctx_wire::wire::{
     Log, TaskPhase, TaskUpdate, TaskUsage, ToolDenied, ToolFinished, ToolStarted, error_chain,
 };
 
+use crate::helpers::turn_usage;
+
 pub const ENGINE_ID: &str = "claude";
 
 /// The claude CLI's fixed path inside the sandbox: the pinned version's
@@ -2957,44 +2959,6 @@ fn parse_cli_version(version: &str) -> Option<(u64, u64, u64)> {
         return None;
     };
     Some((major, minor, patch))
-}
-
-/// One turn's usage from the session's reported totals and the totals
-/// at the previous settled turn: the field-wise difference. With no
-/// baseline, or when any reported figure or the uncached part of the
-/// input is lower than the baseline's (the CLI restarted its count), the
-/// report is taken whole. A cost on
-/// the report with none on the baseline is taken whole too. A cached
-/// part missing on either side is absent: the session's whole figure can
-/// exceed the turn's input.
-fn turn_usage(reported: TurnUsage, baseline: Option<&TurnUsage>) -> TurnUsage {
-    let Some(base) = baseline else {
-        return reported;
-    };
-    let cached = reported.cached_input_tokens.zip(base.cached_input_tokens);
-    let lower_cost = matches!(
-        (reported.cost_usd, base.cost_usd),
-        (Some(now), Some(before)) if now < before
-    );
-    if reported.input_tokens < base.input_tokens
-        || cached.is_some_and(|(now, before)| {
-            now < before
-                || reported.input_tokens.saturating_sub(now)
-                    < base.input_tokens.saturating_sub(before)
-        })
-        || reported.output_tokens < base.output_tokens
-        || lower_cost
-    {
-        return reported;
-    }
-    TurnUsage {
-        input_tokens: reported.input_tokens - base.input_tokens,
-        cached_input_tokens: cached.map(|(now, before)| now - before),
-        output_tokens: reported.output_tokens - base.output_tokens,
-        cost_usd: reported
-            .cost_usd
-            .map(|now| now - base.cost_usd.unwrap_or(0.0)),
-    }
 }
 
 /// A tool result's text, for error reporting: strings pass through,
