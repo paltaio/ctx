@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"01a2b0bc-adc1-7852-bf36-c41321dff6cc"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I will wait."}}
+{"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"/bin/bash -c 'sleep 45'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"tool_call","tool":"exec"}}

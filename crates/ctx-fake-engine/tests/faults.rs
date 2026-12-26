@@ -304,7 +304,7 @@ async fn a_capture_replays_byte_for_byte_in_any_chunks() {
 
 #[tokio::test]
 async fn a_replay_pauses_tears_and_closes_at_the_chosen_line() {
-    let capture = fixture("codex/basic.jsonl");
+    let capture = fixture("codex/exec/chain-1.jsonl");
     let text = fs::read_to_string(&capture).unwrap();
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut child = play(&format!(

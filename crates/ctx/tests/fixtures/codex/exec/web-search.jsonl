@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"01a2b0a5-5fcd-7e91-a6e4-c1e8c99023c3"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"web_search","call_id":"ws_1","query":"codex release","action":{"type":"search","query":"codex release","queries":["codex release","codex changelog"]}}}
+{"type":"item.completed","item":{"id":"item_0","type":"web_search","call_id":"ws_1","query":"codex release","action":{"type":"search","query":"codex release","queries":["codex release","codex changelog"]}}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"found it"}}
+{"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":400,"cache_write_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":7}}

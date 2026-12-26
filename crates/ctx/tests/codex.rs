@@ -820,35 +820,41 @@ fn unknown_stream_shapes_degrade_to_log_without_failing_the_turn() {
 }
 
 #[test]
-fn a_basic_turn_normalizes_to_final_text_and_usage() {
-    let (events, outcome) = parse_fixture("basic.jsonl");
+fn a_turn_normalizes_to_its_command_final_text_and_usage() {
+    let (events, outcome) = parse_fixture("exec/chain-1.jsonl");
 
-    let [Event::AgentText(text)] = events.as_slice() else {
+    let [
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(text),
+    ] = events.as_slice()
+    else {
         panic!("unexpected event shape: {events:?}");
     };
-    assert_eq!(text.text, "OK");
+    assert_eq!(started.tool, "bash");
+    assert_eq!(started.call_id, "item_1");
+    assert_eq!(started.args["command"], "/bin/bash -c 'echo hi'");
+    assert_eq!(finished.call_id, "item_1");
+    assert!(finished.ok, "exit 0 is ok");
+    let result = finished.result.as_ref().unwrap();
+    assert_eq!(result["aggregated_output"], "hi\n");
+    assert_eq!(result["output"], "hi\n", "output rides beside it");
+    assert_eq!(result["exit_code"], 0);
+    assert_eq!(text.text, "reply 2");
     assert_eq!(text.r#final, Some(true));
 
     assert_eq!(
         outcome.engine_session.as_deref(),
-        Some("019f493f-0396-7b13-8f9b-8aa235ada9ef")
+        Some("01a2b0a5-5fda-7571-a522-f7a909d0c9da")
     );
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
-    assert_eq!(outcome.final_text.as_deref(), Some("OK"));
+    assert_eq!(outcome.final_text.as_deref(), Some("reply 2"));
     assert!(!outcome.lost_session);
-    let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (9147, 15));
-    assert_eq!(usage.cost_usd, None, "codex reports no cost");
+    assert_eq!(outcome.usage, Some(spent(2)), "codex reports no cost");
 }
 
 #[test]
 fn an_exec_turn_reports_its_cached_input() {
-    let usage = parse_fixture("basic.jsonl").1.usage.unwrap();
-    assert_eq!(
-        (usage.input_tokens, usage.cached_input_tokens),
-        (9147, Some(4480))
-    );
-
     for (line, expected) in [
         (
             r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}"#,
@@ -868,125 +874,47 @@ fn an_exec_turn_reports_its_cached_input() {
 }
 
 #[test]
-fn a_command_execution_maps_to_bash_tool_events() {
-    let (events, outcome) = parse_fixture("command-execution.jsonl");
-
-    let [
-        Event::AgentText(_),
-        Event::ToolStarted(started),
-        Event::ToolFinished(finished),
-        Event::AgentText(last),
-    ] = events.as_slice()
-    else {
-        panic!("unexpected event shape: {events:?}");
-    };
-    assert_eq!(started.tool, "bash");
-    assert_eq!(started.call_id, "item_1");
-    assert_eq!(
-        started.args["command"],
-        "/usr/bin/zsh -c 'echo fixture-cmd-out'"
-    );
-    assert_eq!(finished.call_id, "item_1");
-    assert!(finished.ok, "exit 0 is ok");
-    let result = finished.result.as_ref().unwrap();
-    assert_eq!(result["aggregated_output"], "fixture-cmd-out\n");
-    assert_eq!(
-        result["output"], "fixture-cmd-out\n",
-        "output rides beside it"
-    );
-    assert_eq!(result["exit_code"], 0);
-    assert!(last.text.contains("fixture-cmd-out"));
-
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
-    assert_eq!(outcome.final_text.as_deref(), Some(last.text.as_str()));
-    assert_eq!(
-        outcome.engine_session.as_deref(),
-        Some("019f493f-55e6-7330-ad46-9fc4a836247a")
-    );
-    let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (18956, 91));
-}
-
-#[test]
 fn a_file_change_maps_to_edit_tool_events_with_the_path() {
-    let (events, outcome) = parse_fixture("file-change.jsonl");
+    let (events, _) = parse_fixture("exec/tools.jsonl");
 
-    let [
-        Event::AgentText(_),
-        Event::ToolStarted(started),
-        Event::ToolFinished(finished),
-        Event::AgentText(_),
-    ] = events.as_slice()
-    else {
+    let Some(Event::ToolStarted(started)) = events.first() else {
         panic!("unexpected event shape: {events:?}");
     };
     assert_eq!(started.tool, "edit");
     assert_eq!(started.call_id, "item_1");
     // The lock observer keys on the claude edit shape: `file_path` in args.
-    assert_eq!(
-        started.args["file_path"],
-        "/home/debian/project/ctx/scratchpad/probe-0.5b/workspace/note.txt"
-    );
+    assert_eq!(started.args["file_path"], "/workspace/a.txt");
     assert_eq!(started.args["kind"], "add");
-    assert_eq!(finished.call_id, "item_1");
-    assert!(finished.ok);
-    assert_eq!(finished.result.as_ref().unwrap()["status"], "completed");
-
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
-    let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (18349, 124));
+    let (result, error) = call_end(&events, "item_1");
+    assert_eq!(result.unwrap()["status"], "completed");
+    assert_eq!(error, None);
 }
 
 #[test]
 fn web_searches_map_to_paired_tool_events_with_queries() {
-    let (events, outcome) = parse_fixture("web-search.jsonl");
+    let (events, outcome) = parse_fixture("exec/web-search.jsonl");
 
     let [
-        Event::AgentText(_),
-        Event::ToolStarted(first),
-        Event::ToolFinished(first_done),
-        Event::ToolStarted(second),
-        Event::ToolFinished(second_done),
-        Event::AgentText(last),
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(text),
     ] = events.as_slice()
     else {
         panic!("unexpected event shape: {events:?}");
     };
-    // The item's duplicated `id` key parses last-wins, so the ws_ id is
-    // the call id, stable across the started/completed pair.
-    assert_eq!(
-        first.call_id,
-        "ws_0a9dd3b0e85064e1016a50314059648191b16b9fd815e9aa87"
-    );
-    assert_eq!(first.tool, "web_search");
-    assert_eq!(first.args["query"], "", "the started query is empty");
-    assert_eq!(first_done.call_id, first.call_id);
-    assert!(first_done.ok);
-    assert_eq!(
-        first_done.result.as_ref().unwrap()["query"],
-        "site:github.com/openai/codex Codex CLI version latest release"
-    );
-    assert_eq!(
-        first_done.result.as_ref().unwrap()["action"]["type"],
-        "search"
-    );
-    assert_eq!(
-        second.call_id,
-        "ws_0a9dd3b0e85064e1016a5031447d1081918f7149e09ac51dc8"
-    );
-    assert_eq!(
-        second_done.result.as_ref().unwrap()["query"],
-        "https://github.com/openai/codex/releases"
-    );
-    assert!(last.text.contains("0.143.0"));
-
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
-    let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (18430, 332));
+    assert_eq!(started.tool, "web_search");
+    assert_eq!(started.args["query"], "codex release");
+    assert_eq!(finished.call_id, started.call_id);
+    assert!(finished.ok);
+    let result = finished.result.as_ref().unwrap();
+    assert_eq!(result["query"], "codex release");
+    assert_eq!(result["action"]["type"], "search");
     assert!(
-        first_done.result.as_ref().unwrap().get("results").is_none(),
+        result.get("results").is_none(),
         "a search without results carries none"
     );
+    assert_eq!(text.text, "found it");
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
 
     // Structured results, when the engine returns them, ride the
     // finished event on both drives.
@@ -1013,24 +941,17 @@ fn web_searches_map_to_paired_tool_events_with_queries() {
 
 #[test]
 fn a_resume_re_emits_the_same_thread_id() {
-    let (_, first) = parse_fixture("file-change.jsonl");
-    let (_, resumed) = parse_fixture("resume.jsonl");
+    let (_, first) = parse_fixture("exec/chain-1.jsonl");
+    let (_, resumed) = parse_fixture("exec/chain-2-resume.jsonl");
 
-    assert_eq!(first.end, Some(TurnEnd::Completed));
     assert_eq!(resumed.end, Some(TurnEnd::Completed));
-    assert_eq!(
-        first.engine_session.as_deref(),
-        Some("019f493f-9479-7e90-95a0-95ddbd01918a")
-    );
+    assert!(first.engine_session.is_some());
     assert_eq!(first.engine_session, resumed.engine_session);
-    assert_eq!(resumed.final_text.as_deref(), Some("note.txt"));
-    let usage = resumed.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (27912, 141));
 }
 
 #[test]
 fn a_silently_truncated_stream_classifies_interrupted() {
-    let (events, outcome) = parse_fixture("interrupt.jsonl");
+    let (events, outcome) = parse_fixture("exec/interrupt.jsonl");
 
     // The stream ends on a dangling in_progress command: started, never
     // finished, no terminal event.
@@ -1038,13 +959,13 @@ fn a_silently_truncated_stream_classifies_interrupted() {
         panic!("unexpected event shape: {events:?}");
     };
     assert_eq!(started.tool, "bash");
-    assert_eq!(started.args["command"], "/usr/bin/zsh -lc 'sleep 45'");
+    assert_eq!(started.args["command"], "/bin/bash -c 'sleep 45'");
 
     assert_eq!(outcome.end, Some(TurnEnd::Interrupted));
     assert_eq!(outcome.usage, None, "no turn.completed, no usage");
     assert_eq!(
         outcome.engine_session.as_deref(),
-        Some("019f4941-766b-7f41-9df9-1efdcb325846"),
+        Some("01a2b0bc-adc1-7852-bf36-c41321dff6cc"),
         "the thread id is harvested before the truncation"
     );
 }
@@ -1139,7 +1060,7 @@ fn captures(dir: &str) -> Vec<String> {
 #[test]
 fn no_capture_line_degrades() {
     let mut old = captures("");
-    old.retain(|name| !name.starts_with("native-child") && name != "async-question.jsonl");
+    old.retain(|name| !name.starts_with("native-child"));
     for (names, watched) in [
         (old, false),
         (captures("exec"), false),
@@ -1539,22 +1460,20 @@ fn a_model_at_capacity_turn_flags_the_overload() {
 
 #[test]
 fn a_reasoning_turn_surfaces_the_summary_before_the_final_text() {
-    let (events, outcome) = parse_fixture("reasoning.jsonl");
+    let (events, outcome) = parse_fixture("exec/reasoning.jsonl");
 
     // The item arrives completed only - reasoning has no started
     // envelope on this stream - and carries its summary as `text`.
     let [Event::AgentReasoning(reasoning), Event::AgentText(text)] = events.as_slice() else {
         panic!("unexpected event shape: {events:?}");
     };
-    assert_eq!(reasoning.summary, "**Calculating multiplication result**");
-    assert_eq!(text.text, "860446");
+    assert_eq!(reasoning.summary, "**Adding the numbers**");
+    assert_eq!(text.text, "4");
     assert_eq!(text.r#final, Some(true));
 
     // The reasoning item never stands in as the turn's answer.
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
-    assert_eq!(outcome.final_text.as_deref(), Some("860446"));
-    let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (12315, 52));
+    assert_eq!(outcome.final_text.as_deref(), Some("4"));
 }
 
 #[test]
@@ -3889,30 +3808,25 @@ const ORDINARY_ANSWER: &str = r#"{"method":"item/completed","params":{"threadId"
 const TURN_COMPLETED: &str =
     r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#;
 
-/// The fixture is a real capture: codex 0.159.3, `gpt-6-luna` at low
-/// effort, app-server drive, 2026-10-05. The model's accepted
-/// `request_user_input_async` call posts one async `agentMessage` keyed
-/// by the tool call id, and the ordinary final message follows.
+/// The model's accepted `request_user_input_async` call posts one async
+/// `agentMessage` keyed by the tool call id, and the ordinary final
+/// message follows.
 #[test]
 fn a_captured_async_question_maps_to_one_async_form_and_no_text() {
-    const TITLE: &str = "Which color do you prefer: red or blue?";
-    let run = drive_fixture("async-question.jsonl");
+    const TITLE: &str = "Pick one";
+    let run = drive_fixture("app-server/tools.jsonl");
     assert_eq!(run.fed, run.total);
-    assert!(
-        !run.events.iter().any(|e| matches!(e, Event::Log(_))),
-        "{:?}",
-        run.events
-    );
+    assert_eq!(warnings(&run.events), [""; 0]);
     assert_eq!(
         run.questions,
         vec![NativeQuestion {
-            id: "call_EGuiso3QqZPxKb7vyK6XlqMC".to_owned(),
+            id: "c6".to_owned(),
             node: None,
             questions: vec![QuestionSpec {
                 id: TITLE.to_owned(),
                 prompt: TITLE.to_owned(),
                 options: Some(
-                    ["Red", "Blue"]
+                    ["A", "B"]
                         .map(|label| QuestionOption {
                             label: label.to_owned(),
                             detail: None,

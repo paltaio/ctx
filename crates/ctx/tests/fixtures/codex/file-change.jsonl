@@ -1,7 +1,0 @@
-{"type":"thread.started","thread_id":"019f493f-9479-7e90-95a0-95ddbd01918a"}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Creating `note.txt` with the exact requested contents, then I’ll verify the file text matches `fixture-content` precisely."}}
-{"type":"item.started","item":{"id":"item_1","type":"file_change","changes":[{"path":"/home/debian/project/ctx/scratchpad/probe-0.5b/workspace/note.txt","kind":"add"}],"status":"in_progress"}}
-{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"/home/debian/project/ctx/scratchpad/probe-0.5b/workspace/note.txt","kind":"add"}],"status":"completed"}}
-{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Created [note.txt](/home/debian/project/ctx/scratchpad/probe-0.5b/workspace/note.txt) with exactly `fixture-content`."}}
-{"type":"turn.completed","usage":{"input_tokens":18349,"cached_input_tokens":6912,"output_tokens":124,"reasoning_output_tokens":22}}

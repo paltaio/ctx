@@ -1,9 +1,0 @@
-{"type":"thread.started","thread_id":"019f4940-540b-7f12-ab45-c8bc0cfe1c42"}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"I’m checking the current Codex CLI version from official sources and will give you a one-sentence answer with the source."}}
-{"type":"item.started","item":{"id":"item_1","type":"web_search","id":"ws_0a9dd3b0e85064e1016a50314059648191b16b9fd815e9aa87","query":"","action":{"type":"other"}}}
-{"type":"item.completed","item":{"id":"item_1","type":"web_search","id":"ws_0a9dd3b0e85064e1016a50314059648191b16b9fd815e9aa87","query":"site:github.com/openai/codex Codex CLI version latest release","action":{"type":"search","query":"site:github.com/openai/codex Codex CLI version latest release","queries":["site:github.com/openai/codex Codex CLI version latest release","site:github.com/openai/codex releases Codex CLI","site:openai.com Codex CLI version"]}}}
-{"type":"item.started","item":{"id":"item_2","type":"web_search","id":"ws_0a9dd3b0e85064e1016a5031447d1081918f7149e09ac51dc8","query":"","action":{"type":"other"}}}
-{"type":"item.completed","item":{"id":"item_2","type":"web_search","id":"ws_0a9dd3b0e85064e1016a5031447d1081918f7149e09ac51dc8","query":"https://github.com/openai/codex/releases","action":{"type":"other"}}}
-{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"The current Codex CLI version is `0.143.0` on the latest stable GitHub release, with `0.144.0-alpha.4` as the newest pre-release. [Source](https://github.com/openai/codex/releases)"}}
-{"type":"turn.completed","usage":{"input_tokens":18430,"cached_input_tokens":4480,"output_tokens":332,"reasoning_output_tokens":241}}

@@ -1,5 +1,0 @@
-{"type":"thread.started","thread_id":"019fcdde-e32e-7762-9f0c-6a48d123c258"}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Calculating multiplication result**"}}
-{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"860446"}}
-{"type":"turn.completed","usage":{"input_tokens":12315,"cached_input_tokens":9984,"cache_write_input_tokens":0,"output_tokens":52,"reasoning_output_tokens":44}}
