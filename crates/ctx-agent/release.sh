@@ -3,8 +3,8 @@
 #
 # Builds the stripped release binary of ctx-agent, and writes the unstripped one
 # next to it as <output file>.sym. Triples: mipsel-unknown-linux-musl,
-# x86_64-unknown-linux-musl, armv7-unknown-linux-musleabihf,
-# aarch64-unknown-linux-musl.
+# mips-unknown-linux-musl, x86_64-unknown-linux-musl,
+# armv7-unknown-linux-musleabihf, aarch64-unknown-linux-musl.
 #
 # Environment:
 #   IMMEDIATE_ABORT=1  panics end the process without a message
@@ -57,8 +57,8 @@ target=$(realpath "$target") output=$(realpath "$(dirname "$output")")/$(basenam
 llvm=(-apply-ext-tsp-for-size)
 flags=(-Zlocation-detail=none -Cforce-unwind-tables=no -Clink-arg=-Os)
 case $triple in
-  mipsel-unknown-linux-musl)
-    LINK_TARGET="-g -fno-sanitize=all -target mipsel-linux-musleabi"
+  mipsel-unknown-linux-musl | mips-unknown-linux-musl)
+    LINK_TARGET="-g -fno-sanitize=all -target ${triple%%-*}-linux-musleabi"
     flags+=(-Ctarget-feature=+crt-static -Clink-self-contained=no -Crelocation-model=static)
     llvm+=(-disable-mips-df-succbb-search=false -mips-tail-calls -min-jump-table-entries=8)
     ;;
