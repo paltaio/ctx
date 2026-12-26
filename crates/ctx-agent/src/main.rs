@@ -25,6 +25,7 @@ fn main() -> ExitCode {
     let (name, started) = match args {
         Ok(Command::Serve(args)) => ("serve", start::serve(&args)),
         Ok(Command::Stdio(args)) => ("stdio", start::stdio(&args)),
+        Ok(Command::Send(args)) => return send(&args),
         Ok(Command::Update(args)) => return update(&args),
         Ok(Command::Version) => return version(),
         Ok(Command::Worker(args)) => return worker(args),
@@ -65,6 +66,16 @@ fn raise_oom_score_adj() {
         .and_then(|mut file| file.write_all(b"1000"));
     if let Err(e) = written {
         ctx_agent::log::warn(format_args!("cannot set oom_score_adj to 1000: {e}"));
+    }
+}
+
+fn send(args: &cli::Send) -> ExitCode {
+    match ctx_agent::send::run(args.config.as_deref(), &args.session, &args.text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            report(&format!("ctx-agent send: {err}"));
+            ExitCode::from(if err.is_usage() { 2 } else { 1 })
+        }
     }
 }
 

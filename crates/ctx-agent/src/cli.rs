@@ -9,6 +9,7 @@ use ctx_agent::update::Mode;
 pub(crate) enum Command {
     Serve(Serve),
     Stdio(Stdio),
+    Send(Send),
     Update(Update),
     Version,
     Worker(Worker),
@@ -28,6 +29,15 @@ pub(crate) struct Stdio {
     pub(crate) config: Option<PathBuf>,
     pub(crate) state_dir: Option<PathBuf>,
     pub(crate) log_level: Option<Level>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Send {
+    pub(crate) config: Option<PathBuf>,
+    /// A session id or title.
+    pub(crate) session: String,
+    /// The message, or `-` for stdin.
+    pub(crate) text: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -86,7 +96,7 @@ impl fmt::Display for UsageError {
             Self::NotUtf8 => write!(f, "ctx-agent: arguments must be valid UTF-8"),
             Self::NoSubcommand => write!(
                 f,
-                "ctx-agent: missing subcommand (serve, stdio, update, version)"
+                "ctx-agent: missing subcommand (serve, stdio, send, update, version)"
             ),
             Self::UnknownSubcommand(name) => write!(f, "ctx-agent: unknown subcommand '{name}'"),
             Self::UnknownArgument { command, arg } => {
@@ -124,6 +134,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, U
     match name.as_str() {
         "serve" => parse_serve(Args::new("serve", args)).map(Command::Serve),
         "stdio" => parse_stdio(Args::new("stdio", args)).map(Command::Stdio),
+        "send" => parse_send(Args::new("send", args)).map(Command::Send),
         "update" => parse_update(Args::new("update", args)).map(Command::Update),
         "version" => match args.next() {
             Some(arg) => Err(UsageError::UnknownArgument {
@@ -187,6 +198,40 @@ fn parse_stdio(mut args: Args<impl Iterator<Item = String>>) -> Result<Stdio, Us
         }
     }
     Ok(stdio)
+}
+
+/// Options come before the session, so the text may start with `--`. An
+/// argument out of place may be the text, and errors leave it out.
+fn parse_send(mut args: Args<impl Iterator<Item = String>>) -> Result<Send, UsageError> {
+    let refused = |flag, reason| UsageError::InvalidFlag {
+        command: "send",
+        flag,
+        reason,
+    };
+    let mut config = None;
+    let session = loop {
+        match args.rest.next() {
+            Some(arg) if arg == "--config" => args.set(&mut config, "--config")?,
+            Some(arg) if arg == "--" => {
+                break args.rest.next().ok_or_else(|| args.missing("<session>"))?;
+            }
+            Some(arg) if arg.starts_with("--") => {
+                return Err(refused("<session>", "only --config may come before it"));
+            }
+            Some(session) => break session,
+            None => return Err(args.missing("<session>")),
+        }
+    };
+    let text = args.rest.next().ok_or_else(|| args.missing("<text>"))?;
+    if args.rest.next().is_some() {
+        let reason = "must be one argument; quote it, or give - to read stdin";
+        return Err(refused("<text>", reason));
+    }
+    Ok(Send {
+        config,
+        session,
+        text,
+    })
 }
 
 fn parse_update(mut args: Args<impl Iterator<Item = String>>) -> Result<Update, UsageError> {
@@ -326,6 +371,36 @@ mod tests {
                 arg: "--check".into()
             })
         );
+    }
+
+    #[test]
+    fn send_takes_a_session_and_one_text_argument() {
+        assert_eq!(
+            run(&["send", "--config", "/etc/a.toml", "router", "--- log ---"]),
+            Ok(Command::Send(Send {
+                config: Some("/etc/a.toml".into()),
+                session: "router".into(),
+                text: "--- log ---".into(),
+            }))
+        );
+        assert_eq!(
+            run(&["send", "--", "--router", "--- log ---"]),
+            Ok(Command::Send(Send {
+                config: None,
+                session: "--router".into(),
+                text: "--- log ---".into(),
+            }))
+        );
+        for args in [
+            &["send"][..],
+            &["send", "--"],
+            &["send", "router"],
+            &["send", "--secret words"],
+            &["send", "router", "a", "secret"],
+        ] {
+            let err = run(args).expect_err("a usage error").to_string();
+            assert!(!err.contains("secret"), "{err}");
+        }
     }
 
     #[test]

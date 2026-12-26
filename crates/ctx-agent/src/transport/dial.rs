@@ -103,19 +103,8 @@ pub fn dial(
         }
         None => (Input::Plain(input), Output::Plain(output)),
     };
-    let key = upgrade::new_key().map_err(DialError::Io)?;
-    let headers = dialer
-        .headers
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()));
-    let request = upgrade::client_request(dialer.url.authority(), dialer.url.path(), &key, headers);
-    output
-        .write_all(request.as_bytes())
-        .and_then(|()| output.flush())
-        .map_err(DialError::Io)?;
-    let mut input = BufReader::new(input);
-    let head = upgrade::read_head(&mut input).map_err(DialError::Head)?;
-    upgrade::parse_response(&head, &key).map_err(DialError::Upgrade)?;
+    let (host, path) = (dialer.url.authority(), dialer.url.path());
+    let input = ask_upgrade(input, &mut output, host, path, &dialer.headers)?;
     let up = Instant::now();
     log::info(format_args!("connect-out link to {} is up", dialer.url));
     let upgraded = Upgraded {
@@ -129,6 +118,30 @@ pub fn dial(
     handler(Inbound::Closed);
     ran.map_err(DialError::Io)?;
     Ok(up.elapsed())
+}
+
+/// Sends the upgrade request and checks the answer. Bytes the server sent
+/// after it wait in the returned buffer.
+pub(super) fn ask_upgrade(
+    input: Input,
+    output: &mut Output,
+    host: &str,
+    path: &str,
+    headers: &[(String, String)],
+) -> Result<BufReader<Input>, DialError> {
+    let key = upgrade::new_key().map_err(DialError::Io)?;
+    let headers = headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()));
+    let request = upgrade::client_request(host, path, &key, headers);
+    output
+        .write_all(request.as_bytes())
+        .and_then(|()| output.flush())
+        .map_err(DialError::Io)?;
+    let mut input = BufReader::new(input);
+    let head = upgrade::read_head(&mut input).map_err(DialError::Head)?;
+    upgrade::parse_response(&head, &key).map_err(DialError::Upgrade)?;
+    Ok(input)
 }
 
 /// Connects to the host's addresses in turn until one answers.

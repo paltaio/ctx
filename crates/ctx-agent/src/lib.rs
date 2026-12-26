@@ -11,6 +11,7 @@ pub mod log;
 mod prompt;
 pub mod protocol;
 pub mod provider;
+pub mod send;
 pub mod store;
 pub mod supervisor;
 mod tls;

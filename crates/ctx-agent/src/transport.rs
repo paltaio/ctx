@@ -6,6 +6,7 @@
 //! handler; frames go out through an [`Outbound`] handle that any thread may
 //! hold.
 
+mod client;
 mod conn;
 mod dial;
 mod hello;
@@ -23,6 +24,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+pub use client::Client;
 pub use conn::{ServeError, serve_ws};
 pub use dial::{DialError, Dialer, dial};
 pub use stdio::serve_stdio;

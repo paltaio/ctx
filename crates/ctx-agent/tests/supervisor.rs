@@ -32,6 +32,8 @@ use tempfile::TempDir;
 #[expect(dead_code, reason = "these tests use part of the fake provider")]
 mod fake;
 
+#[path = "supervisor/send.rs"]
+mod send;
 #[path = "supervisor/subagents.rs"]
 mod subagents;
 

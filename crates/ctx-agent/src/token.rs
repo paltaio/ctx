@@ -98,6 +98,11 @@ impl Token {
         Ok(Self(token))
     }
 
+    /// The token as `hello` sends it.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+
     /// Compares a presented token in time that depends only on its length.
     pub fn matches(&self, presented: &str) -> bool {
         let (ours, theirs) = (self.0.as_bytes(), presented.as_bytes());
