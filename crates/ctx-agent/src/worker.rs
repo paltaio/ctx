@@ -602,7 +602,7 @@ impl Worker {
         });
         if grant && self.turn.is_none() {
             self.start_turn(Some(Direct {
-                origin: Origin::Client,
+                origin: send.origin,
                 wake: None,
                 parts,
                 provider,
@@ -618,8 +618,9 @@ impl Worker {
             );
         } else {
             let cap = usize::try_from(self.limits.max_queued_inputs).unwrap_or(usize::MAX);
-            if self.session.summary().client_pending() >= cap {
-                let message = format!("{cap} client inputs are already queued");
+            if self.session.summary().pending_from(send.origin) >= cap {
+                let origin = protocol::wire_name(&send.origin);
+                let message = format!("{cap} {origin} inputs are already queued");
                 self.reply_error(
                     &id,
                     ErrorCode::Denied,
@@ -629,7 +630,7 @@ impl Worker {
                 return Ok(self.lapsed(grant));
             }
             let at = self.session.queue_input(QueuedInput {
-                origin: Origin::Client,
+                origin: send.origin,
                 parts,
                 provider,
                 model: send.model,

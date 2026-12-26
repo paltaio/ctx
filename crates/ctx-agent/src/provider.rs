@@ -31,9 +31,9 @@ pub use capability::{BindingError, CapabilitySet, CapabilitySource, WINDOW_MARGI
 pub(crate) use codec::replace_headers;
 pub use effort::{RequestFields, request_fields, sent_max_tokens};
 pub use message::{
-    AssistantMessage, CLEARED_RESULT, Emit, Endpoint, Message, Messages, Replay, RequestInput,
-    ResultIds, Sent, StepId, StepOutput, StepStop, ToolChoice, ToolDef, ToolResultMessage,
-    compaction_text, parse_arguments, wire_tool_id,
+    AssistantMessage, CLEARED_RESULT, EVENT_HEAD, Emit, Endpoint, Message, Messages, Replay,
+    RequestInput, ResultIds, Sent, StepId, StepOutput, StepStop, ToolChoice, ToolDef,
+    ToolResultMessage, compaction_text, event_text, parse_arguments, wire_tool_id,
 };
 pub use response::{Outcome, Response};
 pub(crate) use retry::cut;

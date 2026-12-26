@@ -348,10 +348,9 @@ impl Summary {
         &self.pending
     }
 
-    /// The number of pending client inputs.
-    pub fn client_pending(&self) -> usize {
-        let client = |p: &&PendingInput| p.origin == Origin::Client;
-        self.pending.iter().filter(client).count()
+    /// The number of pending inputs from `origin`.
+    pub fn pending_from(&self, origin: Origin) -> usize {
+        self.pending.iter().filter(|p| p.origin == origin).count()
     }
 
     /// The binding a send switches the session to; `None` when the send

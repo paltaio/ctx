@@ -72,9 +72,10 @@ pub struct QueuedInput {
     pub wake: Option<(String, u64)>,
 }
 
-/// A client's input for a session without a worker.
+/// A `session.send` for a session without a worker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClientInput {
+    pub origin: Origin,
     pub parts: Vec<InputPart>,
     pub provider: Option<NewProvider>,
     pub model: Option<String>,
@@ -126,12 +127,13 @@ fn write_once(file: &mut File, buf: &[u8]) -> io::Result<()> {
     }
 }
 
-/// `queued` records and every state that is not a turn in progress are
-/// synced to disk before the append returns.
+/// `queued` records, events a turn takes directly and every state that is
+/// not a turn in progress are synced to disk before the append returns.
 fn syncs(record: &Record) -> bool {
     match record {
         Record::State(s) => !s.state.in_turn(),
         Record::Queued(_) => true,
+        Record::User(u) => u.origin == Origin::Event && u.q.is_empty(),
         _ => false,
     }
 }
@@ -1048,7 +1050,7 @@ impl SupervisorSession<'_> {
     pub fn queue_input(&mut self, input: ClientInput) -> Result<QueuedAt, StoreError> {
         self.w.refuse_ended()?;
         let (at, _) = self.w.queue(QueuedInput {
-            origin: Origin::Client,
+            origin: input.origin,
             parts: input.parts,
             provider: input.provider,
             model: input.model,

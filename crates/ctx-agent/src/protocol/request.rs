@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::field;
-use super::history::HistoryItem;
+use super::history::{HistoryItem, Origin};
 use super::provider::ProviderSpec;
 use super::session::{SessionRow, SessionState};
 
@@ -321,12 +321,14 @@ pub struct SessionHistoryOk {
 }
 
 /// A user message. On the wire the input is either `content` (parts) or
-/// `text`, exactly one of them.
+/// `text`, exactly one of them; an event takes `text`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "SessionSendWire", into = "SessionSendWire")]
 pub struct SessionSend {
     pub session: String,
     pub input: Content,
+    /// `client` when the request leaves it out, or `event`.
+    pub origin: Origin,
     pub provider: Option<ProviderSpec>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
@@ -346,6 +348,8 @@ struct SessionSendWire {
     content: Option<Vec<Part>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<Origin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     provider: Option<ProviderSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,9 +371,16 @@ impl TryFrom<SessionSendWire> for SessionSend {
             (None, Some(text)) => Content::Text(text),
             _ => return Err("exactly one of content and text is required"),
         };
+        let origin = wire.origin.unwrap_or(Origin::Client);
+        match (origin, &input) {
+            (Origin::Client, _) | (Origin::Event, Content::Text(_)) => {}
+            (Origin::Event, Content::Parts(_)) => return Err("an event takes text, not content"),
+            _ => return Err("unknown origin; expected client or event"),
+        }
         Ok(Self {
             session: wire.session,
             input,
+            origin,
             provider: wire.provider,
             model: wire.model,
             effort: wire.effort,
@@ -387,6 +398,7 @@ impl From<SessionSend> for SessionSendWire {
             session: send.session,
             content,
             text,
+            origin: (send.origin != Origin::Client).then_some(send.origin),
             provider: send.provider,
             model: send.model,
             effort: send.effort,
@@ -750,6 +762,24 @@ mod tests {
                 Request::decode(wire_type, data),
                 Err(DecodeError::Payload(_))
             );
+        }
+    }
+
+    #[test]
+    fn a_send_is_a_client_message_unless_it_says_event() {
+        let origin = |data| serde_json::from_value::<SessionSend>(data).map(|send| send.origin);
+        let plain = json!({"session": "s1", "text": "a"});
+        assert_eq!(origin(plain).expect("decodes"), Origin::Client);
+        let event = json!({"session": "s1", "text": "a", "origin": "event"});
+        let send: SessionSend = serde_json::from_value(event.clone()).expect("decodes");
+        assert_eq!(send.origin, Origin::Event);
+        assert_eq!(serde_json::to_value(send).expect("encodes"), event);
+        for data in [
+            json!({"session": "s1", "text": "a", "origin": "wake"}),
+            json!({"session": "s1", "text": "a", "origin": "operator"}),
+            json!({"session": "s1", "content": [{"type": "text", "text": "a"}], "origin": "event"}),
+        ] {
+            assert!(origin(data).is_err());
         }
     }
 

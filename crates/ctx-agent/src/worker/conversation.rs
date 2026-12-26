@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::provider::{CLEARED_RESULT, Estimate, Message, compaction_text, item_estimate};
+use crate::protocol::Origin;
+use crate::provider::{
+    CLEARED_RESULT, Estimate, Message, compaction_text, event_text, item_estimate,
+};
 use crate::store::{Clear, Item, Line, Loaded, NeutralPart, Record, Rewritten, StoredPart};
 
 /// The kind of an item.
@@ -162,7 +165,16 @@ impl Conversation {
         self.estimate(self.entries.len() - 1)
     }
 
-    fn push(&mut self, item: Item, line: Line) {
+    fn push(&mut self, mut item: Item, line: Line) {
+        if let Item::User(r) = &mut item
+            && r.origin == Origin::Event
+        {
+            for part in &mut r.content {
+                if let StoredPart::Text { text } = part {
+                    *text = event_text(text);
+                }
+            }
+        }
         let id = item.id();
         let cleared = self.cleared.contains(&id);
         let estimate = item_estimate(&self.dir, &item, cleared);
@@ -615,6 +627,10 @@ pub(super) mod tests {
             let item = session.append_item(item(r)).expect("item");
             conversation.add(item, session.last_line());
         };
+        let mut event = user(8, "note");
+        if let Record::User(r) = &mut event {
+            r.origin = Origin::Event;
+        }
         for record in [
             user(2, "go"),
             assistant(3, &[4, 5]),
@@ -622,7 +638,7 @@ pub(super) mod tests {
             result(5, 30),
             assistant(6, &[7]),
             result(7, 500),
-            user(8, "note"),
+            event,
         ] {
             append(&mut session, &mut conversation, record);
         }
@@ -675,5 +691,6 @@ pub(super) mod tests {
         assert_eq!(conversation.messages(), reloaded.messages());
         assert_eq!(conversation.clears_from(0), reloaded.clears_from(0));
         assert_eq!(text(&conversation.messages()[3]), CLEARED_RESULT);
+        assert_eq!(text(&conversation.messages()[4]), event_text("note"));
     }
 }

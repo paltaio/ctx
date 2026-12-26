@@ -142,6 +142,7 @@ fn limits(key: &str, value: Value) -> Result<Limits> {
             "max_depth" => l.max_depth = u32_from(p, &value, 0)?,
             "max_live_children" => l.max_live_children = u32_from(p, &value, 0)?,
             "max_tree_spawns" => l.max_tree_spawns = u32_from(p, &value, 0)?,
+            "max_event_turns_per_hour" => l.max_event_turns_per_hour = u32_from(p, &value, 0)?,
             "thread_stack_bytes" => {
                 l.thread_stack_bytes = u64_from(p, &value, super::MIN_THREAD_STACK_BYTES)?;
             }

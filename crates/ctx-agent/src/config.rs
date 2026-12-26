@@ -201,6 +201,8 @@ pub struct Limits {
     pub max_depth: u32,
     pub max_live_children: u32,
     pub max_tree_spawns: u32,
+    /// Per session.
+    pub max_event_turns_per_hour: u32,
     pub thread_stack_bytes: u64,
 }
 
@@ -222,6 +224,7 @@ impl Default for Limits {
             max_depth: 3,
             max_live_children: 5,
             max_tree_spawns: 20,
+            max_event_turns_per_hour: 12,
             thread_stack_bytes: 256 << 10,
         }
     }

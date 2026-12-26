@@ -4,6 +4,7 @@
 //! session's worker.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::json;
@@ -23,10 +24,10 @@ use crate::internal::{ChildCreated, not_a_subagent};
 use crate::log;
 use crate::prompt;
 use crate::protocol::{
-    ChildStarted, DecodeError, ErrorCode, ErrorReason, Event, OkFrame, ReqFrame, Request, ResFrame,
-    SessionCompact, SessionCreate, SessionCreateOk, SessionHistory, SessionList, SessionListOk,
-    SessionRow, SessionSend, SessionSendOk, SessionState, SessionTarget, SessionUpdate, ToolResult,
-    WireError,
+    ChildStarted, DecodeError, ErrorCode, ErrorReason, Event, OkFrame, Origin, ReqFrame, Request,
+    ResFrame, SessionCompact, SessionCreate, SessionCreateOk, SessionHistory, SessionList,
+    SessionListOk, SessionRow, SessionSend, SessionSendOk, SessionState, SessionTarget,
+    SessionUpdate, ToolResult, WireError, wire_name,
 };
 use crate::provider::CapabilitySource;
 use crate::store::{self, ClientInput, IndexEntry, NewSession, ProviderRef};
@@ -489,6 +490,17 @@ impl Hub {
             WorkerOf::None => None,
             WorkerOf::Running(wid) => Some(wid),
         };
+        let limit = self.limits.max_event_turns_per_hour;
+        if send.origin == Origin::Event
+            && let Some(row) = self.sessions.rows.get_mut(&sid)
+            && !row.admits_event(Instant::now(), cap(limit))
+        {
+            let message = format!(
+                "events started {limit} turns in session {sid} within the last hour, the most \
+                 limits.max_event_turns_per_hour allows"
+            );
+            return self.fail(conn, id, at_capacity(message));
+        }
         if send.provider.is_some() {
             self.reload_config();
         }
@@ -552,11 +564,12 @@ impl Hub {
             return self.fail(conn, id, not_found(sid));
         };
         let limit = self.limits.max_queued_inputs;
-        if row.summary().client_pending() >= cap(limit) {
-            let message = format!("{limit} client inputs are already queued");
+        let NewSend { send, provider, .. } = accepted;
+        let origin = send.origin;
+        if row.summary().pending_from(origin) >= cap(limit) {
+            let message = format!("{limit} {} inputs are already queued", wire_name(&origin));
             return self.fail(conn, id, at_capacity(message));
         }
-        let NewSend { send, provider, .. } = accepted;
         let switch = row.summary().switch(&send);
         let parts = match accept::decode_input(send.input) {
             Ok(parts) => parts,
@@ -571,6 +584,7 @@ impl Hub {
             .open_session(sid, self.sessions.summary(sid))
             .and_then(|mut session| {
                 let at = session.queue_input(ClientInput {
+                    origin,
                     parts,
                     provider,
                     model: send.model,

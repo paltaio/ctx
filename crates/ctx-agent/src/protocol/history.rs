@@ -40,6 +40,8 @@ pub enum Origin {
     Context,
     /// A note from the harness to the model.
     Note,
+    /// Sent by a program on the device, not by a person.
+    Event,
     /// An origin this build does not know; never sent.
     #[serde(other)]
     Unknown,

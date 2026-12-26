@@ -68,6 +68,18 @@ impl Crashes {
     }
 }
 
+/// Adds an event at `now` to `events`, unless `limit` came in the hour
+/// before it.
+fn count_event(events: &mut VecDeque<Instant>, now: Instant, limit: usize) -> bool {
+    let hour = Duration::from_hours(1);
+    events.retain(|&at| now.saturating_duration_since(at) < hour);
+    let admitted = events.len() < limit;
+    if admitted {
+        events.push_back(now);
+    }
+    admitted
+}
+
 /// A `failed` record the supervisor could not append.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Owed {
@@ -115,6 +127,8 @@ pub(super) struct Row {
     pub(super) resume: bool,
     pub(super) restart: Option<Restart>,
     pub(super) crashes: Crashes,
+    /// When each event that brought a turn about came, within the hour.
+    pub(super) events: VecDeque<Instant>,
     /// The row shows it, and it is appended before any other write or
     /// worker start.
     pub(super) owed: Option<Owed>,
@@ -146,6 +160,7 @@ impl Row {
             resume: false,
             restart: None,
             crashes: Crashes::default(),
+            events: VecDeque::new(),
             owed: None,
             wakes: Vec::new(),
             finished: None,
@@ -179,6 +194,17 @@ impl Row {
             self.resume = false;
             self.restart = None;
         }
+    }
+
+    /// Whether `limit` turns an hour allow an event that comes at `now`. One
+    /// that finds an input waiting joins that input's turn and is not
+    /// counted.
+    pub(super) fn admits_event(&mut self, now: Instant, limit: usize) -> bool {
+        let waiting = match &self.live {
+            Some(live) => live.queued > 0,
+            None => !self.summary().pending().is_empty(),
+        };
+        limit > 0 && (waiting || count_event(&mut self.events, now, limit))
     }
 
     /// Takes a summary folded from the transcript while the worker lives,
@@ -325,5 +351,22 @@ impl Sessions {
             .iter()
             .filter(|(sid, row)| row.root() == root && sid.as_str() != root)
             .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_count_for_an_hour() {
+        let start = Instant::now();
+        let mut events = VecDeque::new();
+        let mut at = |minute| count_event(&mut events, start + Duration::from_mins(minute), 2);
+        assert!(at(0) && at(10));
+        assert!(!at(59), "a refused event does not count");
+        assert!(at(60));
+        assert!(!at(69));
+        assert!(at(70));
     }
 }

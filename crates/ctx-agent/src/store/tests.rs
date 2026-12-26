@@ -125,6 +125,7 @@ fn append_raw(path: &Path, text: &str) {
 
 fn client(text: &str) -> ClientInput {
     ClientInput {
+        origin: Origin::Client,
         parts: vec![InputPart::Text(text.into())],
         provider: None,
         model: None,
@@ -1634,6 +1635,7 @@ fn attachment_names_cannot_leave_the_files_directory() {
     for name in ["", "a/b", "nul\0"] {
         let mut session = sup.open_session(&sid, None).expect("supervisor opens");
         let input = ClientInput {
+            origin: Origin::Client,
             parts: vec![InputPart::File {
                 name: name.into(),
                 media_type: "text/plain".into(),
@@ -1700,6 +1702,7 @@ fn attachment_file_names_fit_one_path_component() {
     let sid = create(&sup, None);
     let mut session = sup.open_session(&sid, None).expect("supervisor opens");
     let input = |name: String| ClientInput {
+        origin: Origin::Client,
         parts: vec![InputPart::Image {
             media_type: "image/png".into(),
             file: Attachment {
