@@ -1073,8 +1073,10 @@ fn no_capture_line_degrades() {
                 ..spec(None)
             };
             for message in warnings(&parse_turn(&spec, &name).0) {
+                // The app-server's error reports stay on the log whole.
                 assert!(
-                    !message.contains("unrecognized engine output"),
+                    !message.contains("unrecognized engine output")
+                        || message.contains(r#""method":"error""#),
                     "a line in {name} degraded: {message}"
                 );
             }
@@ -3533,6 +3535,73 @@ fn a_watched_resume_cut_before_its_first_request_reports_nothing() {
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.usage, None);
     assert_eq!(outcome.reported_totals, None);
+}
+
+/// A request that does not fit the context window makes codex set the
+/// thread's counters to 0, with one more report under the running turn's
+/// id. The turn after it repeats that report under its own.
+#[test]
+fn a_full_context_window_keeps_what_the_turn_spent_and_restarts_the_count() {
+    for (drive, watched, usage) in [("app-server", true, Some(spent(2))), ("exec", false, None)] {
+        let full = TurnSpec {
+            watched,
+            usage_baseline: Some(spent(2)),
+            ..spec(Some("th-1"))
+        };
+        let (_, outcome) = parse_turn(&full, &format!("{drive}/window-full.jsonl"));
+        assert_eq!(outcome.end, Some(TurnEnd::Failed), "{drive}");
+        assert_eq!(outcome.usage, usage, "{drive}");
+        assert_eq!(outcome.reported_totals, Some(spent(0)), "{drive}");
+
+        let next = TurnSpec {
+            usage_baseline: outcome.reported_totals,
+            ..full
+        };
+        let (events, outcome) = parse_turn(&next, &format!("{drive}/after-window-full.jsonl"));
+        assert_eq!(outcome.usage, Some(spent(5)), "{drive}");
+        assert_eq!(outcome.reported_totals, Some(spent(5)), "{drive}");
+        assert_eq!(warnings(&events), [""; 0], "{drive}");
+    }
+}
+
+/// The compaction that a login profile gets runs at the provider. When its
+/// own request does not fit, codex keeps the thread's counters.
+#[test]
+fn a_compaction_that_does_not_fit_leaves_the_count_as_it_is() {
+    // The thread's first turn, a request of 250000 tokens.
+    let before = TurnUsage {
+        input_tokens: 250_000,
+        cached_input_tokens: Some(400),
+        output_tokens: 50,
+        cost_usd: None,
+    };
+    for (drive, watched) in [("exec", false), ("app-server", true)] {
+        let resumed = TurnSpec {
+            watched,
+            usage_baseline: Some(before.clone()),
+            ..spec(Some("th-1"))
+        };
+        let (_, outcome) = parse_turn(&resumed, &format!("{drive}/compaction-full.jsonl"));
+        assert_eq!(outcome.end, Some(TurnEnd::Failed), "{drive}");
+        assert_eq!(outcome.usage, None, "{drive}");
+        assert_eq!(outcome.reported_totals, None, "{drive}");
+
+        // The session still has the older totals for the next turn.
+        let next = format!("{drive}/after-compaction-full.jsonl");
+        let (_, outcome) = parse_turn(&resumed, &next);
+        assert_eq!(outcome.usage, Some(spent(1)), "{drive}");
+    }
+}
+
+#[test]
+fn a_repeated_reset_restarts_the_count_of_a_turn_with_an_older_baseline() {
+    let next = TurnSpec {
+        watched: true,
+        usage_baseline: Some(spent(2)),
+        ..spec(Some("th-1"))
+    };
+    let (_, outcome) = parse_turn(&next, "app-server/after-window-full.jsonl");
+    assert_eq!(outcome.usage, Some(spent(5)));
 }
 
 #[test]

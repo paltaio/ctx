@@ -2109,6 +2109,10 @@ impl CodexParser {
     /// thread without a baseline is logged: its last turn ended before it
     /// reported any totals, and its cost counts here.
     fn on_thread_totals(&mut self, totals: TurnUsage) -> Vec<Event> {
+        if totals.input_tokens == 0 && totals.output_tokens == 0 {
+            self.on_counters_reset();
+            return Vec::new();
+        }
         self.outcome.usage = Some(turn_usage(totals.clone(), self.usage_baseline.as_ref()));
         self.outcome.reported_totals = Some(totals);
         if !std::mem::take(&mut self.note_missing_baseline) {
@@ -2122,6 +2126,23 @@ impl CodexParser {
                  totals are taken as this turn's usage"
             ),
         })]
+    }
+
+    /// Codex set the thread's counters to 0, which it does when a request
+    /// does not fit the context window. That request ends the turn, whose
+    /// usage stays what was reported before; the next turn counts from 0. A
+    /// usage report after this in the same turn would replace that usage,
+    /// not add to it.
+    fn on_counters_reset(&mut self) {
+        let zero = TurnUsage {
+            input_tokens: 0,
+            cached_input_tokens: Some(0),
+            output_tokens: 0,
+            cost_usd: None,
+        };
+        self.usage_baseline = Some(zero.clone());
+        self.note_missing_baseline = false;
+        self.outcome.reported_totals = Some(zero);
     }
 
     /// Flags the turn for the rate-limit policy, keeping the reset an
@@ -2168,6 +2189,12 @@ impl CodexParser {
         };
         if is_lost_session(&message) {
             self.outcome.lost_session = true;
+        }
+        // An exec turn that fails reports no usage, so its text is the only
+        // sign of the reset. A compaction at the provider that does not fit
+        // has a prefix in front of the text and resets nothing.
+        if message.starts_with(CONTEXT_WINDOW_FULL) {
+            self.on_counters_reset();
         }
         if message.contains(MODEL_AT_CAPACITY) {
             self.flag_overload(message.clone());
@@ -3905,6 +3932,10 @@ const RATE_LIMIT_EXCEEDED: &str = "rate limit exceeded: ";
 /// The leading sentence of the engine's model-at-capacity failure copy,
 /// "Selected model is at capacity. Please try a different model.".
 const MODEL_AT_CAPACITY: &str = "Selected model is at capacity";
+
+/// The start of the engine's copy for a request that does not fit the
+/// context window.
+const CONTEXT_WINDOW_FULL: &str = "Codex ran out of room in the model's context window";
 
 /// Whether an engine error text carries the backend's usage-limit copy
 /// or a provider rate-limit failure.
