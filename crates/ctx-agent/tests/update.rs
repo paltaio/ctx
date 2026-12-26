@@ -154,7 +154,7 @@ impl Install {
             "name": "ctx-agent",
             "version": version,
             "artifacts": [
-                {"target": "mips-unknown-linux-musl", "url": "elsewhere", "size": 0,
+                {"target": "other-target", "url": "elsewhere", "size": 0,
                  "sha256": ""},
                 {"target": self.triple, "url": "ctx-agent-new", "size": body.len(),
                  "sha256": sha256}
