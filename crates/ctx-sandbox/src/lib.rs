@@ -227,6 +227,11 @@ pub trait SandboxDriver: Send + Sync {
 
     /// Runs one process in the container.
     ///
+    /// When the start fails, a process it left is stopped the way
+    /// [`ExecHandle::kill`] stops one, before the error returns. The wait
+    /// for that is bounded; after it, and when the future is dropped, the
+    /// stop goes on in the background for a limited time.
+    ///
     /// # Errors
     ///
     /// Returns an error when the spec carries no process or the exec

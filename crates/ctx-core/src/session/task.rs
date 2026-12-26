@@ -2622,7 +2622,8 @@ async fn materialize_turn_files(files: TurnFiles) -> Result<(), String> {
 /// token is watched throughout: a kill lands during provisioning
 /// instead of after it. Dropping the spawn future drops the in-flight
 /// provision, which is safe: a binding is recorded only after a
-/// provision fully succeeds, so a cancelled one leaves none.
+/// provision fully succeeds, so a cancelled one leaves none. The driver
+/// stops an exec whose start is dropped.
 async fn spawn_process(
     sid: &str,
     exec: &ExecSpec,

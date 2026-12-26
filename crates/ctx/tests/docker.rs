@@ -16,8 +16,8 @@ use std::future::Future;
 use std::os::unix::fs::MetadataExt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bollard::Docker;
@@ -29,10 +29,13 @@ use ctx::profiles;
 use ctx::sandbox::{
     BindMount, DockerDriver, MountMode, SESSION_LABEL, SandboxDriver, SandboxId, SandboxSpec,
 };
-use ctx::session::{LocalProcessRunner, ProcessRunner, RunningProcess, SandboxProcessRunner};
+use ctx::session::{
+    LocalProcessRunner, ProcessError, ProcessRunner, RunningProcess, SandboxProcessRunner,
+};
 use futures_util::FutureExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
 
 #[path = "common/exec.rs"]
 #[expect(dead_code, reason = "this binary uses only the drain helper")]
@@ -478,6 +481,10 @@ struct Place<'a> {
 
 impl Place<'_> {
     async fn start(&self, script: &str) -> Box<dyn RunningProcess> {
+        self.spawn(script).await.expect("the script should start")
+    }
+
+    async fn spawn(&self, script: &str) -> Result<Box<dyn RunningProcess>, ProcessError> {
         let spec = ExecSpec::Sandbox {
             argv: ["sh", "-c", &format!("{RUN}{script}")]
                 .map(str::to_owned)
@@ -488,10 +495,7 @@ impl Place<'_> {
             interactive: true,
             tty: false,
         };
-        self.runner
-            .spawn("s1", &spec)
-            .await
-            .expect("the script should start")
+        self.runner.spawn("s1", &spec).await
     }
 
     async fn listed(&self, file: &str, count: usize) -> Listed {
@@ -744,6 +748,24 @@ struct Proxy {
     waiting: AtomicUsize,
     /// How many container inspections were passed on.
     inspected: AtomicUsize,
+    /// What goes wrong with the starts of execs from now on.
+    fault: OnceLock<StartFault>,
+    /// Whether a start request has arrived.
+    start_seen: AtomicBool,
+    /// Lets a fault that waits go on.
+    go_on: Notify,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartFault {
+    /// The connection closes in place of the reply, once told to go on.
+    ReplyLost,
+    ReplyHeld,
+    /// Docker gets the request only once told to go on, even when the
+    /// client has left by then.
+    RequestHeld,
+    /// No connection is accepted once the exec is created.
+    Refused,
 }
 
 /// What Docker says about an exec until it marks it as running, which can
@@ -758,6 +780,9 @@ impl Proxy {
             not_started: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             inspected: AtomicUsize::new(0),
+            fault: OnceLock::new(),
+            start_seen: AtomicBool::new(false),
+            go_on: Notify::new(),
         });
         let listener = UnixListener::bind(&proxy.socket).expect("the socket should bind");
         let accepting = Arc::clone(&proxy);
@@ -778,6 +803,10 @@ impl Proxy {
         self.stalled.store(stalled, Ordering::SeqCst);
     }
 
+    fn break_starts(&self, fault: StartFault) {
+        assert!(self.fault.set(fault).is_ok(), "one fault per proxy");
+    }
+
     /// Whether the request is an exec inspection to be answered with
     /// [`NOT_STARTED`], which it then counts.
     fn hides_start(&self, request: &[u8]) -> bool {
@@ -796,9 +825,25 @@ impl Proxy {
             .expect("the daemon should accept");
         let (mut requests, mut to_client) = client.into_split();
         let (mut answers, mut to_docker) = docker.into_split();
+        let proxy = Arc::clone(&self);
         let copy = tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut answers, &mut to_client).await;
-            to_client
+            let mut first = vec![0; 1 << 16];
+            let n = answers.read(&mut first).await.unwrap_or(0);
+            // Docker answers no other request like this.
+            if first.starts_with(b"HTTP/1.1 101 ") {
+                match proxy.fault.get() {
+                    Some(StartFault::ReplyLost) => {
+                        proxy.go_on.notified().await;
+                        return None;
+                    }
+                    Some(StartFault::ReplyHeld) => return Some(to_client),
+                    _ => {}
+                }
+            }
+            if to_client.write_all(&first[..n]).await.is_ok() {
+                let _ = tokio::io::copy(&mut answers, &mut to_client).await;
+            }
+            Some(to_client)
         });
         let mut unanswered = 0;
         let mut hidden = false;
@@ -815,16 +860,31 @@ impl Proxy {
             if hidden {
                 break;
             }
+            let line = buf[..n].split(|byte| *byte == b'\r').next();
+            let line = String::from_utf8_lossy(line.unwrap_or_default()).into_owned();
+            let fault = self.fault.get();
+            if line.contains("/start ") {
+                self.start_seen.store(true, Ordering::SeqCst);
+                if fault == Some(&StartFault::RequestHeld) {
+                    self.go_on.notified().await;
+                    let _ = to_docker.write_all(&buf[..n]).await;
+                    let _ = copy.await;
+                    return;
+                }
+            }
+            if line.contains("/containers/") && fault == Some(&StartFault::Refused) {
+                let _ = std::fs::remove_file(&self.socket);
+            }
             if to_docker.write_all(&buf[..n]).await.is_err() {
                 break;
             }
-            if String::from_utf8_lossy(&buf[..n.min(64)]).contains("/containers/") {
+            if line.contains("/containers/") {
                 self.inspected.fetch_add(1, Ordering::SeqCst);
             }
         }
         self.waiting.fetch_sub(unanswered, Ordering::SeqCst);
         drop(to_docker);
-        if let Ok(mut to_client) = copy.await
+        if let Ok(Some(mut to_client)) = copy.await
             && hidden
         {
             let answer = format!(
@@ -981,6 +1041,87 @@ async fn a_wait_outlasts_an_exec_reported_as_not_running() {
             .expect_err("the exit code should be unknown")
             .to_string();
         assert!(error.contains("exit code unavailable"), "{error}");
+    })
+    .await;
+}
+
+/// A process that ignores SIGTERM, with a command that does too.
+const STUBBORN: &str = "trap '' TERM\n\
+    sh -c 'setsid sh -c \"$RUN\" tree & eval \"$RUN\"' tree &\n\
+    echo $$ >> tree; wait";
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn an_exec_whose_start_reply_is_lost_is_gone_when_the_error_returns() {
+    behind_proxy(async |place, proxy| {
+        let _running = place.start("eval \"$RUN\"").await;
+        let sibling = place.listed("sh", 1).await;
+
+        proxy.break_starts(StartFault::ReplyLost);
+        let (spawned, tree) = tokio::join!(place.spawn(STUBBORN), async {
+            let tree = place.listed("tree", 3).await;
+            proxy.go_on.notify_one();
+            tree
+        });
+        assert!(spawned.is_err(), "the start has no reply");
+        let left: Vec<_> = tree.iter().filter(|process| process.alive()).collect();
+        assert!(left.is_empty(), "still running: {left:?}");
+        assert_alive(&sibling);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_spawn_cancelled_before_the_start_reply_leaves_no_process() {
+    behind_proxy(async |place, proxy| {
+        proxy.break_starts(StartFault::ReplyHeld);
+        let tree = tokio::select! {
+            _ = place.spawn(STUBBORN) => None,
+            tree = place.listed("tree", 3) => Some(tree),
+        };
+        let tree = tree.expect("the spawn should wait for the reply");
+        assert_gone(&tree).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn an_exec_docker_starts_after_its_spawn_was_cancelled_is_stopped() {
+    behind_proxy(async |place, proxy| {
+        proxy.break_starts(StartFault::RequestHeld);
+        let seen = eventually("the start should be requested", || {
+            proxy.start_seen.load(Ordering::SeqCst)
+        });
+        let cancelled = tokio::select! {
+            _ = place.spawn(STUBBORN) => false,
+            () = seen => true,
+        };
+        assert!(cancelled, "the spawn should wait for the reply");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // Keeps the process unknown until the test has seen it.
+        proxy.stall(true);
+        proxy.go_on.notify_one();
+        let tree = place.listed("tree", 3).await;
+        proxy.stall(false);
+        assert_gone(&tree).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon"]
+async fn a_refused_start_fails_at_once() {
+    behind_proxy(async |place, proxy| {
+        proxy.break_starts(StartFault::Refused);
+        let started = Instant::now();
+        let spawned = place.spawn(STUBBORN).await;
+        let elapsed = started.elapsed();
+        assert!(spawned.is_err(), "nothing accepts the start request");
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+        assert!(!place.out.join("tree").exists(), "nothing should have run");
     })
     .await;
 }

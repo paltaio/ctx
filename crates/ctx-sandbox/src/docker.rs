@@ -18,8 +18,7 @@ use bollard::query_parameters::{
 };
 use futures_util::{Stream, StreamExt};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
-use tokio::time::error::Elapsed;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -41,12 +40,16 @@ const RETRY_WAIT: Duration = Duration::from_millis(500);
 /// How long the search for an exec's process goes on.
 const SEARCH_LIMIT: Duration = Duration::from_mins(1);
 
-/// How long a kill waits for the search.
+/// How long a kill waits for the search, and so does a failed start.
 const KILL_SEARCH: Duration = Duration::from_secs(6);
 
 /// The same for a wait, which closes stdin only after it and has callers
 /// that give the exit five seconds.
 const WAIT_SEARCH: Duration = Duration::from_secs(2);
+
+/// How long a failed start waits while Docker reports no process for the
+/// exec.
+const START_WAIT: Duration = Duration::from_secs(1);
 
 /// How long an exec whose process is gone may still be reported as running.
 const END_WAIT: Duration = Duration::from_millis(500);
@@ -119,10 +122,37 @@ impl SandboxDriver for DockerDriver {
             .docker
             .create_exec(id.as_str(), exec_config(e)?)
             .await?;
-        let StartExecResults::Attached { output, mut input } =
-            self.docker.start_exec(&exec.id, None).await?
-        else {
-            return Err(SandboxError::Detached);
+        let target = Target {
+            docker: self.docker.clone(),
+            container: id.as_str().to_owned(),
+            exec: exec.id,
+        };
+        // Docker can start the process and its reply not get here. A task
+        // of its own stops the process, since the caller can drop this
+        // future at any point; that drops `started` unsent.
+        let (started, start) = oneshot::channel();
+        let abandoned = target.clone();
+        let stop = tokio::spawn(async move {
+            if start.await.is_err() {
+                abandoned.stop_start().await;
+            }
+        });
+        let attached = match self.docker.start_exec(&target.exec, None).await {
+            Ok(StartExecResults::Attached { output, input }) => Ok((output, input)),
+            Ok(StartExecResults::Detached) => Err(SandboxError::Detached),
+            Err(err) if never_started(&err) => {
+                let _ = started.send(());
+                return Err(err.into());
+            }
+            Err(err) => Err(err.into()),
+        };
+        let (output, mut input) = match attached {
+            Ok(attached) => attached,
+            Err(err) => {
+                drop(started);
+                let _ = stop.await;
+                return Err(err);
+            }
         };
         // Written concurrently with the output reads: a process that
         // emits output before draining its stdin must not stall the
@@ -153,12 +183,7 @@ impl SandboxDriver for DockerDriver {
                 })
             })
         };
-        let target = Target {
-            docker: self.docker.clone(),
-            container: id.as_str().to_owned(),
-            exec: exec.id,
-        };
-        Ok(Box::new(DockerExec {
+        let exec = Box::new(DockerExec {
             search: Some(target.start_search()),
             target,
             output,
@@ -166,7 +191,9 @@ impl SandboxDriver for DockerDriver {
             stdin_tx,
             tree: None,
             warned: false,
-        }))
+        });
+        let _ = started.send(());
+        Ok(exec)
     }
 
     async fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
@@ -308,6 +335,19 @@ fn is_interactive(spec: &ExecSpec) -> bool {
     )
 }
 
+/// Whether a failed start request cannot have started a process: it did
+/// not reach Docker, or Docker refused it. A 5xx status can come from a
+/// gateway that lost Docker's reply.
+fn never_started(err: &bollard::errors::Error) -> bool {
+    match err {
+        bollard::errors::Error::HyperLegacyError { err } => err.is_connect(),
+        bollard::errors::Error::DockerResponseServerError { status_code, .. } => {
+            (400..500).contains(status_code)
+        }
+        _ => false,
+    }
+}
+
 fn force_remove() -> bollard::query_parameters::RemoveContainerOptions {
     RemoveContainerOptionsBuilder::default().force(true).build()
 }
@@ -325,7 +365,7 @@ struct DockerExec {
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
     /// The search for the exec's process. It starts with the exec, while
     /// Docker is known to answer, and ends with this handle.
-    search: Option<AbortOnDropHandle<Result<Search, Elapsed>>>,
+    search: Option<AbortOnDropHandle<Result<Search, GaveUp>>>,
     /// The exec's processes, once the search has found them.
     tree: Option<ProcessTree>,
     /// Whether a failed search has been logged.
@@ -388,11 +428,21 @@ enum Search {
     Hidden,
 }
 
+/// What a search without an answer saw last.
+enum GaveUp {
+    /// Docker had not started the exec.
+    NotStarted,
+    /// Docker did not answer, or the exec may be running.
+    Unknown,
+}
+
 /// What one look at an exec shows.
 enum Look {
     Found(ProcessTree),
-    /// Docker answers the start request before it reports the exec as
-    /// running, and reports that before it knows the pid.
+    /// Docker has not started the exec. It can report that for a while
+    /// after it has answered the start request.
+    NotStarted,
+    /// The exec runs, and Docker does not know its pid yet.
     Starting,
     /// No process of the container has the pid.
     Missing,
@@ -411,32 +461,50 @@ struct Target {
 }
 
 impl Target {
-    fn start_search(&self) -> AbortOnDropHandle<Result<Search, Elapsed>> {
+    fn start_search(&self) -> AbortOnDropHandle<Result<Search, GaveUp>> {
         let target = self.clone();
-        AbortOnDropHandle::new(tokio::spawn(async move { target.search().await }))
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            target.search(SEARCH_LIMIT, SEARCH_LIMIT).await
+        }))
     }
 
-    /// Looks until there is an answer or [`SEARCH_LIMIT`] is reached.
-    async fn search(&self) -> Result<Search, Elapsed> {
-        timeout(SEARCH_LIMIT, async {
+    /// Looks until there is an answer, the limit is reached, or Docker has
+    /// reported no process for `start_wait`.
+    async fn search(&self, limit: Duration, start_wait: Duration) -> Result<Search, GaveUp> {
+        let mut not_started = false;
+        let search = async {
+            let mut starting_since = None;
             let mut missing_since = None;
             loop {
-                match timeout(ANSWER_WAIT, self.look()).await {
-                    Ok(Ok(Look::Found(tree))) => return Search::Found(tree),
-                    Ok(Ok(Look::Over)) => return Search::Over,
-                    Ok(Ok(Look::Starting)) => sleep(INSPECT_POLL).await,
+                let look = timeout(ANSWER_WAIT, self.look()).await;
+                not_started = matches!(look, Ok(Ok(Look::NotStarted)));
+                match look {
+                    Ok(Ok(Look::Found(tree))) => return Some(Search::Found(tree)),
+                    Ok(Ok(Look::Over)) => return Some(Search::Over),
+                    Ok(Ok(Look::NotStarted | Look::Starting)) => {
+                        let since = *starting_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= start_wait {
+                            return None;
+                        }
+                        sleep(INSPECT_POLL).await;
+                    }
                     Ok(Ok(Look::Missing)) => {
                         let since = *missing_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= END_WAIT {
-                            return Search::Hidden;
+                            return Some(Search::Hidden);
                         }
                         sleep(INSPECT_POLL).await;
                     }
                     Ok(Err(_)) | Err(_) => sleep(RETRY_WAIT).await,
                 }
             }
+        };
+        let found = timeout(limit, search).await.ok().flatten();
+        found.ok_or(if not_started {
+            GaveUp::NotStarted
+        } else {
+            GaveUp::Unknown
         })
-        .await
     }
 
     async fn look(&self) -> io::Result<Look> {
@@ -451,7 +519,7 @@ impl Target {
             return Ok(if inspect.exit_code.is_some() {
                 Look::Over
             } else {
-                Look::Starting
+                Look::NotStarted
             });
         }
         let Some(pid) = inspect.pid.filter(|pid| *pid > 0) else {
@@ -475,13 +543,35 @@ impl Target {
         Ok(tree.map_or(Look::Missing, Look::Found))
     }
 
-    /// Stops the exec once Docker answers again.
-    async fn stop_later(self) {
-        match self.search().await {
-            Ok(Search::Found(mut tree)) => tree.stop().await,
-            Ok(Search::Over) => {}
-            Ok(Search::Hidden) | Err(_) => self.warn_unfound(),
+    /// Stops whatever process Docker started or still starts for a start
+    /// request without a reply. Ends after [`KILL_SEARCH`] without an
+    /// answer, or [`START_WAIT`] without a process, and leaves the rest to
+    /// [`Self::stop_later`].
+    async fn stop_start(self) {
+        if self.stop_within(KILL_SEARCH, START_WAIT).await.is_err() {
+            tokio::spawn(self.stop_later(SEARCH_LIMIT));
         }
+    }
+
+    /// Stops the exec once Docker answers again, or gives up at the limit.
+    async fn stop_later(self, limit: Duration) {
+        match self.stop_within(limit, limit).await {
+            Ok(()) => {}
+            Err(GaveUp::NotStarted) => {
+                tracing::debug!(exec = %self.exec, "docker did not start the exec");
+            }
+            Err(GaveUp::Unknown) => self.warn_unfound(),
+        }
+    }
+
+    /// Stops the exec if the search finds its process.
+    async fn stop_within(&self, limit: Duration, start_wait: Duration) -> Result<(), GaveUp> {
+        match self.search(limit, start_wait).await? {
+            Search::Found(mut tree) => tree.stop().await,
+            Search::Over => {}
+            Search::Hidden => self.warn_unfound(),
+        }
+        Ok(())
     }
 
     fn warn_unfound(&self) {
@@ -567,21 +657,30 @@ impl ExecHandle for DockerExec {
             tree.stop().await;
         } else if unanswered {
             // Left alone, the exec would run beside the next one.
-            tokio::spawn(self.target.clone().stop_later());
+            tokio::spawn(self.target.clone().stop_later(SEARCH_LIMIT));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixListener;
+    use bollard::{API_DEFAULT_VERSION, Docker};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, sink};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::process::{Child, Command};
+    use tokio::time::{Instant, sleep, timeout};
+    use tokio_util::task::AbortOnDropHandle;
 
-    use super::{DockerDriver, container_body, exec_config, names_container};
+    use super::{DockerDriver, Target, container_body, exec_config, names_container};
     use crate::{
-        BindMount, ExecSpec, MountMode, SandboxDriver, SandboxError, SandboxId, SandboxSpec,
+        BindMount, ExecSpec, MountMode, ProcessTree, SandboxDriver, SandboxError, SandboxId,
+        SandboxSpec,
     };
 
     /// What a removal comes to when Docker answers it with that status.
@@ -618,6 +717,259 @@ mod tests {
         removal_answered("500 Internal Server Error")
             .await
             .expect_err("the container may still be there");
+    }
+
+    /// What becomes of the start request of a [`Scripted`] exec.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Start {
+        /// The connection closes without a reply.
+        Dropped,
+        /// No reply, on a connection that stays open.
+        Held,
+        /// A reply with status 409.
+        Rejected,
+        /// No connection is accepted once the exec is created.
+        Refused,
+        /// The same once the request has arrived and its connection closed.
+        DroppedThenRefused,
+    }
+
+    /// A stand-in for Docker with one exec, whose process is a child of the
+    /// test.
+    struct Scripted {
+        start: Start,
+        /// The exec's pid; 0 until Docker has started it, and negative when
+        /// it runs under a pid that Docker does not know yet.
+        pid: AtomicI32,
+        inspected: AtomicUsize,
+    }
+
+    impl Scripted {
+        async fn serve(self: Arc<Self>, listener: UnixListener) {
+            let mut connections = Vec::new();
+            while let Ok((client, _)) = listener.accept().await {
+                if self.answer(client, &mut connections).await {
+                    return;
+                }
+            }
+        }
+
+        /// Answers one request and returns whether it was the last.
+        async fn answer(
+            &self,
+            mut client: UnixStream,
+            connections: &mut Vec<AbortOnDropHandle<()>>,
+        ) -> bool {
+            let mut request = [0; 4096];
+            let read = client.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]).into_owned();
+            let line = request.lines().next().unwrap_or_default();
+            let mut last = false;
+            let answer = if line.contains("/start") {
+                match self.start {
+                    Start::Dropped => return false,
+                    Start::DroppedThenRefused => return true,
+                    Start::Rejected => {
+                        Some(("409 Conflict", r#"{"message":"not running"}"#.to_owned()))
+                    }
+                    Start::Held | Start::Refused => None,
+                }
+            } else if line.starts_with("POST ") {
+                last = self.start == Start::Refused;
+                Some(("201 Created", r#"{"Id":"e1"}"#.to_owned()))
+            } else if line.contains("/exec/") {
+                self.inspected.fetch_add(1, Ordering::SeqCst);
+                let pid = self.pid.load(Ordering::SeqCst);
+                let running = pid != 0;
+                let pid = pid.max(0);
+                let state = format!(r#"{{"Running":{running},"ExitCode":null,"Pid":{pid}}}"#);
+                Some(("200 OK", state))
+            } else {
+                let init = std::process::id();
+                Some(("200 OK", format!(r#"{{"State":{{"Pid":{init}}}}}"#)))
+            };
+            if let Some((status, body)) = answer {
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+                     Content-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+                let _ = client.write_all(answer.as_bytes()).await;
+            }
+            connections.push(AbortOnDropHandle::new(tokio::spawn(async move {
+                let _ = copy(&mut client, &mut sink()).await;
+            })));
+            last
+        }
+    }
+
+    /// The driver of a [`Scripted`] Docker.
+    struct Rig {
+        driver: DockerDriver,
+        docker: Arc<Scripted>,
+        serving: AbortOnDropHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        fn new(start: Start, pid: i32) -> Self {
+            let dir = tempfile::tempdir().expect("the socket dir should create");
+            let socket = dir.path().join("docker.sock");
+            let listener = UnixListener::bind(&socket).expect("the socket should bind");
+            let docker = Arc::new(Scripted {
+                start,
+                pid: AtomicI32::new(pid),
+                inspected: AtomicUsize::new(0),
+            });
+            let serving = tokio::spawn(Arc::clone(&docker).serve(listener));
+            let socket = socket.to_str().expect("the path should be UTF-8");
+            // Requests time out after a second.
+            let client = Docker::connect_with_unix(socket, 1, API_DEFAULT_VERSION)
+                .expect("the socket should be found");
+            Self {
+                driver: DockerDriver { docker: client },
+                docker,
+                serving: AbortOnDropHandle::new(serving),
+                _dir: dir,
+            }
+        }
+
+        /// Runs the exec, which has to fail, and returns the time it took.
+        async fn fail(&self) -> Duration {
+            let started = Instant::now();
+            let started_exec = self.exec().await;
+            assert!(started_exec.is_err(), "the start should fail");
+            started.elapsed()
+        }
+
+        async fn exec(&self) -> Result<Box<dyn crate::ExecHandle>, SandboxError> {
+            // Every cgroup file holds a colon, so the test's own names this
+            // container.
+            let container = SandboxId::new(":");
+            let spec = ExecSpec::Sandbox {
+                argv: vec!["engine".to_owned()],
+                env: vec![],
+                cwd: None,
+                stdin: None,
+                interactive: false,
+                tty: false,
+            };
+            self.driver.exec(&container, &spec).await
+        }
+    }
+
+    /// Starts the process of a [`Scripted`] exec, which SIGTERM ends.
+    fn engine() -> (Child, i32) {
+        let child = Command::new("sleep")
+            .arg("600")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("sleep should start");
+        let pid = child.id().expect("the child should be running");
+        (child, pid.cast_signed())
+    }
+
+    async fn runs(pid: i32) -> bool {
+        let found = ProcessTree::find(pid, None).await;
+        found.expect("/proc should read").is_some()
+    }
+
+    async fn assert_ends(pid: i32) {
+        let ended = async {
+            while runs(pid).await {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let ended = timeout(Duration::from_secs(10), ended).await;
+        ended.expect("the process should end");
+    }
+
+    #[tokio::test]
+    async fn an_exec_is_stopped_before_its_start_fails_without_a_reply() {
+        for start in [Start::Dropped, Start::Held] {
+            let (_child, pid) = engine();
+            Rig::new(start, pid).fail().await;
+            assert!(!runs(pid).await, "the process should have ended");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exec_dropped_before_its_start_reply_is_stopped() {
+        // After a dropped connection the driver looks for the process.
+        for start in [Start::Held, Start::Dropped] {
+            let rig = Rig::new(start, 0);
+            let given = timeout(Duration::from_millis(300), rig.exec()).await;
+            assert!(given.is_err(), "the exec should still be starting");
+            let (_child, pid) = engine();
+            rig.docker.pid.store(pid, Ordering::SeqCst);
+            assert_ends(pid).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exec_docker_starts_after_the_error_is_stopped() {
+        let rig = Rig::new(Start::Dropped, 0);
+        let elapsed = rig.fail().await;
+        assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
+        sleep(Duration::from_secs(1)).await;
+        let (_child, pid) = engine();
+        rig.docker.pid.store(pid, Ordering::SeqCst);
+        assert_ends(pid).await;
+    }
+
+    #[tokio::test]
+    async fn a_start_docker_never_took_up_fails_without_a_search() {
+        for start in [Start::Rejected, Start::Refused] {
+            let rig = Rig::new(start, 0);
+            let elapsed = rig.fail().await;
+            assert!(elapsed < Duration::from_millis(900), "took {elapsed:?}");
+            sleep(Duration::from_millis(200)).await;
+            assert_eq!(rig.docker.inspected.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_docker_that_is_gone_does_not_hold_a_failed_start_for_long() {
+        let elapsed = Rig::new(Start::DroppedThenRefused, 0).fail().await;
+        let limit = Duration::from_secs(5)..Duration::from_secs(8);
+        assert!(limit.contains(&elapsed), "took {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn a_search_warns_unless_docker_says_the_exec_has_not_started() {
+        let unknown = -1;
+        let of_no_process = i32::MAX;
+        for (pid, docker_leaves, warnings) in [
+            (0, false, 0),
+            (0, true, 1),
+            (unknown, false, 1),
+            (of_no_process, false, 1),
+        ] {
+            let dir = tempfile::tempdir().expect("the log dir should create");
+            let log = dir.path().join("log");
+            let writer = Arc::new(File::create(&log).expect("the log should create"));
+            let subscriber = tracing_subscriber::fmt().with_writer(writer).finish();
+            let logged = tracing::subscriber::set_default(subscriber);
+
+            let rig = Rig::new(Start::Held, pid);
+            let target = Target {
+                docker: rig.driver.docker.clone(),
+                container: ":".to_owned(),
+                exec: "e1".to_owned(),
+            };
+            let leave = async {
+                sleep(Duration::from_millis(500)).await;
+                if docker_leaves {
+                    rig.serving.abort();
+                }
+            };
+            tokio::join!(target.stop_later(Duration::from_secs(2)), leave);
+            drop(logged);
+            assert!(rig.docker.inspected.load(Ordering::SeqCst) > 0);
+            let log = std::fs::read_to_string(log).expect("the log should read");
+            let warned = log.matches("not signalled").count();
+            assert_eq!(warned, warnings, "pid {pid}, {docker_leaves}: {log}");
+        }
     }
 
     fn spec() -> SandboxSpec {
