@@ -1685,12 +1685,15 @@ pub fn oauth_status(lapsed: bool, refresh_token: Option<&str>) -> AuthStatus {
     }
 }
 
+/// What a [`degraded`] line has in front of it.
+pub const UNRECOGNIZED_OUTPUT: &str = "unrecognized engine output: ";
+
 /// The [`Event::Log`] an unrecognized engine output line degrades to,
 /// per the [`TurnParser`] degradation rule.
 pub fn degraded(line: &str) -> Event {
     Event::Log(Log {
         level: "warn".to_owned(),
-        message: format!("unrecognized engine output: {line}"),
+        message: format!("{UNRECOGNIZED_OUTPUT}{line}"),
     })
 }
 

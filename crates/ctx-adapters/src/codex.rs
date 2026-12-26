@@ -40,7 +40,7 @@ use ctx_engine::{
     LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp,
     NativeQuestion, OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile,
     ShadowEntry, SilenceDeadline, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded, error_message, failed,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded, error_message,
     line_echoes_value, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
     remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
@@ -55,11 +55,18 @@ use ctx_wire::wire::{
     error_chain,
 };
 
+use crate::codex_text::{Lines, error_text, fit_events, fit_op, fit_outcome, shown, split_prefix};
 use crate::helpers::{
     days_from_civil, drain_lines, frame, now_unix_secs, strip_ansi, turn_usage, verification_url,
 };
 
 pub const ENGINE_ID: &str = "codex";
+
+/// The [`EngineError::Failed`] of this adapter, in place of the shared
+/// one: a message can hold a text of the engine.
+fn failed(message: impl Into<String>) -> EngineError {
+    ctx_engine::failed(error_text(&message.into()))
+}
 
 /// The codex CLI's fixed path inside the sandbox: the pinned version's
 /// cache directory mounts read-only at `/ctx/engine-bin/codex`.
@@ -1512,23 +1519,22 @@ async fn drive_query(
         if record.contains_key("method") {
             continue;
         }
-        let message = |record: &Map<String, Value>| {
-            record
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map_or_else(|| "unnamed error".to_owned(), decode_error_message)
-        };
+        let error = record.get("error");
+        let message = error
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("unnamed error");
         match record.get("id").and_then(Value::as_u64) {
-            Some(INIT_ID) if record.contains_key("error") => {
+            Some(INIT_ID) if error.is_some() => {
+                let message = shown(message);
                 return Err(failed(format!(
-                    "codex app-server initialize failed: {}",
-                    message(&record)
+                    "codex app-server initialize failed: {message}"
                 )));
             }
             Some(QUERY_REQ_ID) => {
-                if record.contains_key("error") {
-                    return Err(failed(format!("{method} failed: {}", message(&record))));
+                if error.is_some() {
+                    let message = shown(message);
+                    return Err(failed(format!("{method} failed: {message}")));
                 }
                 return record
                     .get("result")
@@ -1727,6 +1733,7 @@ async fn drive_device_auth(
     cancel: &CancellationToken,
 ) -> Result<LoginIoOutcome, SandboxError> {
     let mut buf: Vec<u8> = Vec::new();
+    let mut lines = Lines::default();
     let mut last_line = None;
     let mut url: Option<String> = None;
     let mut user_code: Option<String> = None;
@@ -1767,7 +1774,7 @@ async fn drive_device_auth(
                 prompted = true;
             }
             if !line.is_empty() {
-                last_line = Some(line);
+                last_line = lines.show(&line).or(last_line);
             }
         }
     }
@@ -1800,6 +1807,7 @@ async fn drive_api_key(
         })
         .await;
     let mut buf: Vec<u8> = Vec::new();
+    let mut lines = Lines::default();
     let mut last_line = None;
     let mut submitted: Option<String> = None;
     let mut deadline = SilenceDeadline::start();
@@ -1843,7 +1851,7 @@ async fn drive_api_key(
                             .as_deref()
                             .is_none_or(|key| !line_echoes_value(&line, key))
                     {
-                        last_line = Some(line);
+                        last_line = lines.show(&line).or(last_line);
                     }
                 }
             }
@@ -1979,6 +1987,7 @@ pub struct CodexParser {
     outcome: TurnOutcome,
     /// Whether stderr named a thread that does not exist.
     missing_stderr: bool,
+    stderr: Lines,
     /// Tool calls already announced, by call id.
     tools_started: Vec<String>,
     /// The last fatal error message logged, so a `turn.failed` restating
@@ -2022,6 +2031,35 @@ enum ItemPhase {
 
 impl TurnParser for CodexParser {
     fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        fit_events(self.read_line(line))
+    }
+
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        // The lost-thread failure of a `codex exec resume` rides stderr,
+        // not the JSON stream: `Error: thread/resume: thread/resume
+        // failed: no rollout found for thread id <id> (code -32600)`,
+        // then exit 1 with no terminal stdout event.
+        let line = strip_ansi(line);
+        self.missing_stderr |= is_lost_session(&line);
+        let event = self.stderr.show(&line).as_deref().and_then(stderr_event);
+        fit_events(event.into_iter().collect())
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.outcome.engine_session.clone()
+    }
+
+    fn take_questions(&mut self) -> Vec<NativeQuestion> {
+        std::mem::take(&mut self.questions)
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        self.into_outcome()
+    }
+}
+
+impl CodexParser {
+    fn read_line(&mut self, line: &str) -> Vec<Event> {
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
             return vec![degraded(line)];
         };
@@ -2082,29 +2120,6 @@ impl TurnParser for CodexParser {
         }
     }
 
-    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
-        // The lost-thread failure of a `codex exec resume` rides stderr,
-        // not the JSON stream: `Error: thread/resume: thread/resume
-        // failed: no rollout found for thread id <id> (code -32600)`,
-        // then exit 1 with no terminal stdout event.
-        self.missing_stderr |= is_lost_session(&strip_ansi(line));
-        stderr_event(line).into_iter().collect()
-    }
-
-    fn engine_session(&self) -> Option<String> {
-        self.outcome.engine_session.clone()
-    }
-
-    fn take_questions(&mut self) -> Vec<NativeQuestion> {
-        std::mem::take(&mut self.questions)
-    }
-
-    fn finish(self: Box<Self>) -> TurnOutcome {
-        self.into_outcome()
-    }
-}
-
-impl CodexParser {
     fn new(t: &TurnSpec) -> Self {
         Self {
             usage_baseline: t.usage_baseline.clone(),
@@ -2193,7 +2208,7 @@ impl CodexParser {
     /// does not state and that can outlast the stall timeout. Each report
     /// replaces the one before it.
     fn on_retry(&mut self, report: &str, cause: &str, info: Option<&Value>) -> Vec<Event> {
-        let text = decode_error_message(cause);
+        let text = error_text(cause);
         let message = format!("codex: {report} ({text})");
         self.waiting = limit_in(info, cause).map(|limit| (limit, text));
         vec![Event::Log(Log {
@@ -2213,7 +2228,7 @@ impl CodexParser {
         if outcome.final_text.is_none() {
             outcome.final_text = self.async_text;
         }
-        outcome
+        fit_outcome(outcome)
     }
 
     /// Ends the turn failed on an engine-reported error.
@@ -2241,7 +2256,7 @@ impl CodexParser {
         if raw.starts_with(CONTEXT_WINDOW_FULL) {
             self.on_counters_reset();
         }
-        let message = decode_error_message(raw);
+        let message = error_text(raw);
         if let Some(limit) = limit_in(info, raw) {
             self.flag(limit, message.clone());
         }
@@ -2490,7 +2505,7 @@ impl CodexParser {
                 .get("error")
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .map(str::to_owned)
+                .map(error_text)
                 .or_else(|| {
                     let text: Vec<&str> = result
                         .as_ref()
@@ -2856,7 +2871,7 @@ impl CodexAppServerParser {
                         level: "warn".to_owned(),
                         message: format!(
                             "codex turn/interrupt failed: {}; ending the turn",
-                            decode_error_message(message.unwrap_or_default())
+                            error_text(message.unwrap_or_default())
                         ),
                     })]
                 }
@@ -2870,7 +2885,7 @@ impl CodexAppServerParser {
                         &thread,
                         &format!(
                             "codex thread/inject_items failed: {}",
-                            decode_error_message(message.unwrap_or_default())
+                            error_text(message.unwrap_or_default())
                         ),
                     )
                 }
@@ -3317,7 +3332,7 @@ impl CodexAppServerParser {
                     .and_then(|p| p.get("error"))
                     .and_then(|e| e.get("message"))
                     .and_then(Value::as_str)
-                    .map(decode_error_message);
+                    .map(error_text);
                 let message = match &detail {
                     Some(detail) => format!("failed: {detail}"),
                     None => "failed".to_owned(),
@@ -3362,7 +3377,7 @@ impl CodexAppServerParser {
                 .and_then(|t| t.get("error"))
                 .and_then(|e| e.get("message"))
                 .and_then(Value::as_str)
-                .map(decode_error_message);
+                .map(error_text);
             NativeEnd::Failed {
                 message: match detail {
                     Some(detail) => format!("{status}: {detail}"),
@@ -3595,8 +3610,8 @@ fn collab_tool(tool: &str) -> String {
     out
 }
 
-impl TurnParser for CodexAppServerParser {
-    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+impl CodexAppServerParser {
+    fn read_line(&mut self, line: &str) -> Vec<Event> {
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
             return vec![degraded(line)];
         };
@@ -3615,6 +3630,12 @@ impl TurnParser for CodexAppServerParser {
             return self.on_response(id, &record, line);
         }
         vec![degraded(line)]
+    }
+}
+
+impl TurnParser for CodexAppServerParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        fit_events(self.read_line(line))
     }
 
     fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
@@ -3701,7 +3722,8 @@ impl TurnParser for CodexAppServerParser {
     }
 
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
-        std::mem::take(&mut self.native_ops)
+        let ops = std::mem::take(&mut self.native_ops);
+        ops.into_iter().map(fit_op).collect()
     }
 
     fn take_questions(&mut self) -> Vec<NativeQuestion> {
@@ -3905,23 +3927,6 @@ fn summary_text(item: &Map<String, Value>) -> Option<String> {
     }
 }
 
-/// The human-readable text of a codex error payload. Top-level error
-/// messages arrive as JSON-encoded strings carrying the provider error
-/// (`{"error":{"message":...}}` serialized whole into the field); the
-/// inner text is used when it decodes, and the raw string stands when it
-/// does not.
-fn decode_error_message(raw: &str) -> String {
-    let Ok(decoded) = serde_json::from_str::<Value>(raw) else {
-        return raw.to_owned();
-    };
-    decoded
-        .get("error")
-        .and_then(|e| e.get("message"))
-        .or_else(|| decoded.get("message"))
-        .and_then(Value::as_str)
-        .map_or_else(|| raw.to_owned(), str::to_owned)
-}
-
 /// Whether a failed turn's error text names a lost engine session, the
 /// signal for the resume fallback onto a fresh conversation. Codex
 /// reports one as `no rollout found for thread id ...`; the generic
@@ -3945,21 +3950,6 @@ fn is_lost_session(message: &str) -> bool {
         && ["not found", "does not exist"]
             .iter()
             .any(|needle| message.contains(needle))
-}
-
-/// What codex puts in front of the text of an error that did not come from
-/// a request of the turn itself: the compaction at the provider, and the
-/// websocket it gives up.
-const ERROR_PREFIXES: [&str; 2] = [
-    "Error running remote compact task: ",
-    "Falling back from WebSockets to HTTPS transport. ",
-];
-
-/// Splits an engine text into its [`ERROR_PREFIXES`] entry, if it has one,
-/// and the error.
-fn split_prefix(text: &str) -> (&str, &str) {
-    let prefix = ERROR_PREFIXES.iter().find(|p| text.starts_with(**p));
-    text.split_at(prefix.map_or(0, |p| p.len()))
 }
 
 /// How the engine's texts for a provider at capacity start.

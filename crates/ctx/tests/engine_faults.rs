@@ -20,6 +20,7 @@ use ctx::engine::codex::CodexEngine;
 use ctx::engine::{Engine, ProfileAuth};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
+use ctx::store::Store;
 use ctx::wire::{
     AgentStatus, Caps, EngineDeathPolicy, Event, Policies, RateLimited, RateLimitedAction,
 };
@@ -45,11 +46,19 @@ struct Drive {
     name: &'static str,
     /// The captures: one JSON object per case.
     faults: &'static str,
+    /// Captures of refusals whose bodies hold [`BODY`] beside the error
+    /// message and [`TOKEN`] in it: of a request, the compaction at the
+    /// provider, the websocket, a child, and the refresh of the models,
+    /// which only stderr reports.
+    bodies: &'static str,
     /// An engine that parses its turns as this drive does.
     engine: fn(&[String]) -> Arc<ScriptEngine>,
     /// What the session makes of each case.
     expected: &'static [(End, &'static [&'static str])],
 }
+
+const BODY: &str = "BODYMARKER";
+const TOKEN: &str = "MARKERTOKEN";
 
 /// How the session settles a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +124,7 @@ const DRIVES: &[Drive] = &[
     Drive {
         name: "codex exec",
         faults: "codex/provider-faults/exec.jsonl",
+        bodies: "codex/provider-faults/exec-bodies.jsonl",
         engine: ScriptEngine::codex_parsed,
         expected: &[
             (End::Completed, &["h429_recovers"]),
@@ -128,6 +138,7 @@ const DRIVES: &[Drive] = &[
     Drive {
         name: "codex app-server",
         faults: "codex/provider-faults/app-server.jsonl",
+        bodies: "codex/provider-faults/app-server-bodies.jsonl",
         engine: ScriptEngine::app_server,
         expected: &[
             (End::Completed, &["h429_recovers"]),
@@ -146,6 +157,8 @@ struct Fault {
     /// The exit code; `None` when the engine was still waiting.
     exit: Option<i32>,
     stream: Vec<Value>,
+    #[serde(default)]
+    stderr: Vec<String>,
 }
 
 impl Fault {
@@ -154,6 +167,9 @@ impl Fault {
         let mut script = String::new();
         for line in &self.stream {
             writeln!(script, "{line}").unwrap();
+        }
+        for line in &self.stderr {
+            writeln!(script, "#stderr {line}").unwrap();
         }
         match self.exit {
             Some(code) => writeln!(script, "#exit {code}").unwrap(),
@@ -348,5 +364,86 @@ async fn a_stalled_wait_under_a_spent_cap_finishes_the_agent() {
             assert_eq!(ends(&events), [], "{} {case}", drive.name);
             assert_eq!(rig.engine.specs().len(), 1, "{} {case}", drive.name);
         }
+    }
+}
+
+#[tokio::test]
+async fn engine_errors_carry_no_bodies() {
+    for drive in DRIVES {
+        join_all(faults(drive.bodies).iter().map(async |(case, fault)| {
+            let script = fault.script();
+            assert!(script.contains(TOKEN), "{} {case}", drive.name);
+            let (rig, events) =
+                run(drive, &[script], None, |events| !ends(events).is_empty()).await;
+            let clean = |what: &str, text: &str| {
+                for marker in [BODY, TOKEN] {
+                    assert!(
+                        !text.contains(marker),
+                        "{} {case}, {what}: {text}",
+                        drive.name
+                    );
+                }
+            };
+            for event in &events {
+                clean("event", &event.to_data().unwrap().to_string());
+            }
+            // The session answers once it has stored what came before.
+            let sessions = rig.store.list_sessions().unwrap().sessions;
+            let sid = &sessions[0].0;
+            rig.manager.session_state(sid).await.unwrap();
+            let meta = rig.store.read_meta(sid).unwrap();
+            clean("meta.json", &serde_json::to_string(&meta).unwrap());
+
+            // The part of the engine stays, and the provider's own sentence.
+            let sentence = "see [redacted] now";
+            let failure = match case.as_str() {
+                "b400" => format!("Bad field, {sentence}"),
+                "b404" => format!("The model `x` does not exist, {sentence}"),
+                "b401" => "unexpected status 401 Unauthorized".to_owned(),
+                "b403html" => "unexpected status 403 Forbidden".to_owned(),
+                "b503json" => "unexpected status 503 Service Unavailable".to_owned(),
+                "b400html" | "b400detail" => {
+                    "the provider's answer holds no error message".to_owned()
+                }
+                "bsrate" => format!("rate limit exceeded: {sentence}"),
+                "bsother" => format!("stream disconnected before completion: {sentence}"),
+                "bspend" | "bcontent" => sentence.to_owned(),
+                "compact_json" | "compact_array" => {
+                    format!("Error running remote compact task: Bad field, {sentence}")
+                }
+                "compact_html" => "Error running remote compact task: unexpected status 503 \
+                                   Service Unavailable"
+                    .to_owned(),
+                "websocket" | "child_json" | "child_html" | "refresh_json" | "refresh_html" => {
+                    String::new()
+                }
+                other => panic!("no text for {other}"),
+            };
+            let failures: Vec<String> = (!failure.is_empty())
+                .then(|| format!("codex turn failed: {failure}"))
+                .into_iter()
+                .collect();
+            assert_eq!(logs(&events, "error"), failures, "{} {case}", drive.name);
+            let warning = match case.as_str() {
+                "websocket" => {
+                    "Falling back from WebSockets to HTTPS transport. unexpected status 403 \
+                     Forbidden"
+                }
+                "refresh_json" => {
+                    "failed to refresh available models: unexpected status 401 Unauthorized"
+                }
+                "refresh_html" => {
+                    "failed to refresh available models: unexpected status 503 Service Unavailable"
+                }
+                _ => return,
+            };
+            let warnings = logs(&events, "warn");
+            assert!(
+                warnings.iter().any(|text| text.ends_with(warning)),
+                "{} {case}: {warnings:#?}",
+                drive.name
+            );
+        }))
+        .await;
     }
 }

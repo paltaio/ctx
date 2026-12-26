@@ -5151,3 +5151,300 @@ fn a_child_inject_targets_its_in_flight_turn_and_idle_windows_refuse() {
     assert_eq!(steer["params"]["expectedTurnId"], TURN_2);
     assert_eq!(steer["params"]["input"][0]["text"], "make it blue");
 }
+
+// What the engine writes about a failure on its way out of the adapter.
+
+const BODY: &str = "BODYMARKER";
+const TOKEN: &str = "sk-proj-MARKERTOKEN0123456789abcdef";
+
+/// The forms in which codex passes on the answer of a provider, each with
+/// what is left of it.
+fn provider_answers() -> Vec<(String, &'static str)> {
+    let object = json!({
+        "error": {"message": format!("Bad field, see {TOKEN} now"), "param": BODY},
+        "detail": BODY,
+    });
+    let html = format!("<html>\n<body>\n{BODY} {TOKEN}\n</body>\n</html>");
+    let sentence = "Bad field, see [redacted] now";
+    vec![
+        (object.to_string(), sentence),
+        (json!([object]).to_string(), sentence),
+        (
+            format!("unexpected status 500 Internal Server Error: {html}, url: https://h/v1"),
+            "unexpected status 500 Internal Server Error",
+        ),
+        (
+            format!("GET https://h/usage failed: 401 Unauthorized; content-type=x; body={object}"),
+            "GET https://h/usage failed: 401 Unauthorized",
+        ),
+        (
+            format!("Error running remote compact task: {object}"),
+            "Error running remote compact task: Bad field, see [redacted] now",
+        ),
+        (
+            format!(
+                "Falling back from WebSockets to HTTPS transport. unexpected status 403 Forbidden: {object}"
+            ),
+            "Falling back from WebSockets to HTTPS transport. unexpected status 403 Forbidden",
+        ),
+    ]
+}
+
+/// Whether a text holds what codex wrote and nothing else of an answer.
+fn is_fit(text: &str, kept: &str) -> bool {
+    text.contains(kept) && !text.contains(BODY) && !text.contains("MARKERTOKEN")
+}
+
+/// What a parser is given: a line of stdout or of stderr.
+enum Fed {
+    Out(serde_json::Value),
+    Plain(String),
+    Err(String),
+}
+
+type Feed = fn(&str) -> Fed;
+
+/// Every place where a text of the engine enters an event, the outcome of a
+/// turn, or a native node on `codex exec`.
+const EXEC_ENTRIES: &[(&str, Feed)] = &[
+    ("the failure of the turn", |text| {
+        Fed::Out(json!({"type": "turn.failed", "error": {"message": text}}))
+    }),
+    ("an error", |text| {
+        Fed::Out(json!({"type": "error", "message": text}))
+    }),
+    ("a repeated request", |text| {
+        Fed::Out(json!({"type": "error", "message": format!("Reconnecting... 1/5 ({text})")}))
+    }),
+    ("the detail of a limit", |text| {
+        Fed::Out(json!({"type": "error", "message": format!("rate limit exceeded: {text}")}))
+    }),
+    ("the detail of a limit it waits out", |text| {
+        let report = format!("Reconnecting... 1/5 (rate limit exceeded: {text})");
+        Fed::Out(json!({"type": "error", "message": report}))
+    }),
+    ("a warning", |text| {
+        exec_item(&json!({"id": "item_0", "type": "error", "message": text}))
+    }),
+    ("the state of a child", |text| {
+        let states = json!({"ch-1": {"status": "errored", "message": text}});
+        exec_item(
+            &json!({"id": "item_0", "type": "collab_tool_call", "tool": "wait", "agents_states": states}),
+        )
+    }),
+    ("the error of an MCP call", |text| {
+        exec_item(
+            &json!({"id": "item_0", "type": "mcp_tool_call", "server": "s", "tool": "t", "status": "failed", "error": {"message": text}}),
+        )
+    }),
+    ("an unknown item", |text| {
+        exec_item(&json!({"id": "item_0", "type": "novel", "reason": text}))
+    }),
+    ("an unknown event", |text| {
+        Fed::Out(json!({"type": "novel", "reason": [text]}))
+    }),
+    ("a line that is no JSON", |text| {
+        Fed::Plain(format!("warning: {text}"))
+    }),
+    ("stderr", |text| Fed::Err(text.to_owned())),
+];
+
+/// The same on `codex app-server`.
+const APP_SERVER_ENTRIES: &[(&str, Feed)] = &[
+    ("the failure of the turn", |text| {
+        let turn = json!({"id": "tu-1", "status": "failed", "error": {"message": text}});
+        notification("turn/completed", &json!({"turn": turn}))
+    }),
+    ("a failed turn", |text| {
+        notification("turn/failed", &json!({"error": {"message": text}}))
+    }),
+    ("an error", |text| {
+        notification("error", &json!({"error": {"message": text}}))
+    }),
+    ("a repeated request", |text| {
+        let error = json!({"message": "Reconnecting... 1/5", "additionalDetails": text});
+        notification("error", &json!({"willRetry": true, "error": error}))
+    }),
+    ("the detail of a limit it waits out", |text| {
+        let error = json!({"message": "Reconnecting... 1/5", "additionalDetails": format!("rate limit exceeded: {text}")});
+        notification("error", &json!({"willRetry": true, "error": error}))
+    }),
+    ("the refusal of the handshake", |text| refusal(1, text)),
+    ("the refusal of the thread", |text| refusal(2, text)),
+    ("the refusal of the turn", |text| refusal(3, text)),
+    ("the refusal of the interrupt", |text| refusal(9, text)),
+    ("a warning", |text| {
+        notification("warning", &json!({"threadId": "th-1", "message": text}))
+    }),
+    ("a warning about the config", |text| {
+        notification("configWarning", &json!({"summary": text}))
+    }),
+    ("the name of a limit", |text| {
+        let limits = json!({"limitName": text, "rateLimitReachedType": "rate_limit_reached"});
+        notification("account/rateLimits/updated", &json!({"rateLimits": limits}))
+    }),
+    ("the state of a child", |text| {
+        let states = json!({"ch-1": {"status": "errored", "message": text}});
+        app_item(
+            &json!({"id": "c-1", "type": "collabAgentToolCall", "tool": "wait", "agentsStates": states}),
+        )
+    }),
+    ("the failed turn of a child", |text| {
+        notification(
+            "turn/failed",
+            &json!({"threadId": "ch-1", "error": {"message": text}}),
+        )
+    }),
+    ("the end of a child's turn", |text| {
+        let turn = json!({"id": "tu-9", "status": "failed", "error": {"message": text}});
+        notification("turn/completed", &json!({"threadId": "ch-1", "turn": turn}))
+    }),
+    ("the error of an MCP call", |text| {
+        app_item(
+            &json!({"id": "m-1", "type": "mcpToolCall", "server": "s", "tool": "t", "status": "failed", "error": {"message": text}}),
+        )
+    }),
+    ("an unknown item", |text| {
+        app_item(&json!({"id": "n-1", "type": "novel", "reason": text}))
+    }),
+    ("an unknown notification", |text| {
+        notification("novel/event", &json!({"reason": [text]}))
+    }),
+    ("a request of the server", |text| {
+        Fed::Out(json!({"id": 77, "method": "novel/ask", "params": {"reason": text}}))
+    }),
+    ("a line that is no JSON", |text| {
+        Fed::Plain(format!("warning: {text}"))
+    }),
+    ("stderr", |text| Fed::Err(text.to_owned())),
+];
+
+fn exec_item(item: &serde_json::Value) -> Fed {
+    Fed::Out(json!({"type": "item.completed", "item": item}))
+}
+
+fn notification(method: &str, params: &serde_json::Value) -> Fed {
+    Fed::Out(json!({"method": method, "params": params}))
+}
+
+fn app_item(item: &serde_json::Value) -> Fed {
+    notification("item/completed", &json!({"threadId": "th-1", "item": item}))
+}
+
+fn refusal(id: u64, text: &str) -> Fed {
+    Fed::Out(json!({"id": id, "error": {"code": -32600, "message": text}}))
+}
+
+/// Feeds one line and returns all that leaves the parser because of it.
+fn let_out(mut parser: Box<dyn TurnParser>, fed: Fed) -> String {
+    let events: Vec<Event> = match fed {
+        Fed::Out(line) => parser.feed_line(&line.to_string()),
+        Fed::Plain(line) => parser.feed_line(&line.replace('\n', " ")),
+        Fed::Err(text) => {
+            let record = format!("2026-12-26T06:45:13.4Z ERROR codex_core: {text}");
+            let lines = record.lines();
+            lines
+                .flat_map(|line| parser.feed_stderr_line(line))
+                .collect()
+        }
+    };
+    let ops = parser.take_native_ops();
+    let outcome = parser.finish();
+    let events: Vec<_> = events.iter().map(|e| e.to_data().unwrap()).collect();
+    format!(
+        "{events:?} {ops:?} {:?} {:?}",
+        outcome.rate_limit, outcome.overload
+    )
+}
+
+#[test]
+fn no_text_of_the_engine_brings_the_answer_of_a_provider_with_it() {
+    let exec = || Box::new(CodexParser::default()) as Box<dyn TurnParser>;
+    // One child runs, and its thread is known.
+    let app_server = || {
+        let mut parser = started_drive();
+        parser.feed_line(
+            r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"tu-9"}}}"#,
+        );
+        parser.take_native_ops();
+        Box::new(parser) as Box<dyn TurnParser>
+    };
+    let inject = || {
+        let mut parser = CodexAppServerParser::new(&carrying_spec(Some("th-1"), CARRY_TEXT));
+        open_thread(&mut parser);
+        Box::new(parser) as Box<dyn TurnParser>
+    };
+    let mut wrong = Vec::new();
+    for (answer, kept) in provider_answers() {
+        let mut left = Vec::new();
+        for (entry, feed) in EXEC_ENTRIES {
+            left.push((format!("exec, {entry}"), let_out(exec(), feed(&answer))));
+        }
+        for (entry, feed) in APP_SERVER_ENTRIES {
+            left.push((
+                format!("app-server, {entry}"),
+                let_out(app_server(), feed(&answer)),
+            ));
+        }
+        let entry = "app-server, the refusal of a carry".to_owned();
+        left.push((entry, let_out(inject(), refusal(4, &answer))));
+        left.retain(|(_, text)| !is_fit(text, kept));
+        wrong.extend(left);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The text of a completed child is the model's, not an error.
+#[test]
+fn the_answer_of_a_completed_child_stays_as_it_is() {
+    let answer = format!("it said unexpected status 500: {BODY}");
+    let states = json!({"ch-1": {"status": "completed", "message": answer}});
+    let item = json!({"id": "item_0", "type": "collab_tool_call", "tool": "wait", "agents_states": states});
+    let left = let_out(Box::new(CodexParser::default()), exec_item(&item));
+    assert!(left.contains(&answer), "{left}");
+}
+
+/// Every place where a text of the engine enters an [`EngineError`]: the
+/// two answers a query waits for, and the last line of a login.
+#[tokio::test]
+async fn no_engine_error_brings_the_answer_of_a_provider_with_it() {
+    let mut wrong = Vec::new();
+    for (answer, kept) in provider_answers() {
+        let mut left = Vec::new();
+        for (entry, id) in [("the handshake of a query", 1_usize), ("a query", 2)] {
+            let handshake = json!({"id": 1, "result": {}}).to_string();
+            let error = json!({"id": id, "error": {"code": -32600, "message": answer}}).to_string();
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("auth.json"), r#"{"OPENAI_API_KEY":"k"}"#).unwrap();
+            let responses = [handshake.as_str(), error.as_str()];
+            let bin = fake_app_server(dir.path(), "", &responses[(2 - id)..]);
+            let engine = CodexEngine::new().with_app_server_binary(bin);
+            let error = engine.usage(&profile_in(dir.path())).await.unwrap_err();
+            left.push((entry, error.to_string()));
+            let error = engine.models(&profile_in(dir.path())).await.unwrap_err();
+            left.push((entry, error.to_string()));
+        }
+        for (entry, method) in [
+            ("a device login", LoginMethod::DeviceAuth),
+            ("a key login", LoginMethod::ApiKey),
+        ] {
+            let script = format!("#stdin\nError logging in: {answer}\n#exit 1\n");
+            let mut rig = login_rig(&script);
+            rig.input_tx.send("a-pasted-key".to_owned()).await.unwrap();
+            let flow = run_login_flow(
+                &rig.env,
+                method,
+                Path::new("/nonexistent-bin"),
+                &rig.profile,
+                &rig.sink,
+                &mut rig.inputs,
+                &rig.cancel,
+            );
+            let error = timeout(LOGIN_WAIT, flow).await.unwrap().unwrap_err();
+            left.push((entry, error.to_string()));
+        }
+        left.retain(|(_, text)| !is_fit(text, kept));
+        wrong.extend(left);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

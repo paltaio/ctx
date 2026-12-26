@@ -4,6 +4,7 @@
 mod acp;
 pub mod claude;
 pub mod codex;
+mod codex_text;
 #[doc(hidden)]
 pub mod fake;
 pub mod grok;
