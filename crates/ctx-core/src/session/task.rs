@@ -20,7 +20,8 @@ use super::runner::{OutputLine, ProcessError, ProcessRunner, RunningProcess};
 use super::transcript::TranscriptTails;
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, EgressRefresher, ManagerConfig,
-    PendingKind, PendingResolution, ResolvedSpawn, SessionError, check_pins, locks, prologue,
+    PendingKind, PendingResolution, ResolvedSpawn, SessionError, check_owner, check_pins, locks,
+    prologue,
 };
 use crate::bridge::BridgeClients;
 use crate::fork::{self, FORK_PREFIX_FILE};
@@ -233,10 +234,8 @@ pub(super) enum Cmd {
         reply: Reply<AgentDefinition>,
     },
     Kill {
-        /// The reason recorded on the killed transition; `None` records
-        /// the default operator-kill reason. The orphan-TTL backstop
-        /// names its window here.
-        reason: Option<String>,
+        /// The reason recorded on the killed transition.
+        reason: String,
         reply: Reply<()>,
     },
     /// Cancel running turns without ending the session: a named agent's,
@@ -255,6 +254,9 @@ pub(super) enum Cmd {
         profile: String,
         reply: Reply<()>,
     },
+    /// End the task, in whatever state the session is, and leave the
+    /// session as stored.
+    Forget,
     /// Verify the session is finished and end the task for good, as one
     /// atomic step ahead of deletion.
     Close {
@@ -807,7 +809,7 @@ struct Agent {
     /// How many entries at the head of the queue an interrupted wait left
     /// there, what a split batch left behind them included. They start no
     /// turn of their own, and go out ahead of the next input or with an
-    /// empty batch.
+    /// empty batch. Projected into the meta.
     held: usize,
     /// The nudge that never reached the engine, which the next retry
     /// repeats. Projected with the pending retry.
@@ -1637,6 +1639,7 @@ fn start_meta(start: &Start) -> (SessionMeta, SessionState, u32) {
                 kit: kit.clone(),
                 owner: owner.clone(),
                 lineage: None,
+                ending: None,
             },
             SessionState::Created,
             0,
@@ -3159,13 +3162,15 @@ impl SessionTask {
                 continue;
             };
             let mut queue = VecDeque::with_capacity(stored.queue.len());
-            for entry in &stored.queue {
+            let mut held = stored.held;
+            for (at, entry) in stored.queue.iter().enumerate() {
                 let mut entry = entry.clone();
                 if let Some(binding) = &entry.binding
                     && !self.profile_engines.contains_key(&binding.engine)
                 {
                     dropped.push((id.clone(), binding.engine.clone(), entry.is_work()));
                     if !entry.is_work() {
+                        held -= usize::from(at < stored.held);
                         continue;
                     }
                     entry.binding = None;
@@ -3273,7 +3278,7 @@ impl SessionTask {
                     overload_backoff,
                     retry,
                     undelivered,
-                    held: 0,
+                    held,
                     repeat,
                     input_turn: stored.input_turn.clone().map(|meta| InputTurn {
                         meta,
@@ -3363,6 +3368,7 @@ impl SessionTask {
     )]
     async fn handle_cmd(&mut self, cmd: Cmd) {
         let refusal = check_pins(&self.sid, &self.meta, &self.profile_engines)
+            .and_then(|()| check_owner(&self.sid, &self.meta, &self.manager))
             .err()
             .or_else(|| self.broken.then(broken_error));
         let cmd = match refusal {
@@ -3427,7 +3433,7 @@ impl SessionTask {
                 let _ = reply.send(result);
             }
             Cmd::Kill { reason, reply } => {
-                let result = self.handle_kill(reason).await;
+                let result = self.handle_kill(&reason).await;
                 let _ = reply.send(result);
             }
             Cmd::Interrupt { agent, reply } => {
@@ -3446,6 +3452,7 @@ impl SessionTask {
                 let result = self.handle_set_profile(engine, profile).await;
                 let _ = reply.send(result);
             }
+            Cmd::Forget => self.closed = true,
             Cmd::Close { reply } => {
                 let result = self.handle_close();
                 let _ = reply.send(result);
@@ -3657,11 +3664,11 @@ impl SessionTask {
     }
 
     /// The request gate of a session that takes no more work: a broken
-    /// one, whose log can make nothing further durable, and one with an
-    /// outdated engine, adopted only to be killed. Every mutating or wire
-    /// request is answered with `refusal`; only kill, the pre-delete
-    /// close, and the internal liveness and read-only queries the
-    /// manager's list and reaper rely on pass through. Returns the
+    /// one, whose log can make nothing further durable, one with an
+    /// outdated engine, and one whose owner's key is revoked. Every
+    /// mutating or wire request is answered with `refusal`; only kill, the
+    /// pre-delete close, and the internal liveness and read-only queries
+    /// the manager's list and reaper rely on pass through. Returns the
     /// command to run for the allowed set, or `None` once a refused
     /// command's reply has been answered.
     fn reject(cmd: Cmd, refusal: SessionError) -> Option<Cmd> {
@@ -3670,8 +3677,14 @@ impl SessionTask {
             None
         }
         match cmd {
-            // Unlike a break, an outdated engine cancels no stored retry.
-            Cmd::ArmRetries { reply } if matches!(refusal, SessionError::EngineOutdated { .. }) => {
+            // Unlike a break, an outdated engine or a revoked key cancels no
+            // stored retry.
+            Cmd::ArmRetries { reply }
+                if matches!(
+                    refusal,
+                    SessionError::EngineOutdated { .. } | SessionError::OwnerRevoked { .. }
+                ) =>
+            {
                 deny(reply, refusal)
             }
             // Kill records the terminal state and lets the caller free the
@@ -3683,6 +3696,7 @@ impl SessionTask {
             cmd @ (Cmd::Kill { .. }
             | Cmd::ArmRetries { .. }
             | Cmd::Close { .. }
+            | Cmd::Forget
             | Cmd::State { .. }
             | Cmd::Broken { .. }
             | Cmd::Idle { .. }
@@ -4728,11 +4742,42 @@ impl SessionTask {
         }
     }
 
-    async fn handle_kill(&mut self, reason: Option<String>) -> Result<(), SessionError> {
-        if self.state == SessionState::Killed {
-            return Ok(());
+    /// Ends the session for this task in any case. The meta is written ahead
+    /// of the log, as [`SessionMeta::ending`] says: a daemon that dies on
+    /// the way leaves a session that never runs again, and the next start
+    /// or kill finishes this one. An error says that the stored state does
+    /// not have the end, which another kill writes.
+    async fn handle_kill(&mut self, reason: &str) -> Result<(), SessionError> {
+        if self.state != SessionState::Killed {
+            self.state = SessionState::Killed;
+            self.meta.state = SessionState::Killed;
+            self.meta.ending = Some(reason.to_owned());
+            self.sync_meta().await;
+            self.end_agents().await;
         }
-        let reason = reason.as_deref().unwrap_or("killed by caller");
+        let Some(reason) = self.meta.ending.clone() else {
+            return Ok(());
+        };
+        if !self.sync_meta().await {
+            return Err(SessionError::Internal {
+                detail: "the kill is not stored".to_owned(),
+            });
+        }
+        self.emit(Event::SessionState(SessionStateChange {
+            state: SessionState::Killed,
+            reason: Some(reason),
+        }))
+        .await;
+        // The log of a broken session takes no event.
+        if !self.broken {
+            self.meta.ending = None;
+            self.sync_meta().await;
+        }
+        Ok(())
+    }
+
+    /// Stops every turn and ends every live agent of a killed session.
+    async fn end_agents(&mut self) {
         self.settle_turns(|_| true).await;
         self.cancel_all_turns();
         self.pendings.clear();
@@ -4754,18 +4799,6 @@ impl SessionTask {
             )
             .await;
         }
-        if self.broken {
-            // set_state is inert on a broken session and emission is dead,
-            // so the Killed transition cannot ride a session.state event;
-            // record it directly in memory and reproject the meta
-            // best-effort. The caller still tears the sandbox down.
-            self.state = SessionState::Killed;
-            self.meta.state = SessionState::Killed;
-            self.sync_meta().await;
-        } else {
-            self.set_state(SessionState::Killed, reason).await;
-        }
-        Ok(())
     }
 
     /// Interrupts work in flight without ending the session: a named
@@ -6464,12 +6497,9 @@ impl SessionTask {
         {
             return;
         }
+        self.announce_unanchored(id, outcome).await;
         let usage = self.record_spent(id, &engine, outcome).await;
-        if id == ROOT_AGENT
-            && let Some(root) = self.agents.get_mut(id)
-        {
-            root.unanchored.extend(usage);
-        }
+        self.mark_unanchored(id, usage);
         self.sync_meta().await;
     }
 
@@ -7199,7 +7229,12 @@ impl SessionTask {
         // engine-session id must be on the log and the agent row when
         // the boundary is anchored over them.
         let usage = match ended.outcome() {
-            Some(outcome) => self.harvest(id, outcome).await,
+            Some(outcome) => {
+                if undelivered {
+                    self.announce_unanchored(id, outcome).await;
+                }
+                self.harvest(id, outcome).await
+            }
             None => None,
         };
         // The end of an answered turn whose process is being terminated is
@@ -7237,9 +7272,9 @@ impl SessionTask {
             self.log_unprimed_session(id, &session).await;
         }
         if undelivered {
+            self.mark_unanchored(id, usage);
             let gone = self.agents.get_mut(id).and_then(|agent| {
                 agent.forget_turn();
-                agent.unanchored.extend(usage.filter(|_| id == ROOT_AGENT));
                 let stored = lost.then(|| agent.engine_sessions.remove(&agent.engine_name));
                 stored.flatten()
             });
@@ -7643,6 +7678,32 @@ impl SessionTask {
         }))
         .await;
         (!self.broken).then_some(self.last_seq)
+    }
+
+    /// Stores that the `usage` event a root turn is about to log is no place
+    /// to fork at, so a daemon that dies behind the event does not leave it
+    /// as one. The manager can append to the log in between and take the
+    /// seq, so the caller marks the event's own seq as well.
+    async fn announce_unanchored(&mut self, id: &str, outcome: &TurnOutcome) {
+        if id != ROOT_AGENT || outcome.usage.is_none() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let sid = self.sid.clone();
+        let read = tokio::task::spawn_blocking(move || store.last_seq(&sid)).await;
+        let end = read.ok().and_then(Result::ok).unwrap_or(self.last_seq);
+        self.mark_unanchored(id, Some(end + 1));
+        self.sync_meta().await;
+    }
+
+    /// Lists a `usage` event of the root as no place to fork at.
+    fn mark_unanchored(&mut self, id: &str, usage: Option<u64>) {
+        if id == ROOT_AGENT
+            && let Some(root) = self.agents.get_mut(id)
+        {
+            root.unanchored.retain(|seq| Some(*seq) != usage);
+            root.unanchored.extend(usage);
+        }
     }
 
     /// Stamps a conversation-boundary fork anchor onto the root agent's
@@ -8218,11 +8279,10 @@ impl SessionTask {
     }
 
     /// Arms every retry adoption restored, once the session's sockets
-    /// are bound; adoptions that only kill never call this. The profile
-    /// switch such a retry waits for is requested again. A session read as
-    /// `orphaned` that re-arms one goes back to `running`, the state of a
-    /// session sitting out a wait, and so does one that an earlier release
-    /// stored as `completed` during the wait.
+    /// are bound. The profile switch such a retry waits for is requested
+    /// again. A session read as `orphaned` that re-arms one goes back to
+    /// `running`, the state of a session sitting out a wait, and so does one
+    /// that an earlier release stored as `completed` during the wait.
     async fn arm_restored_retries(&mut self) {
         let mut waiting: Vec<String> = self
             .agents
@@ -8458,11 +8518,28 @@ impl SessionTask {
 
     /// Starts an agent's next turn, once a profile switch that can apply now
     /// has. While that fails the turn is held as a pending retry.
+    ///
+    /// A completed or failed session goes back to running here, ahead of the
+    /// turn, whatever asked for it: the stored state is what a revocation, a
+    /// deletion, and the session ceiling go by. [`Self::recompute`] settles
+    /// it again once the turn is over.
     async fn start_turn(&mut self, id: &str, input: TurnInput) {
         if self.broken {
             // A broken session makes nothing durable; it must not run a
             // turn it could never record.
             return;
+        }
+        if check_owner(&self.sid, &self.meta, &self.manager).is_err() {
+            // The kill that comes with the revocation is still to come, or
+            // it never reached the session.
+            tracing::warn!(sid = %self.sid, agent = id, "no turn: the owner's key is revoked");
+            return;
+        }
+        if matches!(self.state, SessionState::Completed | SessionState::Failed) {
+            self.set_state(SessionState::Running, "turn started").await;
+            if self.broken {
+                return;
+            }
         }
         // Agents that are held until the same time make one try, not one each.
         let next_try = self.switch_timer.as_ref().map(|(_, due_ms)| *due_ms);
@@ -9357,9 +9434,10 @@ impl SessionTask {
     /// from what is outstanding, and emits the transition if it changed.
     /// Terminal-ish states (completed, failed, killed) move only through
     /// explicit transitions - except that a session driven back to
-    /// running by a child revival settles into the root's recorded
-    /// outcome once the revived subtree goes quiet without reaching the
-    /// root (its summary was discarded at a terminal parent).
+    /// running, by a child's revival or a turn of a live child, settles into
+    /// the root's recorded outcome once that subtree goes quiet without
+    /// reaching the root (it was interrupted, or its summary was discarded
+    /// at a terminal parent).
     async fn recompute(&mut self, reason: &str) {
         self.sync_stall_holds();
         let next = match self.state {
@@ -9455,8 +9533,11 @@ impl SessionTask {
         self.broken = true;
         self.broken_reason = Some(reason.clone());
         self.cancel_all_turns();
-        self.state = SessionState::Failed;
-        self.meta.state = SessionState::Failed;
+        // One that breaks as it is killed stays killed.
+        if self.state != SessionState::Killed {
+            self.state = SessionState::Failed;
+            self.meta.state = SessionState::Failed;
+        }
         match EventFrame::new(
             self.sid.as_str(),
             0,
@@ -9497,6 +9578,7 @@ impl SessionTask {
                         spent_usd: a.spent_usd,
                         native: a.native.clone(),
                         anchors: a.anchors.clone(),
+                        held: a.held,
                         unanchored: a.unanchored.clone(),
                         queue: a.queue.iter().cloned().collect(),
                         retry: a.retry.as_ref().map(|r| r.record(a.undelivered, a.repeat)),

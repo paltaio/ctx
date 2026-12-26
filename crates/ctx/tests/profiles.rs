@@ -740,6 +740,7 @@ fn session_creation_pre_creates_the_shadow_targets() {
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),

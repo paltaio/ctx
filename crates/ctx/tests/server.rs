@@ -136,6 +136,7 @@ fn meta(state: SessionState) -> SessionMeta {
     SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),
@@ -190,6 +191,7 @@ fn fake_root(engine_session: &str) -> AgentMeta {
         overload_waited_s: 0,
         overload_backoff: 0,
         input_turn: None,
+        held: 0,
         unanchored: Vec::new(),
     }
 }
@@ -1920,6 +1922,7 @@ async fn send_resumes_an_orphaned_session_and_rebinds_its_sockets() {
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),
@@ -2150,6 +2153,7 @@ async fn tool_register_adopts_a_stored_session() {
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),
@@ -2210,6 +2214,7 @@ async fn adoption_never_binds_another_deployments_container() {
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: SessionSpec {
             engine: "fake".into(),
             model: Some("fake-1".into()),

@@ -22,6 +22,7 @@ fn meta() -> SessionMeta {
     SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: SessionCreate {
             engine: "claude".into(),
             model: Some("haiku".into()),
@@ -161,6 +162,7 @@ fn meta_rewrite_on_state_change_is_atomic() {
             overload_waited_s: 0,
             overload_backoff: 0,
             input_turn: None,
+            held: 0,
             unanchored: Vec::new(),
         },
     );
@@ -239,6 +241,7 @@ fn agent_meta_without_effort_deserializes_with_none() {
             overload_waited_s: 0,
             overload_backoff: 0,
             input_turn: None,
+            held: 0,
             unanchored: Vec::new(),
         },
     );
@@ -406,6 +409,7 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         overload_waited_s: 0,
         overload_backoff: 0,
         input_turn: None,
+        held: 0,
         unanchored: Vec::new(),
     }
 }

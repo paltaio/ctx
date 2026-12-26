@@ -59,6 +59,10 @@ pub struct SandboxRegistry {
     /// containers; different sessions hold different gates and provision
     /// concurrently.
     provision_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-session removal gates. Docker refuses the removal of a container
+    /// that is being removed, so two callers take turns: the second one
+    /// finds the container gone, or tries again what failed.
+    removal_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl SandboxRegistry {
@@ -71,6 +75,7 @@ impl SandboxRegistry {
             bindings: Mutex::new(HashMap::new()),
             provisioner: Mutex::new(None),
             provision_gates: Mutex::new(HashMap::new()),
+            removal_gates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -241,28 +246,46 @@ impl SandboxRegistry {
     }
 
     /// Destroys the session's bound container and drops the binding.
-    /// Returns whether one was bound.
+    /// Returns whether one was bound. Behind another removal of the same
+    /// container this waits for that one first.
     ///
     /// # Errors
     ///
-    /// Returns an error when removal fails or takes over 15 s; the binding
-    /// is kept so the destroy can be retried.
+    /// Returns an error when removal, the wait for another one included,
+    /// fails or takes over 15 s; the binding is kept so the destroy can be
+    /// retried.
     pub async fn destroy_session(&self, sid: &str) -> Result<bool, SandboxError> {
         let Some(id) = self.binding(sid) else {
             return Ok(false);
         };
-        timeout(REMOVAL_WAIT, self.driver.destroy(&id))
+        let gate = {
+            let mut gates = self
+                .removal_gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(gates.entry(sid.to_owned()).or_default())
+        };
+        let removal = async {
+            let _gate = gate.lock().await;
+            if self.binding(sid).as_ref() == Some(&id) {
+                self.driver.destroy(&id).await?;
+                tracing::info!(sid, sandbox = id.as_str(), "sandbox destroyed");
+                self.lock().remove(sid);
+            }
+            Ok::<(), SandboxError>(())
+        };
+        timeout(REMOVAL_WAIT, removal)
             .await
             .map_err(|_| SandboxError::RemovalTimeout)??;
-        tracing::info!(sid, sandbox = id.as_str(), "sandbox destroyed");
-        self.lock().remove(sid);
-        // Best-effort prune so the gates map does not grow one entry per
-        // distinct sid forever. An in-flight `ensure` holding an Arc clone
-        // keeps its own gate alive past this prune, so it is safe.
-        self.provision_gates
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(sid);
+        // Best-effort prune so the gate maps do not grow one entry per
+        // distinct sid forever. An in-flight `ensure` or removal holding an
+        // Arc clone keeps its own gate alive past this prune, so it is safe.
+        for gates in [&self.provision_gates, &self.removal_gates] {
+            gates
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(sid);
+        }
         Ok(true)
     }
 

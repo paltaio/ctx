@@ -1657,3 +1657,107 @@ async fn restart_after_settle_resumes_each_drive() {
         assert_eq!(listed, inputs, "each input ran in one turn, {at}");
     }
 }
+
+#[tokio::test]
+async fn a_restart_keeps_the_hold_on_input_an_interrupted_wait_left() {
+    for restart in [false, true] {
+        let world = World::new();
+        let limit = rate_limit_line(Some(common_fake::unix_now() + 3600), "limited");
+        let busy = rate_limit_line(None, "limited");
+        let engine = ScriptEngine::new(&[
+            lines(&[
+                UNDELIVERED,
+                &text_line("up"),
+                &gate_line("root"),
+                &limit,
+                EXIT_FAILED,
+            ]),
+            lines(&[&busy, EXIT_FAILED]),
+            lines(&[&session_line("es-c"), EXIT_FAILED]),
+            lines(&[&gate_line("child"), EXIT_OK]),
+        ]);
+        let mut daemon = world.daemon(&[&engine]);
+        let sid = daemon.create(create_spec(WORK)).await;
+        wait_text(&world.store, &sid, "up").await;
+        let spawned = daemon
+            .manager
+            .spawn_agent(&sid, "a1", spawn_spec("child work"));
+        spawned.await.unwrap();
+        wait_until(&world.store, &sid, |events| {
+            events.iter().any(|e| matches!(e, Event::RateLimited(_)))
+        })
+        .await;
+        if restart {
+            // The child's wait would end before the next daemon starts.
+            daemon.manager.interrupt(&sid, Some("a2")).await.unwrap();
+        }
+        daemon.runner.open_gate("root");
+        wait_root_row(&world.store, &sid, |row| row.retry.is_some()).await;
+        daemon.manager.interrupt(&sid, Some("a1")).await.unwrap();
+        assert_eq!(world.queue(&sid), [WORK]);
+        if restart {
+            let next = ScriptEngine::new(&[lines(&[&gate_line("child"), EXIT_OK])]);
+            daemon = world.next_daemon(daemon, &[&next]);
+            assert!(daemon.manager.adopt_session(&sid).await.unwrap());
+        }
+        // Another agent's input makes the session look for turns to start.
+        let sent = daemon
+            .manager
+            .send(&sid, Some("a2"), GO_ON, None, None, None, true, false);
+        sent.await.unwrap();
+        daemon.manager.session_state(&sid).await.unwrap();
+        let log = seq_log(&world.store, &sid);
+        assert_eq!(root_turns(&log).len(), 1, "restart: {restart}");
+        assert_eq!(world.queue(&sid), [WORK], "restart: {restart}");
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_that_dies_at_the_usage_of_an_undelivered_turn_leaves_no_boundary_there() {
+    let world = World::new();
+    let engine = ScriptEngine::new(&[
+        done("ready"),
+        lines(&[UNDELIVERED, &usage_line(0.0), EXIT_FAILED]),
+    ]);
+    let daemon = world.daemon(&[&engine]);
+    let sid = daemon.create(create_spec("set up")).await;
+    world.completed(&sid, 1).await;
+    let anchored = wait_root_row(&world.store, &sid, |row| row.anchors.len() == 1).await;
+    world.fault.crash_after(|e| matches!(e, Event::Usage(_)));
+    daemon.send(&sid, WORK).await;
+    world.crashed_under(&daemon, &sid).await;
+    drop(daemon);
+    let meta = world.store.read_meta(&sid).unwrap();
+    let frames = world.store.events_after(&sid, 0).unwrap();
+    let boundary = ctx::fork::resolve(&meta, &frames, None).unwrap();
+    assert_eq!(boundary.seq, anchored.anchors[0].seq);
+}
+
+#[tokio::test]
+async fn a_daemon_that_dies_at_the_usage_of_a_cut_turn_leaves_no_boundary_there() {
+    let world = World::new();
+    let engine = ScriptEngine::new(&[
+        done("ready"),
+        lines(&[
+            &usage_line(0.0),
+            &text_line("up"),
+            &gate_line("never"),
+            EXIT_OK,
+        ]),
+    ]);
+    let daemon = world.daemon(&[&engine]);
+    let sid = daemon.create(create_spec("set up")).await;
+    world.completed(&sid, 1).await;
+    let anchored = wait_root_row(&world.store, &sid, |row| row.anchors.len() == 1).await;
+    daemon.send(&sid, WORK).await;
+    wait_text(&world.store, &sid, "up").await;
+    world.fault.crash_after(|e| matches!(e, Event::Usage(_)));
+    // The dead store takes no kill; the turn is cut all the same.
+    assert!(daemon.manager.kill(&sid).await.is_err());
+    assert!(world.fault.crashed(), "the cut turn reported its usage");
+    drop(daemon);
+    let meta = world.store.read_meta(&sid).unwrap();
+    let frames = world.store.events_after(&sid, 0).unwrap();
+    let boundary = ctx::fork::resolve(&meta, &frames, None).unwrap();
+    assert_eq!(boundary.seq, anchored.anchors[0].seq);
+}

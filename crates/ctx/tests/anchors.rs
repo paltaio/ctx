@@ -438,6 +438,7 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: create_spec("adopt me"),
         state: SessionState::Running,
         agents: BTreeMap::from([(
@@ -467,6 +468,7 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
                 overload_waited_s: 0,
                 overload_backoff: 0,
                 input_turn: None,
+                held: 0,
                 unanchored: Vec::new(),
             },
         )]),

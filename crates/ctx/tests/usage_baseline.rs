@@ -151,6 +151,7 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: create_spec("adopt me"),
         state: SessionState::Running,
         agents: BTreeMap::from([(
@@ -180,6 +181,7 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
                 overload_waited_s: 0,
                 overload_backoff: 0,
                 input_turn: None,
+                held: 0,
                 unanchored: Vec::new(),
             },
         )]),

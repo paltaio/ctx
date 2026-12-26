@@ -236,6 +236,7 @@ async fn the_state_label_is_a_digest_of_the_sandbox_config() {
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: create_spec("digest me"),
         state: SessionState::Created,
         agents: BTreeMap::new(),
@@ -302,6 +303,7 @@ async fn a_bad_helpers_dir_fails_provisioning_naming_the_path() {
                 &SessionMeta {
                     owner: None,
                     lineage: None,
+                    ending: None,
                     config: create_spec("unprovisionable"),
                     state: SessionState::Created,
                     agents: BTreeMap::new(),

@@ -356,6 +356,15 @@ pub struct KeyListOk {
     pub keys: Vec<KeySummary>,
 }
 
+/// Successful `key.revoke` that could not end every session of the key.
+/// One that ended them all answers with no data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRevokeOk {
+    /// The sessions that were not killed, or whose sandbox is still there.
+    /// They start no turn; revoking the key again tries them again.
+    pub failed_sessions: Vec<String>,
+}
+
 /// One key row in a `key.list` response: the registry row without its
 /// hash. Neither the token nor its hash ever rides the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

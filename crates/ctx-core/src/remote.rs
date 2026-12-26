@@ -604,6 +604,16 @@ impl Registry {
             .is_none_or(KeyRow::is_revoked)
     }
 
+    /// Whether the registry holds a row for this id and it is revoked. An
+    /// absent row is no revocation: nothing says that its sessions are to
+    /// end.
+    pub fn holds_revoked(&self, id: &str) -> bool {
+        self.lock()
+            .keys
+            .iter()
+            .any(|key| key.id == id && key.is_revoked())
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -643,6 +653,12 @@ impl Registry {
         drop(file);
         fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))
     }
+}
+
+/// The reason on the killed transition of a session that its key's
+/// revocation ends.
+pub fn revocation_reason(key: &str) -> String {
+    format!("key {key} revoked")
 }
 
 /// The ownership-map key for one account.

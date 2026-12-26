@@ -121,6 +121,8 @@ pub enum SandboxError {
     NoSandbox { sid: String },
     #[error("sandbox not removed within {} s", registry::REMOVAL_WAIT.as_secs())]
     RemovalTimeout,
+    #[error("sandbox lookup failed: {detail}")]
+    Lookup { detail: String },
     #[error("sandbox provisioning failed: {detail}")]
     Provision { detail: String },
     #[error("docker engine api error")]

@@ -728,11 +728,13 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         overload_waited_s: 0,
         overload_backoff: 0,
         input_turn: None,
+        held: 0,
         unanchored: Vec::new(),
     };
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: create_spec("recover"),
         state: SessionState::Running,
         agents: BTreeMap::from([

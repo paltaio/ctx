@@ -994,7 +994,7 @@ async fn old_pin_sessions_can_be_killed_and_deleted() {
             assert_eq!(meta.state, SessionState::Killed, "{sid}");
             assert_eq!(meta.agents["a1"].retry, None, "{sid}");
             assert_eq!(turns_started(&state_dir, sid), turns, "{sid}");
-            // The killed session's task is still there to answer.
+            // The killed session is still there to answer.
             assert_refused(request(&mut host, &send(sid, false)).await, &refusal(sid));
         }
         assert!(request(&mut host, &delete(sid)).await.ok, "{sid}");

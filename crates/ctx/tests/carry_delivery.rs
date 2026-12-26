@@ -1223,6 +1223,7 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
     SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config,
         state: SessionState::Running,
         agents: BTreeMap::from([(
@@ -1255,6 +1256,7 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
                 overload_waited_s: 0,
                 overload_backoff: 0,
                 input_turn: None,
+                held: 0,
                 unanchored: Vec::new(),
             },
         )]),

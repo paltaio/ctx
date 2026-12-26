@@ -548,6 +548,7 @@ mod tests {
                     overload_waited_s: 0,
                     overload_backoff: 0,
                     input_turn: None,
+                    held: 0,
                     unanchored: Vec::new(),
                 },
             )]),
@@ -555,6 +556,7 @@ mod tests {
             kit: None,
             owner: None,
             lineage: None,
+            ending: None,
         }
     }
 

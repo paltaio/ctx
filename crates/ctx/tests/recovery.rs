@@ -44,6 +44,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
     SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: create_spec("recover me"),
         state,
         agents: BTreeMap::from([(
@@ -75,6 +76,7 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 overload_waited_s: 0,
                 overload_backoff: 0,
                 input_turn: None,
+                held: 0,
                 unanchored: Vec::new(),
             },
         )]),

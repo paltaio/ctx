@@ -2,7 +2,7 @@
 //! the unix-socket accept loop, the stdio single-connection mode, and the
 //! authenticated WS listener.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -40,8 +40,8 @@ use crate::wire::{
     EngineUsageOk, ErrorCode, Event, EventFrame, FetchedBinary, Frame, FrameCodec, FrameReader,
     FrameWriter, FramingError, FsEntry, FsEntryKind, FsList, FsListOk, FsRead, FsReadOk, Hello,
     HelloOk, ImageFetch, ImageFetchOk, ImageReport, ImageStatusOk, KeyCreate, KeyCreateOk, KeyInfo,
-    KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, Lineage, LoginCancel, LoginDone,
-    LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState,
+    KeyListOk, KeyRevokeOk, KeySummary, KitListOk, KitRow, KitSurface, Lineage, LoginCancel,
+    LoginDone, LoginInput, LoginPrompt, ModelSummary, PROTO_VERSION, ProfileAuth, ProfileAuthState,
     ProfileCreate, ProfileEnv, ProfileEnvOk, ProfileListOk, ProfileSetEnv, ProfileSummary,
     RateLimitAction, RateLimitPolicy, ReqFrame, Request, ResFrame, SessionAttach, SessionAttachOk,
     SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk, SessionListOk,
@@ -676,10 +676,7 @@ impl Server {
                         Err(res) => return HandlerOutcome::Simple { res },
                     };
                     let steer = core.manager().steer_capabilities(spec.profiles.keys());
-                    let result = core.create_session_owned(spec, owner).await;
-                    // The reservation covers the create until its session
-                    // is on disk, where the next admission's count sees it.
-                    drop(reservation);
+                    let result = core.create_session_owned(spec, owner, reservation).await;
                     HandlerOutcome::Create { id, steer, result }
                 });
                 Ok(())
@@ -1072,7 +1069,7 @@ impl Server {
                     Err(e) => ctx_res(id, &e),
                 }
             }
-            Request::SessionKill(kill) => match kill_routed(core, &kill.session, None).await {
+            Request::SessionKill(kill) => match kill_routed(core, &kill.session).await {
                 Ok(()) => ResFrame::ok_empty(id),
                 Err(e) => ctx_res(id, &e),
             },
@@ -1580,15 +1577,9 @@ async fn set_profile_routed(
     }
 }
 
-/// Routes a wire kill through the crate teardown, which adopts a stored
-/// session without a live task first and treats one already killed as a
-/// no-op. A reason, when given, is recorded on the killed transition.
-async fn kill_routed(core: &Ctx, sid: &str, reason: Option<&str>) -> Result<(), CtxError> {
-    let session = core.session(sid).await?;
-    match reason {
-        Some(reason) => session.kill_with_reason(reason).await,
-        None => session.kill().await,
-    }
+/// Routes a wire kill through the crate teardown.
+async fn kill_routed(core: &Ctx, sid: &str) -> Result<(), CtxError> {
+    core.session(sid).await?.kill().await
 }
 
 /// The build-context directory under the state dir the wire `image.build`
@@ -1792,44 +1783,30 @@ fn key_list_res(core: &Ctx, id: &str) -> ResFrame {
 
 /// Revokes a key by id, in order: the revoked row is persisted, then
 /// every live connection the key authenticated is closed, then every
-/// non-terminal session the key owns is killed, then this answers - so
-/// a crash never resurrects the token and a revoked tenant spends
-/// nothing further.
+/// session the key owns that can still run is killed, then this answers -
+/// so a crash never resurrects the token and a revoked tenant spends
+/// nothing further. The answer names the sessions whose kill failed.
 async fn key_revoke_res(core: &Ctx, connections: &Connections, id: &str, key: String) -> ResFrame {
     let registry = Arc::clone(core.key_registry());
     let joined = tokio::task::spawn_blocking(move || registry.revoke(&key)).await;
     match joined {
         Ok(Ok(row)) => {
             connections.close_key(&row.id);
-            kill_revoked_sessions(core, &row.id).await;
-            ResFrame::ok_empty(id)
+            match core.kill_sessions_of(&BTreeSet::from([row.id])).await {
+                Ok(failed_sessions) if failed_sessions.is_empty() => ResFrame::ok_empty(id),
+                Ok(failed_sessions) => ok_res(id, &KeyRevokeOk { failed_sessions }),
+                Err(e) => ResFrame::error(
+                    id,
+                    ErrorCode::Internal,
+                    format!(
+                        "the key is revoked, but its sessions could not be listed: {}",
+                        error_chain(&e)
+                    ),
+                ),
+            }
         }
         Ok(Err(e)) => ResFrame::error(id, remote_code(&e), error_chain(&e)),
         Err(_) => ResFrame::error(id, ErrorCode::Internal, "registry task failed"),
-    }
-}
-
-/// Kills every non-terminal session a revoked key owns, exactly as
-/// `session.kill` kills them, the killed transition's reason naming the
-/// revocation. A session whose kill fails is logged and left as it is;
-/// the revocation itself already holds.
-async fn kill_revoked_sessions(core: &Ctx, key_id: &str) {
-    let store = core.store();
-    let listing = match run_store(move || store.list_sessions()).await {
-        Ok(listing) => listing,
-        Err(e) => {
-            tracing::warn!(key = key_id, error = %e, "revoked key's sessions not enumerable");
-            return;
-        }
-    };
-    let reason = format!("key {key_id} revoked");
-    for (sid, meta) in listing.sessions {
-        if meta.owner.as_deref() != Some(key_id) || is_terminal(meta.state) {
-            continue;
-        }
-        if let Err(e) = kill_routed(core, &sid, Some(&reason)).await {
-            tracing::warn!(sid, key = key_id, error = %error_chain(&e), "revoked session kill failed");
-        }
     }
 }
 
@@ -3529,9 +3506,9 @@ const AT_CAPACITY: &str = "at_capacity";
 
 /// Runs an offloaded `session.fork`: capacity admission first, exactly
 /// as a create, then the core's resolution and validation. The
-/// reservation covers the fork until its session is on disk, where the
-/// next admission's count sees it; a failed fork releases the slot
-/// here.
+/// reservation goes along with the fork and ends with it, whether or not
+/// the caller still waits: by then the session is on disk, where the next
+/// admission's count sees it, or the fork failed.
 async fn fork_outcome(
     core: Ctx,
     capacity: Option<Arc<Capacity>>,
@@ -3544,8 +3521,7 @@ async fn fork_outcome(
         Ok(reservation) => reservation,
         Err(res) => return HandlerOutcome::Simple { res },
     };
-    let result = core.fork_session_owned(spec, owner).await;
-    drop(reservation);
+    let result = core.fork_session_owned(spec, owner, reservation).await;
     let res = match result {
         Ok(fork) => ok_res(
             &id,
@@ -3586,20 +3562,12 @@ async fn admit(
     }
 }
 
-/// Whether a session state stops counting against the capacity ceiling.
-fn is_terminal(state: SessionState) -> bool {
-    matches!(
-        state,
-        SessionState::Completed | SessionState::Failed | SessionState::Killed
-    )
-}
-
 /// The `[remote] max_sessions` ceiling: a daemon-wide cap on
 /// non-terminal sessions (`created`, `running`, `waiting_input`,
-/// `suspended`, `orphaned`), counted across every owner and transport.
-/// An admitted create holds a reservation until its session's meta is
-/// on disk, so concurrent creates cannot slip past the ceiling
-/// together.
+/// `suspended`, `orphaned`, and a finished one whose live agents can
+/// still run), counted across every owner and transport. An admitted
+/// create holds a reservation until it is over, its session on disk, so
+/// concurrent creates cannot slip past the ceiling together.
 #[derive(Debug)]
 struct Capacity {
     max: u32,
@@ -3632,7 +3600,7 @@ impl Capacity {
         let live = listing
             .sessions
             .iter()
-            .filter(|(_, meta)| !is_terminal(meta.state))
+            .filter(|(_, meta)| !meta.is_over())
             .count();
         let live = u32::try_from(live).unwrap_or(u32::MAX);
         let mut reserved = self.lock();
@@ -4039,6 +4007,7 @@ mod tests {
             kit: None,
             owner: None,
             lineage: None,
+            ending: None,
         }
     }
 

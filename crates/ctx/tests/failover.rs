@@ -1009,7 +1009,7 @@ async fn a_session_is_not_completed_while_an_agent_holds_a_retry() {
             world.waits_for(&sid, "a2", kind).await;
             let state = world.manager.session_state(&sid).await.unwrap();
             assert_eq!(state, SessionState::Running, "{kind}");
-            world.manager.close_finished(&sid).await.unwrap_err();
+            assert!(world.manager.claim_finished(&sid).await.is_err());
         }
         let events = world.until(&sid, |events| completions(events) == 2).await;
         let end = events

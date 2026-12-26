@@ -485,11 +485,13 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         overload_waited_s: 0,
         overload_backoff: 0,
         input_turn: None,
+        held: 0,
         unanchored: Vec::new(),
     };
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: create_spec("adopted"),
         state: SessionState::Suspended,
         agents: BTreeMap::from([

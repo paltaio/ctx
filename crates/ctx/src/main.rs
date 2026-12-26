@@ -18,8 +18,9 @@ use ctx::server::{Server, WsConfig};
 use ctx::session::{IdleReaper, ReaperConfig};
 use ctx::wire::{
     EngineStatus, EngineStatusOk, EventFrame, Frame, KeyCreate, KeyCreateOk, KeyList, KeyListOk,
-    KeyRevoke, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate, SessionDelete,
-    SessionInterrupt, SessionKill, SessionList, SessionListOk, SessionSend, error_chain,
+    KeyRevoke, KeyRevokeOk, ReqFrame, Request, ResFrame, SessionAttach, SessionCreate,
+    SessionDelete, SessionInterrupt, SessionKill, SessionList, SessionListOk, SessionSend,
+    error_chain,
 };
 use serde_json::Value;
 
@@ -1134,6 +1135,14 @@ async fn key_revoke(
         return Err(res_failure("key.revoke", &res).into());
     }
     println!("revoked {key}");
+    if let Some(data) = res.data {
+        let left: KeyRevokeOk = serde_json::from_value(data)?;
+        eprintln!(
+            "ctx: not ended: {}; revoke the key again to retry",
+            left.failed_sessions.join(", ")
+        );
+        return Ok(1);
+    }
     Ok(0)
 }
 

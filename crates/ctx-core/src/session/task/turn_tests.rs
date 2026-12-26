@@ -138,6 +138,7 @@ impl Turn {
             kit: None,
             owner: None,
             lineage: None,
+            ending: None,
         };
         store.create_session("s", &meta, &BTreeMap::new()).unwrap();
         let polls = Arc::new(AtomicU32::new(0));

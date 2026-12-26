@@ -1,7 +1,8 @@
 //! The idle-sandbox reaper: a session whose sandbox stays idle past the
 //! window - no running turn, no blocking wait - has its container
 //! destroyed. Nothing durable lives in a container, and the registry
-//! provisions a fresh one when the next turn needs it.
+//! provisions a fresh one when the next turn needs it. The container that a
+//! killed session still has goes at once.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -97,6 +98,14 @@ async fn run(
         idle_since.retain(|sid, _| bindings.iter().any(|(bound, _)| bound == sid));
         orphan_since.retain(|sid, _| bindings.iter().any(|(bound, _)| bound == sid));
         for (sid, _) in bindings {
+            // Nothing waits for the container of a killed session, whether
+            // or not its task is still there.
+            if manager.is_killed(&sid).await {
+                idle_since.remove(&sid);
+                orphan_since.remove(&sid);
+                remove_killed(&registry, &sid).await;
+                continue;
+            }
             match manager.session_idle(&sid).await {
                 Ok(true) => {
                     orphan_since.remove(&sid);
@@ -141,12 +150,21 @@ async fn run(
     }
 }
 
+/// Removes the container of a killed session: its kill could not, or the
+/// daemon died before it did. A failure leaves the binding, and the next
+/// poll tries again.
+async fn remove_killed(registry: &SandboxRegistry, sid: &str) {
+    if let Err(e) = registry.destroy_session(sid).await {
+        tracing::warn!(sid, error = %e, "container of a killed session not removed");
+    }
+}
+
 /// Kills an orphan the operator's `orphan_ttl` has outlived, under the
 /// single-winner claim. `orphan_since` anchors the clock at first
 /// observation and is never reset while the session stays orphaned; a
 /// session that stops being orphaned drops its entry. The claim-and-kill
 /// runs only once the window lapses, and only [`SessionManager::reap_orphan`]
-/// decides the winner: it kills solely when it created the task, so an
+/// decides the winner: it kills only a session that no task runs, so an
 /// embedder adoption that landed first cancels the kill.
 async fn reap_lapsed_orphan(
     manager: &SessionManager,
@@ -168,11 +186,10 @@ async fn reap_lapsed_orphan(
     }
     let reason = format!("orphan_ttl_s lapsed after {}s unadopted", ttl.as_secs());
     match manager.reap_orphan(sid, &reason).await {
-        // Claimed and killed: destroy the container and drop the killed
-        // task, so a later adopt reads the killed meta and fails as killed.
+        // Claimed and killed: a later adopt reads the killed meta and fails
+        // as killed.
         Ok(true) => {
-            let _ = registry.destroy_session(sid).await;
-            manager.forget_session(sid);
+            remove_killed(registry, sid).await;
             orphan_since.remove(sid);
         }
         // An embedder adoption won the claim; the session is live and no

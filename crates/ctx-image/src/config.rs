@@ -397,8 +397,9 @@ pub struct RemoteConfig {
     /// `X-Forwarded-For` hop instead of the TCP peer, for the
     /// auth-failure throttle behind a TLS-terminating proxy.
     pub trust_forwarded: bool,
-    /// The daemon-wide ceiling on non-terminal sessions, counted across
-    /// every owner and transport. A `session.create` at the ceiling
+    /// The daemon-wide ceiling on sessions that are not over, counted
+    /// across every owner and transport. A failed session with an agent
+    /// that can still run counts. A `session.create` at the ceiling
     /// fails `denied` with error reason `at_capacity`. Absent, the
     /// ceiling is unbounded.
     pub max_sessions: Option<u32>,

@@ -291,6 +291,7 @@ fn session_meta(
     SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: SessionCreate {
             engine: engine.id.into(),
             model: Some(engine.model.into()),

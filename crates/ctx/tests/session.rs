@@ -565,6 +565,7 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: grok_spec("earlier work"),
         state: SessionState::Running,
         agents: BTreeMap::from([(
@@ -594,6 +595,7 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
                 overload_waited_s: 0,
                 overload_backoff: 0,
                 input_turn: None,
+                held: 0,
                 unanchored: Vec::new(),
             },
         )]),

@@ -407,6 +407,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
     let meta = SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: create_spec("the original task"),
         state: SessionState::Completed,
         agents: BTreeMap::from([(
@@ -436,6 +437,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 overload_waited_s: 0,
                 overload_backoff: 0,
                 input_turn: None,
+                held: 0,
                 unanchored: Vec::new(),
             },
         )]),

@@ -49,6 +49,7 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
     SessionMeta {
         owner: None,
         lineage: None,
+        ending: None,
         config: two_engine_spec("adopt me", "beta"),
         state: SessionState::Running,
         agents: BTreeMap::from([(
@@ -89,6 +90,7 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
                 overload_waited_s: 0,
                 overload_backoff: 0,
                 input_turn: None,
+                held: 0,
                 unanchored: Vec::new(),
             },
         )]),

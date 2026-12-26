@@ -7,9 +7,12 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -27,16 +30,26 @@ use crate::kits;
 use crate::profiles::{self, ProfileError};
 use crate::remote::{self, RemoteError};
 use crate::sandbox::{
-    BindMount, DeploymentScope, DockerDriver, SandboxDriver, SandboxError, SandboxId,
+    BindMount, DeploymentScope, DockerDriver, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
     SandboxRegistry, SandboxSpec, digest12,
 };
 use crate::server::{EventHub, Subscription};
-use crate::session::{ForkSeed, ManagerConfig, SessionError, SessionManager, SessionSandboxRunner};
-use crate::store::{FsStore, Store, StoreError};
-use crate::wire::{
-    Event, EventFrame, ForkMechanism, Log, SessionCreate, SessionFork, SessionState, ToolSpec,
-    error_chain,
+use crate::session::{
+    ForkSeed, KILLED_BY_CALLER, ManagerConfig, SessionError, SessionManager, SessionSandboxRunner,
 };
+use crate::store::{FsStore, SessionMeta, Store, StoreError};
+use crate::wire::{
+    ErrorCode, Event, EventFrame, ForkMechanism, Log, SessionCreate, SessionFork, SessionState,
+    ToolSpec, error_chain,
+};
+
+/// How long the lookup of a session's container may take. The removal of
+/// one has the same limit.
+const LOOKUP_WAIT: Duration = Duration::from_secs(15);
+
+/// One look at this deployment's containers, taken by the first who needs
+/// it and shared by the kills of one request; a failure as its text.
+type Containers = OnceCell<Result<Vec<SandboxInfo>, String>>;
 
 /// The owner name crate-registered callback tools are held under in the
 /// harness tool registry.
@@ -246,6 +259,7 @@ impl CtxBuilder {
             state_dir: state_dir.clone(),
             guarded_engines,
             ask_engines,
+            keys: Some(Arc::clone(&remote)),
             ..ManagerConfig::default()
         };
         let manager = Arc::new(SessionManager::new(
@@ -1013,19 +1027,25 @@ impl Ctx {
     /// # Errors
     ///
     /// Returns an error when the spec is invalid, the engine is unknown,
-    /// no profile or model is named for it, or the session's directories
-    /// and sockets cannot be set up.
+    /// no profile or model is named for it, the session's directories and
+    /// sockets cannot be set up, or something killed it meanwhile.
     pub async fn create_session(&self, spec: SessionSpec) -> Result<Session, CtxError> {
-        self.create_session_owned(spec, None).await
+        self.create_session_owned(spec, None, ()).await
     }
 
     /// Creates a session as [`Ctx::create_session`] does, recording the
     /// given API-key id as its owner in the meta projection; `None` is a
     /// host-authority create with no owner.
+    ///
+    /// The create runs in a task of its own. A caller that drops this
+    /// future before the engine binaries are there leaves a failed session;
+    /// from then on the session starts and is whole without the caller.
+    /// `admission` is dropped once that task is done.
     pub(crate) async fn create_session_owned(
         &self,
         mut spec: SessionSpec,
         owner: Option<String>,
+        admission: impl Send + 'static,
     ) -> Result<Session, CtxError> {
         if spec.prompt.is_empty() {
             return Err(SessionError::EmptyPrompt.into());
@@ -1038,8 +1058,35 @@ impl Ctx {
         }
         let engine = spec.engine.clone();
         self.ensure_profiles(&spec.profiles).await?;
-        let sid = self.inner.manager.create_session_owned(spec, owner).await?;
+        let left = CancellationToken::new();
+        let _leaving = left.clone().drop_guard();
+        let core = self.clone();
+        let creating = async move {
+            let _admission = admission;
+            core.start_session(spec, owner, &left).await
+        };
+        let created = self.inner.tasks.spawn(creating).await;
+        let sid = created.map_err(|_| CtxError::Task)??;
+        tracing::info!(sid, engine, "session created");
+        Ok(Session {
+            inner: Arc::clone(&self.inner),
+            sid,
+        })
+    }
+
+    /// Creates a session and binds its sockets.
+    async fn start_session(
+        &self,
+        spec: SessionSpec,
+        owner: Option<String>,
+        left: &CancellationToken,
+    ) -> Result<String, CtxError> {
+        let manager = &self.inner.manager;
+        let sid = manager.create_session_until(spec, owner, left).await?;
         if let Err(e) = self.serve_sockets(&sid).await {
+            if self.ended_meanwhile(&sid).await {
+                return Err(SessionError::Killed { sid }.into());
+            }
             // The session task is already running; tear it down best
             // effort rather than hand back an error with no handle to a
             // half-wired session.
@@ -1050,11 +1097,7 @@ impl Ctx {
             self.inner.proxy.stop_session(&sid).await;
             return Err(e);
         }
-        tracing::info!(sid, engine, "session created");
-        Ok(Session {
-            inner: Arc::clone(&self.inner),
-            sid,
-        })
+        Ok(sid)
     }
 
     /// Forks a session over the wire `session.fork` vocabulary: a new
@@ -1072,26 +1115,33 @@ impl Ctx {
     /// log, a parent with no finished turn, a seq that resolves no
     /// boundary, an engine override naming no registered adapter, an
     /// effective engine with neither an inherited nor a supplied
-    /// profile, or a host-side provisioning failure, which leaves no
-    /// partial session behind.
+    /// profile, a host-side provisioning failure, which leaves no
+    /// partial session behind, or a fork that something killed meanwhile.
     pub async fn fork_session(&self, spec: ForkSpec) -> Result<Fork, CtxError> {
-        self.fork_session_owned(spec, None).await
+        self.fork_session_owned(spec, None, ()).await
     }
 
     /// Forks a session as [`Ctx::fork_session`] does, recording the
     /// given API-key id as the fork's owner in the meta projection;
     /// `None` is a host-authority fork with no owner.
+    ///
+    /// The fork is staged and stored in a task of its own: a caller that
+    /// drops this future once that began leaves a whole fork. `admission` is
+    /// dropped once that task is done.
     pub(crate) async fn fork_session_owned(
         &self,
         spec: ForkSpec,
         owner: Option<String>,
+        admission: impl Send + 'static,
     ) -> Result<Fork, CtxError> {
         let (meta, frames) = {
             let store = Arc::clone(&self.inner.store);
             let sid = spec.session.clone();
             tokio::task::spawn_blocking(move || {
-                let meta = store.read_meta(&sid)?;
+                // The log first: a turn's end that is no boundary is in the
+                // meta before its event is on the log.
                 let frames = store.events_after(&sid, 0)?;
+                let meta = store.read_meta(&sid)?;
                 Ok::<_, StoreError>((meta, frames))
             })
             .await
@@ -1142,24 +1192,13 @@ impl Ctx {
             profiles,
             owner,
         };
-        let (sid, mechanism) = self.inner.manager.fork_session(seed).await?;
-        if let Err(e) = self.serve_sockets(&sid).await {
-            // A fork must never leave a partial session behind: tear
-            // the task down and remove the staged directory.
-            if let Err(kill) = self.inner.manager.kill(&sid).await {
-                tracing::warn!(sid, error = %kill, "cleanup kill failed");
-            }
-            self.inner.harness.stop_session(&sid).await;
-            self.inner.proxy.stop_session(&sid).await;
-            self.inner.manager.forget_session(&sid);
-            let store = Arc::clone(&self.inner.store);
-            let staged = sid.clone();
-            let removed = tokio::task::spawn_blocking(move || store.delete_session(&staged)).await;
-            if !matches!(removed, Ok(Ok(()))) {
-                tracing::warn!(sid, "half-wired fork not removed");
-            }
-            return Err(e);
-        }
+        let core = self.clone();
+        let forking = async move {
+            let _admission = admission;
+            core.start_fork(seed).await
+        };
+        let forked = self.inner.tasks.spawn(forking).await;
+        let (sid, mechanism) = forked.map_err(|_| CtxError::Task)??;
         Ok(Fork {
             session: Session {
                 inner: Arc::clone(&self.inner),
@@ -1170,6 +1209,32 @@ impl Ctx {
             engine,
             model,
         })
+    }
+
+    /// Provisions a fork and binds its sockets.
+    async fn start_fork(&self, seed: ForkSeed) -> Result<(String, ForkMechanism), CtxError> {
+        let (sid, mechanism) = self.inner.manager.fork_session(seed).await?;
+        if let Err(e) = self.serve_sockets(&sid).await {
+            if self.ended_meanwhile(&sid).await {
+                return Err(SessionError::Killed { sid }.into());
+            }
+            // A fork must never leave a partial session behind: tear
+            // the task down and remove the staged directory.
+            if let Err(kill) = self.inner.manager.kill(&sid).await {
+                tracing::warn!(sid, error = %kill, "cleanup kill failed");
+            }
+            self.inner.harness.stop_session(&sid).await;
+            self.inner.proxy.stop_session(&sid).await;
+            self.inner.manager.forget_session(&sid).await;
+            let store = Arc::clone(&self.inner.store);
+            let staged = sid.clone();
+            let removed = tokio::task::spawn_blocking(move || store.delete_session(&staged)).await;
+            if !matches!(removed, Ok(Ok(()))) {
+                tracing::warn!(sid, "half-wired fork not removed");
+            }
+            return Err(e);
+        }
+        Ok((sid, mechanism))
     }
 
     /// Materializes every profile of an engine to profile name map, each
@@ -1190,9 +1255,40 @@ impl Ctx {
         Ok(())
     }
 
+    /// Whether the session was killed, or killed and deleted.
+    async fn ended_meanwhile(&self, sid: &str) -> bool {
+        match self.read_meta(sid).await {
+            Ok(meta) => meta.state == SessionState::Killed,
+            Err(e) => matches!(e, CtxError::Store(StoreError::NotFound { .. })),
+        }
+    }
+
+    async fn read_meta(&self, sid: &str) -> Result<SessionMeta, CtxError> {
+        let store = Arc::clone(&self.inner.store);
+        let owned = sid.to_owned();
+        let read = tokio::task::spawn_blocking(move || store.read_meta(&owned)).await;
+        Ok(read.map_err(|_| CtxError::Task)??)
+    }
+
     /// Binds a session's harness and egress-proxy sockets; sockets this
-    /// core already serves are left in place.
+    /// core already serves are left in place. A killed session gets none: a
+    /// kill that lands while they are being bound closes only those it
+    /// finds.
     async fn serve_sockets(&self, sid: &str) -> Result<(), CtxError> {
+        let bound = self.bind_sockets(sid).await;
+        let ended = match self.inner.manager.session_state(sid).await {
+            Ok(SessionState::Killed) => SessionError::Killed {
+                sid: sid.to_owned(),
+            },
+            Ok(_) => return bound,
+            Err(e) => e,
+        };
+        self.inner.harness.stop_session(sid).await;
+        self.inner.proxy.stop_session(sid).await;
+        Err(ended.into())
+    }
+
+    async fn bind_sockets(&self, sid: &str) -> Result<(), CtxError> {
         match self.inner.harness.serve_session(sid).await {
             Ok(_) | Err(HarnessError::AlreadyRunning { .. }) => {}
             Err(e) => return Err(e.into()),
@@ -1223,10 +1319,10 @@ impl Ctx {
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing or killed session, one with an
-    /// engine version the adapter no longer supports, an unregistered
-    /// engine in its agent table, a failed discovery or quiesce, or
-    /// sockets that cannot be bound.
+    /// Returns an error for a missing or killed session, one whose owner's
+    /// key is revoked, one with an engine version the adapter no longer
+    /// supports, an unregistered engine in its agent table, a failed
+    /// discovery or quiesce, or sockets that cannot be bound.
     pub async fn adopt_session(&self, sid: &str) -> Result<(), CtxError> {
         self.inner.manager.check_supported(sid).await?;
         self.adopt_unarmed(sid).await?;
@@ -1237,14 +1333,23 @@ impl Ctx {
     /// Adopts every stored session that is not killed and whose meta
     /// records a pending retry on a live agent, as [`Ctx::adopt_session`]
     /// does, so the retry fires at its due time after a restart. Run it
-    /// at start, before serving callers. A session that fails to adopt
-    /// is logged and left as stored, so a later adoption still re-arms
-    /// it. Returns the sids adopted.
+    /// at start, before serving callers and before adopting any other
+    /// session: it first kills what revoked keys still own, for a daemon
+    /// that died during a revocation, or a kill that failed in one, and it
+    /// finishes every kill that a daemon death cut before the log held it.
+    /// The container that a later death, or a failed removal, left behind is
+    /// up to [`IdleReaper`](crate::session::IdleReaper) or another kill. A
+    /// session that fails to adopt is logged and left as stored, so a later
+    /// adoption still re-arms it. Returns the sids adopted.
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot be listed.
     pub async fn adopt_pending_retries(&self) -> Result<Vec<String>, CtxError> {
+        let mut keys = self.inner.remote.keys();
+        keys.retain(remote::KeyRow::is_revoked);
+        let revoked: BTreeSet<String> = keys.into_iter().map(|key| key.id).collect();
+        self.kill_sessions_of(&revoked).await?;
         let listing = {
             let store = Arc::clone(&self.inner.store);
             tokio::task::spawn_blocking(move || store.list_sessions())
@@ -1253,7 +1358,14 @@ impl Ctx {
         };
         let mut adopted = Vec::new();
         for (sid, meta) in listing.sessions {
+            if let Some(reason) = &meta.ending {
+                if let Err(e) = self.handle(&sid).end(reason, &Containers::new()).await {
+                    tracing::warn!(sid, error = %error_chain(&e), "cut kill not finished");
+                }
+                continue;
+            }
             let pending = meta.state != SessionState::Killed
+                && !meta.owner.is_some_and(|key| revoked.contains(&key))
                 && meta
                     .agents
                     .values()
@@ -1271,53 +1383,141 @@ impl Ctx {
         Ok(adopted)
     }
 
+    /// Kills every session the given keys own that can still run, exactly
+    /// as `session.kill` kills it, the reason naming the revocation, and
+    /// removes the container a killed one still has. The keys must read as
+    /// revoked already. The kills run at once, and each stores its session's
+    /// end before it turns to Docker, so that neither a container that does
+    /// not go away nor a Docker that does not answer holds up the end of a
+    /// session. Returns the sessions this failed for: they start no turn,
+    /// and the next call tries them again.
+    pub(crate) async fn kill_sessions_of(
+        &self,
+        keys: &BTreeSet<String>,
+    ) -> Result<Vec<String>, CtxError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = Arc::clone(&self.inner.store);
+        let listing = tokio::task::spawn_blocking(move || store.list_sessions())
+            .await
+            .map_err(|_| CtxError::Task)??;
+        let mut owned = listing.sessions;
+        owned.retain(|(_, meta)| meta.owner.as_ref().is_some_and(|key| keys.contains(key)));
+        let containers = Containers::new();
+        let kills = owned.iter().filter_map(|(sid, meta)| {
+            let key = meta.owner.as_deref()?;
+            let containers = &containers;
+            Some(async move {
+                let e = self.kill_owned(sid, key, containers).await.err()?;
+                tracing::warn!(sid, key, error = %error_chain(&e), "revoked session kill failed");
+                Some(sid.clone())
+            })
+        });
+        let failed = futures_util::future::join_all(kills).await;
+        Ok(failed.into_iter().flatten().collect())
+    }
+
+    /// Ends one session of a revoked key. A finished one is left alone; one
+    /// already killed only loses the container it may still have.
+    async fn kill_owned(
+        &self,
+        sid: &str,
+        key: &str,
+        containers: &Containers,
+    ) -> Result<(), CtxError> {
+        // The task refuses every request from the revocation on. It answers
+        // this one after those it took before, one that reopened a finished
+        // session included, and after their meta writes.
+        let state = self.inner.manager.session_state(sid).await;
+        let mut meta = match self.read_meta(sid).await {
+            Err(CtxError::Store(StoreError::NotFound { .. })) => return Ok(()),
+            meta => meta?,
+        };
+        // A finished state on disk can be behind the task's; a killed one in
+        // the task can be missing on disk.
+        if let Ok(state) = state
+            && state != SessionState::Killed
+        {
+            meta.state = state;
+        }
+        if meta.is_over() && meta.state != SessionState::Killed {
+            return Ok(());
+        }
+        let reason = remote::revocation_reason(key);
+        match self.handle(sid).end(&reason, containers).await {
+            // Deleted meanwhile.
+            Err(CtxError::Session(e)) if e.wire_code() == ErrorCode::NotFound => Ok(()),
+            ended => ended,
+        }
+    }
+
+    /// A handle to a session, whether or not one is stored.
+    fn handle(&self, sid: &str) -> Session {
+        Session {
+            inner: Arc::clone(&self.inner),
+            sid: sid.to_owned(),
+        }
+    }
+
     /// Adopts a stored session as [`Ctx::adopt_session`] does but leaves
     /// a restored retry unarmed, for a caller that arms it after its own
-    /// request or kills the session. It takes a session with an outdated
-    /// engine too: only a kill may call it without
-    /// [`SessionManager::check_supported`] first. A task this call
-    /// created is dropped again when its sockets cannot be bound, so the
-    /// record stays on disk for the next adoption.
+    /// request. It takes a session with an outdated engine too, so call
+    /// [`SessionManager::check_supported`] first. A task this call created
+    /// is dropped again when its sockets cannot be bound, so the record
+    /// stays on disk for the next adoption.
     pub(crate) async fn adopt_unarmed(&self, sid: &str) -> Result<(), CtxError> {
         if self.inner.manager.has_session(sid) {
             return self.serve_sockets(sid).await;
         }
-        if self.inner.registry.binding(sid).is_none()
-            && let Some(info) = self
-                .inner
-                .registry
-                .discover()
-                .await?
-                .into_iter()
-                .find(|info| info.session.as_deref() == Some(sid))
-        {
-            // A pre-scheme container (no `ctx.state_dir` label; discovery
-            // already proved its mounts) is this deployment's only when
-            // the store also holds the session; without that it is never
-            // bound, so the quiesce below cannot touch it.
-            let owned = if info.state_dir.is_some() {
-                true
-            } else {
-                let store = Arc::clone(&self.inner.store);
-                let owned_sid = sid.to_owned();
-                tokio::task::spawn_blocking(move || store.read_meta(&owned_sid))
-                    .await
-                    .map_err(|_| CtxError::Task)?
-                    .is_ok()
-            };
-            if owned {
-                self.inner.registry.bind(sid, info.id);
-            }
-        }
+        self.bind_container(sid, &Containers::new()).await?;
         self.inner.registry.quiesce(sid).await?;
         let created = self.inner.manager.adopt_unchecked(sid).await?;
         let served = self.serve_sockets(sid).await;
         if served.is_err() && created {
-            self.inner.manager.forget_session(sid);
+            self.inner.manager.forget_session(sid).await;
             self.inner.harness.stop_session(sid).await;
             self.inner.proxy.stop_session(sid).await;
         }
         served
+    }
+
+    /// Finds the container a stored session left behind, when none is
+    /// bound for it.
+    async fn bind_container(&self, sid: &str, containers: &Containers) -> Result<(), CtxError> {
+        let registry = &self.inner.registry;
+        if registry.binding(sid).is_some() {
+            return Ok(());
+        }
+        let look = || async {
+            match timeout(LOOKUP_WAIT, registry.discover()).await {
+                Ok(found) => found.map_err(|e| error_chain(&e)),
+                Err(_) => Err(format!("no answer within {} s", LOOKUP_WAIT.as_secs())),
+            }
+        };
+        match containers.get_or_init(look).await {
+            Ok(found) => {
+                self.bind_found(sid, found).await;
+                Ok(())
+            }
+            Err(detail) => Err(CtxError::Sandbox(SandboxError::Lookup {
+                detail: detail.clone(),
+            })),
+        }
+    }
+
+    /// Binds the container among `found` that belongs to a stored session.
+    async fn bind_found(&self, sid: &str, found: &[SandboxInfo]) {
+        let of = |info: &&SandboxInfo| info.session.as_deref() == Some(sid);
+        if let Some(info) = found.iter().find(of) {
+            // A pre-scheme container (no `ctx.state_dir` label; discovery
+            // already proved its mounts) is this deployment's only when
+            // the store also holds the session; without that it is never
+            // bound, so nothing here touches it.
+            if info.state_dir.is_some() || self.read_meta(sid).await.is_ok() {
+                self.inner.registry.bind(sid, info.id.clone());
+            }
+        }
     }
 
     /// Removes a finished session from the store: its task handle is
@@ -1330,41 +1530,18 @@ impl Ctx {
     /// Returns an error when the session does not exist, is not
     /// finished, or its sandbox or directories cannot be removed.
     pub async fn delete_session(&self, sid: &str) -> Result<(), CtxError> {
-        // A live task verifies it is finished and closes for good in one
-        // step, so a concurrent send cannot reopen the session between
-        // the check and the store removal; task-less sessions answer
-        // from the meta projection.
-        match self.inner.manager.close_finished(sid).await {
-            Ok(()) => {}
-            Err(SessionError::NotFound { .. }) => {
-                let state = {
-                    let store = Arc::clone(&self.inner.store);
-                    let owned = sid.to_owned();
-                    tokio::task::spawn_blocking(move || store.read_meta(&owned))
-                        .await
-                        .map_err(|_| CtxError::Task)??
-                        .state
-                };
-                if !matches!(
-                    state,
-                    SessionState::Completed | SessionState::Failed | SessionState::Killed
-                ) {
-                    return Err(CtxError::Session(SessionError::NotFinished {
-                        sid: sid.to_owned(),
-                    }));
-                }
-            }
-            Err(e) => return Err(e.into()),
-        }
-        self.inner.manager.forget_session(sid);
+        // The claim lasts until the directory is gone, so no concurrent
+        // send picks the session up again.
+        let claim = self.inner.manager.claim_finished(sid).await?;
         self.inner.teardown_session(sid).await?;
-        {
-            let store = Arc::clone(&self.inner.store);
-            let owned = sid.to_owned();
-            tokio::task::spawn_blocking(move || store.delete_session(&owned))
-                .await
-                .map_err(|_| CtxError::Task)??;
-        }
+        let store = Arc::clone(&self.inner.store);
+        let owned = sid.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _claim = claim;
+            store.delete_session(&owned)
+        })
+        .await
+        .map_err(|_| CtxError::Task)??;
         Ok(())
     }
 
@@ -1379,15 +1556,8 @@ impl Ctx {
     ///
     /// Returns an error when the session does not exist.
     pub async fn session(&self, sid: &str) -> Result<Session, CtxError> {
-        let store = Arc::clone(&self.inner.store);
-        let owned = sid.to_owned();
-        tokio::task::spawn_blocking(move || store.read_meta(&owned))
-            .await
-            .map_err(|_| CtxError::Task)??;
-        Ok(Session {
-            inner: Arc::clone(&self.inner),
-            sid: sid.to_owned(),
-        })
+        self.read_meta(sid).await?;
+        Ok(self.handle(sid))
     }
 
     /// The engine's account usage report for one profile, unnormalized:
@@ -1640,49 +1810,41 @@ impl Session {
     /// Kills the session: running turns terminate, live agents finish as
     /// killed, the session's sockets close, its crate-registered tool
     /// handlers and callback dispatcher are dropped, and its sandbox is
-    /// destroyed. A stored session without a live task is adopted first;
-    /// one already killed is a no-op.
+    /// destroyed. A stored session without a live task is ended in the
+    /// store; one already killed only loses what is left of its sandbox.
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing session or a sandbox that cannot be
-    /// destroyed.
+    /// Returns an error for a missing session, one whose end cannot be
+    /// stored, or a sandbox that cannot be destroyed. Another kill tries
+    /// again what failed.
     pub async fn kill(&self) -> Result<(), CtxError> {
-        self.kill_adopting(None).await
+        self.end(KILLED_BY_CALLER, &Containers::new()).await
     }
 
     /// Kills the session as [`Session::kill`] does, recording the given
     /// reason on the killed transition.
-    pub(crate) async fn kill_with_reason(&self, reason: &str) -> Result<(), CtxError> {
-        self.kill_adopting(Some(reason)).await
-    }
-
-    /// Kills the session, adopting a stored one without a live task first
-    /// so the same teardown runs; that adoption never arms a pending
-    /// retry, and the kill clears it. A stored session already killed is
-    /// a no-op.
-    async fn kill_adopting(&self, reason: Option<&str>) -> Result<(), CtxError> {
-        match self.kill_task(reason).await {
-            Err(SessionError::NotFound { .. }) => {
-                let core = Ctx {
-                    inner: Arc::clone(&self.inner),
-                };
-                match core.adopt_unarmed(&self.sid).await {
-                    Ok(()) => self.kill_task(reason).await?,
-                    Err(CtxError::Session(SessionError::Killed { .. })) => return Ok(()),
-                    Err(e) => return Err(e),
-                }
-            }
-            killed => killed?,
+    async fn end(&self, reason: &str, containers: &Containers) -> Result<(), CtxError> {
+        let manager = &self.inner.manager;
+        let stored = !manager.has_session(&self.sid);
+        let killed = manager.kill_with_reason(&self.sid, reason).await;
+        if matches!(&killed, Err(e) if e.wire_code() == ErrorCode::NotFound) {
+            return Ok(killed?);
         }
-        self.inner.teardown_session(&self.sid).await
-    }
-
-    async fn kill_task(&self, reason: Option<&str>) -> Result<(), SessionError> {
-        match reason {
-            Some(reason) => self.inner.manager.kill_with_reason(&self.sid, reason).await,
-            None => self.inner.manager.kill(&self.sid).await,
-        }
+        // The sandbox goes even when the end could not be stored: an engine
+        // process a dead daemon left can still run in it.
+        let found = if stored {
+            let core = Ctx {
+                inner: Arc::clone(&self.inner),
+            };
+            core.bind_container(&self.sid, containers).await
+        } else {
+            Ok(())
+        };
+        let removed = self.inner.teardown_session(&self.sid).await;
+        killed?;
+        found?;
+        removed
     }
 
     /// Registers a callback tool served by an async closure, in the same

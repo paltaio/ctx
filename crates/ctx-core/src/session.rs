@@ -13,11 +13,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::bridge::BridgeClients;
@@ -26,6 +27,7 @@ use crate::history::HistoryScope;
 use crate::hub::EventHub;
 use crate::kits::{self, KitError, ResolvedKit};
 use crate::profiles::ShadowMap;
+use crate::remote;
 use crate::store::{
     AgentMeta, ForkAnchor, SESSIONS_DIR, SessionMeta, Store, StoreError, UsageBaseline,
     WORKSPACE_DIR,
@@ -39,12 +41,15 @@ use ctx_wire::carry::CarryOutput;
 use ctx_wire::egress::{EgressMode, EgressPolicy};
 use ctx_wire::waits::Waits;
 use ctx_wire::wire::{
-    AgentDefinition, AgentSource, AgentStarted, ApprovalTimeout, ContextBudgetPolicy, Delivery,
-    ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism, ForkWorkspace, KitSurface, Lineage,
-    Log, Policies, QuestionSpec, SessionCreate, SessionForked, SessionKit, SessionLineage,
-    SessionState, SessionStateChange, SessionSteerOk, SteerCapability, ToolSpec, error_chain,
+    AgentDefinition, AgentFinished, AgentSource, AgentStarted, AgentStatus, ApprovalTimeout,
+    ContextBudgetPolicy, Delivery, ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism,
+    ForkWorkspace, KitSurface, Lineage, Log, Policies, QuestionSpec, SessionCreate, SessionForked,
+    SessionKit, SessionLineage, SessionState, SessionStateChange, SessionSteerOk, SteerCapability,
+    ToolSpec, error_chain,
 };
 
+#[cfg(test)]
+mod claim_tests;
 mod input;
 mod locks;
 mod prologue;
@@ -69,6 +74,12 @@ pub enum SessionError {
     NotFound { sid: String },
     #[error("session {sid} is killed")]
     Killed { sid: String },
+    #[error("session {sid} is still being created")]
+    Creating { sid: String },
+    #[error("the caller of session {sid} left before it started")]
+    Abandoned { sid: String },
+    #[error("the key that owns session {sid} is revoked; fork the session to continue")]
+    OwnerRevoked { sid: String },
     #[error("root agent {agent} is finished; a wire session.send reopens the session")]
     RootFinished { agent: String },
     #[error("no engine {engine}")]
@@ -210,6 +221,9 @@ impl SessionError {
             | Self::NotAsking { .. }
             | Self::NoRunningTurn { .. } => ErrorCode::Denied,
             Self::Killed { .. }
+            | Self::Creating { .. }
+            | Self::Abandoned { .. }
+            | Self::OwnerRevoked { .. }
             | Self::RootFinished { .. }
             | Self::AgentFinished { .. }
             | Self::NotOrphaned { .. }
@@ -265,6 +279,18 @@ fn check_pins(
     Ok(())
 }
 
+/// Refuses a session whose owner's key is revoked. The revocation killed
+/// every session of the key that could still run, so this holds for one
+/// whose kill failed and for a request that was let in before it.
+fn check_owner(sid: &str, meta: &SessionMeta, config: &ManagerConfig) -> Result<(), SessionError> {
+    if config.revoked_owner(meta.owner.as_deref()).is_some() {
+        return Err(SessionError::OwnerRevoked {
+            sid: sid.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Manager-level tuning; per-session behavior comes from each session's
 /// caps and policies.
 #[derive(Debug, Clone)]
@@ -313,6 +339,20 @@ pub struct ManagerConfig {
     /// authoring on: its execs let the engine's command asks reach the
     /// permission hook, and only it may raise a `native_tool` approval.
     pub ask_engines: BTreeSet<String>,
+    /// The API keys that own sessions. A session of a revoked one starts
+    /// no turn.
+    pub keys: Option<Arc<remote::Registry>>,
+}
+
+impl ManagerConfig {
+    /// The owner, when its key is revoked.
+    fn revoked_owner<'a>(&self, owner: Option<&'a str>) -> Option<&'a str> {
+        owner.filter(|id| {
+            self.keys
+                .as_ref()
+                .is_some_and(|keys| keys.holds_revoked(id))
+        })
+    }
 }
 
 impl Default for ManagerConfig {
@@ -330,6 +370,7 @@ impl Default for ManagerConfig {
             state_dir: PathBuf::new(),
             guarded_engines: BTreeSet::new(),
             ask_engines: BTreeSet::new(),
+            keys: None,
         }
     }
 }
@@ -415,13 +456,13 @@ pub struct ForkSeed {
     pub owner: Option<String>,
 }
 
-/// The blocking half of fork provisioning, run store-side off the
-/// runtime: the fork's opening events, its meta projection with the
-/// first anchor at the `session.lineage` seq, its render-prefix
-/// snapshot, the workspace clone on `copy`, and - on the native
-/// mechanism - the verified transcript prefix planted through the
-/// adapter. Everything it writes lands under the fork's session
-/// directory, so a failure is cleaned by removing that directory.
+/// The files of a fork, prepared store-side off the runtime: its
+/// render-prefix snapshot, the workspace clone on `copy`, and - on the
+/// native mechanism - the verified transcript prefix planted through the
+/// adapter. This can take long, so nothing holds the session meanwhile, and
+/// nothing goes to its log or meta. Everything it writes lands under the
+/// fork's session directory, so a failure is cleaned by removing that
+/// directory.
 struct ForkStaging {
     state_dir: PathBuf,
     sid: String,
@@ -438,19 +479,43 @@ struct ForkStaging {
     workspace: ForkWorkspace,
 }
 
+/// A fork whose files are there and which its log and meta do not show yet.
+struct StagedFork {
+    staging: ForkStaging,
+    /// The planted native id.
+    native: Option<String>,
+    degradations: Vec<String>,
+}
+
+/// A stored fork: its opening events, its meta projection, and the
+/// mechanism it took.
+type StoredFork = (Vec<EventFrame>, SessionMeta, ForkMechanism);
+
+impl StagedFork {
+    /// Writes the fork's opening events, then its meta projection with the
+    /// first anchor at the `session.lineage` seq. Only for the holder of the
+    /// session's claim.
+    fn store(self, store: &dyn Store) -> Result<StoredFork, StoreError> {
+        let mut staging = self.staging;
+        let (frames, anchor_seq) = staging.append_opening(store, &self.degradations)?;
+        staging.meta.state = SessionState::WaitingInput;
+        let row = staging.root_row(anchor_seq, self.native.as_deref());
+        let agents = &mut staging.meta.agents;
+        agents.insert(task::ROOT_AGENT.to_owned(), row);
+        store.write_meta(&staging.sid, &staging.meta)?;
+        Ok((frames, staging.meta, staging.mechanism))
+    }
+}
+
 impl ForkStaging {
-    fn run(
-        mut self,
-        store: &dyn Store,
-    ) -> Result<(Vec<EventFrame>, SessionMeta, ForkMechanism), StoreError> {
+    fn run(mut self, store: &dyn Store) -> Result<StagedFork, StoreError> {
         let mut degradations = self.stage_files()?;
         let native = self.stage_native(store, &mut degradations)?;
-        let (frames, anchor_seq) = self.append_opening(store, &degradations)?;
-        self.meta.state = SessionState::WaitingInput;
-        let row = self.root_row(anchor_seq, native.as_deref());
-        self.meta.agents.insert(task::ROOT_AGENT.to_owned(), row);
-        store.write_meta(&self.sid, &self.meta)?;
-        Ok((frames, self.meta, self.mechanism))
+        Ok(StagedFork {
+            staging: self,
+            native,
+            degradations,
+        })
     }
 
     /// Stages the native truncate-copy: reads exactly the anchored byte
@@ -664,6 +729,7 @@ impl ForkStaging {
             overload_waited_s: 0,
             overload_backoff: 0,
             input_turn: None,
+            held: 0,
             unanchored: Vec::new(),
         }
     }
@@ -806,6 +872,105 @@ pub enum PendingResolution {
     Injected,
 }
 
+/// The reason on the killed transition of a kill that names none.
+pub const KILLED_BY_CALLER: &str = "killed by caller";
+
+/// What holds a session in the manager. A session that is only stored has
+/// no slot.
+enum Slot {
+    /// The session's task, which answers its commands.
+    Task(mpsc::Sender<Cmd>),
+    /// A create or a fork has stored the session and not started its task.
+    /// It drops the counterpart when it is over, however it ends.
+    Creating(Weak<()>),
+    /// A [`SessionClaim`]. The channel closes when the claim ends.
+    Claimed(watch::Receiver<()>),
+}
+
+impl Slot {
+    /// Whether what holds the session still exists. A task can end by
+    /// itself, and a create can be dropped, without clearing the slot.
+    fn holds(&self) -> bool {
+        match self {
+            Self::Task(task) => !task.is_closed(),
+            Self::Creating(creating) => creating.strong_count() > 0,
+            Self::Claimed(_) => true,
+        }
+    }
+}
+
+type Slots = Mutex<HashMap<String, Slot>>;
+
+/// The task that runs the session, if one does.
+fn task_of<'a>(slots: &'a HashMap<String, Slot>, sid: &str) -> Option<&'a mpsc::Sender<Cmd>> {
+    match slots.get(sid) {
+        Some(slot @ Slot::Task(task)) if slot.holds() => Some(task),
+        _ => None,
+    }
+}
+
+fn lock_slots(slots: &Slots) -> MutexGuard<'_, HashMap<String, Slot>> {
+    slots.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The sole hold on a session that no task runs. Whoever reads such a
+/// session's stored state to act on it holds the claim from the read to the
+/// end of the act: an adoption and a create up to the insertion of the
+/// task, a kill up to its stored `killed`, a deletion up to the removal of
+/// the directory. Every other operation on the session waits for the claim
+/// to end and then acts on what it left.
+pub struct SessionClaim {
+    slots: Arc<Slots>,
+    sid: String,
+    /// What the session was taken from, a create or fork under way or a
+    /// task. It gets the session back when the claim ends without having
+    /// ended that.
+    from: Option<Slot>,
+    /// The other end of the slot's channel. It closes as the claim drops,
+    /// which wakes whoever waits for that.
+    held: watch::Sender<()>,
+}
+
+impl SessionClaim {
+    /// Hands the session to a task. The claim ends in the same step.
+    fn start(self, task: mpsc::Sender<Cmd>) {
+        self.release(Some(Slot::Task(task)));
+    }
+
+    /// Puts `next` where this claim is. A slot that holds anything else,
+    /// a later claim included, stays as it is.
+    fn release(&self, next: Option<Slot>) {
+        let mut slots = lock_slots(&self.slots);
+        let Some(Slot::Claimed(held)) = slots.get(&self.sid) else {
+            return;
+        };
+        if !held.same_channel(&self.held.subscribe()) {
+            return;
+        }
+        match next {
+            Some(next) => slots.insert(self.sid.clone(), next),
+            None => slots.remove(&self.sid),
+        };
+    }
+
+    /// Whether a create or a fork has the session under way.
+    fn creating(&self) -> bool {
+        matches!(self.from, Some(Slot::Creating(_)))
+    }
+
+    /// Ends the claim, and with it what the session was taken from.
+    fn end(mut self) {
+        self.from = None;
+    }
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        let from = self.from.take();
+        self.release(from);
+    }
+}
+
 /// Owns every live session: creates them, routes work to their tasks, and
 /// exposes the seams the harness, results, and wire layers drive.
 pub struct SessionManager {
@@ -814,7 +979,7 @@ pub struct SessionManager {
     runner: Arc<dyn ProcessRunner>,
     config: ManagerConfig,
     engines: Mutex<HashMap<String, Arc<dyn Engine>>>,
-    sessions: Mutex<HashMap<String, mpsc::Sender<Cmd>>>,
+    sessions: Arc<Slots>,
     tokens: Arc<AgentTokens>,
     /// The question and approval watches, shared with the harness: its
     /// clocks and the session tasks' engine switches claim outcomes on
@@ -846,7 +1011,7 @@ impl SessionManager {
             runner,
             config,
             engines: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
             tokens: Arc::new(AgentTokens::default()),
             waits: Arc::new(Waits::default()),
             tasks: TaskTracker::new(),
@@ -950,11 +1115,34 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`SessionManager::create_session`].
+    /// Returns the same errors as [`SessionManager::create_session`], and
+    /// [`SessionError::Killed`] when a kill, a deletion, or the revocation
+    /// of the owner's key ended the session before its task started.
     pub async fn create_session_owned(
+        &self,
+        spec: SessionCreate,
+        owner: Option<String>,
+    ) -> Result<String, SessionError> {
+        self.create_session_until(spec, owner, &CancellationToken::new())
+            .await
+    }
+
+    /// Creates a session as [`SessionManager::create_session_owned`] does,
+    /// for a caller that can leave: once `left` is cancelled the download
+    /// of the engines' binaries stops and the session is recorded as
+    /// failed. From the end of the download on the session starts. Run this
+    /// to its end: dropped on the way it leaves a session that is stored
+    /// and never starts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`SessionManager::create_session_owned`],
+    /// and [`SessionError::Abandoned`] for a caller that left.
+    pub async fn create_session_until(
         &self,
         mut spec: SessionCreate,
         owner: Option<String>,
+        left: &CancellationToken,
     ) -> Result<String, SessionError> {
         if spec.prompt.is_empty() {
             return Err(SessionError::EmptyPrompt);
@@ -978,26 +1166,8 @@ impl SessionManager {
         }
         validate_egress(&spec)?;
         self.validate_env(&spec)?;
-        // An external workspace is mounted, never created: a bad path
-        // caught here would otherwise surface as a Docker mount failure
-        // on the first turn.
         if let Some(workspace) = &spec.workspace {
-            if !Path::new(workspace).is_absolute() {
-                return Err(SessionError::InvalidWorkspace {
-                    detail: format!("{workspace} is not an absolute path"),
-                });
-            }
-            let checked = workspace.clone();
-            let is_dir = tokio::task::spawn_blocking(move || Path::new(&checked).is_dir())
-                .await
-                .map_err(|_| SessionError::Internal {
-                    detail: "workspace check task failed".to_owned(),
-                })?;
-            if !is_dir {
-                return Err(SessionError::InvalidWorkspace {
-                    detail: format!("{workspace} is not an existing directory"),
-                });
-            }
+            check_workspace(workspace).await?;
         }
         let kit = self.resolve_kit(spec.kit.as_deref()).await?;
         let engine = self.resolve_engine(&spec.engine, &spec)?;
@@ -1016,7 +1186,7 @@ impl SessionManager {
                     .map(|version| (engine.clone(), version.clone()))
             })
             .collect();
-        let sid = self
+        let (sid, _creating) = self
             .mint_session(&SessionMeta {
                 config: spec.clone(),
                 state: SessionState::Created,
@@ -1025,13 +1195,20 @@ impl SessionManager {
                 kit: kit.clone(),
                 owner: owner.clone(),
                 lineage: None,
+                ending: None,
             })
             .await?;
         // The pinned binaries must be in the host cache before the root
         // turn can provision a sandbox; creation blocks on the fetch,
         // with progress on the session's stream.
-        if let Err(e) = self.ensure_binaries(&sid, &pins).await {
-            self.fail_created(&sid, &spec, &pins, kit, owner, &e).await;
+        let ensured = tokio::select! {
+            biased;
+            () = left.cancelled() => Err(SessionError::Abandoned { sid: sid.clone() }),
+            ensured = self.ensure_binaries(&sid, &pins) => ensured,
+        };
+        let claim = self.finish_creation(&sid, owner.as_deref()).await?;
+        if let Err(e) = ensured {
+            self.fail_created(claim, &spec, &pins, kit, owner, &e).await;
             return Err(e);
         }
         let profile_engines = self.profile_engines(spec.profiles.keys());
@@ -1057,7 +1234,7 @@ impl SessionManager {
             bridge: Arc::clone(&self.bridge),
             commands: rx,
         };
-        self.sessions_lock().insert(sid.clone(), tx);
+        claim.start(tx);
         self.tasks.spawn(task::run(seed));
         tracing::info!(sid, engine = engine_name, "session task started");
         Ok(sid)
@@ -1077,13 +1254,16 @@ impl SessionManager {
     /// mechanism it actually took: a native fork whose anchored prefix
     /// cannot be verified degrades to carry during staging. A parent with
     /// an outdated engine is carried whatever the seed says, onto the
-    /// version pinned here now.
+    /// version pinned here now. Run this to its end: dropped on the way it
+    /// leaves a session that is stored and never starts.
     ///
     /// # Errors
     ///
     /// Returns an error when the effective engine is not registered or
     /// host-side staging fails; a staging failure removes the fork's
-    /// directory, leaving no partial session behind.
+    /// directory, leaving no partial session behind. Returns
+    /// [`SessionError::Killed`] when a kill, a deletion, or the revocation
+    /// of the owner's key ended the fork before its task started.
     pub async fn fork_session(
         &self,
         seed: ForkSeed,
@@ -1141,14 +1321,15 @@ impl SessionManager {
             agents: BTreeMap::new(),
             pins,
             kit: parent_meta.kit.clone(),
-            owner,
+            owner: owner.clone(),
             lineage: Some(Lineage {
                 parent: parent.clone(),
                 seq: boundary,
                 initiator: ForkInitiator::Operator,
             }),
+            ending: None,
         };
-        let sid = self.mint_session(&meta).await?;
+        let (sid, _creating) = self.mint_session(&meta).await?;
         let staged = {
             let store = Arc::clone(&self.store);
             let state_dir = self.config.state_dir.clone();
@@ -1178,31 +1359,59 @@ impl SessionManager {
             };
             run_store(move || staging.run(store.as_ref())).await
         };
-        let (frames, meta, mechanism) = match staged {
-            Ok(staged) => staged,
-            Err(e) => {
-                self.remove_staged_fork(&sid).await;
-                return Err(e);
-            }
-        };
+        let (claim, (frames, meta, mechanism)) =
+            self.commit_fork(&sid, owner.as_deref(), staged).await?;
         for frame in &frames {
             self.hub.publish(frame);
         }
-        self.spawn_fork_task(&sid, meta, adapter);
+        self.spawn_fork_task(claim, meta, adapter);
         self.record_forked(&parent, &sid, boundary).await;
         tracing::info!(sid, parent, ?mechanism, "session forked");
         Ok((sid, mechanism))
     }
 
+    /// Stores a staged fork, log and meta, unless something ended it first,
+    /// and returns the claim to start its task under. One claim covers all
+    /// of that, so nothing of the fork lands behind the end of a kill. A
+    /// staging or a write that failed removes the fork under it.
+    async fn commit_fork(
+        &self,
+        sid: &str,
+        owner: Option<&str>,
+        staged: Result<StagedFork, SessionError>,
+    ) -> Result<(SessionClaim, StoredFork), SessionError> {
+        let claim = match self.finish_creation(sid, owner).await {
+            Ok(claim) => claim,
+            Err(e) => {
+                self.sweep_deleted_fork(sid).await;
+                return Err(e);
+            }
+        };
+        let store = Arc::clone(&self.store);
+        run_store(move || {
+            let store = store.as_ref();
+            let stored = staged.and_then(|staged| Ok(staged.store(store)?));
+            Ok(match stored {
+                Ok(stored) => Ok((claim, stored)),
+                Err(e) => {
+                    remove_fork(store, &claim.sid);
+                    claim.end();
+                    Err(e)
+                }
+            })
+        })
+        .await?
+    }
+
     /// Spawns a staged fork's session task from its projected meta, the
     /// idle-reap recreation shape: the task rests at `waiting_input`
     /// and its sandbox is created lazily at its first turn.
-    fn spawn_fork_task(&self, sid: &str, meta: SessionMeta, adapter: Arc<dyn Engine>) {
+    fn spawn_fork_task(&self, claim: SessionClaim, meta: SessionMeta, adapter: Arc<dyn Engine>) {
         let profile_engines = self.profile_engines(meta.config.profiles.keys());
         let engines = HashMap::from([(meta.config.engine.clone(), adapter)]);
         let (tx, rx) = mpsc::channel(64);
         let task_seed = SessionSeed {
-            sid: sid.to_owned(),
+            sid: claim.sid.clone(),
             start: Start::Adopt {
                 meta,
                 engines,
@@ -1219,7 +1428,7 @@ impl SessionManager {
             bridge: Arc::clone(&self.bridge),
             commands: rx,
         };
-        self.sessions_lock().insert(sid.to_owned(), tx);
+        claim.start(tx);
         self.tasks.spawn(task::run(task_seed));
     }
 
@@ -1247,8 +1456,10 @@ impl SessionManager {
 
     /// Mints the next free session id and materializes its directory
     /// layout with the given meta, retrying past ids the store already
-    /// holds.
-    async fn mint_session(&self, meta: &SessionMeta) -> Result<String, SessionError> {
+    /// holds. The session is under creation from before it can be listed
+    /// until the caller drops the returned handle.
+    async fn mint_session(&self, meta: &SessionMeta) -> Result<(String, Arc<()>), SessionError> {
+        let creating = Arc::new(());
         let config = &meta.config;
         let shadow = self.shadow_entries(config.profiles.keys().chain([&config.engine]));
         loop {
@@ -1258,22 +1469,133 @@ impl SessionManager {
             let candidate = sid.clone();
             let meta = meta.clone();
             let shadow = shadow.clone();
-            match run_store(move || store.create_session(&candidate, &meta, &shadow)).await {
-                Ok(()) => break Ok(sid),
+            let slots = Arc::clone(&self.sessions);
+            let slot = Slot::Creating(Arc::downgrade(&creating));
+            let minted = run_store(move || {
+                let taken = || StoreError::Exists {
+                    sid: candidate.clone(),
+                };
+                // A stored session's requests must not find it under
+                // creation, so its id is passed over before the slot is
+                // taken.
+                if store.read_meta(&candidate).is_ok() {
+                    return Err(taken());
+                }
+                {
+                    let mut slots = lock_slots(&slots);
+                    if slots.contains_key(&candidate) {
+                        return Err(taken());
+                    }
+                    slots.insert(candidate.clone(), slot);
+                }
+                store
+                    .create_session(&candidate, &meta, &shadow)
+                    .inspect_err(|_| {
+                        lock_slots(&slots).remove(&candidate);
+                    })
+            });
+            match minted.await {
+                Ok(()) => break Ok((sid, creating)),
                 Err(SessionError::Store(StoreError::Exists { .. })) => {}
                 Err(e) => break Err(e),
             }
         }
     }
 
-    /// Removes a fork whose staging failed, so no partial session
-    /// remains; best-effort, the staging failure stays the reported
-    /// error.
-    async fn remove_staged_fork(&self, sid: &str) {
+    /// The claim under which a create or a fork starts its task, unless
+    /// something ended the session first. A session whose owner's key was
+    /// revoked is killed here: it can have been stored after the revocation
+    /// listed the key's sessions.
+    async fn finish_creation(
+        &self,
+        sid: &str,
+        owner: Option<&str>,
+    ) -> Result<SessionClaim, SessionError> {
+        let killed = || SessionError::Killed {
+            sid: sid.to_owned(),
+        };
+        // A kill and a deletion leave the session without a creation.
+        let claim = self.claim(sid).await.filter(SessionClaim::creating);
+        let claim = claim.ok_or_else(killed)?;
+        if let Some(key) = self.config.revoked_owner(owner) {
+            self.kill_claimed(claim, &remote::revocation_reason(key))
+                .await?;
+            return Err(killed());
+        }
+        Ok(claim)
+    }
+
+    /// Takes a session that no task runs, once no other claim holds it;
+    /// `None` when a task runs it. A session under creation is taken too.
+    async fn claim(&self, sid: &str) -> Option<SessionClaim> {
+        self.unclaimed(sid, |slots| match task_of(slots, sid) {
+            Some(_) => None,
+            None => Some(self.take(slots, sid)),
+        })
+        .await
+    }
+
+    /// Puts a new claim into the session's slot. Only for a slot that
+    /// [`Self::unclaimed`] found to be free of one.
+    fn take(&self, slots: &mut HashMap<String, Slot>, sid: &str) -> SessionClaim {
+        let (held, ended) = watch::channel(());
+        let from = slots.insert(sid.to_owned(), Slot::Claimed(ended));
+        SessionClaim {
+            slots: Arc::clone(&self.sessions),
+            sid: sid.to_owned(),
+            from: from.filter(Slot::holds),
+            held,
+        }
+    }
+
+    /// Runs `look` on the slots once no claim holds the session.
+    async fn unclaimed<T>(
+        &self,
+        sid: &str,
+        look: impl FnOnce(&mut HashMap<String, Slot>) -> T,
+    ) -> T {
+        loop {
+            let mut ended = {
+                let mut slots = self.sessions_lock();
+                match slots.get(sid) {
+                    Some(Slot::Claimed(ended)) => ended.clone(),
+                    _ => return look(&mut slots),
+                }
+            };
+            // The claim sends nothing: this returns as it drops.
+            let _ = ended.changed().await;
+        }
+    }
+
+    /// Stores the end of a session no task runs. Returns whether this call
+    /// killed it, as opposed to finding it killed.
+    async fn kill_claimed(&self, claim: SessionClaim, reason: &str) -> Result<bool, SessionError> {
+        let store = Arc::clone(&self.store);
+        let hub = Arc::clone(&self.hub);
+        let reason = reason.to_owned();
+        // The claim goes along, so it outlives a caller that stops waiting.
+        run_store(move || {
+            let killed = store_kill(store.as_ref(), &hub, &claim.sid, &reason)?;
+            claim.end();
+            Ok(killed)
+        })
+        .await
+    }
+
+    /// Removes what the staging of a fork wrote after the fork was deleted.
+    /// One that is still stored stays.
+    async fn sweep_deleted_fork(&self, sid: &str) {
         let store = Arc::clone(&self.store);
         let owned = sid.to_owned();
-        if let Err(e) = run_store(move || store.delete_session(&owned)).await {
-            tracing::warn!(sid, error = %e, "failed fork staging not removed");
+        let dir = self.config.state_dir.join(SESSIONS_DIR).join(sid);
+        let swept = run_store(move || {
+            if store.read_meta(&owned).is_err() && dir.is_dir() {
+                remove_fork(store.as_ref(), &owned);
+            }
+            Ok(())
+        });
+        if let Err(e) = swept.await {
+            tracing::warn!(sid, error = %e, "deleted fork not swept");
         }
     }
 
@@ -1327,7 +1649,7 @@ impl SessionManager {
     /// create; a later `session.send` reopens and retries it.
     async fn fail_created(
         &self,
-        sid: &str,
+        claim: SessionClaim,
         spec: &SessionCreate,
         pins: &BTreeMap<String, String>,
         kit: Option<ResolvedKit>,
@@ -1346,13 +1668,17 @@ impl SessionManager {
             kit,
             owner,
             lineage: None,
+            ending: None,
         };
         let store = Arc::clone(&self.store);
-        let sid_owned = sid.to_owned();
+        let sid = claim.sid.clone();
         let recorded = run_store(move || {
-            let frame = store.append_event(&sid_owned, &event)?;
-            store.write_meta(&sid_owned, &meta)?;
-            Ok(frame)
+            let recorded = store.append_event(&claim.sid, &event).and_then(|frame| {
+                store.write_meta(&claim.sid, &meta)?;
+                Ok(frame)
+            });
+            claim.end();
+            recorded
         })
         .await;
         match recorded {
@@ -1378,8 +1704,8 @@ impl SessionManager {
     }
 
     /// Adopts a stored session as [`Self::adopt_session`] does, one with
-    /// an outdated engine too, for a caller that kills it. The task of
-    /// such a session refuses every request that could start a turn.
+    /// an outdated engine too. The task of such a session refuses every
+    /// request that could start a turn.
     ///
     /// # Errors
     ///
@@ -1391,12 +1717,14 @@ impl SessionManager {
 
     /// Refuses a stored session that can never run again: one of its
     /// profiled engines is pinned below the adapter's
-    /// [`Engine::min_version`], or has a minimum and no pin.
+    /// [`Engine::min_version`], or has a minimum and no pin, or the key
+    /// that owns it is revoked.
     ///
     /// # Errors
     ///
-    /// Returns [`SessionError::EngineOutdated`] for such a session, and
-    /// an error for a missing one.
+    /// Returns [`SessionError::EngineOutdated`] or
+    /// [`SessionError::OwnerRevoked`] for such a session, and an error for
+    /// a missing one.
     pub async fn check_supported(&self, sid: &str) -> Result<(), SessionError> {
         let store = Arc::clone(&self.store);
         let owned = sid.to_owned();
@@ -1405,7 +1733,8 @@ impl SessionManager {
             sid,
             &meta,
             &self.profile_engines(meta.config.profiles.keys()),
-        )
+        )?;
+        check_owner(sid, &meta, &self.config)
     }
 
     /// Arms the retries an adoption restored from `meta.json`: each fires
@@ -1422,15 +1751,19 @@ impl SessionManager {
         self.command(sid, |reply| Cmd::ArmRetries { reply }).await
     }
 
-    /// Rebuilds a stored session's task from `meta.json` and inserts it
-    /// under `sessions_lock`, returning whether this call created the
-    /// task. The insert is the single serialization point: two concurrent
-    /// adopts race on it and only the winner spawns a task, so "did I
-    /// create the task" equals "did I win the claim". A session a live
-    /// task already owns returns `Ok(false)` without spawning a second.
+    /// Rebuilds a stored session's task from `meta.json` and starts it,
+    /// returning whether this call did. The claim covers the read and the
+    /// start: of two concurrent adopts the second one finds the first one's
+    /// task and gets `Ok(false)`, and a kill lands before the read or on
+    /// the task.
     async fn spawn_adopted(&self, sid: &str) -> Result<bool, SessionError> {
-        if self.sessions_lock().contains_key(sid) {
+        let Some(claim) = self.claim(sid).await else {
             return Ok(false);
+        };
+        if claim.creating() {
+            return Err(SessionError::Creating {
+                sid: sid.to_owned(),
+            });
         }
         let store = Arc::clone(&self.store);
         let owned = sid.to_owned();
@@ -1478,13 +1811,7 @@ impl SessionManager {
             bridge: Arc::clone(&self.bridge),
             commands: rx,
         };
-        {
-            let mut sessions = self.sessions_lock();
-            if sessions.contains_key(sid) {
-                return Ok(false);
-            }
-            sessions.insert(sid.to_owned(), tx);
-        }
+        claim.start(tx);
         self.tasks.spawn(task::run(seed));
         tracing::info!(sid, "session adopted");
         Ok(true)
@@ -1498,47 +1825,54 @@ impl SessionManager {
     ///
     /// Returns an error when the store cannot be read.
     pub async fn is_orphaned(&self, sid: &str) -> Result<bool, SessionError> {
-        if self.sessions_lock().contains_key(sid) {
-            return Ok(false);
+        Ok(self.resting_state(sid).await? == Some(SessionState::Orphaned))
+    }
+
+    /// Whether the session is killed, as the task that runs it says, or as
+    /// stored when none does.
+    async fn is_killed(&self, sid: &str) -> bool {
+        let state = match self.session_state(sid).await {
+            Ok(state) => Some(state),
+            Err(_) => self.resting_state(sid).await.ok().flatten(),
+        };
+        state == Some(SessionState::Killed)
+    }
+
+    /// The stored state of a session that no task runs, `None` when one
+    /// does.
+    async fn resting_state(&self, sid: &str) -> Result<Option<SessionState>, SessionError> {
+        if self
+            .unclaimed(sid, |slots| task_of(slots, sid).is_some())
+            .await
+        {
+            return Ok(None);
         }
         let store = Arc::clone(&self.store);
         let owned = sid.to_owned();
         let meta = run_store(move || store.read_meta(&owned)).await?;
-        Ok(meta.state == SessionState::Orphaned)
+        Ok(Some(meta.state))
     }
 
-    /// The orphan-TTL backstop's claim-and-kill: adopts the orphan under
-    /// the same ownership an embedder's adopt takes, then kills it exactly
-    /// as `session.kill` does - but only when this call created the task.
-    /// Returns whether it killed the orphan.
+    /// The orphan-TTL backstop's claim-and-kill: stores the orphan's end as
+    /// `session.kill` does, unless a task runs it. Returns whether it
+    /// killed the orphan.
     ///
     /// Adoption and this kill resolve to a single winner. When an
-    /// embedder's adopt lands first it owns the task, so this call gets
-    /// `Ok(false)` from the claim and stands down: an embedder whose adopt
-    /// returned ok never has its session killed here. When this call wins
-    /// the claim it kills the task it created; a later embedder adopt then
-    /// reads the killed meta and fails as killed. The container teardown
-    /// (destroying the sandbox, dropping the killed task) is the caller's,
-    /// mirroring how `session.kill` pairs the manager kill with teardown.
+    /// embedder's adopt lands first its task owns the session, so this call
+    /// stands down: an embedder whose adopt returned ok never has its
+    /// session killed here. When this call wins the claim, a later adopt
+    /// reads the killed meta and fails as killed. The container teardown is
+    /// the caller's, mirroring how `session.kill` pairs the manager kill
+    /// with teardown.
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing session or an engine its agent table
-    /// names that is not registered.
+    /// Returns an error for a missing session or a store that cannot
+    /// record the end.
     pub async fn reap_orphan(&self, sid: &str, reason: &str) -> Result<bool, SessionError> {
-        match self.spawn_adopted(sid).await {
-            Ok(true) => {
-                self.command(sid, |reply| Cmd::Kill {
-                    reason: Some(reason.to_owned()),
-                    reply,
-                })
-                .await?;
-                Ok(true)
-            }
-            // An embedder adopt won the claim, or a kill already landed:
-            // the orphan is no longer this backstop's to destroy.
-            Ok(false) | Err(SessionError::Killed { .. }) => Ok(false),
-            Err(e) => Err(e),
+        match self.claim(sid).await {
+            Some(claim) => self.kill_claimed(claim, reason).await,
+            None => Ok(false),
         }
     }
 
@@ -1563,10 +1897,10 @@ impl SessionManager {
             let Some(sid) = info.session else {
                 continue;
             };
-            if self.sessions_lock().contains_key(&sid) {
-                // A live task owns this session; it is not an orphan.
+            // A live task owns this session; it is not an orphan.
+            let Some(claim) = self.claim(&sid).await else {
                 continue;
-            }
+            };
             let store = Arc::clone(&self.store);
             let meta = {
                 let sid = sid.clone();
@@ -1579,16 +1913,17 @@ impl SessionManager {
                 }
             };
             registry.bind(&sid, info.id);
-            if !matches!(
-                meta.state,
-                SessionState::Created | SessionState::Running | SessionState::WaitingInput
-            ) {
-                // Suspended sessions had nothing running; finished ones
-                // keep their state. Only a session that believed itself
-                // live lost anything.
+            // Suspended sessions had nothing running; finished ones keep
+            // their state. Only a session that believed itself live lost
+            // anything, a failed root's live child included.
+            let live = match meta.state {
+                SessionState::Suspended | SessionState::Orphaned => false,
+                _ => !meta.is_over(),
+            };
+            if !live {
                 continue;
             }
-            self.mark_orphaned(&sid, meta).await?;
+            self.mark_orphaned(claim, meta).await?;
             orphaned.push(sid);
         }
         Ok(orphaned)
@@ -1596,17 +1931,20 @@ impl SessionManager {
 
     /// Appends the `orphaned` transition for a task-less session and
     /// updates its meta projection.
-    async fn mark_orphaned(&self, sid: &str, mut meta: SessionMeta) -> Result<(), SessionError> {
+    async fn mark_orphaned(
+        &self,
+        claim: SessionClaim,
+        mut meta: SessionMeta,
+    ) -> Result<(), SessionError> {
         let event = Event::SessionState(SessionStateChange {
             state: SessionState::Orphaned,
             reason: Some("daemon restarted while the sandbox lived".to_owned()),
         });
         meta.state = SessionState::Orphaned;
         let store = Arc::clone(&self.store);
-        let owned = sid.to_owned();
         let frame = run_store(move || {
-            let frame = store.append_event(&owned, &event)?;
-            store.write_meta(&owned, &meta)?;
+            let frame = store.append_event(&claim.sid, &event)?;
+            store.write_meta(&claim.sid, &meta)?;
             Ok(frame)
         })
         .await?;
@@ -1649,30 +1987,55 @@ impl SessionManager {
             .map(|_| ())
     }
 
-    /// Drops a session's task handle: the task winds down and later
-    /// manager operations see the session as absent. Used when a
-    /// finished session is deleted from the store.
-    pub fn forget_session(&self, sid: &str) {
-        self.sessions_lock().remove(sid);
+    /// Ends a session's task, and leaves the session as it is stored. The
+    /// task answers what it was already asked and stops its turns. Until it
+    /// is gone the session is claimed: nothing picks it up or ends it while
+    /// the task can still write to it.
+    pub async fn forget_session(&self, sid: &str) {
+        let claim = self.unclaimed(sid, |slots| self.take(slots, sid)).await;
+        if let Some(Slot::Task(task)) = &claim.from {
+            if task.send(Cmd::Forget).await.is_ok() {
+                task.closed().await;
+            }
+            claim.end();
+        }
         self.bridge.forget(sid);
     }
 
     /// Whether the session has a live task in this manager.
     pub fn has_session(&self, sid: &str) -> bool {
-        self.sessions_lock().contains_key(sid)
+        task_of(&self.sessions_lock(), sid).is_some()
     }
 
-    /// Verifies the session is finished and permanently closes its task,
-    /// both in one step inside the task, so no concurrent send can
-    /// reopen the session between the check and the deletion that
-    /// follows.
+    /// Takes a finished session for its deletion, from its task, which then
+    /// ends for good, or from the store. The task checks and closes in one
+    /// step, and the claim is taken before it is asked, so that nothing
+    /// finds the session without either. One that is not finished goes on.
     ///
     /// # Errors
     ///
-    /// Returns an error for a session without a live task or one that is
-    /// not finished.
-    pub async fn close_finished(&self, sid: &str) -> Result<(), SessionError> {
-        self.command(sid, |reply| Cmd::Close { reply }).await
+    /// Returns an error for a missing session or one that is not finished.
+    pub async fn claim_finished(&self, sid: &str) -> Result<SessionClaim, SessionError> {
+        let mut claim = self.unclaimed(sid, |slots| self.take(slots, sid)).await;
+        if let Some(Slot::Task(task)) = &claim.from {
+            let closed = ask(task, |reply| Cmd::Close { reply }).await;
+            closed.unwrap_or_else(|| Err(task_gone()))?;
+            claim.from = None;
+        } else {
+            let store = Arc::clone(&self.store);
+            let owned = sid.to_owned();
+            let meta = run_store(move || store.read_meta(&owned)).await?;
+            if !matches!(
+                meta.state,
+                SessionState::Completed | SessionState::Failed | SessionState::Killed
+            ) {
+                return Err(SessionError::NotFinished {
+                    sid: sid.to_owned(),
+                });
+            }
+        }
+        self.bridge.forget(sid);
+        Ok(claim)
     }
 
     /// Whether the session's sandbox is idle: no turn executes and no
@@ -2116,19 +2479,17 @@ impl SessionManager {
     }
 
     /// Kills a session: running turn processes are terminated, live agents
-    /// finish as killed, and the session enters its terminal state.
+    /// finish as killed, and the session enters its terminal state. One
+    /// that no task runs is ended in the store, whatever engine it is on
+    /// and also while a create or a fork has it under way. A killed session
+    /// stays as it is.
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing session.
+    /// Returns an error for a missing session, or a stored one whose end
+    /// cannot be recorded.
     pub async fn kill(&self, sid: &str) -> Result<(), SessionError> {
-        self.command(sid, |reply| Cmd::Kill {
-            reason: None,
-            reply,
-        })
-        .await?;
-        tracing::info!(sid, "session killed");
-        Ok(())
+        self.kill_with_reason(sid, KILLED_BY_CALLER).await
     }
 
     /// Kills a session as [`SessionManager::kill`] does, recording the
@@ -2136,13 +2497,28 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error for a missing session.
+    /// Returns the same errors as [`SessionManager::kill`].
     pub async fn kill_with_reason(&self, sid: &str, reason: &str) -> Result<(), SessionError> {
-        self.command(sid, |reply| Cmd::Kill {
-            reason: Some(reason.to_owned()),
-            reply,
-        })
-        .await?;
+        loop {
+            if let Some(claim) = self.claim(sid).await {
+                if self.kill_claimed(claim, reason).await? {
+                    break;
+                }
+                return Ok(());
+            }
+            let killed = self.command(sid, |reply| Cmd::Kill {
+                reason: reason.to_owned(),
+                reply,
+            });
+            match killed.await {
+                // The task went away between the two.
+                Err(SessionError::NotFound { .. }) => {}
+                killed => {
+                    killed?;
+                    break;
+                }
+            }
+        }
         tracing::info!(sid, reason, "session killed");
         Ok(())
     }
@@ -2695,31 +3071,165 @@ impl SessionManager {
         sid: &str,
         make: impl FnOnce(oneshot::Sender<Result<T, SessionError>>) -> Cmd,
     ) -> Result<T, SessionError> {
-        let tx = self
-            .sessions_lock()
-            .get(sid)
-            .cloned()
-            .ok_or_else(|| SessionError::NotFound {
-                sid: sid.to_owned(),
-            })?;
-        let (reply, rx) = oneshot::channel();
-        tx.send(make(reply))
+        let absent = || SessionError::NotFound {
+            sid: sid.to_owned(),
+        };
+        let task = self
+            .unclaimed(sid, |slots| task_of(slots, sid).cloned())
             .await
-            .map_err(|_| SessionError::Internal {
-                detail: "session task is gone".to_owned(),
-            })?;
-        rx.await.map_err(|_| SessionError::Internal {
-            detail: "session task dropped the reply".to_owned(),
-        })?
+            .ok_or_else(absent)?;
+        if let Some(answer) = ask(&task, make).await {
+            return answer;
+        }
+        // The task ended with the command in its queue. A deletion that
+        // closed it still holds the session.
+        self.unclaimed(sid, |slots| task_of(slots, sid).is_some())
+            .await
+            .then(task_gone)
+            .map_or_else(|| Err(absent()), Err)
     }
 
     fn engines_lock(&self) -> MutexGuard<'_, HashMap<String, Arc<dyn Engine>>> {
         self.engines.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sessions_lock(&self) -> MutexGuard<'_, HashMap<String, mpsc::Sender<Cmd>>> {
-        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    fn sessions_lock(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
+        lock_slots(&self.sessions)
     }
+}
+
+/// Removes a fork that could not be provisioned, so no partial session
+/// remains; best-effort, that failure stays the reported error.
+fn remove_fork(store: &dyn Store, sid: &str) {
+    if let Err(e) = store.delete_session(sid) {
+        tracing::warn!(sid, error = %e, "failed fork staging not removed");
+    }
+}
+
+/// Puts one command to a session's task; `None` when the task ends without
+/// an answer.
+async fn ask<T>(
+    task: &mpsc::Sender<Cmd>,
+    make: impl FnOnce(oneshot::Sender<Result<T, SessionError>>) -> Cmd,
+) -> Option<Result<T, SessionError>> {
+    let (reply, answer) = oneshot::channel();
+    task.send(make(reply)).await.ok()?;
+    answer.await.ok()
+}
+
+fn task_gone() -> SessionError {
+    SessionError::Internal {
+        detail: "session task is gone".to_owned(),
+    }
+}
+
+/// Ends a stored session without a task, as its task would: every live
+/// agent finishes as killed and loses its queue and retry, open native
+/// nodes close orphaned, and the state goes to `killed`. The rows of an
+/// engine without an adapter are ended like any other. Returns false for a
+/// session already killed. A kill that a daemon death cut is finished, with
+/// the reason it had.
+///
+/// The meta comes first: a session whose log says `killed` never runs
+/// again. Until the log says it too, the meta holds
+/// [`SessionMeta::ending`]. A log that takes no event does not fail the
+/// kill.
+fn store_kill(
+    store: &dyn Store,
+    hub: &EventHub,
+    sid: &str,
+    reason: &str,
+) -> Result<bool, StoreError> {
+    let mut meta = store.read_meta(sid)?;
+    let runs = meta.state != SessionState::Killed;
+    if runs {
+        meta.ending = Some(reason.to_owned());
+    }
+    let Some(reason) = meta.ending.clone() else {
+        return Ok(false);
+    };
+    let mut dropped = BTreeMap::new();
+    for (id, agent) in &mut meta.agents {
+        agent.retry = None;
+        if agent.status.is_some() {
+            continue;
+        }
+        agent.status = Some(if agent.native.is_some() {
+            AgentStatus::Orphaned
+        } else {
+            AgentStatus::Killed
+        });
+        agent.held = 0;
+        let queue = std::mem::take(&mut agent.queue);
+        let inputs = queue.iter().filter(|entry| entry.is_work()).count();
+        dropped.insert(id.clone(), inputs);
+    }
+    meta.state = SessionState::Killed;
+    store.write_meta(sid, &meta)?;
+    let logged = log_kill(store, hub, sid, &meta, &dropped, &reason).and_then(|()| {
+        meta.ending = None;
+        store.write_meta(sid, &meta)
+    });
+    if let Err(e) = logged {
+        tracing::warn!(sid, error = %e, "the kill is not on the session's log yet");
+    }
+    Ok(runs)
+}
+
+/// Appends to the log what it lacks of a killed session's end: each agent
+/// that ended with it, with the queued inputs `dropped` for it, then the
+/// state.
+fn log_kill(
+    store: &dyn Store,
+    hub: &EventHub,
+    sid: &str,
+    meta: &SessionMeta,
+    dropped: &BTreeMap<String, usize>,
+    reason: &str,
+) -> Result<(), StoreError> {
+    let mut finished = HashMap::new();
+    let mut killed = false;
+    store.scan_events(sid, &mut |frame| {
+        if matches!(&*frame.r#type, "agent.finished" | "session.state") {
+            match Event::decode(&frame.r#type, &frame.data) {
+                Ok(Event::AgentFinished(end)) => {
+                    finished.insert(end.agent_id, end.status);
+                }
+                Ok(Event::SessionState(change)) => killed = change.state == SessionState::Killed,
+                _ => {}
+            }
+        }
+        true
+    })?;
+    let mut events = Vec::new();
+    for (id, agent) in &meta.agents {
+        let Some(status @ (AgentStatus::Killed | AgentStatus::Orphaned)) = agent.status else {
+            continue;
+        };
+        if finished.get(id) != Some(&status) {
+            events.push(Event::AgentFinished(AgentFinished {
+                agent_id: id.clone(),
+                status,
+                message: (status == AgentStatus::Killed).then(|| "session killed".to_owned()),
+            }));
+        }
+        if let Some(inputs) = dropped.get(id).filter(|inputs| **inputs > 0) {
+            events.push(Event::Log(Log {
+                level: "info".to_owned(),
+                message: format!("agent {id} is terminal; {inputs} queued input(s) discarded"),
+            }));
+        }
+    }
+    if !killed {
+        events.push(Event::SessionState(SessionStateChange {
+            state: SessionState::Killed,
+            reason: Some(reason.to_owned()),
+        }));
+    }
+    for event in &events {
+        hub.publish(&store.append_event(sid, event)?);
+    }
+    Ok(())
 }
 
 /// The wire delivery class an engine-layer steer class maps onto.
@@ -2783,6 +3293,29 @@ fn validate_egress(spec: &SessionCreate) -> Result<(), SessionError> {
         for entry in &egress.deny {
             ctx_wire::egress::validate_deny_entry(entry).map_err(|e| invalid("egress.deny", e))?;
         }
+    }
+    Ok(())
+}
+
+/// Rejects an external workspace that is not there. It is mounted, never
+/// created: a bad path would otherwise surface as a Docker mount failure on
+/// the first turn.
+async fn check_workspace(workspace: &str) -> Result<(), SessionError> {
+    if !Path::new(workspace).is_absolute() {
+        return Err(SessionError::InvalidWorkspace {
+            detail: format!("{workspace} is not an absolute path"),
+        });
+    }
+    let checked = workspace.to_owned();
+    let is_dir = tokio::task::spawn_blocking(move || Path::new(&checked).is_dir())
+        .await
+        .map_err(|_| SessionError::Internal {
+            detail: "workspace check task failed".to_owned(),
+        })?;
+    if !is_dir {
+        return Err(SessionError::InvalidWorkspace {
+            detail: format!("{workspace} is not an existing directory"),
+        });
     }
     Ok(())
 }

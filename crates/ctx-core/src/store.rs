@@ -92,6 +92,35 @@ pub struct SessionMeta {
     /// `session.attach` ok data and `session.list` rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage: Option<Lineage>,
+    /// The reason of a kill that is not whole yet, written with the state
+    /// `killed` and dropped once the log holds the kill. A start that finds
+    /// one finishes that kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ending: Option<String>,
+}
+
+impl SessionMeta {
+    /// Whether nothing of the session runs or goes on by itself any more. A
+    /// killed one is over. A completed one is unless a live agent has work
+    /// outstanding; one that only waits for a message does not count. A
+    /// root that failed leaves its live children as they are, and the row
+    /// does not say whether a turn of theirs runs, so any live child counts.
+    /// A failed session whose root has not finished is one whose log broke,
+    /// which stopped every turn. When the log broke after the root had
+    /// finished, the row looks like that of a root that failed, so a live
+    /// child keeps the session from being over until a kill.
+    pub fn is_over(&self) -> bool {
+        let mut agents = self.agents.values();
+        match self.state {
+            SessionState::Killed => true,
+            SessionState::Completed => !agents.any(AgentMeta::outstanding),
+            SessionState::Failed => {
+                let root = |agent: &AgentMeta| agent.parent_id.is_none() && agent.live();
+                self.agents.values().any(root) || !agents.any(AgentMeta::live)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// One agent's row in the meta projection, keyed by agent id.
@@ -194,11 +223,30 @@ pub struct AgentMeta {
     /// next input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_turn: Option<InputTurnMeta>,
+    /// How many entries at the head of `queue` an interrupted wait left
+    /// there: they start no turn of their own.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub held: usize,
     /// The seqs of the root's `usage` events past its newest anchor whose
-    /// turns never reached the engine or were cut without an anchor. A fork
-    /// does not take one for a conversation boundary.
+    /// turns never reached the engine or were cut without an anchor, each
+    /// stored ahead of its event. A fork does not take one for a
+    /// conversation boundary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unanchored: Vec<u64>,
+}
+
+impl AgentMeta {
+    /// Whether the agent is one the daemon runs turns for, and unfinished.
+    fn live(&self) -> bool {
+        self.status.is_none() && self.native.is_none()
+    }
+
+    /// Whether the agent is live and has a retry pending or input queued
+    /// that starts a turn.
+    fn outstanding(&self) -> bool {
+        let mut queued = self.queue.iter().skip(self.held);
+        self.live() && (self.retry.is_some() || queued.any(QueuedInput::is_work))
+    }
 }
 
 /// Which turn last carried an agent's input. That input goes out again,
@@ -423,6 +471,8 @@ struct AgentMetaCompat {
     #[serde(default)]
     input_turn: Option<InputTurnMeta>,
     #[serde(default)]
+    held: usize,
+    #[serde(default)]
     unanchored: Vec<u64>,
 }
 
@@ -465,6 +515,7 @@ impl From<AgentMetaCompat> for AgentMeta {
             overload_waited_s: raw.overload_waited_s,
             overload_backoff: raw.overload_backoff,
             input_turn: raw.input_turn,
+            held: raw.held,
             unanchored: raw.unanchored,
         }
     }

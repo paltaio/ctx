@@ -100,8 +100,8 @@ pub use response::{
     AccountEntry, AccountIdentity, AccountListOk, AccountLoginOk, EngineBinaryStatus,
     EngineLoginOk, EngineModelsOk, EngineStatusOk, EngineUsageOk, FetchedBinary, FsEntry,
     FsEntryKind, FsListOk, FsReadOk, HelloOk, ImageFetchOk, ImageReport, ImageStatusOk,
-    KeyCreateOk, KeyInfo, KeyListOk, KeySummary, KitListOk, KitRow, KitSurface, Lineage,
-    McpSurface, ModelSummary, ProfileAuth, ProfileAuthState, ProfileEnvOk, ProfileListOk,
+    KeyCreateOk, KeyInfo, KeyListOk, KeyRevokeOk, KeySummary, KitListOk, KitRow, KitSurface,
+    Lineage, McpSurface, ModelSummary, ProfileAuth, ProfileAuthState, ProfileEnvOk, ProfileListOk,
     ProfileSummary, SessionAttachOk, SessionCreateOk, SessionForkOk, SessionListOk, SessionSendOk,
     SessionSteerOk, SessionSummary, SkillSurface, SteerCapability,
 };
