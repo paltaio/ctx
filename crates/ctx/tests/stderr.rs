@@ -323,48 +323,6 @@ async fn a_lost_thread_on_a_resume_clears_the_session_and_retries_fresh() {
 }
 
 #[tokio::test]
-async fn a_lost_thread_reported_on_stdout_with_a_clean_exit_also_clears() {
-    // The engine-reported form: `turn.failed` on stdout naming the lost
-    // thread, exit 0.
-    let rig = codex_rig(&[
-        completed_turn("th-1", "first"),
-        lines(&[
-            r#"{"type":"turn.failed","error":{"message":"no rollout found for thread id th-1 (code -32600)"}}"#,
-        ]),
-        completed_turn("th-2", "second"),
-    ]);
-    let sid = rig
-        .manager
-        .create_session(create_spec("do it"))
-        .await
-        .unwrap();
-    wait_state(&rig.store, &sid, SessionState::Completed).await;
-
-    rig.manager
-        .send(&sid, None, "pick it back up", None, None, None, true, false)
-        .await
-        .unwrap();
-    let events = wait_completions(&rig, &sid, 2).await;
-
-    let sessions: Vec<Option<String>> = rig
-        .engine
-        .specs()
-        .into_iter()
-        .map(|s| s.engine_session)
-        .collect();
-    assert_eq!(sessions, vec![None, Some("th-1".to_owned()), None]);
-    assert_eq!(
-        died(&events),
-        vec![(1, "engine reported a failed turn".to_owned())]
-    );
-    assert!(
-        logs(&events)
-            .iter()
-            .any(|m| m.contains("engine session th-1 no longer exists engine-side"))
-    );
-}
-
-#[tokio::test]
 async fn a_lost_thread_retry_still_carries_the_definition_extra() {
     // A definition-spawned agent loses its thread: the retry's spec has
     // no engine session but keeps the per-agent extra, so the codex

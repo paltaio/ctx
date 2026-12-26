@@ -2239,17 +2239,13 @@ impl CodexParser {
 
     /// Reads an error that codex does not retry: logs the decoded message
     /// once across the reports of one failure, and flags one that names a
-    /// lost engine session, a reached limit, or a provider at capacity.
-    /// `info` is its typed `codexErrorInfo`, which stands in for a missing
-    /// message.
+    /// reached limit or a provider at capacity. `info` is its typed
+    /// `codexErrorInfo`, which stands in for a missing message.
     fn on_failure(&mut self, message: Option<&str>, info: Option<&Value>) -> Vec<Event> {
         self.waiting = None;
         let Some(raw) = message.or_else(|| info.and_then(Value::as_str)) else {
             return Vec::new();
         };
-        if is_lost_session(raw) {
-            self.outcome.lost_session = true;
-        }
         // An exec turn that fails reports no usage, so its text is the only
         // sign of the reset. A compaction at the provider that does not fit
         // has a prefix in front of the text and resets nothing.
@@ -2889,10 +2885,14 @@ impl CodexAppServerParser {
                         ),
                     )
                 }
-                // Handshake, thread, and turn/start failures end the
-                // turn; a lost thread on resume rides the same text
-                // classifier as the exec path.
-                _ => self.fatal(message, None),
+                // Handshake, thread, and turn/start failures end the turn.
+                // Only the answer to the resume can say that the thread is
+                // gone.
+                _ => {
+                    self.exec.outcome.lost_session |=
+                        id == THREAD_REQ_ID && message.is_some_and(is_lost_session);
+                    self.fatal(message, None)
+                }
             };
         }
         let result = record.get("result");
@@ -3927,29 +3927,10 @@ fn summary_text(item: &Map<String, Value>) -> Option<String> {
     }
 }
 
-/// Whether a failed turn's error text names a lost engine session, the
-/// signal for the resume fallback onto a fresh conversation. Codex
-/// reports one as `no rollout found for thread id ...`; the generic
-/// `not found`/`does not exist` wordings count only when the message
-/// also names a thread, so provider errors such as an unknown model do
-/// not trip the fallback.
+/// Whether the text of a failed resume says that the thread is gone. Codex
+/// has other texts for one that is there and cannot be read.
 fn is_lost_session(message: &str) -> bool {
-    let message = message.to_lowercase();
-    if [
-        "no rollout found",
-        "missing thread",
-        "no such thread",
-        "unknown thread",
-    ]
-    .iter()
-    .any(|needle| message.contains(needle))
-    {
-        return true;
-    }
-    message.contains("thread")
-        && ["not found", "does not exist"]
-            .iter()
-            .any(|needle| message.contains(needle))
+    message.contains("no rollout found for thread id ")
 }
 
 /// How the engine's texts for a provider at capacity start.

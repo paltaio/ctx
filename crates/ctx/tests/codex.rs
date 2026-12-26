@@ -1270,33 +1270,19 @@ fn the_thread_id_is_readable_after_the_first_line() {
     );
 }
 
+/// The resume that finds no thread says so on stderr, ahead of any stream.
 #[test]
-fn lost_thread_failures_raise_the_lost_session_signal() {
-    // The wording the pinned codex prints on stderr when resuming an
-    // unknown thread, as it would read carried on the stream.
-    let (_, outcome) = parse_lines(&[
-        r#"{"type":"turn.started"}"#,
-        r#"{"type":"error","message":"Error: thread/resume: thread/resume failed: no rollout found for thread id 019f0000-0000-7000-8000-000000000000 (code -32600)"}"#,
-    ]);
-    assert_eq!(outcome.end, Some(TurnEnd::Failed));
-    assert!(outcome.lost_session);
-
-    // Generic `not found` wording classifies when it names a thread.
-    let (_, outcome) = parse_lines(&[
-        r#"{"type":"turn.started"}"#,
-        r#"{"type":"turn.failed","error":{"message":"Thread 019f4941-766b-7f41-9df9-1efdcb325846 not found"}}"#,
-    ]);
-    assert_eq!(outcome.end, Some(TurnEnd::Failed));
-    assert!(outcome.lost_session);
-
-    // OpenAI's invalid-model wording says `does not exist` with no
-    // thread in sight: the turn fails without raising the signal.
-    let (_, outcome) = parse_lines(&[
-        r#"{"type":"turn.started"}"#,
-        r#"{"type":"error","message":"The model `zzz` does not exist or you do not have access to it"}"#,
-    ]);
-    assert_eq!(outcome.end, Some(TurnEnd::Failed));
-    assert!(!outcome.lost_session);
+fn a_failure_on_the_exec_stream_never_reads_as_a_lost_thread() {
+    for message in [
+        "no rollout found for thread id 019f0000-0000-7000-8000-000000000000",
+        "Thread 019f4941-766b-7f41-9df9-1efdcb325846 not found",
+        "The model `thread-9` does not exist",
+    ] {
+        let failed = json!({"type": "turn.failed", "error": {"message": message}}).to_string();
+        let (_, outcome) = parse_lines(&[r#"{"type":"turn.started"}"#, &failed]);
+        assert_eq!(outcome.end, Some(TurnEnd::Failed));
+        assert!(!outcome.lost_session, "{message}");
+    }
 
     // An unrelated fatal error still ends the turn failed, logged once,
     // without raising the signal.

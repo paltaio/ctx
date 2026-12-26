@@ -23,6 +23,7 @@ use ctx::session::ManagerConfig;
 use ctx::store::Store;
 use ctx::wire::{
     AgentStatus, Caps, EngineDeathPolicy, Event, Policies, RateLimited, RateLimitedAction,
+    SessionState,
 };
 use futures_util::future::join_all;
 use serde::Deserialize;
@@ -35,7 +36,7 @@ mod common_fake;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_turn;
 
-use common_fake::{Rig, ScriptEngine, create_spec, rig_with, wait_until};
+use common_fake::{Rig, ScriptEngine, create_spec, rig_with, wait_state, wait_until};
 
 /// How long a turn may stay silent here: longer than a loaded machine takes
 /// to start one.
@@ -51,11 +52,27 @@ struct Drive {
     /// provider, the websocket, a child, and the refresh of the models,
     /// which only stderr reports.
     bodies: &'static str,
+    /// Captures of resumes that find no usable conversation.
+    lookups: &'static str,
+    /// The script of a turn that opens the conversation [`THREAD`] and
+    /// goes on with `rest`.
+    opened: fn(rest: &str) -> String,
+    /// What `rest` is for a turn that answers.
+    answered: &'static str,
+    /// What `rest` is for a turn that fails with a text about a model whose
+    /// name reads like a missing conversation.
+    odd_failure: &'static str,
     /// An engine that parses its turns as this drive does.
     engine: fn(&[String]) -> Arc<ScriptEngine>,
     /// What the session makes of each case.
     expected: &'static [(End, &'static [&'static str])],
 }
+
+/// The engine's id of the conversation the tests resume.
+const THREAD: &str = "01a2ab20-0000-7000-8000-000000000001";
+
+const NUDGE: &str =
+    "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped.";
 
 const BODY: &str = "BODYMARKER";
 const TOKEN: &str = "MARKERTOKEN";
@@ -125,6 +142,20 @@ const DRIVES: &[Drive] = &[
         name: "codex exec",
         faults: "codex/provider-faults/exec.jsonl",
         bodies: "codex/provider-faults/exec-bodies.jsonl",
+        lookups: "codex/lookups/exec.jsonl",
+        opened: |rest| {
+            format!(
+                r#"{{"type":"thread.started","thread_id":"{THREAD}"}}
+{{"type":"turn.started"}}
+{rest}
+"#
+            )
+        },
+        answered: r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"done"}}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}"#,
+        odd_failure: r#"{"type":"error","message":"The model `thread-9` does not exist"}
+{"type":"turn.failed","error":{"message":"The model `thread-9` does not exist"}}
+#exit 1"#,
         engine: ScriptEngine::codex_parsed,
         expected: &[
             (End::Completed, &["h429_recovers"]),
@@ -139,6 +170,18 @@ const DRIVES: &[Drive] = &[
         name: "codex app-server",
         faults: "codex/provider-faults/app-server.jsonl",
         bodies: "codex/provider-faults/app-server-bodies.jsonl",
+        lookups: "codex/lookups/app-server.jsonl",
+        opened: |rest| {
+            format!(
+                r#"{{"id":2,"result":{{"thread":{{"id":"{THREAD}"}}}}}}
+{{"id":3,"result":{{"turn":{{"id":"tu-1"}}}}}}
+{rest}
+"#
+            )
+        },
+        answered: r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"done"}}}
+{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
+        odd_failure: r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"The model `thread-9` does not exist","codexErrorInfo":"modelNotFound"}}}}"#,
         engine: ScriptEngine::app_server,
         expected: &[
             (End::Completed, &["h429_recovers"]),
@@ -445,5 +488,104 @@ async fn engine_errors_carry_no_bodies() {
             );
         }))
         .await;
+    }
+}
+
+/// Runs `first` as the root's first turn and then sends "go on", whose
+/// turns play the rest. Returns the engine session and the prompt that each
+/// turn after the first got.
+async fn resumed(
+    drive: &Drive,
+    first: String,
+    rest: &[String],
+    turns: usize,
+) -> (Vec<Event>, Vec<(Option<String>, String)>) {
+    let mut scripts = vec![first];
+    scripts.extend_from_slice(rest);
+    let rig = rig_with(
+        (drive.engine)(&scripts),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.manager
+        .send(&sid, None, "go on", None, None, None, true, false)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| {
+        ends(events)
+            .iter()
+            .filter(|end| **end == End::Completed)
+            .count()
+            == 2
+    })
+    .await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), turns + 1, "{}: {events:#?}", drive.name);
+    let specs = specs.into_iter().skip(1);
+    (
+        events,
+        specs
+            .map(|spec| (spec.engine_session, spec.prompt))
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn lost_session_per_drive() {
+    let thread = Some(THREAD.to_owned());
+    for drive in DRIVES {
+        let answered = (drive.opened)(drive.answered);
+        let lookups = faults(drive.lookups);
+        for (case, fault) in &lookups {
+            let gone = matches!(case.as_str(), "unknown" | "deleted");
+            let rest = [fault.script(), answered.clone()];
+            let (events, turns) = resumed(drive, answered.clone(), &rest, 2).await;
+            assert_eq!(turns[0], (thread.clone(), "go on".to_owned()));
+            let (session, prompt) = &turns[1];
+            if gone {
+                assert_eq!(*session, None, "{} {case}", drive.name);
+                assert!(prompt.ends_with("go on"), "{} {case}: {prompt}", drive.name);
+            } else {
+                // The conversation is there and only its lookup failed.
+                assert_eq!(*session, thread, "{} {case}", drive.name);
+                assert_eq!(ends(&events)[1], End::Died, "{} {case}", drive.name);
+            }
+        }
+
+        // A nudge that finds the conversation gone sends the input it was to
+        // go on with.
+        let gone = lookups["unknown"].script();
+        let cut = (drive.opened)("#exit 1");
+        let rest = [cut, gone, answered.clone()];
+        let (_, turns) = resumed(drive, answered.clone(), &rest, 3).await;
+        assert_eq!(
+            turns[1],
+            (thread.clone(), NUDGE.to_owned()),
+            "{}",
+            drive.name
+        );
+        assert_eq!(turns[2].0, None, "{}", drive.name);
+        assert!(
+            turns[2].1.ends_with("go on"),
+            "{}: {}",
+            drive.name,
+            turns[2].1
+        );
+
+        // A conversation that opened is not lost, whatever the failure says.
+        let odd = (drive.opened)(drive.odd_failure);
+        let (_, turns) = resumed(drive, answered.clone(), &[odd, answered], 2).await;
+        assert_eq!(
+            turns[1],
+            (thread.clone(), NUDGE.to_owned()),
+            "{}",
+            drive.name
+        );
     }
 }
