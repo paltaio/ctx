@@ -144,7 +144,7 @@ const EDIT: [Field; 4] = [
 ];
 const SHELL: [Field; 2] = [
     field("command", Kind::String, true),
-    ranged("timeout_s", 1, Some(600)),
+    ranged("timeout_s", 1, Some(3600)),
 ];
 
 const SPAWN: [Field; 7] = [
@@ -519,6 +519,20 @@ mod tests {
                 timeout_s: 5
             }))
         );
+        assert_eq!(
+            call("shell", r#"{"command": "make", "timeout_s": 3600}"#),
+            Ok(Call::Shell(ShellArgs {
+                command: "make".into(),
+                timeout_s: 3600
+            }))
+        );
+        assert_eq!(
+            call("shell", r#"{"command": "make"}"#),
+            Ok(Call::Shell(ShellArgs {
+                command: "make".into(),
+                timeout_s: 120
+            }))
+        );
     }
 
     #[test]
@@ -720,12 +734,17 @@ mod tests {
             (
                 "shell",
                 r#"{"command": "ls", "timeout_s": -1}"#,
-                "field timeout_s must be between 1 and 600",
+                "field timeout_s must be between 1 and 3600",
+            ),
+            (
+                "shell",
+                r#"{"command": "ls", "timeout_s": 3601}"#,
+                "field timeout_s must be between 1 and 3600",
             ),
             (
                 "shell",
                 r#"{"command": "ls", "timeout_s": 1e9}"#,
-                "field timeout_s must be between 1 and 600",
+                "field timeout_s must be between 1 and 3600",
             ),
             (
                 "edit",

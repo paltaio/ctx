@@ -32,10 +32,10 @@ const EDIT: &str = "Replace old_string with new_string in a file. old_string mus
 
 const SHELL_SCHEMA: &str = r#"{"type":"object","properties":{
   "command":{"type":"string","description":"Command line run with /bin/sh -c in the working directory."},
-  "timeout_s":{"type":"integer","minimum":1,"maximum":600,"description":"Seconds before the command is killed. Default 120."}},
+  "timeout_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Seconds before the command is killed. Default 120."}},
  "required":["command"],"additionalProperties":false}"#;
 
-const SHELL: &str = "Run a shell command with /bin/sh -c in the session working directory. Each call is a new process: cd and exported variables do not carry over. The command is killed at its timeout (default 120 s, max 600 s). For long-running processes, start them in the background with output redirected to a file (cmd > /tmp/cmd.log 2>&1 &) and check the file later. Large output is cut to its head and tail; the full output is saved to a file named in the result.";
+const SHELL: &str = "Run a shell command with /bin/sh -c in the session working directory. Each call is a new process: cd and exported variables do not carry over. The command is killed at its timeout (default 120 s, max 3600 s). To wait for something, make one long blocking call instead of polling. A command that must outlive the turn goes in the background with output redirected to a file (cmd > /tmp/cmd.log 2>&1 &). Large output is cut to its head and tail; the full output is saved to a file named in the result.";
 
 const SPAWN_SCHEMA: &str = r#"{"type":"object","properties":{
   "prompt":{"type":"string","description":"Complete task for the subagent. It does not see this conversation."},
@@ -133,10 +133,13 @@ mod tests {
             tools[2].schema["required"],
             json!(["path", "old_string", "new_string"])
         );
-        assert_eq!(tools[3].schema["properties"]["timeout_s"]["maximum"], 600);
+        assert_eq!(tools[3].schema["properties"]["timeout_s"]["maximum"], 3600);
         for tool in &tools {
             assert_eq!(tool.schema["additionalProperties"], false, "{}", tool.name);
         }
+        assert!(tools[3].description.contains("max 3600 s"));
+        assert!(tools[3].description.contains("blocking call"));
+        assert!(tools[3].description.contains("outlive the turn"));
         assert!(
             tools[3]
                 .description

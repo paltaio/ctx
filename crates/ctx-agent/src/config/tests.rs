@@ -45,6 +45,8 @@ fn missing_file_gives_the_defaults() {
     assert_eq!(config.start.listen.addr.to_string(), "127.0.0.1:7420");
     assert!(config.start.listen.enabled && !config.start.listen.external);
     assert_eq!(config.start.limits.max_frame_bytes, 8_388_608);
+    assert_eq!(config.start.limits.turn_max_s, 21_600);
+    assert_eq!(config.start.limits.max_steps_per_turn, 1000);
     assert_eq!(config.start.limits.thread_stack_bytes, 262_144);
     assert_eq!(config.start.limits.history_readers, None);
     assert_eq!(config.live.cache_ttl, CacheTtl::FiveMinutes);
