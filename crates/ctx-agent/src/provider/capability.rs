@@ -431,9 +431,11 @@ const BETWEEN_TOOLS: ThinkingOff = ThinkingOff::BetweenTools;
 const BUDGET: Thinking = Thinking::Budget;
 const GPT_6: Option<(u64, u64)> = Some((1_050_000, 128_000));
 
+/// The rows for `claude-*` and `gpt-6*` hold what current models take, so a
+/// new model works before it has a row. The others are the exceptions.
 const MODEL_ROWS: &[ModelRow] = &[
     claude(
-        &["claude-opus-5-5*"],
+        &["claude-*"],
         1_000_000,
         128_000,
         (ADAPTIVE, NEVER, true),
@@ -453,29 +455,17 @@ const MODEL_ROWS: &[ModelRow] = &[
         (ADAPTIVE, DISABLED, true),
         Effort::ALL,
     ),
+    // Exact ids and dated snapshots: `claude-opus-5*` would take in 5.5 and
+    // every later 5.x.
     claude(
-        &["claude-fable-5-1*"],
-        1_000_000,
-        128_000,
-        (ADAPTIVE, NEVER, true),
-        MINIMAL_TO_MAX,
-    ),
-    claude(
-        &["claude-mythos-5-1*"],
-        1_000_000,
-        128_000,
-        (ADAPTIVE, NEVER, false),
-        MINIMAL_TO_MAX,
-    ),
-    claude(
-        &["claude-opus-5*"],
+        &["claude-opus-5", "claude-opus-5-20*"],
         1_000_000,
         128_000,
         (ADAPTIVE, DISABLED, false),
         Effort::ALL,
     ),
     claude(
-        &["claude-sonnet-5*"],
+        &["claude-sonnet-5", "claude-sonnet-5-20*"],
         1_000_000,
         128_000,
         (ADAPTIVE, NEVER, false),
@@ -500,20 +490,14 @@ const MODEL_ROWS: &[ModelRow] = &[
         (BUDGET, DISABLED, false),
         Effort::ALL,
     ),
-    gpt(&["gpt-6-astra*"], GPT_6, LOW_TO_MAX, ChatTools::No),
-    gpt(&["gpt-6.1-sol*"], GPT_6, LOW_TO_MAX, ChatTools::No),
+    gpt(&["gpt-6*"], GPT_6, LOW_TO_MAX, ChatTools::No),
     gpt(
-        &["gpt-6-sol*"],
+        &["gpt-6-sol*", "gpt-6-luna*"],
         GPT_6,
         NONE_LOW_TO_MAX,
         ChatTools::EffortNone,
     ),
-    gpt(
-        &["gpt-6-luna*"],
-        GPT_6,
-        NONE_LOW_TO_MAX,
-        ChatTools::EffortNone,
-    ),
+    gpt(&["gpt-6.1-terra*"], GPT_6, NONE_LOW_TO_MAX, ChatTools::No),
     gpt(
         &["gpt-5.4*", "gpt-5.5*", "gpt-5.6*"],
         None,
@@ -683,7 +667,6 @@ mod tests {
             assert_eq!(row(dotted), row(dashed), "{dotted}");
             assert_ne!(row(dashed), row("no-row"), "{dashed}");
         }
-        assert_eq!(row("claude-fable-5"), row("no-row"));
 
         let gpt = |model| resolve(Dialect::Responses, "https://api.openai.com/v1", model);
         assert_eq!(gpt("openai/gpt-6.1-sol"), gpt("gpt-6-1-sol"));
@@ -732,7 +715,9 @@ mod tests {
         assert_eq!(row("claude-opus-5").thinking_off, ThinkingOff::Disabled);
         assert!(!row("claude-opus-5").binding);
         assert_eq!(row("claude-sonnet-5").thinking_off, ThinkingOff::Never);
-        assert!(!row("claude-mythos-5-1").binding);
+        assert_eq!(row("claude-opus-5-20260724"), row("claude-opus-5"));
+        assert_eq!(row("claude-sonnet-5-20260630"), row("claude-sonnet-5"));
+        assert!(!row("claude-sonnet-5").binding);
         assert_eq!(row("claude-haiku-5-5").thinking_off, ThinkingOff::Disabled);
         let opus_4_7 = row("claude-opus-4-7");
         assert_eq!(
@@ -753,12 +738,44 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_model_without_a_row_of_its_own_binds_thinking() {
+        let row = |model| resolve(Dialect::Anthropic, "https://api.anthropic.com", model);
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-1",
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+            "claude-mythos-5-2",
+            "claude-opus-6",
+            "claude-next-7-20280101",
+        ] {
+            let set = row(model);
+            assert!(set.binding, "{model}");
+            assert_eq!(
+                (set.thinking, set.thinking_off, set.window),
+                (Thinking::Adaptive, ThinkingOff::Never, 1_000_000),
+                "{model}"
+            );
+            assert_eq!(set.efforts, MINIMAL_TO_MAX, "{model}");
+        }
+    }
+
+    #[test]
     fn gpt_rows() {
         let row = |model| resolve(Dialect::Responses, "https://api.openai.com/v1", model);
         assert_eq!(row("gpt-6-astra").chat_tools, ChatTools::No);
         assert_eq!(row("gpt-6-astra").efforts, LOW_TO_MAX);
         assert_eq!(row("gpt-6.1-sol").chat_tools, ChatTools::No);
         assert_eq!(row("gpt-6-sol").efforts, NONE_LOW_TO_MAX);
+        for later in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.4"] {
+            assert_eq!(row(later), row("gpt-6-astra"), "{later}");
+        }
+        assert_eq!(row("gpt-6-astra").window, 1_050_000);
+        let terra = row("gpt-6.1-terra");
+        assert_eq!(terra.efforts, NONE_LOW_TO_MAX);
+        assert_eq!(terra.chat_tools, ChatTools::No);
         assert_eq!(row("gpt-6-luna-2026").max_output, Some(128_000));
         let older = row("gpt-5.5-mini");
         assert_eq!(older.window, 128_000);
