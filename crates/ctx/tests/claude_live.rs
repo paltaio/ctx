@@ -31,12 +31,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use ctx::config::{Config, DangerousCommands, EngineConfig, EngineSettingsConfig, SandboxConfig};
 use ctx::engine::claude::{ClaudeEngine, is_uuid};
-use ctx::engine::{TurnEnd, TurnSpec, TurnUsage};
+use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnSpec, TurnUsage};
 use ctx::sandbox::{DockerDriver, SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
 use ctx::wire::{ApprovalRequested, DenialKind, Event, SessionState};
@@ -243,16 +244,66 @@ async fn thinking_turns_stream_non_empty_reasoning() {
     .await;
 }
 
+/// Runs one adapter-built turn and returns parsed events, outcome, and
+/// cumulative session totals from the stream's `result.modelUsage`.
+async fn run_turn_with_totals(
+    driver: &DockerDriver,
+    sandbox: &SandboxId,
+    engine: &dyn Engine,
+    spec: &TurnSpec,
+    extra_env: &[(String, String)],
+) -> (Vec<Event>, TurnOutcome, TurnUsage) {
+    let mut exec = engine.turn_command(spec);
+    if let ExecSpec::Sandbox { env, .. } = &mut exec {
+        env.extend(extra_env.iter().cloned());
+    }
+    let (code, stdout, stderr) =
+        tokio::time::timeout(STAGE_WAIT, common_exec::run(driver, sandbox, &exec))
+            .await
+            .expect("the turn should finish within five minutes");
+    assert_eq!(code, 0, "the engine should exit 0; stderr: {stderr}");
+    let mut parser = engine.turn_parser(spec);
+    let mut events = Vec::new();
+    for line in stdout.lines() {
+        events.extend(parser.feed_line(line));
+    }
+    let result = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .rfind(|record| record["type"] == "result")
+        .expect("the stream holds a result line");
+    let models = result["modelUsage"].as_object().unwrap().values();
+    let field = |entry: &serde_json::Value, key: &str| entry[key].as_u64().unwrap_or(0);
+    let totals = TurnUsage {
+        input_tokens: models
+            .clone()
+            .map(|m| {
+                field(m, "inputTokens")
+                    + field(m, "cacheReadInputTokens")
+                    + field(m, "cacheCreationInputTokens")
+            })
+            .sum(),
+        cached_input_tokens: models
+            .clone()
+            .filter_map(|m| m["cacheReadInputTokens"].as_u64())
+            .reduce(|a, b| a + b),
+        output_tokens: models.map(|m| field(m, "outputTokens")).sum(),
+        cost_usd: result["total_cost_usd"].as_f64(),
+    };
+    (events, parser.finish(), totals)
+}
+
 /// The reported session totals of a resumed turn include every earlier
-/// invocation of the session; the settled usage is the reported totals
-/// minus the totals the previous turn left behind.
+/// invocation of the session; the settled usage comes directly from
+/// `result.model_usage_since_last_result` without needing a stored
+/// baseline, and equals the turn's delta out of the cumulative totals.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and claude credentials"]
 async fn a_resumed_turn_settles_its_own_usage_out_of_the_session_totals() {
     with_live_session(&LiveEngine::claude(), FIRST_PROMPT, async |live| {
         let engine = ClaudeEngine::new();
         let auth = profile_env(live.state.path(), &LiveEngine::claude());
-        let (_, first) = run_turn_env(
+        let (_, first, first_totals) = run_turn_with_totals(
             &live.driver,
             &live.sandbox,
             &engine,
@@ -262,21 +313,21 @@ async fn a_resumed_turn_settles_its_own_usage_out_of_the_session_totals() {
         .await;
         assert_eq!(first.end, Some(TurnEnd::Completed), "turn 1 succeeds");
         let session = first.engine_session.expect("turn 1 names its session");
-        let baseline = first.reported_totals.expect("turn 1 reports totals");
+        assert!(
+            first.reported_totals.is_none(),
+            "per-result deltas replace stored totals on turn 1"
+        );
         assert_eq!(
             first.usage.as_ref(),
-            Some(&baseline),
+            Some(&first_totals),
             "a fresh turn is whole"
         );
 
-        let (events, second) = run_turn_env(
+        let (events, second, second_totals) = run_turn_with_totals(
             &live.driver,
             &live.sandbox,
             &engine,
-            &TurnSpec {
-                usage_baseline: Some(baseline.clone()),
-                ..turn_spec(Some(&session), SECOND_PROMPT)
-            },
+            &turn_spec(Some(&session), SECOND_PROMPT),
             &auth,
         )
         .await;
@@ -285,27 +336,30 @@ async fn a_resumed_turn_settles_its_own_usage_out_of_the_session_totals() {
             !events
                 .iter()
                 .any(|e| matches!(e, Event::Log(log) if log.level == "warn")),
-            "a resume with a baseline warns about nothing: {events:?}"
+            "a resume using per-result deltas warns about nothing: {events:?}"
         );
-        let reported = second.reported_totals.expect("turn 2 reports totals");
+        assert!(
+            second.reported_totals.is_none(),
+            "per-result deltas replace stored totals on turn 2"
+        );
         let settled = second.usage.expect("turn 2 settles usage");
         let cost = |u: &TurnUsage| u.cost_usd.expect("claude reports cost");
         eprintln!(
-            "turn 1 reported {baseline:?}; turn 2 reported {reported:?}, settled {settled:?}"
+            "turn 1 totals {first_totals:?}; turn 2 totals {second_totals:?}, settled {settled:?}"
         );
 
-        assert!(settled.input_tokens < reported.input_tokens);
-        assert!(settled.output_tokens < reported.output_tokens);
-        assert!(cost(&settled) < cost(&reported));
+        assert!(settled.input_tokens < second_totals.input_tokens);
+        assert!(settled.output_tokens < second_totals.output_tokens);
+        assert!(cost(&settled) < cost(&second_totals));
         assert_eq!(
             settled.input_tokens,
-            reported.input_tokens - baseline.input_tokens
+            second_totals.input_tokens - first_totals.input_tokens
         );
         assert_eq!(
             settled.output_tokens,
-            reported.output_tokens - baseline.output_tokens
+            second_totals.output_tokens - first_totals.output_tokens
         );
-        let diff = cost(&reported) - cost(&baseline);
+        let diff = cost(&second_totals) - cost(&first_totals);
         assert!(
             (cost(&settled) - diff).abs() < 1e-12,
             "settled cost {} != {diff}",
@@ -834,4 +888,357 @@ async fn a_forged_native_request_only_raises_an_approval_live() {
         );
     })
     .await;
+}
+
+const CRASH_CODEWORD: &str = "amber-falcon-9";
+
+const CRASH_SETUP_PROMPT: &str = "Remember this codeword for later in this session: \
+    amber-falcon-9\nDo not use any tools. Reply with exactly: noted";
+
+const CRASH_SLEEP_PROMPT: &str = "Use your Bash tool to run exactly this command: sleep 60\n\
+    After it finishes, reply with the codeword from earlier in this session verbatim.";
+
+const BG_DEV_SERVER_PROMPT: &str = "Use your Bash tool with run_in_background set to true to run \
+    exactly this command: sleep 60\nDo not wait for it to finish and do not stop it. Immediately \
+    reply with exactly: ready";
+
+/// Lists running process command lines inside the container, excluding
+/// PID 1 and the listing shell itself.
+async fn container_processes(driver: &DockerDriver, sandbox: &SandboxId) -> Vec<(u32, String)> {
+    let spec = ExecSpec::Sandbox {
+        argv: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#"for p in /proc/[0-9]*; do
+  pid=${p#/proc/}
+  [ "$pid" = "1" ] && continue
+  [ "$pid" = "$$" ] && continue
+  cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
+  [ -n "$cmd" ] && printf '%s\t%s\n' "$pid" "$cmd"
+done"#
+                .to_owned(),
+        ],
+        env: vec![],
+        cwd: None,
+        stdin: None,
+        interactive: false,
+        tty: false,
+    };
+    let (code, stdout, stderr) = common_exec::run(driver, sandbox, &spec).await;
+    assert_eq!(code, 0, "process listing failed: {stderr}");
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (pid, cmd) = line.split_once('\t')?;
+            Some((pid.parse().ok()?, cmd.to_owned()))
+        })
+        .collect()
+}
+
+/// Whether an argv0 names the claude engine binary.
+fn is_claude_process(cmd: &str) -> bool {
+    cmd.split_whitespace()
+        .next()
+        .is_some_and(|argv0| argv0 == "claude" || argv0.ends_with("/claude"))
+}
+
+/// Kills a running claude process inside the container with SIGKILL to
+/// simulate an abrupt mid-turn crash. Returns the killed pids.
+async fn kill_claude_in_container(driver: &DockerDriver, sandbox: &SandboxId) -> Vec<u32> {
+    let procs = container_processes(driver, sandbox).await;
+    let pids: Vec<u32> = procs
+        .iter()
+        .filter(|(_, cmd)| is_claude_process(cmd))
+        .map(|(pid, _)| *pid)
+        .collect();
+    assert!(
+        !pids.is_empty(),
+        "expected a running claude process to kill; saw: {procs:?}"
+    );
+    let mut argv = vec!["kill".to_owned(), "-9".to_owned()];
+    argv.extend(pids.iter().map(ToString::to_string));
+    let spec = ExecSpec::Sandbox {
+        argv,
+        env: vec![],
+        cwd: None,
+        stdin: None,
+        interactive: false,
+        tty: false,
+    };
+    let (code, _, stderr) = common_exec::run(driver, sandbox, &spec).await;
+    assert_eq!(code, 0, "kill -9 on claude failed: {stderr}");
+    pids
+}
+
+/// Polls `/proc` in the container until both `sleep 60` and a `claude`
+/// process are running together.
+async fn wait_for_sleep_and_claude(driver: &DockerDriver, sandbox: &SandboxId, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let procs = container_processes(driver, sandbox).await;
+        let sleeping = procs.iter().any(|(_, cmd)| cmd.contains("sleep 60"));
+        let has_claude = procs.iter().any(|(_, cmd)| is_claude_process(cmd));
+        if sleeping && has_claude {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sleep 60 and claude never appeared together in the container; saw: {procs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Copies every raw turn file for a session into `CTX_LIVE_CAPTURE_DIR`
+/// under `prefix` when set, logging I/O errors instead of panicking.
+fn capture_all_raw(state_dir: &Path, sid: &str, prefix: &str) {
+    let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR") else {
+        return;
+    };
+    let capture = PathBuf::from(capture);
+    if let Err(err) = fs::create_dir_all(&capture) {
+        eprintln!("failed to create capture dir {}: {err}", capture.display());
+        return;
+    }
+    let raw = state_dir.join("sessions").join(sid).join("raw");
+    let entries = match fs::read_dir(&raw) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("failed to read raw dir {}: {err}", raw.display());
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("failed to read raw dir entry in {}: {err}", raw.display());
+                continue;
+            }
+        };
+        let dst = capture.join(format!("{prefix}-{}", entry.file_name().to_string_lossy()));
+        if let Err(err) = fs::copy(entry.path(), &dst) {
+            eprintln!(
+                "failed to copy {} to {}: {err}",
+                entry.path().display(),
+                dst.display()
+            );
+        }
+    }
+    eprintln!("raw streams copied to {}", capture.display());
+}
+
+/// Verifies no `sleep` or `claude` process remains running inside the
+/// container after a turn ends.
+async fn assert_no_leftover_processes(driver: &DockerDriver, sandbox: &SandboxId) {
+    let leftovers: Vec<_> = container_processes(driver, sandbox)
+        .await
+        .into_iter()
+        .filter(|(_, cmd)| cmd.contains("sleep") || is_claude_process(cmd))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no sleep or claude process may survive turn teardown: {leftovers:?}"
+    );
+}
+
+/// Verifies the killed turn emitted `engine.died`, retried with one
+/// continuation nudge, and recalled the first turn's codeword.
+fn assert_crash_retry_events(events: &[Event], turns_before: usize) {
+    assert!(
+        completions(events) >= 2,
+        "the session should complete after the nudge retry: {events:#?}"
+    );
+    let deaths = events
+        .iter()
+        .filter(|e| matches!(e, Event::EngineDied(d) if d.agent_id == "a1"))
+        .count();
+    assert_eq!(
+        deaths, 1,
+        "one engine.died for the killed turn: {events:#?}"
+    );
+    let new_turns: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TurnStarted(t) if t.agent_id == "a1" => Some(t),
+            _ => None,
+        })
+        .skip(turns_before)
+        .collect();
+    assert_eq!(
+        new_turns.len(),
+        2,
+        "killed turn plus one nudge turn should add 2 TurnStarted events: {events:#?}"
+    );
+    assert!(
+        !new_turns[0].nudge,
+        "the killed turn should not be a nudge turn: {:?}",
+        new_turns[0]
+    );
+    assert!(
+        new_turns[1].nudge,
+        "the retry turn should be a continuation nudge: {:?}",
+        new_turns[1]
+    );
+    let answer = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.clone()),
+            _ => None,
+        })
+        .expect("the completed session leaves a session.result");
+    assert!(
+        answer.contains(CRASH_CODEWORD),
+        "the resumed nudge turn recalls the codeword: {answer:?}"
+    );
+    eprintln!("crash retry ok: answer {answer:?}");
+}
+
+/// Turn 1 establishes a codeword and finishes; turn 2 runs `sleep 60`
+/// and has its claude process killed mid-turn with SIGKILL. ctx emits
+/// `engine.died`, retries with one continuation nudge, recalls the
+/// codeword in the final answer, and leaves no surviving `sleep` or
+/// `claude` process in the container.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_killed_claude_turn_retries_with_nudge_and_keeps_history() {
+    build_test_image().await;
+    let engine = LiveEngine::claude();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+    let ctx = live_ctx(&state_dir, None).await;
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: "claude".to_owned(),
+            model: Some(claude_model().to_owned()),
+            prompt: CRASH_SETUP_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live claude crash-retry session {sid} created");
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
+        let turns_before = events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == "a1"))
+            .count();
+        assert_eq!(turns_before, 1, "turn 1 ran one turn: {events:#?}");
+
+        let sandbox = ctx
+            .registry()
+            .binding(&sid)
+            .expect("the running session should have a bound sandbox");
+        sess.send(CRASH_SLEEP_PROMPT).await.unwrap();
+        wait_for_sleep_and_claude(&driver, &sandbox, STAGE_WAIT).await;
+
+        let killed_pids = kill_claude_in_container(&driver, &sandbox).await;
+        eprintln!("killed claude pids {killed_pids:?} mid-turn");
+
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completions(events) >= 2
+                || events
+                    .iter()
+                    .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed))
+        })
+        .await;
+        assert_crash_retry_events(&events, turns_before);
+        assert_no_leftover_processes(&driver, &sandbox).await;
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    capture_all_raw(&state_dir, &sid, "crash-retry");
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// A turn that starts a background shell command (`sleep 60` via `Bash`
+/// with `run_in_background: true`) and answers immediately settles as
+/// `completed` after the background grace window, logs the stopped
+/// command count at level `info`, emits no `engine.died`, and leaves no
+/// surviving `sleep` or `claude` process in the container.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_background_dev_server_settles_completed_without_engine_died() {
+    build_test_image().await;
+    let engine = LiveEngine::claude();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+    let ctx = live_ctx(&state_dir, None).await;
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: "claude".to_owned(),
+            model: Some(claude_model().to_owned()),
+            prompt: BG_DEV_SERVER_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live claude bg-dev-server session {sid} created");
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&reads, &sid, STAGE_WAIT, session_over).await;
+        assert_eq!(completions(&events), 1, "the turn completes: {events:#?}");
+        let deaths = events
+            .iter()
+            .filter(|e| matches!(e, Event::EngineDied(_)))
+            .count();
+        assert_eq!(
+            deaths, 0,
+            "no engine.died on a settled background turn: {events:#?}"
+        );
+        let stopped_log = events.iter().find_map(|e| match e {
+            Event::Log(log)
+                if log.level == "info" && log.message.contains("commands stopped with it:") =>
+            {
+                Some(log.message.as_str())
+            }
+            _ => None,
+        });
+        assert!(
+            stopped_log.is_some(),
+            "expected info log naming stopped background commands: {events:#?}"
+        );
+        let answer = events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                Event::SessionResult(r) => Some(r.text.as_str()),
+                _ => None,
+            })
+            .expect("the completed session leaves a session.result");
+        eprintln!(
+            "bg dev server ok: log={:?}, answer={answer:?}",
+            stopped_log.unwrap()
+        );
+
+        let sandbox = ctx
+            .registry()
+            .binding(&sid)
+            .expect("the settled session should still hold its sandbox before kill");
+        assert_no_leftover_processes(&driver, &sandbox).await;
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    capture_all_raw(&state_dir, &sid, "bg-dev-server");
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
 }

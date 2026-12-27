@@ -128,7 +128,10 @@ async fn a_live_login_prompts_a_claude_url_and_cancel_removes_the_sandbox() {
         .expect("a prompt in time")
         .expect("a prompt");
     let url = prompt.url.expect("the prompt carries the login url");
-    assert!(url.contains("claude.com"), "unexpected login url: {url}");
+    assert!(
+        url.contains("claude.ai") || url.contains("claude.com"),
+        "unexpected login url: {url}"
+    );
 
     cancel.cancel();
     let result = timeout(WAIT, task).await.expect("timely teardown").unwrap();
@@ -197,7 +200,10 @@ async fn c_live_claude_rejected_code_fails_the_login_without_credentials() {
         .expect("a prompt in time")
         .expect("a prompt");
     let url = prompt.url.expect("the prompt carries the login url");
-    assert!(url.contains("claude.com"), "unexpected login url: {url}");
+    assert!(
+        url.contains("claude.ai") || url.contains("claude.com"),
+        "unexpected login url: {url}"
+    );
 
     input_tx
         .send("bogus-test-code-1234567890#deadbeef".to_owned())
@@ -216,7 +222,7 @@ async fn c_live_claude_rejected_code_fails_the_login_without_credentials() {
     // transport-level detail (ECONNRESET, a dead proxy hop) means the
     // egress path itself is broken.
     assert!(
-        message.contains("status code 400"),
+        message.contains("That code wasn't accepted") || message.contains("status code 400"),
         "expected the upstream rejection, got a transport failure: {message}"
     );
     assert!(

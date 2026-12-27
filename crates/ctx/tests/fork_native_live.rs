@@ -366,9 +366,9 @@ async fn a_native_fork_resumes_the_planted_transcript_carry_free() {
 }
 
 /// A native fork resumes a planted copy of the parent's conversation,
-/// so its first turn reports the parent's session totals plus its own
-/// request; the parent's totals at the anchor ride the fork as the
-/// baseline and the settled usage covers the fork's turn only.
+/// so its first turn's cumulative `modelUsage` includes the parent's
+/// session totals plus its own request; per-result deltas settle the
+/// fork's turn only without storing a baseline on the anchor.
 #[tokio::test]
 #[ignore = "requires the local docker daemon plus claude credentials"]
 async fn a_native_forks_first_turn_settles_its_own_usage_only() {
@@ -390,15 +390,11 @@ async fn a_native_forks_first_turn_settles_its_own_usage_only() {
 
     let outcome = AssertUnwindSafe(async {
         let anchors = settle_two_turns(&ctx, &reads, &parent, &bound).await;
-        let parent_totals = anchors[1]
-            .usage_baseline
-            .clone()
-            .expect("the native anchor carries the parent's session totals");
-        assert_eq!(
-            parent_totals,
-            raw_reported_totals(&state_dir, &parent_sid),
-            "the anchor holds the totals the parent's last result reported"
+        assert!(
+            anchors[1].usage_baseline.is_none(),
+            "claude per-result deltas replace stored anchor baselines"
         );
+        let parent_totals = raw_reported_totals(&state_dir, &parent_sid);
 
         let fork = ctx
             .fork_session(ForkSpec {

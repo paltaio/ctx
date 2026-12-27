@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
+use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
@@ -62,8 +63,8 @@ mod common_shim;
 use common_exec::run;
 use common_image::TEST_TAG;
 use common_live::{
-    CLAUDE_MODEL, CODEX_MODEL, LiveEngine, bridge_wait_exec, build_test_image, create_sandbox,
-    profile_env, run_turn, run_turn_env, seed_state, wait_until, with_live_session,
+    CLAUDE_MODEL, CODEX_MODEL, LiveEngine, bridge_wait_exec, build_test_image, claude_model,
+    create_sandbox, profile_env, run_turn, run_turn_env, seed_state, wait_until, with_live_session,
 };
 use common_shim::BRIDGE_PROXY_URL;
 
@@ -185,6 +186,208 @@ async fn a_claude_turn_writes_its_transcript_through_the_shadow_home() {
         );
     })
     .await;
+}
+
+/// The `*.jsonl` transcript files under a directory tree.
+fn claude_transcripts(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(claude_transcripts(&path));
+        } else if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().ends_with(".jsonl"))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// Whether a file name is claude session state: a transcript or history
+/// jsonl file.
+fn is_claude_state(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+}
+
+/// Verifies two concurrent claude sessions wrote isolated transcripts
+/// under their own session dirs, kept every shadow symlink intact, and
+/// leaked no session state into the shared profile dir.
+fn assert_isolated_claude_sessions(
+    state_dir: &Path,
+    profile_dir: &Path,
+    reads: &FsStore,
+    first_sid: &str,
+    second_sid: &str,
+) {
+    let engine = ClaudeEngine::new();
+    assert_shadow_resolves(&engine, state_dir, first_sid, profile_dir);
+    assert_shadow_resolves(&engine, state_dir, second_sid, profile_dir);
+
+    let first_projects = state_dir
+        .join("sessions")
+        .join(first_sid)
+        .join("engine/claude/projects");
+    let second_projects = state_dir
+        .join("sessions")
+        .join(second_sid)
+        .join("engine/claude/projects");
+
+    let first_files = claude_transcripts(&first_projects);
+    let second_files = claude_transcripts(&second_projects);
+    assert!(
+        !first_files.is_empty(),
+        "first session transcript should land under {}",
+        first_projects.display()
+    );
+    assert!(
+        !second_files.is_empty(),
+        "second session transcript should land under {}",
+        second_projects.display()
+    );
+
+    let first_names: BTreeSet<String> = first_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let second_names: BTreeSet<String> = second_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        first_names.is_disjoint(&second_names),
+        "transcript ids must not cross sessions: first={first_names:?}, second={second_names:?}"
+    );
+
+    let first_session = reads.read_meta(first_sid).unwrap().agents["a1"]
+        .engine_sessions
+        .get("claude")
+        .cloned()
+        .expect("first session records a claude session id");
+    let second_session = reads.read_meta(second_sid).unwrap().agents["a1"]
+        .engine_sessions
+        .get("claude")
+        .cloned()
+        .expect("second session records a claude session id");
+    assert_ne!(
+        first_session, second_session,
+        "claude session ids must be distinct"
+    );
+    assert!(
+        first_names.iter().any(|n| n.contains(&first_session))
+            && !first_names.iter().any(|n| n.contains(&second_session)),
+        "first transcript matches only first id: {first_names:?} vs {first_session}/{second_session}"
+    );
+    assert!(
+        second_names.iter().any(|n| n.contains(&second_session))
+            && !second_names.iter().any(|n| n.contains(&first_session)),
+        "second transcript matches only second id: {second_names:?} vs {first_session}/{second_session}"
+    );
+
+    let leaked = real_session_state(profile_dir, &is_claude_state);
+    assert!(
+        leaked.is_empty(),
+        "shared profile dir carries no session state: {leaked:?}"
+    );
+    eprintln!(
+        "shared claude profile entries: {:?}",
+        profile_entries(profile_dir)
+    );
+}
+
+/// Two concurrent claude sessions sharing one profile: both complete,
+/// each writes its transcript under its own session engine dir with no
+/// crossed session ids, all shadow symlinks (including `debug`, `plans`,
+/// `plugins`, and `rm-guard`) stay intact, and no session state leaks
+/// into the shared profile dir.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn two_claude_sessions_share_one_profile_without_crossing_state() {
+    build_test_image().await;
+    let live_engine = LiveEngine::claude();
+    let (state, profile_dir) = seed_state(&live_engine).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let first_spec = SessionSpec {
+        engine: "claude".to_owned(),
+        model: Some(claude_model().to_owned()),
+        prompt: "Do not use any tools. Reply with exactly: first-ok".to_owned(),
+        profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    };
+    let second_spec = SessionSpec {
+        engine: "claude".to_owned(),
+        model: Some(claude_model().to_owned()),
+        prompt: "Do not use any tools. Reply with exactly: second-ok".to_owned(),
+        profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    };
+
+    let (first_sess, second_sess) = create_session_pair(&ctx, first_spec, second_spec)
+        .await
+        .expect("both concurrent claude sessions should start");
+    let first_sid = first_sess.id().to_owned();
+    let second_sid = second_sess.id().to_owned();
+    eprintln!("concurrent claude sessions created: first={first_sid}, second={second_sid}");
+
+    let wait = Duration::from_mins(5);
+    let done = |events: &[Event]| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::SessionState(s)
+                    if s.state == SessionState::Completed || s.state == SessionState::Failed
+            )
+        })
+    };
+
+    let outcome = AssertUnwindSafe(async {
+        let (first_events, second_events) = tokio::join!(
+            wait_until(&reads, &first_sid, wait, done),
+            wait_until(&reads, &second_sid, wait, done),
+        );
+        assert!(
+            first_events
+                .iter()
+                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
+            "first session should complete: {first_events:#?}"
+        );
+        assert!(
+            second_events
+                .iter()
+                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
+            "second session should complete: {second_events:#?}"
+        );
+        assert_isolated_claude_sessions(&state_dir, &profile_dir, &reads, &first_sid, &second_sid);
+    })
+    .catch_unwind()
+    .await;
+
+    let (killed_first, killed_second) = tokio::join!(first_sess.kill(), second_sess.kill());
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed_first.expect("first sandbox should be destroyed");
+    killed_second.expect("second sandbox should be destroyed");
 }
 
 fn codex_turn_spec(prompt: &str) -> TurnSpec {

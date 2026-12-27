@@ -1836,7 +1836,7 @@ fn finishes(events: &[Event]) -> Vec<&ToolFinished> {
 /// Parses a denial capture and checks the shape every one shares: the
 /// `Bash` call starts, is denied, and still finishes failed, with one
 /// `tool.denied` naming the call and its command. Returns the denial.
-fn single_denial(name: &str) -> ToolDenied {
+fn single_denial(name: &str, expected_command: &str) -> ToolDenied {
     let (events, outcome) = parse_fixture(name);
     let types: Vec<&str> = events.iter().map(Event::wire_type).collect();
     assert_eq!(
@@ -1848,7 +1848,7 @@ fn single_denial(name: &str) -> ToolDenied {
     };
     assert_eq!(denied.call_id.as_deref(), Some("toolu_<1>"));
     assert_eq!(denied.tool.as_deref(), Some("bash"));
-    assert_eq!(denied.command.as_deref(), Some(r#"rm -rf "$D"/*"#));
+    assert_eq!(denied.command.as_deref(), Some(expected_command));
     let [finished] = finishes(&events)[..] else {
         panic!("one finish: {events:?}");
     };
@@ -1859,14 +1859,15 @@ fn single_denial(name: &str) -> ToolDenied {
     denied.clone()
 }
 
-// The `dangerous-rm-*` and `classifier-interrupted` fixtures are live
-// captures from claude 2.1.286 on claude-sonnet-5-5 (2026-10-05),
+// The `dangerous-rm-*` fixtures are live captures from claude 2.1.358
+// on claude-sonnet-5-5 (2026-12-27), and `classifier-interrupted` is a
+// live capture from claude 2.1.286 on claude-sonnet-5-5 (2026-10-05),
 // trimmed to the lines the parser maps; ids, session ids, and paths are
 // placeholders.
 
 #[test]
 fn a_dont_ask_denial_maps_to_a_rule_denial() {
-    let denied = single_denial("dangerous-rm-dontask.jsonl");
+    let denied = single_denial("dangerous-rm-dontask.jsonl", "rm -rf /workspace/*");
     assert_eq!(denied.kind, DenialKind::Rule);
     assert!(
         denied
@@ -1879,20 +1880,23 @@ fn a_dont_ask_denial_maps_to_a_rule_denial() {
 
 #[test]
 fn a_safety_check_denial_maps_to_safety_with_the_decision_reason() {
-    let denied = single_denial("dangerous-rm-safety-check.jsonl");
+    let denied = single_denial("dangerous-rm-safety-check.jsonl", r#"rm -rf "$D"/*"#);
     assert_eq!(denied.kind, DenialKind::Safety);
     assert_eq!(
         denied.reason,
-        r#"Dangerous rm operation on possibly-empty variable path: "$D"/* in `rm -rf "$D"/*` (rewrite it as "${D:?}"/* or use a literal path)"#,
+        r#"Dangerous rm operation on possibly-empty variable path: "$D"/* (empty variable can remove everything) in `rm -rf "$D"/*` (rewrite it as "${D:?}"/* or use a literal path)"#,
         "decision_reason wins over message"
     );
 }
 
 #[test]
 fn a_hook_denial_maps_to_approval() {
-    let denied = single_denial("dangerous-rm-hook.jsonl");
+    let denied = single_denial("dangerous-rm-hook.jsonl", "rm -rf /workspace/*");
     assert_eq!(denied.kind, DenialKind::Approval);
-    assert_eq!(denied.reason, "probe hook denied this call");
+    assert_eq!(
+        denied.reason,
+        "[ctx] the operator denied this command: keep the dummies"
+    );
 }
 
 #[test]
