@@ -27,7 +27,11 @@
 //! are copied as opaque bytes and env keys land only in the profile's
 //! host-side env file; their contents are never read or printed.
 
-#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
 #![expect(
     clippy::print_stderr,
     reason = "build progress and probe observations go to the test log"
@@ -39,6 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::egress::proxy::EgressProxy;
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
@@ -153,7 +158,9 @@ async fn wire(engine: &LiveEngine) -> LiveRig {
         "claude" => manager.register_engine(Arc::new(ClaudeEngine::new())),
         "codex" => manager.register_engine(Arc::new(CodexEngine::new())),
         "grok" => manager.register_engine(Arc::new(GrokEngine::new())),
-        _ => manager.register_engine(Arc::new(OpencodeEngine::new())),
+        "antigravity" => manager.register_engine(Arc::new(AntigravityEngine::new())),
+        "opencode" => manager.register_engine(Arc::new(OpencodeEngine::new())),
+        other => panic!("no adapter {other}"),
     }
     let harness = Arc::new(HarnessServer::new(
         Arc::clone(&manager),
@@ -213,7 +220,7 @@ async fn prologue_drives_ask_and_result(engine: LiveEngine) {
         .create_session(SessionCreate {
             engine: engine.id.to_owned(),
             model: Some(engine.model.to_owned()),
-            effort: matches!(engine.id, "codex" | "grok").then(|| "low".to_owned()),
+            effort: matches!(engine.id, "codex" | "grok" | "antigravity").then(|| "low".to_owned()),
             prompt: prompt.to_owned(),
             profiles: profile_map.clone(),
             env: BTreeMap::new(),

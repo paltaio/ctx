@@ -2,31 +2,36 @@
 //! atomic publish protocol, checksum verification, corrupt-entry
 //! replacement, concurrent fetchers, the codex and opencode tarball
 //! paths, codex's companion code-mode host, grok's pinned-checksum bare
-//! binary, and the faults the mock channels inject.
+//! binary, antigravity's pinned release, and the faults the mock
+//! channels inject.
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
-use std::fmt::Write as _;
+use std::assert_matches;
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ctx::image::cache::{BinaryCache, FetchError};
+use ctx::image::cache::{ANTIGRAVITY_PIN, BinaryCache, FetchError};
 use ctx::wire::ErrorCode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+#[path = "common/archive.rs"]
+mod common_archive;
 #[path = "common/http.rs"]
 #[expect(dead_code, reason = "this binary uses only the release origins")]
 mod common_http;
+use common_archive::{sha256_hex, tar_gz};
 use common_http::{
-    Fault, ReleaseAsset, Until, codex_release_origin, grok_release_origin, opencode_release_origin,
-    release_origin,
+    Fault, Origin, ReleaseAsset, Until, antigravity_release_origin, codex_release_origin,
+    grok_release_origin, opencode_release_origin, release_origin,
 };
 
 const VERSION: &str = "9.9.9";
@@ -39,6 +44,10 @@ const CODEX_HOST: &str = "codex-code-mode-host";
 
 const OPENCODE_ASSET: &str = "opencode-linux-x64.tar.gz";
 const OPENCODE_ENTRY: &str = "opencode";
+
+/// The build the pinned antigravity release is published under.
+const ANTIGRAVITY_EXECUTION_ID: &str = "4620199824064512";
+const ANTIGRAVITY_ENTRY: &str = "antigravity";
 
 fn fake_binary() -> Vec<u8> {
     b"#!/bin/sh\necho fake-claude\n".to_vec()
@@ -60,34 +69,12 @@ fn grok_binary() -> Vec<u8> {
     b"#!/bin/sh\necho fake-grok\n".to_vec()
 }
 
-/// A gzipped tarball holding the given entries at mode 0755.
-fn tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let mut builder = tar::Builder::new(gz);
-    for (name, contents) in entries {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(contents.len() as u64);
-        header.set_mode(0o755);
-        builder.append_data(&mut header, name, *contents).unwrap();
-    }
-    builder.into_inner().unwrap().finish().unwrap()
-}
-
 fn dotfiles(dir: &Path) -> Vec<String> {
     fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.starts_with('.'))
         .collect()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
-    let mut out = String::new();
-    for b in digest.as_ref() {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
 }
 
 fn cache_against(state: &Path, base_url: &str) -> BinaryCache {
@@ -693,6 +680,191 @@ async fn a_grok_version_without_an_upstream_release_is_not_found() {
     let err = cache.ensure("grok", "0.0.0", |_| {}).await.unwrap_err();
     assert!(matches!(err, FetchError::VersionNotFound { .. }), "{err:?}");
     assert_eq!(err.wire_code(), ErrorCode::NotFound);
+}
+
+/// A mock channel serving `archive` as the pinned antigravity release.
+async fn antigravity_origin(archive: Vec<u8>) -> (Origin, Arc<AtomicUsize>) {
+    antigravity_release_origin(ANTIGRAVITY_PIN, ANTIGRAVITY_EXECUTION_ID, archive).await
+}
+
+/// A cache reading the channel at `base`, its release pinned to the
+/// archive with the given checksum.
+fn antigravity_cache(state: &Path, base: &str, checksum: &str) -> BinaryCache {
+    BinaryCache::new(state)
+        .with_base_url("antigravity", base)
+        .with_checksum("antigravity", checksum)
+}
+
+#[tokio::test]
+async fn an_antigravity_fetch_publishes_the_binary_against_the_pinned_checksum() {
+    let binary = b"#!/bin/sh\necho fake-antigravity\n".to_vec();
+    let archive = tar_gz(&[(ANTIGRAVITY_ENTRY, &binary)]);
+    let digest = sha256_hex(&archive);
+    let (base, downloads) = antigravity_origin(archive).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = antigravity_cache(state.path(), &base, &digest);
+
+    let dir = cache
+        .ensure("antigravity", ANTIGRAVITY_PIN, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        dir,
+        state
+            .path()
+            .join("image/bin/antigravity")
+            .join(ANTIGRAVITY_PIN)
+    );
+    assert!(cache.valid("antigravity", ANTIGRAVITY_PIN).await);
+    let published = cache.binary_path("antigravity", ANTIGRAVITY_PIN);
+    assert_eq!(fs::read(&published).unwrap(), binary);
+    let mode = fs::metadata(&published).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755, "the published binary is executable");
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("meta.json")).unwrap()).unwrap();
+    assert_eq!(record["checksum"], digest);
+    assert!(record.get("companions").is_none(), "{record}");
+    let leftovers = dotfiles(&dir);
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+    cache
+        .ensure("antigravity", ANTIGRAVITY_PIN, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(downloads.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn an_antigravity_checksum_mismatch_publishes_nothing() {
+    let archive = tar_gz(&[(ANTIGRAVITY_ENTRY, b"bin")]);
+    let (base, _) = antigravity_origin(archive).await;
+    let state = tempfile::tempdir().unwrap();
+    // The built-in checksum, which no mock archive matches.
+    let cache = BinaryCache::new(state.path()).with_base_url("antigravity", &base);
+
+    let err = cache
+        .ensure("antigravity", ANTIGRAVITY_PIN, |_| {})
+        .await
+        .unwrap_err();
+    assert_matches!(
+        &err,
+        FetchError::Checksum { expected, .. }
+            if expected == "67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Engine);
+    let dir = cache.version_dir("antigravity", ANTIGRAVITY_PIN);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn an_antigravity_release_gone_from_the_channel_is_not_found() {
+    let archive = tar_gz(&[(ANTIGRAVITY_ENTRY, b"bin")]);
+    // The version exists under another build only.
+    let (base, _) = antigravity_release_origin(ANTIGRAVITY_PIN, "1", archive).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = BinaryCache::new(state.path()).with_base_url("antigravity", &base);
+
+    let err = cache
+        .ensure("antigravity", ANTIGRAVITY_PIN, |_| {})
+        .await
+        .unwrap_err();
+    assert_matches!(err, FetchError::VersionNotFound { .. });
+    assert_eq!(err.wire_code(), ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn an_antigravity_version_other_than_the_pin_is_refused_without_a_request() {
+    let archive = tar_gz(&[(ANTIGRAVITY_ENTRY, b"bin")]);
+    let digest = sha256_hex(&archive);
+    let (base, downloads) = antigravity_origin(archive).await;
+    let state = tempfile::tempdir().unwrap();
+    let cache = antigravity_cache(state.path(), &base, &digest);
+
+    let err = cache
+        .ensure("antigravity", "1.6.5", |_| {})
+        .await
+        .unwrap_err();
+    assert_matches!(err, FetchError::Unverifiable { .. });
+    assert_eq!(err.wire_code(), ErrorCode::Invalid);
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "engine antigravity 1.6.5 cannot be verified: only the pinned version \
+             {ANTIGRAVITY_PIN} can be"
+        )
+    );
+    assert_eq!(downloads.load(Ordering::Relaxed), 0);
+    assert!(!cache.version_dir("antigravity", "1.6.5").exists());
+}
+
+/// Whether a fetch failed the way a case expects.
+type Rejects = fn(&FetchError) -> bool;
+
+#[tokio::test]
+async fn antigravity_fetch_rejects_a_bad_archive() {
+    // Random bytes, so the archive is as long as the binary and each cut
+    // falls inside its data.
+    let mut binary = vec![0; 200_000];
+    getrandom::fill(&mut binary).unwrap();
+    let archive = tar_gz(&[(ANTIGRAVITY_ENTRY, &binary)]);
+    let half = archive.len() / 2;
+    let mut tarball = Vec::new();
+    flate2::read::GzDecoder::new(archive.as_slice())
+        .read_to_end(&mut tarball)
+        .unwrap();
+    let mut short_tar = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    short_tar.write_all(&tarball[..tarball.len() / 2]).unwrap();
+
+    let download: Rejects = |e| matches!(e, FetchError::Download { .. });
+    let checksum: Rejects = |e| matches!(e, FetchError::Checksum { .. });
+    let unpack: Rejects = |e| matches!(e, FetchError::Archive { .. });
+    let whole = || archive.clone();
+    // What the channel serves, the fault on the way, and the failure. The
+    // truncated archives carry a matching checksum, so only unpacking can
+    // reject them.
+    let cases: [(&str, Vec<u8>, Option<Fault>, Rejects); 6] = [
+        ("cut at once", whole(), Some(Fault::Cut(0)), download),
+        ("cut halfway", whole(), Some(Fault::Cut(half)), download),
+        ("altered", whole(), Some(Fault::Alter), checksum),
+        ("truncated gzip", archive[..half].to_vec(), None, unpack),
+        ("truncated tar", short_tar.finish().unwrap(), None, unpack),
+        ("empty", Vec::new(), None, unpack),
+    ];
+    let (good, _) = antigravity_origin(whole()).await;
+    for (name, served, fault, rejected) in cases {
+        let state = tempfile::tempdir().unwrap();
+        let digest = sha256_hex(&served);
+        let (base, _) = antigravity_origin(served).await;
+        let faulty = fault.is_some();
+        base.inject("/cli_linux_x64.tar.gz", fault);
+        let cache = antigravity_cache(state.path(), &base, &digest);
+
+        let err = cache
+            .ensure("antigravity", ANTIGRAVITY_PIN, |_| {})
+            .await
+            .unwrap_err();
+        assert!(rejected(&err), "{name}: {err:?}");
+        assert_eq!(err.wire_code(), ErrorCode::Engine, "{name}");
+        assert!(!cache.valid("antigravity", ANTIGRAVITY_PIN).await, "{name}");
+        let dir = cache.version_dir("antigravity", ANTIGRAVITY_PIN);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "{name}: leftovers");
+        base.assert_faults_used();
+
+        // The same channel serves the archive whole the next time; one
+        // that only has a broken archive is replaced.
+        let cache = if faulty {
+            cache
+        } else {
+            antigravity_cache(state.path(), &good, &sha256_hex(&archive))
+        };
+        cache
+            .ensure("antigravity", ANTIGRAVITY_PIN, |_| {})
+            .await
+            .unwrap();
+        assert!(cache.valid("antigravity", ANTIGRAVITY_PIN).await, "{name}");
+        let published = cache.binary_path("antigravity", ANTIGRAVITY_PIN);
+        assert!(fs::read(published).unwrap() == binary, "{name}");
+    }
 }
 
 #[tokio::test]

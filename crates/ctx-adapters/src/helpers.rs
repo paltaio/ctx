@@ -1,5 +1,5 @@
 //! Helpers used by more than one adapter: JSON-RPC frames, terminal
-//! output lines, per-turn usage, and dates.
+//! output lines, per-turn usage, tool names, and dates.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -90,6 +90,46 @@ pub(crate) fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// Parses an RFC 3339 UTC `Z` instant with an optional fractional
+/// part (`2027-01-02T03:04:05.123456789Z`) to unix seconds. The value
+/// is engine-written, so the parse checks field ranges but trusts the
+/// rest: the fraction is dropped unexamined and a calendar-impossible
+/// day still converts. An unreadable expiry reads as not lapsed, like
+/// an undecodable JWT claim in the codex file.
+pub(crate) fn rfc3339_secs(value: &str) -> Option<i64> {
+    let value = value.strip_suffix('Z')?;
+    let (date, time) = value.split_once('T')?;
+    let time = time.split_once('.').map_or(time, |(whole, _)| whole);
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some()
+        || time_parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Whether a deny entry is a bare tool name: `[A-Za-z][A-Za-z0-9_]*`.
+pub(crate) fn is_bare_tool_name(entry: &str) -> bool {
+    let mut chars = entry.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// One turn's usage from the session's reported totals and the totals

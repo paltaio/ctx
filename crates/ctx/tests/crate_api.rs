@@ -5,6 +5,7 @@
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -15,11 +16,11 @@ use ctx::config::{Config, DangerousCommands, EngineConfig, EngineSettingsConfig}
 use ctx::engine::fake::FakeEngine;
 use ctx::engine::{ExecSpec, now_unix_ms};
 use ctx::harness::AnswerError;
-use ctx::image::cache::FetchError;
+use ctx::image::cache::{ANTIGRAVITY_PIN, FetchError};
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::session::{IdleReaper, ReaperConfig, SessionError};
 use ctx::store::{FsStore, SessionMeta, Store};
-use ctx::wire::{DenialKind, ErrorCode, Event, Log, SessionState, ToolSpec};
+use ctx::wire::{DenialKind, ErrorCode, Event, Log, SessionState, ToolSpec, error_chain};
 use ctx::{Ctx, CtxError, EventStream, SessionSpec};
 use serde_json::{Value, json};
 
@@ -996,6 +997,34 @@ fn grok_config(dir: &Path, default_model: Option<&str>) -> Config {
     config
 }
 
+/// A spec on the built-in antigravity engine.
+fn antigravity_spec(prompt: &str, model: Option<&str>) -> SessionSpec {
+    SessionSpec {
+        engine: "antigravity".to_owned(),
+        model: model.map(str::to_owned),
+        effort: None,
+        prompt: prompt.to_owned(),
+        profiles: BTreeMap::from([("antigravity".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    }
+}
+
+/// A config with the built-in antigravity pin in the cache, an optional
+/// default model and an optional version override.
+fn antigravity_config(dir: &Path, default_model: Option<&str>, version: Option<&str>) -> Config {
+    seed_engine_cache(dir, "antigravity", ANTIGRAVITY_PIN, &[]);
+    let mut config = config(dir);
+    config.engines.insert(
+        "antigravity".to_owned(),
+        ctx::config::EngineConfig {
+            default_model: default_model.map(str::to_owned),
+            version: version.map(str::to_owned),
+            ..ctx::config::EngineConfig::default()
+        },
+    );
+    config
+}
+
 async fn build_engine_ctx(config: Config, driver: &Arc<FakeDriver>) -> Ctx {
     Ctx::builder()
         .config(config)
@@ -1176,6 +1205,84 @@ async fn a_grok_session_without_any_model_fails_as_no_model() {
     );
 }
 
+#[tokio::test]
+async fn antigravity_sessions_resolve_the_configured_default_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let config = antigravity_config(dir.path(), Some("gemini-3.6-flash"), Some(ANTIGRAVITY_PIN));
+    let ctx = build_engine_ctx(config, &driver).await;
+
+    let sess = ctx
+        .create_session(antigravity_spec("use the default", None))
+        .await
+        .unwrap();
+    let started = root_started(&sess).await;
+    assert_eq!(started.engine, "antigravity");
+    assert_eq!(started.model.as_deref(), Some("gemini-3.6-flash"));
+
+    // An explicit model beats the configured default.
+    let sess = ctx
+        .create_session(antigravity_spec("override the model", Some("gemini-4")))
+        .await
+        .unwrap();
+    assert_eq!(root_started(&sess).await.model.as_deref(), Some("gemini-4"));
+}
+
+#[tokio::test]
+async fn an_antigravity_session_without_any_model_fails_as_no_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let ctx = build_engine_ctx(config(dir.path()), &driver).await;
+
+    let err = ctx
+        .create_session(antigravity_spec("no model anywhere", None))
+        .await
+        .err()
+        .unwrap();
+    assert_matches!(
+        &err,
+        CtxError::Session(SessionError::NoModel { engine }) if engine == "antigravity"
+    );
+}
+
+#[tokio::test]
+async fn an_antigravity_version_other_than_the_pin_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+
+    // Below the pin the config is refused, above it the session create.
+    let old = antigravity_config(dir.path(), None, Some("1.6.2"));
+    let err = Ctx::builder()
+        .config(old)
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .err()
+        .unwrap();
+    assert_matches!(
+        &err,
+        CtxError::Config { detail }
+            if detail.contains("1.6.2") && detail.contains(ANTIGRAVITY_PIN)
+    );
+
+    // A complete cache entry does not get the version past the check.
+    seed_engine_cache(dir.path(), "antigravity", "99.0.0", &[]);
+    let newer = antigravity_config(dir.path(), None, Some("99.0.0"));
+    let ctx = build_engine_ctx(newer, &driver).await;
+    let err = ctx
+        .create_session(antigravity_spec("start", Some("gemini-3.6-flash")))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error_chain(&err),
+        format!(
+            "session operation failed: engine binary fetch failed: engine antigravity 99.0.0 cannot be verified: \
+             only the pinned version {ANTIGRAVITY_PIN} can be"
+        )
+    );
+}
+
 /// A config whose only engine entry sets `engine` to `mode`.
 fn mode_config(dir: &Path, engine: &str, mode: DangerousCommands) -> Config {
     let mut config = config(dir);
@@ -1232,6 +1339,16 @@ async fn guard_and_ask_are_accepted_only_for_an_engine_declaring_them_verified()
             FakeEngine::new(SLOW_SCRIPT),
         ),
         ("grok", DangerousCommands::Ask, FakeEngine::new(SLOW_SCRIPT)),
+        (
+            "antigravity",
+            DangerousCommands::Ask,
+            FakeEngine::new(SLOW_SCRIPT),
+        ),
+        (
+            "antigravity",
+            DangerousCommands::Guard,
+            FakeEngine::new(SLOW_SCRIPT),
+        ),
     ] {
         let err = build(mode_config(dir.path(), engine, mode), fake)
             .await
@@ -1378,6 +1495,49 @@ async fn a_grok_settings_key_fails_config_load() {
                     if detail.contains("not a grok settings key") && detail.contains(key)
             ),
             "the foreign key is named: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn antigravity_settings_take_deny_and_refuse_every_other_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    let build = |settings: EngineSettingsConfig| {
+        let mut config = antigravity_config(dir.path(), None, None);
+        config.engines.get_mut("antigravity").unwrap().settings = settings;
+        Ctx::builder()
+            .config(config)
+            .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+            .build()
+    };
+    let deny = |name: &str| EngineSettingsConfig {
+        deny: Some(vec![name.to_owned()]),
+        ..EngineSettingsConfig::default()
+    };
+    build(deny("search_web")).await.unwrap();
+    for (settings, named) in [
+        (deny("*"), "\"*\" is not a bare tool name"),
+        (
+            EngineSettingsConfig {
+                disable_workflows: true,
+                ..EngineSettingsConfig::default()
+            },
+            "\"disable_workflows\" is not an antigravity settings key",
+        ),
+        (
+            EngineSettingsConfig {
+                web_search: Some("live".to_owned()),
+                ..EngineSettingsConfig::default()
+            },
+            "\"web_search\" is not an antigravity settings key",
+        ),
+    ] {
+        let err = build(settings).await.err().unwrap();
+        assert_matches!(
+            &err,
+            CtxError::Config { detail } if detail.contains(named),
+            "{named}"
         );
     }
 }

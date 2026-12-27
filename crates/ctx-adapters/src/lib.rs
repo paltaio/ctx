@@ -1,7 +1,8 @@
-//! The engine adapters ctx ships: claude, codex, opencode, grok, and
-//! the fake engine test fixtures.
+//! The engine adapters ctx ships: claude, codex, opencode, grok,
+//! antigravity, and the fake engine test fixtures.
 
 mod acp;
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 mod codex_text;

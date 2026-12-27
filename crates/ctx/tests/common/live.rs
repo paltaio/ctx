@@ -19,12 +19,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ctx::egress::proxy::EgressProxy;
 use ctx::egress::{EgressPolicy, EnvAdmission, admission_from_url};
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, ShadowEntry, TurnOutcome, TurnSpec};
-use ctx::image::cache::{CLAUDE_PIN, CODEX_PIN, GROK_PIN, OPENCODE_PIN};
+use ctx::image::cache::{ANTIGRAVITY_PIN, CLAUDE_PIN, CODEX_PIN, GROK_PIN, OPENCODE_PIN};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::profiles;
 use ctx::profiles::{ProfileEnv, ProfileKind};
@@ -250,6 +251,23 @@ impl LiveEngine {
         Self {
             login: LiveLogin::Env(&["XAI_API_KEY"]),
             ..Self::grok()
+        }
+    }
+
+    /// The antigravity live descriptor: an oauth profile seeded from the
+    /// dedicated credential file `ANTIGRAVITY_LIVE_AUTH_FILE` names and
+    /// copied back when a turn refreshed it.
+    pub(crate) fn antigravity() -> Self {
+        Self {
+            id: "antigravity",
+            model: "gemini-3.6-flash",
+            domains: AntigravityEngine::new().provider_domains(),
+            shadow: AntigravityEngine::new().shadow_entries(),
+            pin: ANTIGRAVITY_PIN,
+            login: LiveLogin::File(FileLogin {
+                path_var: "ANTIGRAVITY_LIVE_AUTH_FILE",
+                file: ".gemini/antigravity-cli/antigravity-oauth-token",
+            }),
         }
     }
 

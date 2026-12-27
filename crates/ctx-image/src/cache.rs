@@ -52,6 +52,20 @@ pub const GROK_PIN: &str = "1.0.116";
 /// time; grok's channel publishes no checksum of its own.
 const GROK_SHA256: &str = "96b7d436d7405eb8b4da5ad5fd9f97c900b8d63175682aa41db119a5ec1c29c0";
 
+/// The built-in antigravity binary pin, bumped with ctx releases. It is
+/// the only version that can be fetched: the channel names a release by
+/// version and execution id and publishes no checksum for an older one,
+/// so `[engines.antigravity] version` with any other value is refused.
+pub const ANTIGRAVITY_PIN: &str = "1.6.4";
+
+/// The build the pinned antigravity version is published under, part of
+/// its download path.
+const ANTIGRAVITY_EXECUTION_ID: &str = "4620199824064512";
+
+/// The sha256 of the pinned antigravity archive, recorded beside the pin
+/// at bump time.
+const ANTIGRAVITY_SHA256: &str = "67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0";
+
 /// claude's official release channel.
 const CLAUDE_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";
 
@@ -88,6 +102,16 @@ const OPENCODE_ENTRY: &str = "opencode";
 
 /// grok's official release channel.
 const GROK_BASE_URL: &str = "https://x.ai/cli";
+
+/// antigravity's official release channel.
+const ANTIGRAVITY_BASE_URL: &str =
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli";
+
+/// The antigravity release asset holding the linux binary.
+const ANTIGRAVITY_ASSET: &str = "cli_linux_x64.tar.gz";
+
+/// The antigravity tarball's single entry, already named `antigravity`.
+const ANTIGRAVITY_ENTRY: &str = "antigravity";
 
 /// The User-Agent on every channel request; the GitHub API rejects
 /// requests without one.
@@ -126,6 +150,7 @@ pub fn resolved_pins(engines: &BTreeMap<String, EngineConfig>) -> BTreeMap<Strin
         ("codex".to_owned(), CODEX_PIN.to_owned()),
         ("opencode".to_owned(), OPENCODE_PIN.to_owned()),
         ("grok".to_owned(), GROK_PIN.to_owned()),
+        ("antigravity".to_owned(), ANTIGRAVITY_PIN.to_owned()),
     ]
     .into();
     for (engine, config) in engines {
@@ -191,6 +216,14 @@ pub enum FetchError {
     UnknownEngine { engine: String },
     #[error("invalid version {version:?}")]
     InvalidVersion { version: String },
+    #[error(
+        "engine {engine} {version} cannot be verified: only the pinned version {pinned} can be"
+    )]
+    Unverifiable {
+        engine: String,
+        version: String,
+        pinned: String,
+    },
     #[error("engine {engine} has no release {version}")]
     VersionNotFound { engine: String, version: String },
     #[error("release {version} of engine {engine} has no asset {asset}")]
@@ -226,7 +259,9 @@ impl FetchError {
     /// The wire error code this failure maps onto.
     pub fn wire_code(&self) -> ErrorCode {
         match self {
-            Self::UnknownEngine { .. } | Self::InvalidVersion { .. } => ErrorCode::Invalid,
+            Self::UnknownEngine { .. }
+            | Self::InvalidVersion { .. }
+            | Self::Unverifiable { .. } => ErrorCode::Invalid,
             Self::VersionNotFound { .. } | Self::AssetNotFound { .. } => ErrorCode::NotFound,
             Self::Manifest { .. }
             | Self::Download { .. }
@@ -283,6 +318,18 @@ enum Source {
     /// binary. The channel publishes no checksum, so the sha256 pinned
     /// beside the version pin verifies the download.
     Grok { base_url: String, checksum: String },
+    /// antigravity's channel:
+    /// `<base>/<version>-<execution id>/linux-x64/cli_linux_x64.tar.gz`
+    /// is the gzipped tarball holding the binary. The channel publishes
+    /// a checksum for its latest version alone, so the execution id and
+    /// the sha256 pinned beside the version are the only release it
+    /// serves.
+    Antigravity {
+        base_url: String,
+        version: String,
+        execution_id: String,
+        checksum: String,
+    },
 }
 
 impl Source {
@@ -291,7 +338,8 @@ impl Source {
             Self::Claude { base_url: base }
             | Self::Codex { base_url: base }
             | Self::Opencode { base_url: base }
-            | Self::Grok { base_url: base, .. } => {
+            | Self::Grok { base_url: base, .. }
+            | Self::Antigravity { base_url: base, .. } => {
                 base_url.clone_into(base);
             }
         }
@@ -301,8 +349,22 @@ impl Source {
     /// valid entry's record lists exactly these.
     fn companions(&self) -> &'static [&'static str] {
         match self {
-            Self::Claude { .. } | Self::Opencode { .. } | Self::Grok { .. } => &[],
+            Self::Claude { .. }
+            | Self::Opencode { .. }
+            | Self::Grok { .. }
+            | Self::Antigravity { .. } => &[],
             Self::Codex { .. } => &[CODEX_HOST_NAME],
+        }
+    }
+
+    /// The one version this channel can verify, where it is bound to one.
+    fn only_version(&self) -> Option<&str> {
+        match self {
+            Self::Antigravity { version, .. } => Some(version),
+            Self::Claude { .. }
+            | Self::Codex { .. }
+            | Self::Opencode { .. }
+            | Self::Grok { .. } => None,
         }
     }
 
@@ -342,6 +404,27 @@ impl Source {
                     missing_release: Some(MissingRelease {
                         engine: engine.to_owned(),
                         version: version.to_owned(),
+                    }),
+                },
+                companions: Vec::new(),
+            }),
+            Self::Antigravity {
+                base_url,
+                version,
+                execution_id,
+                checksum,
+            } => Ok(Release {
+                binary: Artifact {
+                    url: format!(
+                        "{base_url}/{version}-{execution_id}/linux-x64/{ANTIGRAVITY_ASSET}"
+                    ),
+                    checksum: checksum.clone(),
+                    layout: Layout::TarGz {
+                        entry: ANTIGRAVITY_ENTRY,
+                    },
+                    missing_release: Some(MissingRelease {
+                        engine: engine.to_owned(),
+                        version: version.clone(),
                     }),
                 },
                 companions: Vec::new(),
@@ -432,6 +515,15 @@ impl BinaryCache {
                         checksum: GROK_SHA256.to_owned(),
                     },
                 ),
+                (
+                    "antigravity".to_owned(),
+                    Source::Antigravity {
+                        base_url: ANTIGRAVITY_BASE_URL.to_owned(),
+                        version: ANTIGRAVITY_PIN.to_owned(),
+                        execution_id: ANTIGRAVITY_EXECUTION_ID.to_owned(),
+                        checksum: ANTIGRAVITY_SHA256.to_owned(),
+                    },
+                ),
             ]
             .into(),
         }
@@ -448,13 +540,15 @@ impl BinaryCache {
         self
     }
 
-    /// Overrides an engine's pinned checksum; grok's channel is the one
-    /// that pins one.
+    /// Overrides an engine's pinned checksum; the grok and antigravity
+    /// channels pin one.
     #[doc(hidden)]
     #[must_use]
     pub fn with_checksum(mut self, engine: &str, checksum: &str) -> Self {
         let pinned = match self.sources.get_mut(engine) {
-            Some(Source::Grok { checksum, .. }) => Some(checksum),
+            Some(Source::Grok { checksum, .. } | Source::Antigravity { checksum, .. }) => {
+                Some(checksum)
+            }
             _ => None,
         }
         .expect("the engine's channel should pin a checksum");
@@ -522,8 +616,9 @@ impl BinaryCache {
     /// # Errors
     ///
     /// Returns [`FetchError::UnknownEngine`] for an engine with no
-    /// release channel, [`FetchError::VersionNotFound`] for a version
-    /// with no upstream release, [`FetchError::AssetNotFound`] for a
+    /// release channel, [`FetchError::Unverifiable`] for a version the
+    /// channel has no checksum for, [`FetchError::VersionNotFound`] for a
+    /// version with no upstream release, [`FetchError::AssetNotFound`] for a
     /// release lacking one of its linux assets, and download, checksum,
     /// and io errors otherwise.
     pub async fn ensure(
@@ -542,11 +637,20 @@ impl BinaryCache {
                 version: version.to_owned(),
             });
         }
+        let source = &self.sources[engine];
+        if let Some(pinned) = source.only_version()
+            && pinned != version
+        {
+            return Err(FetchError::Unverifiable {
+                engine: engine.to_owned(),
+                version: version.to_owned(),
+                pinned: pinned.to_owned(),
+            });
+        }
         let dir = self.version_dir(engine, version);
         if self.valid(engine, version).await {
             return Ok(dir);
         }
-        let source = &self.sources[engine];
         let binary = self.binary_path(engine, version);
         if any_exists(
             std::iter::once(binary.clone())
@@ -1038,6 +1142,9 @@ async fn download_verified(
             next_report += PROGRESS_STEP;
         }
     }
+    // The last write still runs in the background, and only a flush
+    // reports that it failed.
+    file.flush().await.map_err(|e| io_err(temp, e))?;
     // The published record promises the bytes behind the size guard, so
     // they must be durable before either rename.
     file.sync_data().await.map_err(|e| io_err(temp, e))?;
@@ -1076,8 +1183,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        CLAUDE_PIN, CODEX_PIN, FetchError, GROK_PIN, OPENCODE_PIN, TargetError, fetch_targets,
-        resolved_pins, version_dir,
+        ANTIGRAVITY_PIN, CLAUDE_PIN, CODEX_PIN, FetchError, GROK_PIN, OPENCODE_PIN, TargetError,
+        fetch_targets, resolved_pins, version_dir,
     };
     use crate::config::EngineConfig;
     use ctx_wire::wire::ErrorCode;
@@ -1110,11 +1217,15 @@ mod tests {
     #[test]
     fn an_empty_config_resolves_the_builtin_pins() {
         let pins = resolved_pins(&BTreeMap::new());
-        assert_eq!(pins.len(), 4);
+        assert_eq!(pins.len(), 5);
         assert_eq!(pins.get("claude").map(String::as_str), Some(CLAUDE_PIN));
         assert_eq!(pins.get("codex").map(String::as_str), Some(CODEX_PIN));
         assert_eq!(pins.get("opencode").map(String::as_str), Some(OPENCODE_PIN));
         assert_eq!(pins.get("grok").map(String::as_str), Some(GROK_PIN));
+        assert_eq!(
+            pins.get("antigravity").map(String::as_str),
+            Some(ANTIGRAVITY_PIN)
+        );
     }
 
     #[test]
@@ -1156,6 +1267,12 @@ mod tests {
             engine: "nope".to_owned(),
         };
         assert_eq!(unknown.wire_code(), ErrorCode::Invalid);
+        let unverifiable = FetchError::Unverifiable {
+            engine: "antigravity".to_owned(),
+            version: "0.0.0".to_owned(),
+            pinned: ANTIGRAVITY_PIN.to_owned(),
+        };
+        assert_eq!(unverifiable.wire_code(), ErrorCode::Invalid);
         let missing = FetchError::VersionNotFound {
             engine: "claude".to_owned(),
             version: "0.0.0".to_owned(),

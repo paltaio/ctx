@@ -10,7 +10,7 @@
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::Store;
-use ctx::wire::{Event, SessionState};
+use ctx::wire::{EngineDeathPolicy, Event, Policies, SessionState};
 
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -245,6 +245,36 @@ async fn the_grok_parser_strips_ansi_from_stderr_before_surfacing_it() {
     // The raw log keeps the line verbatim, color included.
     let raw = raw_log(&rig, &sid, "t0001-a1");
     assert!(raw.contains("\u{1b}[31mError: Failed to restore session from remote"));
+}
+
+#[tokio::test]
+async fn antigravity_stderr_stays_in_the_raw_log() {
+    let rig = common_fake::rig_with(
+        ScriptEngine::antigravity_parsed(&[lines(&[
+            "#stderr I1227 10:00:00 errorreport.go:1] provider said no".to_owned(),
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        ])]),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut spec = create_spec("do it");
+    spec.policies = Some(Policies {
+        engine_death: Some(EngineDeathPolicy { resume_attempts: 0 }),
+        ..Policies::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+
+    assert!(raw_log(&rig, &sid, "t0001-a1").contains("provider said no"));
+    let logs = logs(&events);
+    assert!(
+        !logs.iter().any(|m| m.contains("provider said no")),
+        "the provider's text must not reach an event, got {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|m| m.contains("the prompt was not sent")),
+        "the turn says why it failed, got {logs:?}"
+    );
 }
 
 /// Waits until the session has completed `n` times.

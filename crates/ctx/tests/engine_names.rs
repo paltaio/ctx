@@ -22,7 +22,18 @@ const CRATES: [&str; 3] = ["ctx-core", "ctx-wire", "ctx-harness"];
 
 /// Who makes the engines and serves their models. The engine ids come from
 /// the registered adapters.
-const VENDORS: [&str; 6] = ["anthropic", "openai", "openrouter", "sst", "x.ai", "xai"];
+const VENDORS: [&str; 10] = [
+    "agy",
+    "anthropic",
+    "gemini",
+    "google",
+    "googleapis",
+    "openai",
+    "openrouter",
+    "sst",
+    "x.ai",
+    "xai",
+];
 
 const TEST_ONLY: &str = "#[cfg(test)]";
 
@@ -238,7 +249,7 @@ async fn the_engine_neutral_crates_name_no_engine() {
 
 #[test]
 fn a_name_counts_as_a_word_in_any_case() {
-    let names = ["claude", "codex", "openai", "x.ai"];
+    let names = ["claude", "codex", "openai", "x.ai", "agy", "googleapis"];
     for line in [
         "\"codex\"",
         "// Codex's home",
@@ -249,10 +260,12 @@ fn a_name_counts_as_a_word_in_any_case() {
         "let myCodex = 1;",
         "OpenAIClient",
         "https://api.x.ai/v1",
+        "const AGY_CLI_PATH: u8 = 0;",
+        "https://oauth2.googleapis.com",
     ] {
         assert_eq!(mentions(line, &names).len(), 1, "{line}");
     }
-    for line in ["codexes", "precodex", "max.ai", "x.aim"] {
+    for line in ["codexes", "precodex", "max.ai", "x.aim", "stagy"] {
         assert_eq!(mentions(line, &names), [], "{line}");
     }
 }

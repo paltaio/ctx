@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::fake::SCRIPT_ENV;
@@ -309,6 +310,48 @@ async fn embedder_env_reaches_a_grok_turn_exec() {
             "the adapter's {key} survives a colliding profile key"
         );
     }
+    assert!(!env[AGENT_TOKEN_ENV].is_empty());
+}
+
+#[tokio::test]
+async fn embedder_env_reaches_an_antigravity_turn_exec() {
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(AntigravityEngine::new()) as Arc<dyn Engine>);
+    write_profile_env(
+        &rig,
+        "antigravity",
+        BTreeMap::from([
+            ("APP_PROFILE".to_owned(), "p".to_owned()),
+            ("GEMINI_API_KEY".to_owned(), "key-test".to_owned()),
+            ("HOME".to_owned(), "/tmp/hijack".to_owned()),
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "false".to_owned()),
+        ]),
+    );
+    let mut spec = create_spec("do it");
+    spec.engine = "antigravity".to_owned();
+    spec.model = Some("gemini-3.6-flash".to_owned());
+    spec.profiles = BTreeMap::from([("antigravity".to_owned(), "default".to_owned())]);
+    spec.env = BTreeMap::from([("APP_SESSION".to_owned(), "s".to_owned())]);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    // No antigravity binary exists in the test bin dir, so the spawn
+    // fails after the spec is recorded; the recorded env is the
+    // assertion surface.
+    wait_until(&rig.store, &sid, |_| !rig.runner.specs().is_empty()).await;
+
+    let env = env_of(&rig.runner.specs()[0]);
+    assert_eq!(env["APP_PROFILE"], "p");
+    assert_eq!(env["APP_SESSION"], "s");
+    assert_eq!(
+        env["GEMINI_API_KEY"], "key-test",
+        "the profile's auth key reaches the exec"
+    );
+    assert_eq!(
+        env["HOME"], "/ctx/profile/antigravity",
+        "the adapter's value survives a colliding profile key"
+    );
+    assert_eq!(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "true");
+    assert_eq!(env["AGY_CLI_MODEL_API_MAX_RETRIES"], "2");
     assert!(!env[AGENT_TOKEN_ENV].is_empty());
 }
 

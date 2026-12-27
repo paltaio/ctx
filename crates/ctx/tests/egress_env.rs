@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ctx::engine::Engine;
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::harness::HarnessConfig;
 use ctx::profiles::{self, ProfileEnv, ProfileKind};
@@ -197,6 +198,40 @@ async fn a_grok_profile_base_url_derives_an_egress_admission() {
     let policy = rig.manager.egress_policy(&sid).await.unwrap();
     assert!(policy.check_connect("xai-proxy.example", 443).is_ok());
     assert!(policy.check_connect("xai-proxy.example", 8443).is_err());
+    assert!(policy.check_connect("other.example", 443).is_err());
+}
+
+#[tokio::test]
+async fn an_antigravity_profile_base_url_derives_an_egress_admission() {
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[EXIT_OK])]),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    rig.manager
+        .register_engine(Arc::new(AntigravityEngine::new()) as Arc<dyn Engine>);
+    profiles::save_env(
+        rig.state_dir(),
+        "antigravity",
+        "work",
+        &ProfileEnv {
+            kind: ProfileKind::Env,
+            env: BTreeMap::from([(
+                "GOOGLE_GEMINI_BASE_URL".to_owned(),
+                "https://gemini-proxy.example".to_owned(),
+            )]),
+        },
+    )
+    .unwrap();
+    let mut spec = create_spec("do it");
+    spec.profiles
+        .insert("antigravity".to_owned(), "work".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let policy = rig.manager.egress_policy(&sid).await.unwrap();
+    assert!(policy.check_connect("gemini-proxy.example", 443).is_ok());
+    assert!(policy.check_connect("gemini-proxy.example", 8443).is_err());
     assert!(policy.check_connect("other.example", 443).is_err());
 }
 

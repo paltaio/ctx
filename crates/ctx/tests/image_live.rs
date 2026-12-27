@@ -2,11 +2,11 @@
 //! default: builds the environment-only image through the Engine API
 //! builder, then runs the ctx shim and the cached claude binary from a
 //! read-only engine-bin mount inside a container created from it;
-//! sibling tests run the cached codex, opencode, and grok binaries the
-//! same way.
+//! sibling tests run the cached codex, opencode, grok, and antigravity
+//! binaries the same way.
 //!
 //! Run explicitly (the first run downloads the claude, codex, opencode,
-//! and grok binaries into the shared test cache):
+//! grok, and antigravity binaries into the shared test cache):
 //! `cargo test -p ctx --test image_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag (so
@@ -25,7 +25,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::panic::AssertUnwindSafe;
 
 use ctx::engine::ExecSpec;
-use ctx::image::cache::{BinaryCache, CLAUDE_PIN, CODEX_PIN, GROK_PIN, OPENCODE_PIN};
+use ctx::image::cache::{
+    ANTIGRAVITY_PIN, BinaryCache, CLAUDE_PIN, CODEX_PIN, GROK_PIN, OPENCODE_PIN,
+};
 use ctx::image::{BuildRequest, ImageBuilder};
 use ctx::sandbox::{BindMount, DockerDriver, MountMode, SandboxDriver, SandboxId, SandboxSpec};
 use futures_util::FutureExt;
@@ -390,6 +392,87 @@ async fn the_built_image_runs_the_mounted_grok_binary() {
 
         // The mount is read-only from inside.
         let (code, _, _) = exec(&driver, &id, &["touch", "/ctx/engine-bin/grok/x"]).await;
+        assert_ne!(code, 0, "the engine-bin mount should refuse writes");
+    })
+    .catch_unwind()
+    .await;
+
+    let destroyed = driver.destroy(&id).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    destroyed.expect("the sandbox should be destroyed");
+}
+
+/// The antigravity binary - one glibc executable with no companions -
+/// executes from the read-only engine-bin mount as uid 1000 and reports
+/// the pin. The exec turns the updater off and names the image user's
+/// home for whatever the CLI unpacks; the mount itself refuses writes.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and downloads the antigravity binary"]
+async fn the_built_image_runs_the_mounted_antigravity_binary() {
+    let root = repo_root();
+    let builder = ImageBuilder::connect().expect("the daemon endpoint should parse");
+    builder
+        .build(
+            &BuildRequest {
+                tag: TEST_TAG.to_owned(),
+                context_dir: root.join("image"),
+                shim: build_shim(),
+            },
+            |line| eprintln!("{line}"),
+        )
+        .await
+        .expect("the image should build");
+
+    let state = tempfile::tempdir().expect("the state dir should create");
+    seed_engine_cache(state.path(), "antigravity", ANTIGRAVITY_PIN).await;
+
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let sid = test_sid();
+    let mut spec = SandboxSpec::new(TEST_TAG, &sid, "test-state");
+    spec.command = vec!["sleep".to_owned(), "300".to_owned()];
+    spec.extra_labels
+        .push(("ctx.test".to_owned(), "1".to_owned()));
+    spec.mounts = vec![BindMount {
+        host: BinaryCache::new(state.path()).version_dir("antigravity", ANTIGRAVITY_PIN),
+        container: "/ctx/engine-bin/antigravity".to_owned(),
+        mode: MountMode::ReadOnly,
+    }];
+    let id = driver
+        .create(&spec)
+        .await
+        .expect("the sandbox should create and start");
+
+    let env = [
+        ("HOME".to_owned(), "/home/agent".to_owned()),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned()),
+    ];
+    let result = AssertUnwindSafe(async {
+        let (code, uid, _) = exec(&driver, &id, &["id", "-u"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(uid.trim(), "1000", "execs should run as the agent uid");
+
+        // The image is the environment only: no engine CLI on PATH.
+        let (code, _, _) = exec(&driver, &id, &["sh", "-c", "command -v antigravity"]).await;
+        assert_ne!(code, 0, "the image should carry no antigravity binary");
+
+        // The pinned binary executes from the read-only mount.
+        let bin = "/ctx/engine-bin/antigravity/antigravity";
+        let (code, version, stderr) = exec_env(&driver, &id, &[bin, "--version"], &env).await;
+        eprintln!("{bin} --version -> {} (exit {code})", version.trim());
+        assert_eq!(
+            code, 0,
+            "antigravity --version should exit 0, stderr: {stderr}"
+        );
+        assert_eq!(
+            version.trim(),
+            ANTIGRAVITY_PIN,
+            "the mounted binary should report the pinned version"
+        );
+
+        // The mount is read-only from inside.
+        let (code, _, _) = exec(&driver, &id, &["touch", "/ctx/engine-bin/antigravity/x"]).await;
         assert_ne!(code, 0, "the engine-bin mount should refuse writes");
     })
     .catch_unwind()

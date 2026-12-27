@@ -18,6 +18,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::config::{Config, DangerousCommands, EgressConfig, SandboxConfig, SessionDefaults};
 use crate::egress::proxy::{EgressProxy, ProxyError};
+use crate::engine::antigravity::{AntigravityEngine, AntigravitySettings};
 use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
 use crate::engine::codex::{CodexEngine, CodexSettings};
 use crate::engine::grok::GrokEngine;
@@ -232,6 +233,18 @@ impl CtxBuilder {
             build_grok(
                 &engine_configs,
                 login_env("grok", &pins, &driver, &sandbox, &binaries, &proxy, &scope),
+            )?,
+            build_antigravity(
+                &engine_configs,
+                login_env(
+                    "antigravity",
+                    &pins,
+                    &driver,
+                    &sandbox,
+                    &binaries,
+                    &proxy,
+                    &scope,
+                ),
             )?,
         ];
         engines.extend(self.engines);
@@ -498,6 +511,29 @@ fn build_grok(
         grok = grok.with_login(env);
     }
     Ok(Arc::new(grok))
+}
+
+/// Assembles the antigravity adapter from config: the engine-native
+/// settings surface, and the login wiring when one is built.
+///
+/// # Errors
+///
+/// Returns [`CtxError::Config`] for an invalid
+/// `[engines.antigravity.settings]` entry.
+fn build_antigravity(
+    engine_configs: &BTreeMap<String, crate::config::EngineConfig>,
+    login: Option<LoginEnv>,
+) -> Result<Arc<dyn Engine>, CtxError> {
+    let mut antigravity = AntigravityEngine::new();
+    if let Some(settings) = engine_configs.get("antigravity").map(|e| &e.settings) {
+        let settings = AntigravitySettings::from_config(settings)
+            .map_err(|detail| CtxError::Config { detail })?;
+        antigravity = antigravity.with_settings(settings);
+    }
+    if let Some(env) = login {
+        antigravity = antigravity.with_login(env);
+    }
+    Ok(Arc::new(antigravity))
 }
 
 /// Assembles the opencode adapter from config: the window settings and

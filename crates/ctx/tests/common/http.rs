@@ -398,6 +398,21 @@ pub(crate) async fn opencode_release_origin(
     github_release_origin("anomalyco/opencode", &format!("v{version}"), assets).await
 }
 
+/// A mock antigravity release channel on the host loopback:
+/// `/{version}-{execution_id}/linux-x64/cli_linux_x64.tar.gz` serves the
+/// archive and everything else is 404. Returns the base URL and a
+/// counter of downloads served.
+pub(crate) async fn antigravity_release_origin(
+    version: &str,
+    execution_id: &str,
+    archive: Vec<u8>,
+) -> (Origin, Arc<AtomicUsize>) {
+    let path = format!("/{version}-{execution_id}/linux-x64/cli_linux_x64.tar.gz");
+    let (base, downloads, _) =
+        channel_origin(String::new(), |_| String::new(), vec![(path, archive)]).await;
+    (base, downloads)
+}
+
 /// A mock grok release channel on the host loopback:
 /// `/grok-{version}-linux-x86_64` serves the binary bytes and everything
 /// else is 404. Returns the base URL and a counter of binary downloads

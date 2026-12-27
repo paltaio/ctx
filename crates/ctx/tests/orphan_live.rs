@@ -27,7 +27,11 @@
 //! are copied as opaque bytes and env keys land only in the profile's
 //! host-side env file; their contents are never read or printed.
 
-#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
 #![expect(
     clippy::print_stderr,
     reason = "build progress and probe observations go to the test log"
@@ -40,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::egress::proxy::EgressProxy;
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
@@ -85,7 +90,9 @@ fn sleep_prompt(engine: &LiveEngine) -> String {
     let tool = match engine.id {
         "grok" => "terminal tool",
         "codex" | "opencode" => "shell tool",
-        _ => "Bash tool",
+        "antigravity" => "run_command tool",
+        "claude" => "Bash tool",
+        other => panic!("no shell tool name for {other}"),
     };
     format!(
         "Use your {tool} to run exactly this command in the foreground and wait for it \
@@ -108,7 +115,9 @@ fn adapter(engine: &LiveEngine) -> Arc<dyn Engine> {
         "claude" => Arc::new(ClaudeEngine::new()),
         "codex" => Arc::new(CodexEngine::new()),
         "grok" => Arc::new(GrokEngine::new()),
-        _ => Arc::new(OpencodeEngine::new()),
+        "antigravity" => Arc::new(AntigravityEngine::new()),
+        "opencode" => Arc::new(OpencodeEngine::new()),
+        other => panic!("no adapter {other}"),
     }
 }
 
@@ -238,7 +247,7 @@ async fn start_severed_session(
         .create_session(SessionCreate {
             engine: engine.id.to_owned(),
             model: Some(engine.model.to_owned()),
-            effort: matches!(engine.id, "grok" | "codex").then(|| "low".to_owned()),
+            effort: matches!(engine.id, "grok" | "codex" | "antigravity").then(|| "low".to_owned()),
             prompt: if engine.id == "grok" {
                 SETTLE_PROMPT.to_owned()
             } else {

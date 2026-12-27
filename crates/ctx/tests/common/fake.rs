@@ -281,6 +281,15 @@ impl ScriptEngine {
         self
     }
 
+    /// Delegates session-file authoring to the antigravity adapter, so
+    /// rig tests can watch the session-owned `settings.json` it authors;
+    /// call on a freshly built engine, before it is shared.
+    pub(crate) fn with_antigravity_session_files(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().files_adapter =
+            Some(Arc::new(ctx::engine::antigravity::AntigravityEngine::new()));
+        self
+    }
+
     /// Declares an engine-settings file with the given content, so a
     /// test can watch ladder-less execs author and load it; call on a
     /// freshly built engine, before it is shared.
@@ -388,6 +397,16 @@ impl ScriptEngine {
     pub(crate) fn grok_parsed(scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
             parser: Some(|| Box::new(ctx::engine::grok::GrokParser::default())),
+            ..Self::base(scripts)
+        })
+    }
+
+    /// An engine whose turns parse through the antigravity ACP parser, so
+    /// its stream and stderr shapes drive the session layer end to end;
+    /// the scripts must play ACP-shaped output.
+    pub(crate) fn antigravity_parsed(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            parser: Some(|| Box::new(ctx::engine::antigravity::AntigravityAcpParser::default())),
             ..Self::base(scripts)
         })
     }

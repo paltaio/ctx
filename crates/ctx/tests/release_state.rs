@@ -593,8 +593,8 @@ const RAISED: [(&str, &str, &str); 4] = [
     ("grok", GROK_PIN, GROK_PIN),
 ];
 
-/// Every shipped adapter with its [`RAISED`] minimum, the pinned versions
-/// cached under `state_dir`.
+/// The four engines the previous release's fixture ran, each with its
+/// [`RAISED`] minimum, the pinned versions cached under `state_dir`.
 fn raised(state_dir: &Path) -> Vec<Arc<Pinned>> {
     RAISED
         .iter()

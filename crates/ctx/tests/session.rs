@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::fake::SCRIPT_ENV;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
@@ -507,6 +508,40 @@ async fn a_profiled_grok_engine_seeds_its_domain_union_into_the_policy() {
         );
     }
     assert!(policy.check_connect("x.ai", 443).is_err());
+}
+
+#[tokio::test]
+async fn a_profiled_antigravity_engine_seeds_its_exact_hosts_into_the_policy() {
+    let rig = rig(&[]);
+    rig.manager
+        .register_engine(Arc::new(AntigravityEngine::new()) as Arc<dyn Engine>);
+
+    let mut spec = create_spec("do it");
+    spec.profiles
+        .insert("antigravity".to_owned(), "default".to_owned());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let policy = rig.manager.egress_policy(&sid).await.unwrap();
+    for domain in [
+        "generativelanguage.googleapis.com",
+        "oauth2.googleapis.com",
+        "daily-cloudcode-pa.googleapis.com",
+        "www.googleapis.com",
+    ] {
+        assert!(policy.check_connect(domain, 443).is_ok(), "{domain}");
+        assert!(
+            policy.check_connect(domain, 8443).is_err(),
+            "{domain}: providers stay pinned to 443 in allowlist mode"
+        );
+    }
+    for domain in [
+        "googleapis.com",
+        "storage.googleapis.com",
+        "play.googleapis.com",
+    ] {
+        assert!(policy.check_connect(domain, 443).is_err(), "{domain}");
+    }
 }
 
 /// The argv, stdin payload, and interactive flag of a sandbox exec.

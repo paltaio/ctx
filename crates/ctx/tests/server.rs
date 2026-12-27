@@ -2733,6 +2733,46 @@ async fn grok_profile_set_env_rejects_the_reserved_floor_and_accepts_the_auth_ke
 }
 
 #[tokio::test]
+async fn antigravity_profile_set_env_rejects_the_reserved_floor_and_accepts_the_auth_pair() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+    create_env_profile(&mut client, "antigravity", "keys", &[]).await;
+
+    let set_env = |key: &str, value: &str| {
+        Request::ProfileSetEnv(ProfileSetEnv {
+            engine: "antigravity".into(),
+            name: "keys".into(),
+            env: BTreeMap::from([(key.to_owned(), value.to_owned())]),
+        })
+    };
+    for key in [
+        "HOME",
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
+        "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+        "AGY_ADC_AUTH",
+        "AGY_UNIFIED_LOGIN",
+        "AGY_CLI_MODEL_API_MAX_RETRIES",
+    ] {
+        send_req(&mut client, "c1", &set_env(key, "x")).await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Invalid, "{key}: {res:?}");
+        assert!(
+            res.error.as_ref().unwrap().message.contains(key),
+            "rejection must name the key: {res:?}"
+        );
+    }
+    for (key, value) in [
+        ("GEMINI_API_KEY", "key-test"),
+        ("GOOGLE_GEMINI_BASE_URL", "https://gemini-proxy.example"),
+    ] {
+        send_req(&mut client, "c2", &set_env(key, value)).await;
+        let res = next_res(&mut client).await;
+        assert!(res.ok, "{key}: {res:?}");
+    }
+}
+
+#[tokio::test]
 async fn profile_env_is_not_found_on_a_missing_profile() {
     let d = core_daemon(FAST_SCRIPT).await;
     let mut client = connect(&d.socket).await;
@@ -3155,7 +3195,12 @@ async fn profile_create_validates_the_kind_against_the_engines_declaration() {
     assert!(res.ok, "profile.create failed: {res:?}");
 
     // Engines declaring both kinds still take the defaulted oauth.
-    for engine in ["claude", "codex", "grok"] {
+    for (engine, entry) in [
+        ("claude", "sessions"),
+        ("codex", "sessions"),
+        ("grok", "sessions"),
+        ("antigravity", ".gemini/antigravity-cli/conversations"),
+    ] {
         send_req(
             &mut client,
             "c3",
@@ -3175,25 +3220,27 @@ async fn profile_create_validates_the_kind_against_the_engines_declaration() {
             .join(engine)
             .join("work");
         assert_eq!(
-            std::fs::read_link(profile.join("sessions")).unwrap(),
-            Path::new("/ctx/engine").join(engine).join("sessions")
+            std::fs::read_link(profile.join(entry)).unwrap(),
+            Path::new("/ctx/engine").join(engine).join(entry)
         );
     }
 
-    // grok declares both kinds, so each passes explicitly.
-    for (name, kind) in [("browser", ProfileKind::Oauth), ("keys", ProfileKind::Env)] {
-        send_req(
-            &mut client,
-            "c4",
-            &Request::ProfileCreate(ProfileCreate {
-                engine: "grok".into(),
-                name: name.into(),
-                kind: Some(kind),
-            }),
-        )
-        .await;
-        let res = next_res(&mut client).await;
-        assert!(res.ok, "grok {name}: profile.create failed: {res:?}");
+    // grok and antigravity declare both kinds, so each passes explicitly.
+    for engine in ["grok", "antigravity"] {
+        for (name, kind) in [("browser", ProfileKind::Oauth), ("keys", ProfileKind::Env)] {
+            send_req(
+                &mut client,
+                "c4",
+                &Request::ProfileCreate(ProfileCreate {
+                    engine: engine.into(),
+                    name: name.into(),
+                    kind: Some(kind),
+                }),
+            )
+            .await;
+            let res = next_res(&mut client).await;
+            assert!(res.ok, "{engine} {name}: profile.create failed: {res:?}");
+        }
     }
 }
 
@@ -3274,6 +3321,37 @@ async fn engine_login_on_an_oauth_grok_profile_reaches_the_adapter() {
 }
 
 #[tokio::test]
+async fn an_antigravity_login_is_unsupported_and_writes_no_credentials() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    for (method, named) in [
+        ("token", "login method token"),
+        ("oauth", "login on version"),
+    ] {
+        send_req(
+            &mut client,
+            "c1",
+            &Request::EngineLogin(EngineLogin {
+                engine: "antigravity".into(),
+                profile: "work".into(),
+                method: method.into(),
+            }),
+        )
+        .await;
+        let res = next_res(&mut client).await;
+        assert_eq!(error_code(&res), ErrorCode::Unsupported, "{res:?}");
+        assert!(
+            res.error.as_ref().unwrap().message.contains(named),
+            "{res:?}"
+        );
+    }
+    let token = "state/profiles/antigravity/work/.gemini/antigravity-cli/antigravity-oauth-token";
+    assert!(!d.dir.path().join(token).exists());
+}
+
+#[tokio::test]
 async fn engine_login_is_invalid_on_an_env_profile() {
     let d = core_daemon(FAST_SCRIPT).await;
     let mut client = connect(&d.socket).await;
@@ -3284,6 +3362,7 @@ async fn engine_login_is_invalid_on_an_env_profile() {
         ("codex", "device-auth"),
         ("opencode", "oauth"),
         ("grok", "device-auth"),
+        ("antigravity", "oauth"),
     ] {
         create_env_profile(&mut client, engine, "keys", &[]).await;
         send_req(
@@ -3456,6 +3535,20 @@ async fn engine_status_reads_an_env_profiles_auth_from_its_env_map() {
         ),
         ("grok", "primary", "XAI_API_KEY", "sk-test", "authenticated"),
         ("grok", "blank", "XAI_API_KEY", "", "unauthenticated"),
+        (
+            "antigravity",
+            "primary",
+            "GEMINI_API_KEY",
+            "key-test",
+            "authenticated",
+        ),
+        (
+            "antigravity",
+            "blank",
+            "GEMINI_API_KEY",
+            "",
+            "unauthenticated",
+        ),
     ];
     for (engine, name, key, value, status) in cases {
         create_env_profile(&mut client, engine, name, &[(key, value)]).await;
@@ -3604,6 +3697,68 @@ async fn engine_status_reads_a_grok_oauth_profiles_artifact() {
     assert_eq!(
         res.data.unwrap(),
         json!({"engine": "grok", "profiles": [
+            {
+                "name": "browser",
+                "status": "authenticated",
+                "email": "dev@example.com",
+            },
+            {"name": "fresh", "status": "unauthenticated"},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn engine_status_reads_an_antigravity_oauth_profiles_token_file() {
+    let d = core_daemon(FAST_SCRIPT).await;
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+
+    for name in ["browser", "fresh"] {
+        send_req(
+            &mut client,
+            "c1",
+            &Request::ProfileCreate(ProfileCreate {
+                engine: "antigravity".into(),
+                name: name.into(),
+                kind: Some(ProfileKind::Oauth),
+            }),
+        )
+        .await;
+        assert!(next_res(&mut client).await.ok);
+    }
+    let login = json!({
+        "token": {
+            "access_token": "placeholder-access-token",
+            "token_type": "Bearer",
+            "refresh_token": "placeholder-refresh",
+            "expiry": "2099-01-01T00:00:00.002713121Z",
+            "expires_in": 3599,
+        },
+        "auth_method": "consumer",
+        "id_token_email": "dev@example.com",
+    });
+    std::fs::write(
+        d.dir.path().join(
+            "state/profiles/antigravity/browser/.gemini/antigravity-cli/antigravity-oauth-token",
+        ),
+        login.to_string(),
+    )
+    .unwrap();
+
+    send_req(
+        &mut client,
+        "c2",
+        &Request::EngineStatus(EngineStatus {
+            engine: "antigravity".into(),
+            profile: None,
+        }),
+    )
+    .await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "engine.status failed: {res:?}");
+    assert_eq!(
+        res.data.unwrap(),
+        json!({"engine": "antigravity", "profiles": [
             {
                 "name": "browser",
                 "status": "authenticated",

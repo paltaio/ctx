@@ -59,7 +59,7 @@ use ctx_wire::wire::{
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::codex_text;
 use crate::helpers::{
-    days_from_civil, drain_lines, frame, now_unix_secs, strip_ansi, verification_url,
+    drain_lines, frame, now_unix_secs, rfc3339_secs, strip_ansi, verification_url,
 };
 
 pub const ENGINE_ID: &str = "grok";
@@ -1076,37 +1076,6 @@ fn scope_entry(scopes: BTreeMap<String, ScopeEntry>) -> Option<ScopeEntry> {
         fallback.get_or_insert(entry);
     }
     fallback
-}
-
-/// Parses an RFC 3339 UTC `Z` instant with an optional fractional
-/// part (`2027-01-02T03:04:05.123456789Z`) to unix seconds. The value
-/// is engine-written, so the parse checks field ranges but trusts the
-/// rest: the fraction is dropped unexamined and a calendar-impossible
-/// day still converts. An unreadable expiry reads as not lapsed, like
-/// an undecodable JWT claim in the codex file.
-fn rfc3339_secs(value: &str) -> Option<i64> {
-    let value = value.strip_suffix('Z')?;
-    let (date, time) = value.split_once('T')?;
-    let time = time.split_once('.').map_or(time, |(whole, _)| whole);
-    let mut date_parts = date.split('-');
-    let year: i64 = date_parts.next()?.parse().ok()?;
-    let month: i64 = date_parts.next()?.parse().ok()?;
-    let day: i64 = date_parts.next()?.parse().ok()?;
-    let mut time_parts = time.split(':');
-    let hour: i64 = time_parts.next()?.parse().ok()?;
-    let minute: i64 = time_parts.next()?.parse().ok()?;
-    let second: i64 = time_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some()
-        || time_parts.next().is_some()
-        || !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..24).contains(&hour)
-        || !(0..60).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 /// The grok streaming-json normalizer; one per turn.

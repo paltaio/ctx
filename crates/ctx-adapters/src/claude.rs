@@ -53,7 +53,7 @@ use ctx_wire::wire::{
 };
 
 use crate::codex_text;
-use crate::helpers::turn_usage;
+use crate::helpers::{is_bare_tool_name, turn_usage};
 
 pub const ENGINE_ID: &str = "claude";
 
@@ -412,15 +412,6 @@ impl ClaudeSettings {
         }
         tenants
     }
-}
-
-/// Whether a deny entry is a bare tool name: `[A-Za-z][A-Za-z0-9_]*`.
-fn is_bare_tool_name(entry: &str) -> bool {
-    let mut chars = entry.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The ask mode's `hooks.PermissionRequest` entry: every `Bash` ask

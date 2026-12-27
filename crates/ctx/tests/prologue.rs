@@ -851,3 +851,43 @@ async fn the_bridge_section_comes_and_goes_with_the_attached_client() {
         "the section is gone after the client detaches: {third}"
     );
 }
+
+/// The antigravity settings are the whole authored set, and no prologue
+/// text lands in them: the CLI truncates its instruction files, so ctx
+/// writes none.
+#[tokio::test]
+async fn the_antigravity_authored_set_is_the_settings_alone() {
+    let rig = rig_with(
+        ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])])
+            .with_antigravity_session_files(),
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let sid = rig
+        .manager
+        .create_session(create_spec("do it"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let home = rig
+        .state_dir()
+        .join("sessions")
+        .join(&sid)
+        .join("engine/fake/.gemini");
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(names(&home), ["antigravity-cli"]);
+    assert_eq!(names(&home.join("antigravity-cli")), ["settings.json"]);
+    let settings = std::fs::read_to_string(home.join("antigravity-cli/settings.json")).unwrap();
+    assert!(!settings.contains("`ctx "), "{settings}");
+    let specs = rig.engine.specs();
+    assert!(
+        specs[0].prologue.as_ref().unwrap().contains("`ctx "),
+        "the prologue rides the turn spec"
+    );
+}

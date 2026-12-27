@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
@@ -88,6 +89,34 @@ const GROK_DIRS: &[&str] = &[
 ];
 const GROK_FILES: &[&str] = &["config.toml", "worktrees.db"];
 
+/// The engine-home entries antigravity redirects into session-owned
+/// state: paths under its data and config roots.
+const ANTIGRAVITY_DIRS: &[&str] = &[
+    ".gemini/antigravity-cli/conversations",
+    ".gemini/antigravity-cli/brain",
+    ".gemini/antigravity-cli/implicit",
+    ".gemini/antigravity-cli/annotations",
+    ".gemini/antigravity-cli/presence",
+    ".gemini/antigravity-cli/media_cas",
+    ".gemini/antigravity-cli/cache",
+    ".gemini/antigravity-cli/log",
+    ".gemini/antigravity-cli/crashes",
+    ".gemini/antigravity-cli/mcp",
+    ".gemini/antigravity-cli/builtin",
+    ".gemini/antigravity-cli/bin",
+    ".gemini/config/agents",
+    ".gemini/config/skills",
+    ".gemini/config/plugins",
+    ".gemini/config/projects",
+];
+const ANTIGRAVITY_FILES: &[&str] = &[
+    ".gemini/antigravity-cli/conversation_summaries.db",
+    ".gemini/antigravity-cli/settings.json",
+    ".gemini/config/AGENTS.md",
+    ".gemini/config/hooks.json",
+    ".gemini/config/mcp_config.json",
+];
+
 /// The entries the engine's adapter declares; none for an engine without
 /// one.
 fn shadow(engine: &str) -> &'static [ShadowEntry] {
@@ -96,6 +125,7 @@ fn shadow(engine: &str) -> &'static [ShadowEntry] {
         "codex" => CodexEngine::new().shadow_entries(),
         "opencode" => OpencodeEngine::new().shadow_entries(),
         "grok" => GrokEngine::new().shadow_entries(),
+        "antigravity" => AntigravityEngine::new().shadow_entries(),
         _ => &[],
     }
 }
@@ -198,6 +228,78 @@ fn ensure_plants_the_grok_shadow_home() {
     // planted.
     ensure(tmp.path(), "grok", "work").unwrap();
     assert_grok_home(&profile.dir);
+}
+
+/// The names in a directory, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Asserts the planted antigravity home: every shadow link under real
+/// parents, beside `kept`, the profile-owned files in the data root.
+fn assert_antigravity_home(dir: &Path, kept: &[&str]) {
+    let entries = || ANTIGRAVITY_DIRS.iter().chain(ANTIGRAVITY_FILES);
+    for entry in entries() {
+        assert_shadow_link(dir, "antigravity", entry);
+    }
+    assert_eq!(names(dir), [".gemini"]);
+    assert_eq!(names(&dir.join(".gemini")), ["antigravity-cli", "config"]);
+    for (root, kept) in [(".gemini/antigravity-cli", kept), (".gemini/config", &[])] {
+        let meta = fs::symlink_metadata(dir.join(root)).unwrap();
+        assert!(meta.is_dir(), "{root} should be a real directory");
+        let mut expected: Vec<&str> = entries()
+            .filter_map(|entry| entry.strip_prefix(root)?.strip_prefix('/'))
+            .chain(kept.iter().copied())
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(names(&dir.join(root)), expected);
+    }
+}
+
+#[test]
+fn ensure_plants_the_antigravity_shadow_home_beside_the_login() {
+    assert_eq!((ANTIGRAVITY_DIRS.len(), ANTIGRAVITY_FILES.len()), (16, 5));
+    let declared = |kind: ShadowKind| -> Vec<&str> {
+        let entries = shadow("antigravity").iter();
+        entries
+            .filter(|entry| entry.kind == kind)
+            .map(|entry| entry.name)
+            .collect()
+    };
+    assert_eq!(declared(ShadowKind::Dir), ANTIGRAVITY_DIRS);
+    assert_eq!(declared(ShadowKind::File), ANTIGRAVITY_FILES);
+
+    let tmp = TempDir::new().unwrap();
+    let profile = ensure(tmp.path(), "antigravity", "work").unwrap();
+    assert_eq!(profile.dir, tmp.path().join("profiles/antigravity/work"));
+    assert_antigravity_home(&profile.dir, &[]);
+
+    // The files the engine keeps in the profile stay real files through
+    // a re-ensure.
+    let kept = [
+        "antigravity-oauth-token",
+        "antigravity-oauth-token-unified",
+        "antigravity-oauth-token-unified-session",
+        "cli.log",
+        "installation_id",
+        "jetski_state.pbtxt",
+    ];
+    for name in kept {
+        let path = profile.dir.join(".gemini/antigravity-cli").join(name);
+        fs::write(path, name).unwrap();
+    }
+    ensure(tmp.path(), "antigravity", "work").unwrap();
+    assert_antigravity_home(&profile.dir, &kept);
+    for name in kept {
+        let path = profile.dir.join(".gemini/antigravity-cli").join(name);
+        assert!(fs::symlink_metadata(&path).unwrap().is_file(), "{name}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), name);
+    }
 }
 
 /// Asserts the planted opencode home: every shadow link, the real
@@ -765,6 +867,7 @@ fn session_creation_pre_creates_the_shadow_targets() {
                 ("codex".into(), "work".into()),
                 ("opencode".into(), "work".into()),
                 ("grok".into(), "work".into()),
+                ("antigravity".into(), "work".into()),
             ]),
             env: BTreeMap::new(),
             workspace: None,
