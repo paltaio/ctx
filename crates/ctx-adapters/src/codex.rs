@@ -670,7 +670,7 @@ impl Engine for CodexEngine {
     }
 
     fn guard_verified(&self) -> bool {
-        false
+        true
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {

@@ -27,17 +27,22 @@
     reason = "build progress and probe observations go to the test log"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ctx::config::{Config, SandboxConfig};
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, ProfileAuth, ShadowKind, TurnEnd, TurnSpec, uuid_v4};
 use ctx::sandbox::{SandboxDriver, SandboxId};
+use ctx::store::{FsStore, Store};
+use ctx::wire::{ContextBudget, ContextBudgetPolicy, Event, Policies, SessionState};
+use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
@@ -55,9 +60,10 @@ mod common_sandbox;
 #[path = "common/shim.rs"]
 mod common_shim;
 use common_exec::run;
+use common_image::TEST_TAG;
 use common_live::{
-    CLAUDE_MODEL, LiveEngine, bridge_wait_exec, create_sandbox, profile_env, run_turn,
-    run_turn_env, with_live_session,
+    CLAUDE_MODEL, CODEX_MODEL, LiveEngine, bridge_wait_exec, build_test_image, create_sandbox,
+    profile_env, run_turn, run_turn_env, seed_state, wait_until, with_live_session,
 };
 use common_shim::BRIDGE_PROXY_URL;
 
@@ -379,6 +385,264 @@ async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
         );
     })
     .await;
+}
+
+/// Sorted list of `(name, kind)` entries directly inside `dir`, without
+/// following symlinks or reading file contents.
+fn profile_entries(dir: &Path) -> Vec<(String, &'static str)> {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| {
+            let meta = fs::symlink_metadata(entry.path()).unwrap();
+            let kind = if meta.file_type().is_symlink() {
+                "symlink"
+            } else if meta.is_dir() {
+                "dir"
+            } else {
+                "file"
+            };
+            (entry.file_name().to_string_lossy().into_owned(), kind)
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// Verifies two concurrent codex sessions (exec and app-server) wrote
+/// isolated rollouts and sqlite files under their own session dirs,
+/// kept all shadow symlinks intact, and leaked no session state into
+/// the shared profile dir.
+fn assert_isolated_codex_sessions(
+    state_dir: &Path,
+    profile_dir: &Path,
+    reads: &FsStore,
+    exec_sid: &str,
+    app_sid: &str,
+) {
+    let engine = CodexEngine::new();
+    assert_shadow_resolves(&engine, state_dir, exec_sid, profile_dir);
+    assert_shadow_resolves(&engine, state_dir, app_sid, profile_dir);
+
+    let exec_dir = state_dir
+        .join("sessions")
+        .join(exec_sid)
+        .join("engine/codex");
+    let app_dir = state_dir
+        .join("sessions")
+        .join(app_sid)
+        .join("engine/codex");
+
+    let exec_rollouts = rollout_files(&exec_dir.join("sessions"));
+    let app_rollouts = rollout_files(&app_dir.join("sessions"));
+    assert!(
+        !exec_rollouts.is_empty(),
+        "exec session rollout should land under {}",
+        exec_dir.display()
+    );
+    assert!(
+        !app_rollouts.is_empty(),
+        "app-server session rollout should land under {}",
+        app_dir.display()
+    );
+
+    let exec_names: BTreeSet<String> = exec_rollouts
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let app_names: BTreeSet<String> = app_rollouts
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        exec_names.is_disjoint(&app_names),
+        "rollout ids must not cross sessions: exec={exec_names:?}, app={app_names:?}"
+    );
+
+    let exec_thread = reads.read_meta(exec_sid).unwrap().agents["a1"]
+        .engine_sessions
+        .get("codex")
+        .cloned()
+        .expect("exec session records a codex thread id");
+    let app_thread = reads.read_meta(app_sid).unwrap().agents["a1"]
+        .engine_sessions
+        .get("codex")
+        .cloned()
+        .expect("app-server session records a codex thread id");
+    assert_ne!(exec_thread, app_thread, "thread ids must be distinct");
+    assert!(
+        exec_names.iter().any(|n| n.contains(&exec_thread))
+            && !exec_names.iter().any(|n| n.contains(&app_thread)),
+        "exec rollout matches only exec thread: {exec_names:?} vs {exec_thread}/{app_thread}"
+    );
+    assert!(
+        app_names.iter().any(|n| n.contains(&app_thread))
+            && !app_names.iter().any(|n| n.contains(&exec_thread)),
+        "app rollout matches only app thread: {app_names:?} vs {app_thread}/{exec_thread}"
+    );
+
+    let sqlite_sizes = |dir: &Path| -> Vec<(&str, u64)> {
+        engine
+            .shadow_entries()
+            .iter()
+            .filter(|e| e.name.ends_with(".sqlite"))
+            .map(|e| (e.name, fs::metadata(dir.join(e.name)).unwrap().len()))
+            .collect()
+    };
+    let exec_sqlites = sqlite_sizes(&exec_dir);
+    let app_sqlites = sqlite_sizes(&app_dir);
+    assert!(
+        exec_sqlites.iter().any(|(_, size)| *size > 0),
+        "exec session writes sqlite state: {exec_sqlites:?}"
+    );
+    let turn_meta_size = fs::metadata(app_dir.join("turn_metadata_1.sqlite"))
+        .unwrap()
+        .len();
+    assert!(
+        turn_meta_size > 0,
+        "app-server session writes turn_metadata_1.sqlite through its shadow link: {app_sqlites:?}"
+    );
+    eprintln!("exec sqlite sizes: {exec_sqlites:?}");
+    eprintln!("app-server sqlite sizes: {app_sqlites:?}");
+
+    let leaked = real_session_state(profile_dir, &is_codex_state);
+    assert!(
+        leaked.is_empty(),
+        "shared profile dir carries no session state: {leaked:?}"
+    );
+    eprintln!(
+        "shared codex profile entries: {:?}",
+        profile_entries(profile_dir)
+    );
+}
+
+/// Starts two sessions concurrently and tears down the surviving sandbox
+/// if only one succeeds.
+async fn create_session_pair(
+    ctx: &Ctx,
+    exec_spec: SessionSpec,
+    app_spec: SessionSpec,
+) -> Result<(ctx::Session, ctx::Session), String> {
+    let (exec_res, app_res) =
+        tokio::join!(ctx.create_session(exec_spec), ctx.create_session(app_spec));
+    match (exec_res, app_res) {
+        (Ok(exec_sess), Ok(app_sess)) => Ok((exec_sess, app_sess)),
+        (Ok(exec_sess), Err(err)) => {
+            let _ = exec_sess.kill().await;
+            Err(format!("app-server session failed to start: {err:?}"))
+        }
+        (Err(err), Ok(app_sess)) => {
+            let _ = app_sess.kill().await;
+            Err(format!("exec session failed to start: {err:?}"))
+        }
+        (Err(exec_err), Err(app_err)) => Err(format!(
+            "both sessions failed to start: exec={exec_err:?}, app={app_err:?}"
+        )),
+    }
+}
+
+/// Two concurrent codex sessions sharing one profile across both drives
+/// (`exec` and `app-server`): both complete, each writes its rollout
+/// and sqlite files (including `turn_metadata_1.sqlite` on app-server)
+/// under its own session engine dir with no crossed rollout ids, all
+/// shadow symlinks stay intact, and no session state leaks into the
+/// shared profile dir.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn two_codex_sessions_share_one_profile_across_both_drives() {
+    build_test_image().await;
+    let live_engine = LiveEngine::codex();
+    let (state, profile_dir) = seed_state(&live_engine).await;
+    let state_dir = state.path().to_owned();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let exec_spec = SessionSpec {
+        engine: "codex".to_owned(),
+        model: Some(CODEX_MODEL.to_owned()),
+        effort: Some("low".to_owned()),
+        prompt: "Do not use any tools. Reply with exactly: exec-ok".to_owned(),
+        profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+        policies: Some(Policies {
+            context_budget: Some(ContextBudgetPolicy::Off),
+            ..Policies::default()
+        }),
+        ..SessionSpec::default()
+    };
+    let app_spec = SessionSpec {
+        engine: "codex".to_owned(),
+        model: Some(CODEX_MODEL.to_owned()),
+        effort: Some("low".to_owned()),
+        prompt: "Do not use any tools. Reply with exactly: app-ok".to_owned(),
+        profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+        policies: Some(Policies {
+            context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+                ceiling: 1.0,
+                steps: Vec::new(),
+                kill_at: 40.0,
+            })),
+            ..Policies::default()
+        }),
+        ..SessionSpec::default()
+    };
+
+    let reads = FsStore::open(&state_dir).unwrap();
+    let (exec_sess, app_sess) = create_session_pair(&ctx, exec_spec, app_spec)
+        .await
+        .expect("both concurrent codex sessions should start");
+    let exec_sid = exec_sess.id().to_owned();
+    let app_sid = app_sess.id().to_owned();
+    eprintln!("concurrent codex sessions created: exec={exec_sid}, app={app_sid}");
+
+    let wait = Duration::from_mins(5);
+    let done = |events: &[Event]| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::SessionState(s)
+                    if s.state == SessionState::Completed || s.state == SessionState::Failed
+            )
+        })
+    };
+
+    let outcome = AssertUnwindSafe(async {
+        let (exec_events, app_events) = tokio::join!(
+            wait_until(&reads, &exec_sid, wait, done),
+            wait_until(&reads, &app_sid, wait, done),
+        );
+        assert!(
+            exec_events
+                .iter()
+                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
+            "exec session should complete: {exec_events:#?}"
+        );
+        assert!(
+            app_events
+                .iter()
+                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
+            "app-server session should complete: {app_events:#?}"
+        );
+        assert_isolated_codex_sessions(&state_dir, &profile_dir, &reads, &exec_sid, &app_sid);
+    })
+    .catch_unwind()
+    .await;
+
+    let (killed_exec, killed_app) = tokio::join!(exec_sess.kill(), app_sess.kill());
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed_exec.expect("exec sandbox should be destroyed");
+    killed_app.expect("app-server sandbox should be destroyed");
 }
 
 fn opencode_turn_spec(prompt: &str) -> TurnSpec {

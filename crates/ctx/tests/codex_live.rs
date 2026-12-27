@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
 use ctx::engine::codex::CodexEngine;
-use ctx::engine::{Engine, ProfileAuth, TurnEnd, TurnSpec};
-use ctx::sandbox::{ExecStream, SandboxDriver};
+use ctx::engine::{Engine, ExecSpec, ProfileAuth, TurnEnd, TurnSpec};
+use ctx::sandbox::{DockerDriver, ExecStream, SandboxDriver, SandboxId};
 use ctx::store::FsStore;
 use ctx::wire::{ContextBudget, ContextBudgetPolicy, Event, Policies, SessionState};
 use ctx::{Ctx, SessionSpec};
@@ -396,7 +396,7 @@ async fn models_answer_the_live_catalog_query() {
 }
 
 #[tokio::test]
-#[ignore = "fails at build until the codex adapter declares the guard verified"]
+#[ignore = "requires the local docker daemon and codex credentials"]
 async fn the_guard_refuses_a_protected_rm_live() {
     common_guard::assert_guard_refuses_live(&LiveEngine::codex(), Some("low")).await;
 }
@@ -531,6 +531,291 @@ async fn an_async_question_surfaces_and_its_answer_runs_a_new_turn() {
         eprintln!("raw streams copied to {}", capture.display());
     }
     let killed = sess.kill().await;
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+const CRASH_CODEWORD: &str = "amber-falcon-9";
+
+const CRASH_SETUP_PROMPT: &str = "Remember this codeword for later in this session: \
+    amber-falcon-9\nDo not use any tools. Reply with exactly: noted";
+
+const CRASH_SLEEP_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 60\n\
+    After it finishes, reply with the codeword from earlier in this session verbatim.";
+
+/// Lists running process command lines inside the container, excluding
+/// PID 1 and the listing shell itself.
+async fn container_processes(driver: &DockerDriver, sandbox: &SandboxId) -> Vec<(u32, String)> {
+    let spec = ExecSpec::Sandbox {
+        argv: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#"for p in /proc/[0-9]*; do
+  pid=${p#/proc/}
+  [ "$pid" = "1" ] && continue
+  [ "$pid" = "$$" ] && continue
+  cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
+  [ -n "$cmd" ] && printf '%s\t%s\n' "$pid" "$cmd"
+done"#
+                .to_owned(),
+        ],
+        env: vec![],
+        cwd: None,
+        stdin: None,
+        interactive: false,
+        tty: false,
+    };
+    let (code, stdout, stderr) = common_exec::run(driver, sandbox, &spec).await;
+    assert_eq!(code, 0, "process listing failed: {stderr}");
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (pid, cmd) = line.split_once('\t')?;
+            Some((pid.parse().ok()?, cmd.to_owned()))
+        })
+        .collect()
+}
+
+/// Kills a running codex process inside the container with SIGKILL to
+/// simulate an abrupt mid-turn crash. Returns the killed pids.
+async fn kill_codex_in_container(driver: &DockerDriver, sandbox: &SandboxId) -> Vec<u32> {
+    let procs = container_processes(driver, sandbox).await;
+    let pids: Vec<u32> = procs
+        .iter()
+        .filter(|(_, cmd)| {
+            cmd.split_whitespace()
+                .next()
+                .is_some_and(|argv0| argv0 == "codex" || argv0.ends_with("/codex"))
+        })
+        .map(|(pid, _)| *pid)
+        .collect();
+    assert!(
+        !pids.is_empty(),
+        "expected a running codex process to kill; saw: {procs:?}"
+    );
+    let kill_args: Vec<String> = std::iter::once("-9".to_owned())
+        .chain(pids.iter().map(ToString::to_string))
+        .collect();
+    let mut argv = vec!["kill".to_owned()];
+    argv.extend(kill_args);
+    let spec = ExecSpec::Sandbox {
+        argv,
+        env: vec![],
+        cwd: None,
+        stdin: None,
+        interactive: false,
+        tty: false,
+    };
+    let (code, _, stderr) = common_exec::run(driver, sandbox, &spec).await;
+    assert_eq!(code, 0, "kill -9 on codex failed: {stderr}");
+    pids
+}
+
+/// Copies every raw turn file for a session into `CTX_LIVE_CAPTURE_DIR`
+/// under `prefix` when set, logging I/O errors instead of panicking.
+fn capture_all_raw(state_dir: &Path, sid: &str, prefix: &str) {
+    let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR") else {
+        return;
+    };
+    let capture = PathBuf::from(capture);
+    if let Err(err) = fs::create_dir_all(&capture) {
+        eprintln!("failed to create capture dir {}: {err}", capture.display());
+        return;
+    }
+    let raw = state_dir.join("sessions").join(sid).join("raw");
+    let entries = match fs::read_dir(&raw) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("failed to read raw dir {}: {err}", raw.display());
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("failed to read raw dir entry in {}: {err}", raw.display());
+                continue;
+            }
+        };
+        let dst = capture.join(format!("{prefix}-{}", entry.file_name().to_string_lossy()));
+        if let Err(err) = fs::copy(entry.path(), &dst) {
+            eprintln!(
+                "failed to copy {} to {}: {err}",
+                entry.path().display(),
+                dst.display()
+            );
+        }
+    }
+    eprintln!("raw streams copied to {}", capture.display());
+}
+
+/// Polls `/proc` in the container until both `sleep 60` and a `codex`
+/// process are running together.
+async fn wait_for_sleep_and_codex(driver: &DockerDriver, sandbox: &SandboxId, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let procs = container_processes(driver, sandbox).await;
+        let sleeping = procs.iter().any(|(_, cmd)| cmd.contains("sleep 60"));
+        let has_codex = procs.iter().any(|(_, cmd)| {
+            cmd.split_whitespace()
+                .next()
+                .is_some_and(|argv0| argv0 == "codex" || argv0.ends_with("/codex"))
+        });
+        if sleeping && has_codex {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sleep 60 and codex never appeared together in the container; saw: {procs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Verifies the killed turn emitted `engine.died`, retried with one
+/// continuation nudge, and recalled the first turn's codeword.
+fn assert_crash_retry_events(events: &[Event], turns_before: usize) {
+    assert!(
+        completions(events) >= 2,
+        "the session should complete after the nudge retry: {events:#?}"
+    );
+    let deaths = events
+        .iter()
+        .filter(|e| matches!(e, Event::EngineDied(d) if d.agent_id == "a1"))
+        .count();
+    assert_eq!(
+        deaths, 1,
+        "one engine.died for the killed turn: {events:#?}"
+    );
+    let new_turns: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TurnStarted(t) if t.agent_id == "a1" => Some(t),
+            _ => None,
+        })
+        .skip(turns_before)
+        .collect();
+    let [killed_turn, retry_turn] = new_turns.as_slice() else {
+        panic!(
+            "killed turn plus one nudge turn should add 2 TurnStarted events, got {}: {events:#?}",
+            new_turns.len()
+        );
+    };
+    assert!(
+        !killed_turn.nudge,
+        "the killed turn should not be a nudge turn: {killed_turn:?}"
+    );
+    assert!(
+        retry_turn.nudge,
+        "the retry turn should be a continuation nudge: {retry_turn:?}"
+    );
+    let answer = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.clone()),
+            _ => None,
+        })
+        .expect("the completed session leaves a session.result");
+    assert!(
+        answer.contains(CRASH_CODEWORD),
+        "the resumed nudge turn recalls the codeword: {answer:?}"
+    );
+    eprintln!("crash retry ok: answer {answer:?}");
+}
+
+/// Turn 1 establishes a codeword and finishes; turn 2 runs `sleep 60`
+/// and has its codex process killed mid-turn with SIGKILL. ctx emits
+/// `engine.died`, retries with one continuation nudge, recalls the
+/// codeword in the final answer, and leaves no surviving `sleep` or
+/// `codex` process in the container.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_killed_codex_turn_retries_with_nudge_and_keeps_history() {
+    build_test_image().await;
+    let engine = LiveEngine::codex();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let state_dir = state.path().to_owned();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: "codex".to_owned(),
+            model: Some(CODEX_MODEL.to_owned()),
+            effort: Some("low".to_owned()),
+            prompt: CRASH_SETUP_PROMPT.to_owned(),
+            profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex crash-retry session {sid} created");
+    let reads = FsStore::open(&state_dir).unwrap();
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let wait = Duration::from_mins(5);
+
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&reads, &sid, wait, |events| completions(events) >= 1).await;
+        let turns_before = events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == "a1"))
+            .count();
+        assert_eq!(turns_before, 1, "turn 1 ran one turn: {events:#?}");
+
+        let sandbox = ctx
+            .registry()
+            .binding(&sid)
+            .expect("the running session should have a bound sandbox");
+        sess.send(CRASH_SLEEP_PROMPT).await.unwrap();
+        wait_for_sleep_and_codex(&driver, &sandbox, wait).await;
+
+        let killed_pids = kill_codex_in_container(&driver, &sandbox).await;
+        eprintln!("killed codex pids {killed_pids:?} mid-turn");
+
+        let events = wait_until(&reads, &sid, wait, |events| {
+            completions(events) >= 2
+                || events
+                    .iter()
+                    .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed))
+        })
+        .await;
+        assert_crash_retry_events(&events, turns_before);
+
+        let leftovers: Vec<_> = container_processes(&driver, &sandbox)
+            .await
+            .into_iter()
+            .filter(|(_, cmd)| {
+                cmd.contains("sleep")
+                    || cmd
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|argv0| argv0 == "codex" || argv0.ends_with("/codex"))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no sleep or codex process may survive turn teardown: {leftovers:?}"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    capture_all_raw(&state_dir, &sid, "crash-retry");
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }

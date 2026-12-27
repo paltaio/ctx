@@ -24,14 +24,20 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::panic::AssertUnwindSafe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
+use ctx::engine::ExecSpec;
+use ctx::sandbox::{DockerDriver, SandboxId};
 use ctx::session::{SessionError, SessionManager};
 use ctx::store::FsStore;
-use ctx::wire::{AgentSource, AgentStatus, Event, TaskUpdate};
+use ctx::wire::{
+    AgentSource, AgentStatus, ContextBudget, ContextBudgetPolicy, Event, Policies, SessionState,
+    TaskUpdate,
+};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
@@ -214,4 +220,312 @@ async fn a_live_codex_child_surfaces_as_an_observe_only_native_node() {
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
+}
+
+const BG_CHILD_CODEWORD: &str = "cobalt-sparrow-7";
+
+const BG_CHILD_PROMPT: &str = "Follow these steps in order:\n\
+    1. Call the tool_search tool with the query 'agent' to load the agent tools.\n\
+    2. Call spawn_agent with the prompt 'Use your shell tool to run: sleep 5. Then reply \
+    with exactly this single codeword: cobalt-sparrow-7'.\n\
+    3. After spawn_agent returns an agent id, do NOT call wait_agent; reply with exactly: \
+    spawned\n\
+    4. Later, when the child's result arrives, reply with that codeword verbatim.\n\
+    Do not run shell commands yourself and do not use any ctx command.";
+
+fn quiet_ladder() -> Policies {
+    Policies {
+        context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+            ceiling: 1.0,
+            steps: Vec::new(),
+            kill_at: 40.0,
+        })),
+        ..Policies::default()
+    }
+}
+
+/// Lists running process command lines inside the container, excluding
+/// PID 1 and the listing shell itself.
+async fn container_processes(driver: &DockerDriver, sandbox: &SandboxId) -> Vec<(u32, String)> {
+    let spec = ExecSpec::Sandbox {
+        argv: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#"for p in /proc/[0-9]*; do
+  pid=${p#/proc/}
+  [ "$pid" = "1" ] && continue
+  [ "$pid" = "$$" ] && continue
+  cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null) || continue
+  [ -n "$cmd" ] && printf '%s\t%s\n' "$pid" "$cmd"
+done"#
+                .to_owned(),
+        ],
+        env: vec![],
+        cwd: None,
+        stdin: None,
+        interactive: false,
+        tty: false,
+    };
+    let (code, stdout, stderr) = common_exec::run(driver, sandbox, &spec).await;
+    assert_eq!(code, 0, "process listing failed: {stderr}");
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (pid, cmd) = line.split_once('\t')?;
+            Some((pid.parse().ok()?, cmd.to_owned()))
+        })
+        .collect()
+}
+
+/// Copies every raw turn file for a session into `CTX_LIVE_CAPTURE_DIR`
+/// under `prefix` when set, logging I/O errors instead of panicking.
+fn capture_all_raw(state_dir: &Path, sid: &str, prefix: &str) {
+    let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR") else {
+        return;
+    };
+    let capture = PathBuf::from(capture);
+    if let Err(err) = fs::create_dir_all(&capture) {
+        eprintln!("failed to create capture dir {}: {err}", capture.display());
+        return;
+    }
+    let raw = state_dir.join("sessions").join(sid).join("raw");
+    let entries = match fs::read_dir(&raw) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("failed to read raw dir {}: {err}", raw.display());
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("failed to read raw dir entry in {}: {err}", raw.display());
+                continue;
+            }
+        };
+        let dst = capture.join(format!("{prefix}-{}", entry.file_name().to_string_lossy()));
+        if let Err(err) = fs::copy(entry.path(), &dst) {
+            eprintln!(
+                "failed to copy {} to {}: {err}",
+                entry.path().display(),
+                dst.display()
+            );
+        }
+    }
+    eprintln!("raw streams copied to {}", capture.display());
+}
+
+/// Asserts that a native child opened and completed after the parent's
+/// initial reply, the session settled in one ctx turn, and `session.result`
+/// carries the child's codeword.
+fn assert_background_child_events(events: &[Event]) -> String {
+    assert!(
+        completions(events) >= 1,
+        "the background-child session should complete: {events:#?}"
+    );
+    let node = events
+        .iter()
+        .find_map(|e| match e {
+            Event::AgentStarted(a) if a.source == AgentSource::Native => Some(a.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected a native child agent.started: {events:#?}"));
+    let (finished_pos, finished) = events
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| match e {
+            Event::AgentFinished(f) if f.agent_id == node.agent_id => Some((i, f.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected agent.finished for {}: {events:#?}", node.agent_id));
+    assert_eq!(finished.status, AgentStatus::Completed, "{finished:?}");
+
+    let first_parent_text_pos = events
+        .iter()
+        .position(|e| matches!(e, Event::AgentText(t) if t.agent_id == "a1"))
+        .unwrap_or_else(|| panic!("expected parent agent.text before child finished: {events:#?}"));
+    assert!(
+        first_parent_text_pos < finished_pos,
+        "parent should emit its initial reply before the background child finishes: \
+         first_parent_text={first_parent_text_pos}, child_finished={finished_pos}, events={events:#?}"
+    );
+
+    let turns = events
+        .iter()
+        .filter(|e| matches!(e, Event::TurnStarted(t) if t.agent_id == "a1"))
+        .count();
+    assert_eq!(
+        turns, 1,
+        "the parent and background child result settle in one ctx turn: {events:#?}"
+    );
+
+    let result = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::SessionResult(r) => Some(r),
+            _ => None,
+        })
+        .expect("the completed session leaves a session.result");
+    assert!(
+        result.text.contains(BG_CHILD_CODEWORD),
+        "the background child codeword should reach session.result: {:?}",
+        result.text
+    );
+    eprintln!(
+        "background child ok: node {}, result={:?}",
+        node.agent_id, result.text
+    );
+    node.agent_id
+}
+
+/// Verifies `sessions/<sid>/raw/t0001-a1` recorded at least two parent
+/// `turn/completed` frames - the initial reply while the child was still
+/// running and the empty `turn/start` wake nudge after the child finished.
+fn assert_background_child_raw_turns(state_dir: &Path, sid: &str) {
+    let raw_path = state_dir
+        .join("sessions")
+        .join(sid)
+        .join("raw")
+        .join("t0001-a1");
+    let raw = fs::read_to_string(&raw_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", raw_path.display()));
+
+    let mut parent_thread: Option<String> = None;
+    let mut parent_completions = 0usize;
+    let mut child_completions = 0usize;
+    let mut child_completed_between_parent_turns = false;
+
+    for line in raw.lines() {
+        let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if parent_thread.is_none()
+            && let Some(tid) = frame
+                .pointer("/result/thread/id")
+                .and_then(serde_json::Value::as_str)
+        {
+            parent_thread = Some(tid.to_owned());
+        }
+        if frame.get("method").and_then(serde_json::Value::as_str) != Some("turn/completed") {
+            continue;
+        }
+        let Some(tid) = frame
+            .pointer("/params/threadId")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if parent_thread.as_deref() == Some(tid) {
+            if parent_completions >= 1 && child_completions >= 1 {
+                child_completed_between_parent_turns = true;
+            }
+            parent_completions += 1;
+        } else {
+            child_completions += 1;
+        }
+    }
+
+    assert!(
+        parent_thread.is_some(),
+        "expected parent thread id in {}",
+        raw_path.display()
+    );
+    assert!(
+        parent_completions >= 2,
+        "expected at least two parent turn/completed frames in {}, got {parent_completions}",
+        raw_path.display()
+    );
+    assert!(
+        child_completed_between_parent_turns,
+        "expected a child turn/completed between parent turn/completed frames in {} \
+         (parent={parent_completions}, child={child_completions})",
+        raw_path.display()
+    );
+    eprintln!(
+        "raw background-child frames ok: parent_completions={parent_completions}, \
+         child_completions={child_completions}"
+    );
+}
+
+/// Asserts no `sleep` or `codex` process survives in the container after
+/// turn teardown.
+async fn assert_no_sleep_or_codex(driver: &DockerDriver, sandbox: &SandboxId) {
+    let leftovers: Vec<_> = container_processes(driver, sandbox)
+        .await
+        .into_iter()
+        .filter(|(_, cmd)| {
+            cmd.contains("sleep")
+                || cmd
+                    .split_whitespace()
+                    .next()
+                    .is_some_and(|argv0| argv0 == "codex" || argv0.ends_with("/codex"))
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no sleep or codex process may survive turn teardown: {leftovers:?}"
+    );
+}
+
+/// A watched codex turn spawns a child without waiting for it: the
+/// app-server drive holds the process open until the child finishes,
+/// delivers the child's result with an empty `turn/start` inside the
+/// same ctx turn, surfaces the child's codeword in the final answer,
+/// and leaves no surviving `sleep` or `codex` process in the container.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_live_codex_background_child_result_reaches_the_parent_answer() {
+    build_test_image().await;
+    let engine = LiveEngine::codex();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let state_dir = state.path().to_owned();
+    let ctx = Ctx::builder()
+        .config(test_config(&state_dir))
+        .build()
+        .await
+        .unwrap();
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: engine.id.to_owned(),
+            model: Some(CODEX_MODEL.to_owned()),
+            effort: Some("low".to_owned()),
+            prompt: BG_CHILD_PROMPT.to_owned(),
+            profiles: BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]),
+            policies: Some(quiet_ladder()),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live codex background-child session {sid} created");
+
+    let reads = FsStore::open(&state_dir).unwrap();
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let outcome = AssertUnwindSafe(async {
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completions(events) >= 1
+                || events
+                    .iter()
+                    .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed))
+        })
+        .await;
+        assert_background_child_events(&events);
+        let sandbox = ctx
+            .registry()
+            .binding(&sid)
+            .expect("the session should still have a bound sandbox");
+        assert_no_sleep_or_codex(&driver, &sandbox).await;
+    })
+    .catch_unwind()
+    .await;
+
+    let killed = sess.kill().await;
+    capture_all_raw(&state_dir, &sid, "background-child");
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+    assert_background_child_raw_turns(&state_dir, &sid);
 }

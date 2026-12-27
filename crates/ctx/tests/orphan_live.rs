@@ -5,16 +5,16 @@
 //! a fresh manager over the same state dir reconciles the container as
 //! orphaned, quiesces the leftover engine process, and resumes the
 //! engine session with a follow-up that must recall the first turn. One
-//! test per engine: claude, opencode - whose stream reports a tool
-//! call only after it finished, so the running command shows in the
-//! container's process list alone - and grok, whose stream carries its
-//! session id only on the end line, so its arm settles the session with
-//! one trivial turn before the orphanable sleep.
+//! test per engine: claude, codex, opencode - whose stream reports a
+//! tool call only after it finished, so the running command shows in
+//! the container's process list alone - and grok, whose stream carries
+//! its session id only on the end line, so its arm settles the session
+//! with one trivial turn before the orphanable sleep.
 //!
-//! Run explicitly (needs claude auth, `OPENROUTER_API_KEY` in the
-//! test process env, `GROK_LIVE_AUTH_FILE` naming a dedicated
-//! ctx-owned grok `auth.json` for the grok arm, and the sandbox image
-//! build context):
+//! Run explicitly (needs claude auth, a logged-in host codex -
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test process
+//! env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
+//! `auth.json` for the grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test orphan_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -42,6 +42,7 @@ use std::time::Duration;
 
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec};
@@ -52,7 +53,7 @@ use ctx::session::{
     ManagerConfig, ProcessRunner, SandboxProcessRunner, SessionManager, SessionSandboxRunner,
 };
 use ctx::store::{FsStore, Store};
-use ctx::wire::{Event, SessionCreate, SessionState};
+use ctx::wire::{ContextBudgetPolicy, Event, Policies, SessionCreate, SessionState};
 use futures_util::FutureExt;
 use tokio::sync::watch;
 
@@ -80,13 +81,12 @@ use common_live::{
     serve_proxy, session_result, wait_until,
 };
 
-/// The root prompt, phrased for the engine's shell tool name; grok
-/// calls its shell the terminal tool.
+/// The root prompt, phrased for the engine's shell tool name.
 fn sleep_prompt(engine: &LiveEngine) -> String {
-    let tool = if engine.id == "grok" {
-        "terminal tool"
-    } else {
-        "Bash tool"
+    let tool = match engine.id {
+        "grok" => "terminal tool",
+        "codex" => "shell tool",
+        _ => "Bash tool",
     };
     format!(
         "Use your {tool} to run exactly this command in the foreground and wait for it \
@@ -107,6 +107,7 @@ const SETTLE_PROMPT: &str = "Reply with exactly: ok. Do not use any tools.";
 fn adapter(engine: &LiveEngine) -> Arc<dyn Engine> {
     match engine.id {
         "claude" => Arc::new(ClaudeEngine::new()),
+        "codex" => Arc::new(CodexEngine::new()),
         "grok" => Arc::new(GrokEngine::new()),
         _ => Arc::new(OpencodeEngine::new()),
     }
@@ -238,7 +239,7 @@ async fn start_severed_session(
         .create_session(SessionCreate {
             engine: engine.id.to_owned(),
             model: Some(engine.model.to_owned()),
-            effort: (engine.id == "grok").then(|| "low".to_owned()),
+            effort: matches!(engine.id, "grok" | "codex").then(|| "low".to_owned()),
             prompt: if engine.id == "grok" {
                 SETTLE_PROMPT.to_owned()
             } else {
@@ -248,7 +249,14 @@ async fn start_severed_session(
             env: BTreeMap::new(),
             workspace: None,
             caps: None,
-            policies: None,
+            // An interactive app-server exits on stdin EOF the moment
+            // the severed runtime drops its exec stream; turning the
+            // ladder off runs `codex exec`, which stays alive with its
+            // sleep child until quiesce kills it.
+            policies: (engine.id == "codex").then(|| Policies {
+                context_budget: Some(ContextBudgetPolicy::Off),
+                ..Policies::default()
+            }),
             agents: None,
             deltas: None,
             result_schema: None,
@@ -397,6 +405,12 @@ async fn recover(engine: &LiveEngine, severed: &Severed) {
 #[ignore = "requires the local docker daemon and claude credentials"]
 fn a_dead_managers_session_is_orphaned_quiesced_and_resumed() {
     orphan_recovery(&LiveEngine::claude());
+}
+
+#[test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+fn a_dead_managers_codex_session_is_orphaned_quiesced_and_resumed() {
+    orphan_recovery(&LiveEngine::codex());
 }
 
 #[test]

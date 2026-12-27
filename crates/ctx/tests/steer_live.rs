@@ -1,12 +1,13 @@
 //! Live `session.steer` delivery classes, ignored by default. A watched
 //! codex turn takes a mid-turn steer as `injected` and the reply proves
-//! the text joined the running turn; a spawned codex child injects
-//! mid-child-turn and refuses once finished; an unwatched codex turn
-//! degrades the steer to `queued` and drains it as the next turn's
-//! prompt; a claude turn queues and drains the same way; a watched grok
-//! turn injects over the ACP drive the same way the codex one does; a
-//! `restart` steer on an unwatched codex turn or a claude turn queues,
-//! interrupts the turn, and runs as the next turn.
+//! the text joined the running turn; a spawned multi-agent v2 codex
+//! child refuses mid-turn steer as unsupported and completes without
+//! recording a steer; an unwatched codex turn degrades the steer to
+//! `queued` and drains it as the next turn's prompt; a claude turn
+//! queues and drains the same way; a watched grok turn injects over the
+//! ACP drive the same way the codex one does; a `restart` steer on an
+//! unwatched codex turn or a claude turn queues, interrupts the turn,
+//! and runs as the next turn.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
 //! honored - claude auth, `GROK_LIVE_AUTH_FILE` naming a
@@ -32,17 +33,19 @@
     reason = "test progress and observations go to the test log"
 )]
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::AssertUnwindSafe;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
 use ctx::session::SessionError;
 use ctx::store::FsStore;
 use ctx::wire::{
-    AgentSource, ContextBudget, ContextBudgetPolicy, Delivery, ErrorCode, Event, Policies,
+    AgentSource, AgentStatus, ContextBudget, ContextBudgetPolicy, Delivery, ErrorCode, Event,
+    Policies,
 };
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
@@ -257,17 +260,58 @@ const CHILD_SPAWN_PROMPT: &str = "First call the tool_search tool with the query
 
 const CHILD_STEER: &str = "Context notice: include the word quokka in your final reply.";
 
-/// A spawned codex child injects while its turn is in flight - the
-/// accept records `agent.steered` and the child's own `agent.input` -
-/// and answers invalid once its node closes.
+/// Copies every raw turn file for a session into `CTX_LIVE_CAPTURE_DIR`
+/// under `prefix` when set, logging I/O errors instead of panicking.
+fn capture_all_raw(state_dir: &Path, sid: &str, prefix: &str) {
+    let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR") else {
+        return;
+    };
+    let capture = PathBuf::from(capture);
+    if let Err(err) = fs::create_dir_all(&capture) {
+        eprintln!("failed to create capture dir {}: {err}", capture.display());
+        return;
+    }
+    let raw = state_dir.join("sessions").join(sid).join("raw");
+    let entries = match fs::read_dir(&raw) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("failed to read raw dir {}: {err}", raw.display());
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                eprintln!("failed to read raw dir entry in {}: {err}", raw.display());
+                continue;
+            }
+        };
+        let dst = capture.join(format!("{prefix}-{}", entry.file_name().to_string_lossy()));
+        if let Err(err) = fs::copy(entry.path(), &dst) {
+            eprintln!(
+                "failed to copy {} to {}: {err}",
+                entry.path().display(),
+                dst.display()
+            );
+        }
+    }
+    eprintln!("raw streams copied to {}", capture.display());
+}
+
+/// A spawned multi-agent v2 codex child opens as a native node,
+/// refuses mid-turn steer with `unsupported` without recording
+/// `agent.steered` or `agent.input`, completes, and refuses steer once
+/// finished with `invalid`.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and codex credentials"]
-async fn a_live_codex_child_injects_mid_turn_and_refuses_once_finished() {
+async fn a_live_codex_v2_child_refuses_mid_turn_steer_and_completes() {
     build_test_image().await;
     let engine = LiveEngine::codex();
     let (state, _profile_dir) = seed_state(&engine).await;
+    let state_dir = state.path().to_owned();
     let ctx = Ctx::builder()
-        .config(test_config(state.path()))
+        .config(test_config(&state_dir))
         .build()
         .await
         .unwrap();
@@ -281,12 +325,12 @@ async fn a_live_codex_child_injects_mid_turn_and_refuses_once_finished() {
         .await
         .unwrap();
     let sid = sess.id().to_owned();
-    eprintln!("live codex child-steer session {sid} created");
+    eprintln!("live codex v2 child-steer session {sid} created");
 
     let manager = ctx.manager();
-    let reads = FsStore::open(state.path()).unwrap();
+    let reads = FsStore::open(&state_dir).unwrap();
     let outcome = AssertUnwindSafe(async {
-        // The spawned child surfaces as a native node.
+        // The spawned v2 child surfaces as a native node.
         let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
             events
                 .iter()
@@ -302,49 +346,39 @@ async fn a_live_codex_child_injects_mid_turn_and_refuses_once_finished() {
                 _ => None,
             })
             .unwrap();
-        eprintln!("native child node {child} opened");
+        eprintln!("native v2 child node {child} opened");
 
-        // Before its first turn/started the announced child answers
-        // invalid; once the turn is in flight the same target injects.
-        let deadline = tokio::time::Instant::now() + Duration::from_mins(3);
-        let delivery = loop {
-            match manager.steer(&sid, Some(&child), CHILD_STEER, false).await {
-                Ok(ok) => break ok.delivery,
-                Err(err) => {
-                    assert!(
-                        matches!(err, SessionError::NotSteerable { .. }),
-                        "got {err:?}"
-                    );
-                    assert_eq!(err.wire_code(), ErrorCode::Invalid);
-                }
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the started child never became steerable"
-            );
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        };
-        assert_eq!(delivery, Delivery::Injected);
-        eprintln!("child steer accepted as {delivery:?}");
-
-        // The accept records the pair on the child node.
-        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
-            !inputs(events, CHILD_STEER).is_empty()
-        })
-        .await;
-        assert_eq!(
-            steer_records(&events),
-            vec![(child.as_str(), Delivery::Injected, CHILD_STEER)]
+        // Multi-agent v2 children cannot take direct app-server input,
+        // so steering while the child is open answers unsupported.
+        let err = manager
+            .steer(&sid, Some(&child), CHILD_STEER, false)
+            .await
+            .unwrap_err();
+        assert_matches!(
+            err,
+            SessionError::SteerUnsupported { .. },
+            "expected SteerUnsupported for v2 child, got {err:?}"
         );
-        assert_eq!(inputs(&events, CHILD_STEER), vec![child.as_str()]);
+        assert_eq!(err.wire_code(), ErrorCode::Unsupported);
+        eprintln!("v2 child mid-turn steer refused as unsupported: {err}");
 
-        // Once the child's node closes, the same target answers invalid.
-        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+        // The child completes without any steer recorded.
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
             events
                 .iter()
                 .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == child))
         })
         .await;
+        let finished = events
+            .iter()
+            .find_map(|e| match e {
+                Event::AgentFinished(f) if f.agent_id == child => Some(f.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(finished.status, AgentStatus::Completed, "{finished:?}");
+
+        // Once the child's node closes, the same target answers invalid.
         let err = manager
             .steer(&sid, Some(&child), "too late", false)
             .await
@@ -356,17 +390,21 @@ async fn a_live_codex_child_injects_mid_turn_and_refuses_once_finished() {
         assert_eq!(err.wire_code(), ErrorCode::Invalid);
 
         let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
-        assert_eq!(
-            steer_records(&events).len(),
-            1,
-            "the refused steer records nothing"
+        assert!(
+            steer_records(&events).is_empty(),
+            "refused steers record no agent.steered: {events:#?}"
         );
-        eprintln!("child steer ok: one injected record, finished target invalid");
+        assert!(
+            inputs(&events, CHILD_STEER).is_empty(),
+            "refused steers record no agent.input: {events:#?}"
+        );
+        eprintln!("v2 child steer ok: mid-turn unsupported, finished invalid, child completed");
     })
     .catch_unwind()
     .await;
 
     let killed = sess.kill().await;
+    capture_all_raw(&state_dir, &sid, "v2-child-steer");
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
