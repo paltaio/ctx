@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use ctx::engine::antigravity::{AntigravityAcpParser, AntigravityEngine, AntigravitySettings};
 use ctx::engine::{
-    AuthStatus, Engine, ExecSpec, InputCap, OWN_TRANSCRIPT_KEY, Profile, ProfileAuth, TurnEnd,
-    TurnOutcome, TurnParser, TurnSpec,
+    AuthStatus, Engine, ExecSpec, InputCap, OWN_TRANSCRIPT_KEY, Profile, ProfileAuth, SteerAdvert,
+    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::image::cache::ANTIGRAVITY_PIN;
 use ctx::image::config::EngineSettingsConfig;
@@ -35,9 +35,9 @@ mod common_antigravity;
 mod common_turn;
 
 use common_antigravity::{
-    PROMPT_ID, SID, answer, command, command_ended, configured, count, ended, ended_unmetered,
-    error, failure, initialized, never_saved, opened, resumed, subagent, text, thought, tool,
-    update,
+    PROMPT_ID, SID, STEER_ID, answer, asked, asks, command, command_ended, configured, count,
+    ended, ended_as, ended_unmetered, error, exchange, failure, form, initialized, never_saved,
+    opened, refused, resumed, subagent, text, thought, tool, update,
 };
 
 const DATA: &str = ".gemini/antigravity-cli";
@@ -636,6 +636,13 @@ const CAPTURED: &[Captured] = &[
     ),
     ("kit-tools", DONE, Some("DONE"), Some((8360, 0, 116)), None),
     (
+        "question",
+        DONE,
+        Some("AFTER-ASK"),
+        Some((2030, 0, 23)),
+        None,
+    ),
+    (
         "answer-shaped-like-an-error",
         DONE,
         Some("\n\u{26a0} agent executor error: "),
@@ -724,7 +731,9 @@ fn captured_turns_end_as_they_should() {
     }
     let files: BTreeSet<String> = fs::read_dir(common_turn::fixture_path("antigravity-acp", ""))
         .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
         .collect();
     assert_eq!(seen, files);
 }
@@ -1701,11 +1710,14 @@ fn a_request_of_the_cli_always_gets_an_answer() {
     };
     let events = feed(&mut parser, [ask("session/request_permission")]);
     assert_eq!(events, []);
-    let events = feed(&mut parser, [ask("elicitation/create")]);
-    assert_matches!(&events[..], [Event::Log(log)] if log.level == "warn");
+    for method in ["elicitation/create", "fs/read_text_file"] {
+        let events = feed(&mut parser, [ask(method)]);
+        assert_matches!(&events[..], [Event::Log(log)] if log.level == "warn");
+    }
     let replies = written(&mut parser);
     assert_eq!(replies[0]["result"]["outcome"]["optionId"], "allow");
-    assert_eq!(replies[1]["error"]["code"], -32601);
+    assert_eq!(replies[1]["result"], json!({"action": "decline"}));
+    assert_eq!(replies[2]["error"]["code"], -32601);
     assert!(replies.iter().all(|reply| reply["id"] == "1"));
 }
 
@@ -1739,4 +1751,915 @@ fn a_full_disk_is_reported_once() {
         answer(1, "done").into_iter().chain([ended("end_turn")]),
     );
     assert_eq!(finish(parser).end, Some(TurnEnd::Completed));
+}
+
+/// What a captured exchange comes to: its end, how its last text starts,
+/// its usage as input and output tokens, how its error starts, whether each
+/// steer was written, and the written ones that go back to the queue.
+type Exchanged = (
+    &'static str,
+    TurnEnd,
+    Option<&'static str>,
+    Option<(u64, u64)>,
+    Option<&'static str>,
+    &'static [bool],
+    &'static [usize],
+);
+
+const EXCHANGED: &[Exchanged] = &[
+    (
+        "steer-during-tool",
+        DONE,
+        Some("STEER-ANSWER"),
+        Some((2020, 22)),
+        None,
+        &[true],
+        &[],
+    ),
+    (
+        "two-steers",
+        DONE,
+        Some("STEER-ANSWER"),
+        Some((2020, 22)),
+        None,
+        &[true, true],
+        &[],
+    ),
+    (
+        "steer-during-answer",
+        DONE,
+        Some("STEER-ANSWER"),
+        Some((2020, 22)),
+        None,
+        &[true],
+        &[],
+    ),
+    (
+        "steer-after-last-chunk",
+        DONE,
+        Some("STEER-ANSWER"),
+        Some((2020, 22)),
+        None,
+        &[true],
+        &[],
+    ),
+    (
+        "steer-behind-the-prompt",
+        DONE,
+        Some("STEER-ANSWER"),
+        Some((1010, 11)),
+        None,
+        &[true],
+        &[],
+    ),
+    (
+        "steer-while-parked",
+        DONE,
+        Some("STEER-2"),
+        Some((4060, 46)),
+        None,
+        &[true],
+        &[],
+    ),
+    (
+        "steer-refused-by-cancel",
+        STOPPED,
+        None,
+        Some((1010, 11)),
+        None,
+        &[true],
+        &[0],
+    ),
+    (
+        "steer-taken-before-cancel",
+        STOPPED,
+        Some("one two "),
+        Some((1000, 20)),
+        None,
+        &[true],
+        &[],
+    ),
+    (
+        "steer-after-cancel",
+        STOPPED,
+        None,
+        Some((1010, 11)),
+        None,
+        &[false],
+        &[],
+    ),
+    (
+        "steer-then-error-401",
+        FAILED,
+        None,
+        None,
+        Some("Error 401 UNAUTHENTICATED: mock failure"),
+        &[true],
+        &[],
+    ),
+    (
+        "steer-then-error-503",
+        FAILED,
+        None,
+        None,
+        Some("Error 503 UNAVAILABLE: overloaded"),
+        &[true],
+        &[],
+    ),
+    (
+        "steer-then-quota",
+        FAILED,
+        None,
+        None,
+        Some("You have exhausted your quota on this model."),
+        &[true],
+        &[],
+    ),
+    // The parser has read the error by the time of this steer.
+    (
+        "steer-behind-an-error",
+        FAILED,
+        None,
+        None,
+        Some("Error 401 UNAUTHENTICATED: mock failure"),
+        &[false],
+        &[],
+    ),
+    (
+        "question-answered",
+        DONE,
+        Some("AFTER-ASK"),
+        Some((2030, 23)),
+        None,
+        &[],
+        &[],
+    ),
+    (
+        "question-other-text",
+        DONE,
+        Some("AFTER-ASK"),
+        Some((2030, 23)),
+        None,
+        &[],
+        &[],
+    ),
+    (
+        "question-declined",
+        DONE,
+        Some("AFTER-ASK"),
+        Some((2030, 23)),
+        None,
+        &[],
+        &[],
+    ),
+    (
+        "question-cancelled",
+        STOPPED,
+        None,
+        Some((1010, 11)),
+        None,
+        &[],
+        &[],
+    ),
+    (
+        "steer-during-question",
+        DONE,
+        Some("AFTER-ASK"),
+        Some((2030, 23)),
+        None,
+        &[false],
+        &[],
+    ),
+];
+
+/// The answers that make the reply of a captured exchange.
+fn answers(name: &str) -> Value {
+    match name {
+        "question-answered" => json!({
+            "q1": {"selected": ["Red"], "source": "operator"},
+            "q2": {"selected": ["A", "C"], "other": "zed, with \"quotes\"", "source": "operator"},
+        }),
+        "question-other-text" => json!({
+            "q1": {"other": "Green", "source": "operator"},
+            "q2": {"other": "D", "source": "operator"},
+        }),
+        _ => json!({"q1": {"selected": ["Blue"], "source": "operator"}}),
+    }
+}
+
+/// Plays each exchange at its own pace. What the parser writes is what the
+/// CLI got in the capture.
+#[tokio::test(start_paused = true)]
+async fn captured_exchanges_end_as_they_should() {
+    let mut seen = BTreeSet::new();
+    for &(name, end, last, usage, error, taken, requeued) in EXCHANGED {
+        seen.insert(format!("{name}.jsonl"));
+        let mut parser = prompted();
+        let start = Instant::now();
+        let (mut events, mut steers, mut asked) = (Vec::new(), Vec::new(), None);
+        for row in fs::read_to_string(exchange(name)).unwrap().lines() {
+            let row: Value = serde_json::from_str(row).unwrap();
+            let at = start + Duration::from_millis(row["t"].as_u64().unwrap());
+            if let Some(due) = parser.deadline().filter(|due| *due <= at) {
+                advance(due.saturating_duration_since(Instant::now())).await;
+                events.extend(parser.on_deadline());
+            }
+            advance(at.saturating_duration_since(Instant::now())).await;
+            if parser.turn_over() {
+                break;
+            }
+            let frame = &row["m"];
+            // The answer to a steer that was not written here.
+            if steers == [false] && frame["id"] == STEER_ID {
+                continue;
+            }
+            if row["d"] == "<" {
+                events.extend(parser.feed_line(&frame.to_string()));
+                asked = parser.take_questions().pop().or(asked);
+                continue;
+            }
+            let wrote = match frame["method"].as_str() {
+                Some("session/prompt") => {
+                    let words = frame["params"]["prompt"][0]["text"].as_str().unwrap();
+                    let wrote = parser.steer_text(words);
+                    steers.push(wrote);
+                    wrote
+                }
+                Some("session/cancel") => parser.interrupt(),
+                _ => {
+                    let id = asked.take().unwrap().id;
+                    if frame["result"]["action"] == "decline" {
+                        parser.expire_question(&id)
+                    } else {
+                        parser.answer_question(&id, &answers(name))
+                    }
+                }
+            };
+            let expected = if wrote { vec![frame.clone()] } else { vec![] };
+            assert_eq!(written(&mut parser), expected, "{name}");
+        }
+        // The CLI says nothing behind the error of a steered turn.
+        while let Some(due) = parser.deadline() {
+            advance(due - Instant::now()).await;
+            events.extend(parser.on_deadline());
+        }
+        assert!(parser.turn_over(), "{name}");
+        assert_eq!(parser.take_closed_questions(), [""; 0], "{name}");
+        assert_eq!(steers, taken, "{name}");
+        assert_eq!(parser.unconfirmed_steers(), requeued, "{name}");
+        let outcome = finish(parser);
+        assert_eq!(outcome.end, Some(end), "{name}: {events:#?}");
+        let text = outcome.final_text.as_deref();
+        assert_eq!(text, last, "{name}");
+        let used = outcome
+            .usage
+            .map(|used| (used.input_tokens, used.output_tokens));
+        assert_eq!(used, usage, "{name}");
+        assert_eq!(outcome.overload.is_some(), name.contains("503"), "{name}");
+        assert_eq!(
+            outcome.rate_limit.is_some(),
+            name.contains("quota"),
+            "{name}"
+        );
+        let shown = error.map(|error| format!("antigravity turn failed: {error}"));
+        assert_eq!(errors(&events).first().copied(), shown.as_deref(), "{name}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Log(log) if log.level == "warn")),
+            "{name}: {events:#?}"
+        );
+    }
+    let files: BTreeSet<String> = fs::read_dir(exchange("x").parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(seen, files);
+}
+
+#[test]
+fn the_adapter_takes_steers_of_the_main_agent_alone() {
+    let advert = SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    };
+    let engine = AntigravityEngine::new();
+    assert_eq!(engine.steer_advert(), advert);
+    for watched in [false, true] {
+        let spec = TurnSpec {
+            watched,
+            ..spec(None)
+        };
+        assert_eq!(engine.turn_steer(&spec), advert);
+    }
+}
+
+/// The CLI would run `/compact` and `/usage` itself and keep working on a
+/// `/goal`.
+#[test]
+fn a_steer_never_runs_a_slash_command() {
+    let mut parser = prompted();
+    for (n, (steer, sent)) in [
+        ("/compact", "\u{200b}/compact"),
+        (" /usage", " \u{200b}/usage"),
+        ("then /goal it", "then \u{200b}/goal it"),
+        ("plain /tmp/x", "plain /tmp/x"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(parser.steer_text(steer));
+        let frames = written(&mut parser);
+        let id = STEER_ID + u64::try_from(n).unwrap();
+        assert_eq!(
+            frames,
+            [
+                json!({"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+                "params": {"sessionId": SID, "prompt": [{"type": "text", "text": sent}]}})
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_turn_that_cannot_take_a_steer_refuses_it() {
+    let hold = |lines: Vec<String>| {
+        let mut parser = prompted();
+        feed(&mut parser, lines);
+        parser
+    };
+    let mut stopping = prompted();
+    assert!(stopping.interrupt());
+    for (name, mut parser) in [
+        ("before the prompt", AntigravityAcpParser::new(&spec(None))),
+        ("behind an error text", hold(vec![failure(1, "boom")])),
+        ("while a question is open", hold(asks("t1").to_vec())),
+        ("while it is cancelled", stopping),
+        (
+            "once it is over",
+            hold([&answer(1, "done")[..], &[ended("end_turn")]].concat()),
+        ),
+    ] {
+        written(&mut parser);
+        assert!(!parser.steer_text("more"), "{name}");
+        assert!(!parser.steer(1, "more"), "{name}");
+        assert_eq!(written(&mut parser), Vec::<Value>::new(), "{name}");
+        assert_eq!(parser.unconfirmed_steers(), [0; 0], "{name}");
+    }
+    // The answer to the question opens the turn to a steer again.
+    let mut parser = hold(asks("t1").to_vec());
+    assert!(parser.expire_question("t1"));
+    assert!(parser.steer_text("more"));
+}
+
+/// The CLI ends the older prompt as it takes the next steer, which says
+/// nothing of the steers behind that one.
+#[test]
+fn a_steer_goes_back_to_the_queue_unless_the_cli_has_it() {
+    let steered = |lines: &[String]| {
+        let mut parser = prompted();
+        // The notice in between has no place among the texts.
+        assert!(parser.steer_text("first"));
+        assert!(parser.steer(3, "notice"));
+        assert!(parser.steer_text("second"));
+        feed(&mut parser, lines.to_vec());
+        (parser.unconfirmed_steers(), parser.steered())
+    };
+    let end = |id| ended_as(id, "end_turn");
+    let [first, notice, second] = [8, 9, 10];
+    assert_eq!(steered(&[]), (vec![0, 1], 0), "no answer at all");
+    assert_eq!(steered(&[text(1, "old")]), (vec![0, 1], 0), "a late chunk");
+    let ends = [end(PROMPT_ID), end(first), end(notice), end(second)];
+    assert_eq!(steered(&ends[..1]), (vec![1], 0), "the first taken");
+    assert_eq!(steered(&ends[..2]), (vec![1], 3), "the notice taken");
+    assert_eq!(steered(&ends[..3]), (vec![], 3), "the second taken");
+    assert_eq!(steered(&ends), (vec![], 3), "all answered");
+    assert_eq!(steered(&[refused(first)]), (vec![0, 1], 0), "one refused");
+    assert_eq!(
+        steered(&[refused(first), end(PROMPT_ID)]),
+        (vec![0, 1], 3),
+        "the notice taken in place of the refused one"
+    );
+    assert_eq!(
+        steered(&[refused(notice), end(PROMPT_ID), end(first)]),
+        (vec![], 0),
+        "the notice refused"
+    );
+    assert_eq!(
+        steered(&[end(PROMPT_ID), refused(first)]),
+        (vec![0, 1], 0),
+        "refused after the older prompt ended by itself"
+    );
+    // A cancel ends the older prompt whether or not the CLI took the steer.
+    let stopped = |id| ended_as(id, "cancelled");
+    assert_eq!(steered(&[stopped(PROMPT_ID)]), (vec![0, 1], 0));
+    assert_eq!(
+        steered(&[stopped(PROMPT_ID), stopped(first), refused(second)]),
+        (vec![1], 0)
+    );
+}
+
+/// The answer that was under way when a steer was written does not answer
+/// it. A command that the model started must not cut the turn before it has.
+#[tokio::test(start_paused = true)]
+async fn a_steered_turn_waits_for_the_answer_to_the_steer() {
+    let secs = |parser: &AntigravityAcpParser| {
+        let due = parser.deadline()?;
+        Some(due.saturating_duration_since(Instant::now()).as_secs())
+    };
+    // Written while the turn is parked behind its answer.
+    let mut parser = prompted();
+    feed(&mut parser, [command("c1", 500)]);
+    feed(&mut parser, answer(1, "server up"));
+    assert_eq!(secs(&parser), Some(5));
+    assert!(parser.answer_waiting());
+    assert!(parser.steer_text("one more thing"));
+    assert!(!parser.answer_waiting());
+    assert_eq!(secs(&parser), None);
+    feed(&mut parser, [ended("end_turn")]);
+    assert!(!parser.turn_over());
+    let [words, tally] = answer(3, "\n\nthat too");
+    feed(&mut parser, [words]);
+    assert_eq!(secs(&parser), None);
+    feed(&mut parser, [tally]);
+    assert!(parser.answer_waiting());
+    assert_eq!(secs(&parser), Some(5));
+    advance(Duration::from_secs(5)).await;
+    parser.on_deadline();
+    assert!(parser.turn_over());
+    let outcome = finish(parser);
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("that too"));
+    assert_eq!(outcome.stopped_commands, Some(1));
+    assert_eq!(outcome.usage.unwrap().input_tokens, 2000);
+
+    // Written while the answer still comes in.
+    let mut parser = prompted();
+    feed(&mut parser, [command("c1", 500), text(1, "server ")]);
+    assert!(parser.steer_text("one more thing"));
+    let events = feed(
+        &mut parser,
+        [ended_unmetered(), text(1, "up"), count(600, 400, 50)],
+    );
+    assert_eq!(final_texts(&events), ["server up"]);
+    assert!(!parser.answer_waiting(), "the steer has no answer");
+    assert!(parser.on_ceiling().is_none());
+    assert_eq!(secs(&parser), Some(600));
+    feed(&mut parser, answer(3, "\n\nthat too"));
+    assert!(parser.answer_waiting());
+    assert_eq!(secs(&parser), Some(5));
+}
+
+/// An answer that may not be the one to the steer completes the turn when
+/// the CLI ends it. Without work in the background, a silence behind it is
+/// that of a model call.
+#[test]
+fn an_answer_behind_a_steer_waits_only_for_work() {
+    let answered = |work: &[String]| {
+        let mut parser = prompted();
+        feed(&mut parser, work.to_vec());
+        feed(&mut parser, [text(1, "one ")]);
+        assert!(parser.steer_text("one more thing"));
+        feed(
+            &mut parser,
+            [ended_unmetered(), text(1, "two"), count(600, 400, 50)],
+        );
+        assert!(!parser.answer_waiting());
+        parser
+    };
+    let mut parser = answered(&[]);
+    assert_eq!(parser.deadline(), None);
+    assert!(!parser.background_wait());
+    feed(&mut parser, [ended_as(STEER_ID, "end_turn")]);
+    let outcome = finish(parser);
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("one two"));
+
+    let parser = answered(&subagent("s1"));
+    assert_eq!(parser.deadline(), None);
+    assert!(parser.background_wait());
+    let parser = answered(&[command("c1", 500)]);
+    assert!(parser.deadline().is_some());
+    assert!(parser.background_wait());
+}
+
+/// A command in the background can end while a model call from before the
+/// steer still runs. The answer of that call is none to the steer. A tool the
+/// model waited for ends before the call that reads the steer.
+#[tokio::test(start_paused = true)]
+async fn a_background_command_that_ends_does_not_answer_a_steer() {
+    let secs = Duration::from_secs;
+    let run = |wait_ms| command("t1", wait_ms);
+    let image = || tool("t1", "generate_image", &json!({}));
+    let flow = |input: Value| tool("t1", "run_workflow", &input);
+    let slow_flow = || flow(json!({"Script": "x", "WaitMsBeforeAsync": 8000}));
+    for (name, before, after_ms, waited) in [
+        ("asked for", vec![run(500)], 2000, false),
+        ("quick", vec![run(500)], 100, true),
+        ("moved", vec![run(5000)], 5000, false),
+        ("in the foreground", vec![run(5000)], 4000, true),
+        ("past the longest wait", vec![run(60_000)], 10_000, false),
+        ("a workflow", vec![flow(json!({"Script": "x"}))], 0, false),
+        ("a moved workflow", vec![slow_flow()], 8000, false),
+        ("a waited workflow", vec![slow_flow()], 7000, true),
+        ("another tool", vec![image()], 20_000, true),
+        ("behind a text", vec![image(), text(3, "old ")], 0, false),
+        (
+            "behind a thought",
+            vec![image(), thought(3, "hm")],
+            0,
+            false,
+        ),
+        ("behind a count", vec![image(), count(7, 0, 6)], 0, false),
+    ] {
+        let mut parser = prompted();
+        feed(&mut parser, [count(600, 400, 50), command("s1", 500)]);
+        feed(&mut parser, before);
+        advance(Duration::from_millis(after_ms)).await;
+        assert!(parser.steer_text("one more thing"), "{name}");
+        let end = command_ended("t1", "completed", 0);
+        feed(&mut parser, [ended_unmetered(), end]);
+        assert_eq!(parser.deadline(), None, "{name}");
+        feed(&mut parser, answer(5, "an answer"));
+        assert_eq!(parser.answer_waiting(), waited, "{name}");
+        let grace = if waited { secs(5) } else { secs(600) };
+        assert_eq!(parser.deadline(), Some(Instant::now() + grace), "{name}");
+        // The next model call has read the steer in any case.
+        feed(&mut parser, answer(7, "\n\nthat too"));
+        assert!(parser.answer_waiting(), "{name}");
+        assert_eq!(parser.deadline(), Some(Instant::now() + secs(5)), "{name}");
+        advance(secs(5)).await;
+        parser.on_deadline();
+        let outcome = finish(parser);
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "{name}");
+        assert_eq!(outcome.final_text.as_deref(), Some("that too"), "{name}");
+        assert_eq!(outcome.stopped_commands, Some(1), "{name}");
+    }
+}
+
+/// The CLI ends a prompt once it is idle, so the turn needs an answer after
+/// the steer, or none after a steer it refused.
+#[test]
+fn a_steered_turn_needs_an_answer_of_its_own() {
+    let last = |lines: Vec<String>| {
+        let mut parser = prompted();
+        feed(&mut parser, [command("c1", 500)]);
+        feed(&mut parser, answer(1, "waiting"));
+        assert!(parser.steer_text("more"));
+        let events = feed(&mut parser, lines);
+        assert!(parser.turn_over());
+        let end = finish(parser).end.unwrap();
+        (end, errors(&events).len())
+    };
+    let steer_ended = || ended_as(STEER_ID, "end_turn");
+    assert_eq!(last(vec![ended("end_turn"), steer_ended()]), (FAILED, 1));
+    let answered = [&[ended("end_turn")][..], &answer(3, "it"), &[steer_ended()]].concat();
+    assert_eq!(last(answered), (DONE, 0));
+    let no = || refused(STEER_ID);
+    assert_eq!(last(vec![no(), ended("end_turn")]), (DONE, 0));
+    assert_eq!(last(vec![ended("end_turn"), no()]), (DONE, 0));
+}
+
+/// A refused steer asks for no answer, whatever the steers before it do.
+#[tokio::test(start_paused = true)]
+async fn a_refused_steer_leaves_the_steers_before_it_as_they_were() {
+    const SECOND_ID: u64 = STEER_ID + 1;
+    // The first steer is in the conversation, and a server runs.
+    let first_taken = || {
+        let mut parser = prompted();
+        feed(&mut parser, [command("s1", 500)]);
+        feed(&mut parser, answer(1, "server up"));
+        assert!(parser.steer_text("first"));
+        feed(&mut parser, [ended("end_turn")]);
+        parser
+    };
+    let soon = || Some(Instant::now() + Duration::from_secs(5));
+    let over = |mut parser: AntigravityAcpParser| {
+        let events = feed(&mut parser, [ended_as(STEER_ID, "end_turn")]);
+        assert!(parser.turn_over());
+        assert_eq!(parser.unconfirmed_steers(), [1]);
+        (finish(parser), errors(&events).len())
+    };
+
+    // The first has its answer.
+    let mut parser = first_taken();
+    feed(&mut parser, answer(3, "\n\nfirst done"));
+    assert!(parser.steer_text("second"));
+    assert_eq!(parser.deadline(), None);
+    assert_eq!(feed(&mut parser, [refused(SECOND_ID)]), []);
+    assert!(parser.answer_waiting());
+    assert_eq!(parser.deadline(), soon());
+    let (outcome, failures) = over(parser);
+    assert_eq!((outcome.end, failures), (Some(TurnEnd::Completed), 0));
+    assert_eq!(outcome.final_text.as_deref(), Some("first done"));
+
+    // It gets it between the second and its refusal.
+    let mut parser = first_taken();
+    feed(&mut parser, [text(3, "\n\nfirst ")]);
+    assert!(parser.steer_text("second"));
+    feed(&mut parser, [text(3, "done"), count(700, 400, 60)]);
+    assert!(!parser.answer_waiting());
+    feed(&mut parser, [refused(SECOND_ID)]);
+    assert!(parser.answer_waiting());
+    assert_eq!(parser.deadline(), soon());
+    assert_eq!(over(parser).0.end, Some(TurnEnd::Completed));
+
+    // It never does.
+    let mut parser = first_taken();
+    assert!(parser.steer_text("second"));
+    feed(&mut parser, [refused(SECOND_ID)]);
+    assert!(!parser.answer_waiting());
+    assert_eq!(parser.deadline(), None);
+    let (outcome, failures) = over(parser);
+    assert_eq!((outcome.end, failures), (Some(TurnEnd::Failed), 1));
+}
+
+#[test]
+fn a_prompt_that_is_refused_ends_the_turn_and_its_steers() {
+    let mut parser = prompted();
+    assert!(parser.steer_text("more"));
+    written(&mut parser);
+    let events = feed(
+        &mut parser,
+        [error(PROMPT_ID, -32000, "Authentication required")],
+    );
+    assert_eq!(errors(&events).len(), 2, "{events:?}");
+    assert_eq!(written(&mut parser)[0]["method"], "session/cancel");
+    assert!(parser.turn_over());
+    assert_eq!(parser.unconfirmed_steers(), [0]);
+    assert_eq!(finish(parser).end, Some(TurnEnd::Failed));
+}
+
+/// A steer can cross an error text on its way. The older prompt then ends
+/// behind the text, and the CLI starts another model call for the steer,
+/// which can take longer than the wait behind an error.
+#[tokio::test(start_paused = true)]
+async fn a_steer_that_crosses_an_error_keeps_the_turn_going() {
+    let mut parser = prompted();
+    assert!(parser.steer_text("try again"));
+    let events = feed(
+        &mut parser,
+        [failure(1, "Error 401, Message: no"), ended_unmetered()],
+    );
+    assert_matches!(
+        &events[..],
+        [Event::Log(log)] if log.level == "warn" && log.message.ends_with("Error 401: no")
+    );
+    assert_eq!(parser.deadline(), None);
+    advance(Duration::from_mins(1)).await;
+    let [words, tally] = answer(3, "better");
+    let events = feed(&mut parser, [tally, words, ended_as(STEER_ID, "end_turn")]);
+    assert_eq!(final_texts(&events), ["better"]);
+    assert_eq!(parser.unconfirmed_steers(), [0; 0]);
+    assert_eq!(finish(parser).end, Some(TurnEnd::Completed));
+}
+
+/// The CLI can also have taken the steer just before the failure, and may
+/// then hang. So silence is a stall that keeps the class of the failure until
+/// the model does something.
+#[test]
+fn a_failure_behind_a_steer_is_kept_until_the_turn_goes_on() {
+    let failed = |cause: &str| {
+        let mut parser = prompted();
+        feed(&mut parser, [command("c1", 500), command("c2", 500)]);
+        assert!(parser.background_wait());
+        assert!(parser.steer_text("more"));
+        feed(&mut parser, [failure(1, cause), ended_unmetered()]);
+        assert_eq!(parser.deadline(), None, "{cause}");
+        assert!(!parser.background_wait(), "{cause}");
+        parser
+    };
+    let busy = "Error 503, Message: busy, Status: UNAVAILABLE";
+
+    let mut parser = failed(busy);
+    feed(&mut parser, [command_ended("c2", "completed", 0)]);
+    assert!(!parser.background_wait(), "the model did nothing yet");
+    let outcome = finish(parser);
+    assert_eq!(outcome.end, None);
+    assert_eq!(
+        outcome.overload.unwrap().detail,
+        "Error 503 UNAVAILABLE: busy"
+    );
+
+    let mut parser = failed("You have exhausted your quota on this model.");
+    parser.feed_stderr_line(&quota_line(
+        "agent executor error: generating and executing: ",
+        "2099-01-01T00:00:00Z",
+    ));
+    let limit = finish(parser).rate_limit.unwrap();
+    assert_eq!(limit.reset_unix, Some(4_070_908_800));
+
+    for (name, frame) in [
+        ("a text", text(3, "on it")),
+        ("a thought", thought(3, "hm")),
+        ("a tool call", command("c3", 500)),
+        ("a count", count(70, 0, 5)),
+    ] {
+        let mut parser = failed(busy);
+        feed(&mut parser, [frame]);
+        assert!(parser.background_wait(), "{name}");
+        assert_eq!(finish(parser).overload, None, "{name}");
+    }
+}
+
+/// An interrupt drops the error of a model call that failed just before it.
+#[tokio::test(start_paused = true)]
+async fn an_interrupt_behind_an_error_text_is_no_failure() {
+    for steered in [false, true] {
+        let mut parser = prompted();
+        let mut ends = vec![ended_as(PROMPT_ID, "cancelled")];
+        if steered {
+            assert!(parser.steer_text("more"));
+            ends.push(ended_as(STEER_ID, "cancelled"));
+        }
+        let error = failure(1, "Error 401, Message: no");
+        assert_eq!(feed(&mut parser, [error]), []);
+        assert!(parser.interrupt());
+        assert_eq!(feed(&mut parser, ends), [], "steered {steered}");
+        assert!(parser.turn_over());
+        assert_eq!(finish(parser).end, Some(TurnEnd::Interrupted));
+    }
+}
+
+/// The CLI never answers a steer that waited behind a failing model call.
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_steer_ends_two_seconds_after_the_error() {
+    let mut parser = prompted();
+    assert!(parser.steer_text("more"));
+    written(&mut parser);
+    let line = quota_line(
+        "agent executor error: generating and executing: ",
+        "2099-01-01T00:00:00Z",
+    );
+    parser.feed_stderr_line(&line);
+    let quota = "You have exhausted your quota on this model.";
+    feed(&mut parser, [ended_unmetered(), failure(1, quota)]);
+    advance(Duration::from_millis(1999)).await;
+    assert!(parser.deadline().unwrap() > Instant::now());
+    advance(Duration::from_millis(1)).await;
+    let events = parser.on_deadline();
+    assert_eq!(
+        errors(&events),
+        [format!("antigravity turn failed: {quota}")]
+    );
+    assert_eq!(written(&mut parser)[0]["method"], "session/cancel");
+    assert!(parser.turn_over());
+    assert_eq!(parser.unconfirmed_steers(), [0; 0]);
+    let limit = finish(parser).rate_limit.unwrap();
+    assert_eq!(limit.reset_unix, Some(4_070_908_800));
+}
+
+/// A count can come between a steer and the end of the older prompt, which
+/// repeats it.
+#[test]
+fn each_model_call_is_counted_once_across_a_steer() {
+    let mut parser = prompted();
+    feed(&mut parser, [text(1, "one")]);
+    assert!(parser.steer_text("more"));
+    feed(&mut parser, [count(600, 400, 50), ended("cancelled")]);
+    let events = feed(&mut parser, [ended_as(STEER_ID, "cancelled")]);
+    assert_eq!(events, []);
+    assert_eq!(finish(parser).usage.unwrap().input_tokens, 1000);
+
+    // Without its result, each prompt spent what was last reported for it.
+    let mut parser = prompted();
+    feed(&mut parser, [count(600, 400, 50), command("c1", 5000)]);
+    assert!(parser.steer_text("more"));
+    feed(
+        &mut parser,
+        [ended("end_turn"), count(70, 0, 5), count(90, 0, 9)],
+    );
+    let usage = finish(parser).usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (1090, 59));
+}
+
+/// Without the capability the CLI prints a question as text and ends the
+/// turn.
+#[test]
+fn every_turn_offers_question_forms() {
+    for session in [None, Some(SID)] {
+        let ExecSpec::Sandbox { stdin, .. } = AntigravityEngine::new().turn_command(&spec(session))
+        else {
+            panic!("a turn runs in the sandbox");
+        };
+        let hello: Value = serde_json::from_str(&stdin.unwrap()).unwrap();
+        assert_eq!(hello["method"], "initialize");
+        assert_eq!(
+            hello["params"]["clientCapabilities"],
+            json!({"elicitation": {"form": {}}})
+        );
+    }
+}
+
+#[test]
+fn a_form_becomes_questions_and_its_answers_the_reply() {
+    let choice = |value: &str, title: &str| json!({"const": value, "title": title});
+    let questions = json!({
+        "q1": {"type": "string", "title": "One?",
+            "oneOf": [choice("1", "Red"), choice("2", "Blue"), choice("3", "Red"), choice("4", "")]},
+        "q1_other": {"type": "string", "title": "Other"},
+        "q2": {"type": "array", "title": "Many?",
+            "items": {"anyOf": [choice("1", "A"), choice("2", "B"), choice("3", "C")]}},
+        "q2_other": {"type": "string", "title": "Other"},
+        "q3": {"type": "string", "title": "Why?"},
+        "q5": {"type": "string", "title": "Out of line"},
+    });
+    let open = || {
+        let mut parser = prompted();
+        assert_eq!(feed(&mut parser, [form("t1", &questions)]), []);
+        let [asked] = &parser.take_questions()[..] else {
+            panic!("one form");
+        };
+        (parser, asked.clone())
+    };
+    let (_, asked) = open();
+    assert_eq!((asked.id.as_str(), &asked.node), ("t1", &None));
+    assert!(!asked.is_async);
+    assert_eq!(
+        serde_json::to_value(&asked.questions).unwrap(),
+        json!([
+            {"id": "q1", "prompt": "One?", "options": [{"label": "Red"}, {"label": "Blue"}],
+                "allow_other": true},
+            {"id": "q2", "prompt": "Many?", "multi": true, "allow_other": true,
+                "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}]},
+            {"id": "q3", "prompt": "Why?", "freeform": true},
+        ])
+    );
+    for (answers, content) in [
+        (json!({"q1": {"selected": ["Blue"]}}), json!({"q1": "2"})),
+        (json!({"q1": {"selected": ["Red"]}}), json!({"q1": "1"})),
+        (
+            json!({"q1": {"other": "Green"}, "q2": {"selected": ["C", "A"], "other": "D"}}),
+            json!({"q1_other": "Green", "q2": ["3", "1"], "q2_other": "D"}),
+        ),
+        (json!({"q2": {"selected": ["B"]}}), json!({"q2": ["2"]})),
+        (json!({"q2": {"other": "D"}}), json!({"q2_other": "D"})),
+        (json!({"q3": {"text": "so"}}), json!({"q3": "so"})),
+        (json!({"q3": {"text": ""}}), json!({})),
+    ] {
+        let (mut parser, _) = open();
+        assert!(!parser.answer_question("t2", &answers));
+        assert!(parser.answer_question("t1", &answers));
+        assert_eq!(
+            written(&mut parser),
+            [json!({"jsonrpc": "2.0", "id": "1",
+                "result": {"action": "accept", "content": content}})],
+            "{answers}"
+        );
+        assert!(!parser.answer_question("t1", &answers), "answered twice");
+        assert!(!parser.expire_question("t1"));
+    }
+    let (mut parser, _) = open();
+    assert!(parser.expire_question("t1"));
+    assert_eq!(
+        written(&mut parser)[0]["result"],
+        json!({"action": "decline"})
+    );
+}
+
+/// A question the CLI gave up on is reported as closed, once, and takes no
+/// answer any more.
+#[test]
+fn a_question_the_cli_gives_up_on_is_closed() {
+    let cancelled = |id: &str| {
+        json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": id}})
+            .to_string()
+    };
+    for closing in [cancelled("1"), asked("t1", "failed")] {
+        let mut parser = prompted();
+        feed(&mut parser, asks("t1"));
+        assert_eq!(parser.take_questions().len(), 1);
+        feed(&mut parser, [cancelled("2"), asked("t2", "failed")]);
+        feed(&mut parser, [asked("t1", "in_progress")]);
+        assert_eq!(parser.take_closed_questions(), [""; 0]);
+        feed(&mut parser, [closing]);
+        assert_eq!(parser.take_closed_questions(), ["t1"]);
+        assert!(!parser.answer_question("t1", &json!({})));
+        assert_eq!(written(&mut parser), Vec::<Value>::new());
+    }
+    // An answered one ends with its tool call.
+    let mut parser = prompted();
+    feed(&mut parser, asks("t1"));
+    assert!(parser.answer_question("t1", &json!({})));
+    feed(&mut parser, [asked("t1", "completed")]);
+    assert_eq!(parser.take_closed_questions(), [""; 0]);
+}
+
+/// A server of a kit can ask through the same request in a form of its own.
+/// Nobody sees a question of a turn that is ending.
+#[test]
+fn a_form_nobody_can_answer_is_declined() {
+    let mut parser = prompted();
+    let login = json!({"username": {"type": "string", "title": "User"}});
+    let events = feed(&mut parser, [form("t1", &login)]);
+    assert_matches!(&events[..], [Event::Log(log)] if log.level == "warn");
+    assert_eq!(written(&mut parser)[0]["result"]["action"], "decline");
+    assert_eq!(parser.take_questions(), []);
+
+    assert!(parser.interrupt());
+    written(&mut parser);
+    let [_, question] = asks("t1");
+    assert_eq!(feed(&mut parser, [question]), []);
+    assert_eq!(written(&mut parser)[0]["result"]["action"], "decline");
+    assert_eq!(parser.take_questions(), []);
 }

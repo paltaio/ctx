@@ -9,6 +9,17 @@ pub(crate) const SID: &str = "01a2ab20-0000-7000-8000-000000000001";
 /// The id the drive gives its prompt.
 pub(crate) const PROMPT_ID: u64 = 7;
 
+/// The id it gives the first text for the running turn.
+pub(crate) const STEER_ID: u64 = 8;
+
+/// A captured exchange with the CLI from the first frame behind the prompt
+/// on, as a `#transcript` file.
+pub(crate) fn exchange(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/antigravity-acp/two-way")
+        .join(format!("{name}.jsonl"))
+}
+
 fn result(id: u64, result: &Value) -> String {
     json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
 }
@@ -122,7 +133,54 @@ pub(crate) fn ended(stop: &str) -> String {
 
 /// The answer to the prompt without a usage.
 pub(crate) fn ended_unmetered() -> String {
-    result(PROMPT_ID, &json!({"stopReason": "end_turn"}))
+    ended_as(PROMPT_ID, "end_turn")
+}
+
+/// The answer to any prompt, without a usage.
+pub(crate) fn ended_as(id: u64, stop: &str) -> String {
+    result(id, &json!({"stopReason": stop}))
+}
+
+/// How the CLI refuses a prompt it cannot add to the running one.
+pub(crate) fn refused(id: u64) -> String {
+    let message = format!(
+        "Can't add this prompt to session {SID}: the running prompt is being cancelled; wait for \
+         it to finish, then send this prompt again"
+    );
+    error(id, -32603, &message)
+}
+
+/// The request for an answer to a form with these questions.
+pub(crate) fn form(call: &str, questions: &Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": "1",
+        "method": "elicitation/create",
+        "params": {
+            "sessionId": SID,
+            "toolCallId": call,
+            "mode": "form",
+            "message": "The agent has a question.",
+            "requestedSchema": {"type": "object", "properties": questions},
+        },
+    })
+    .to_string()
+}
+
+/// A question with a choice of one, asked by the tool call `call`.
+pub(crate) fn asks(call: &str) -> [String; 2] {
+    let input = json!({"questions": [{"question": "Proceed?", "options": ["Yes", "No"]}]});
+    let question = json!({
+        "q1": {"type": "string", "title": "Proceed?",
+            "oneOf": [{"const": "1", "title": "Yes"}, {"const": "2", "title": "No"}]},
+        "q1_other": {"type": "string", "title": "Other"},
+    });
+    [tool(call, "ask_question", &input), form(call, &question)]
+}
+
+/// The end of the tool call that asked.
+pub(crate) fn asked(call: &str, status: &str) -> String {
+    update(&json!({"sessionUpdate": "tool_call_update", "toolCallId": call, "status": status}))
 }
 
 pub(crate) fn tool(id: &str, name: &str, input: &Value) -> String {

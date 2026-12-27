@@ -5,6 +5,10 @@
 //! the model. So the parser decides both from the stream: an answer is a
 //! text with the token count of its model call beside it, and a failure
 //! is a text in the shape the CLI gives its own errors.
+//!
+//! Text for the running turn is another prompt on the same conversation.
+//! The CLI answers the older prompt at once and goes on under the newer
+//! one, so the turn ends when every prompt has its answer.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -13,17 +17,18 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use ctx_engine::{
-    OWN_TRANSCRIPT_KEY, OverloadSignal, RateLimitSignal, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT,
+    NativeQuestion, OWN_TRANSCRIPT_KEY, OverloadSignal, RateLimitSignal, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT,
 };
-use ctx_wire::wire::{Event, Log};
+use ctx_wire::wire::{Event, Log, QuestionOption, QuestionSpec};
 
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::claude::is_uuid;
 use crate::codex_text;
 use crate::helpers::{frame, now_unix_secs, rfc3339_secs};
 
-/// Request ids, one per step of the handshake.
+/// Request ids, one per step of the handshake. Prompts for the running
+/// turn count on from the last.
 const INIT_ID: u64 = 1;
 const NEW_ID: u64 = 2;
 const RESUME_ID: u64 = 3;
@@ -78,6 +83,10 @@ const MOVED_GRACE: Duration = Duration::from_mins(10);
 /// A command with a longer foreground wait was meant to finish there.
 const REQUESTED_WAIT_MS: u64 = 1000;
 
+/// The longest the CLI waits for a command or a workflow in the foreground,
+/// whatever the model asks for.
+const FOREGROUND_MAX_MS: u64 = 10_000;
+
 /// The most of a log line that is kept.
 const REPORT_MAX_BYTES: usize = 64 * 1024;
 
@@ -102,7 +111,7 @@ pub(super) fn initialize_frame() -> String {
         Some(json!({
             "protocolVersion": 1,
             "clientInfo": {"name": "ctx", "version": "1"},
-            "clientCapabilities": {},
+            "clientCapabilities": {"elicitation": {"form": {}}},
         })),
     )
 }
@@ -228,6 +237,70 @@ impl Tokens {
             output: self.output.saturating_add(other.output),
         }
     }
+}
+
+/// A text written into the running turn.
+#[derive(Debug)]
+struct Steer {
+    /// The id of its prompt.
+    id: u64,
+    /// The step of a context-budget notice; `None` for any other text.
+    step: Option<u64>,
+    fate: Fate,
+    owed: Owed,
+}
+
+/// What is known of a steer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Sent,
+    /// It is part of the conversation.
+    Taken,
+    Refused,
+}
+
+/// Whether the model still owes an answer to a steer. The one that was
+/// already being written is no answer to it, and the stream does not say
+/// which model call reads it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Owed {
+    #[default]
+    Nothing,
+    /// The steer came while a model call ran, or could have run.
+    AfterThisCall,
+    /// The next answer is for it.
+    Next,
+    /// An answer came since, of a call that may have begun before.
+    Perhaps,
+}
+
+/// A question form the CLI waits for.
+#[derive(Debug)]
+struct Form {
+    /// The id of its request.
+    request: Value,
+    /// The tool call that asked, which also names the form.
+    call: String,
+    fields: Vec<Field>,
+}
+
+/// One question of a form: its key, and the key of the text field beside
+/// its choices.
+#[derive(Debug)]
+struct Field {
+    key: String,
+    other: Option<String>,
+    /// Each choice as its label and the value that stands for it.
+    choices: Vec<(String, String)>,
+    many: bool,
+}
+
+/// A tool call without an end.
+#[derive(Debug, Clone, Copy)]
+struct OpenTool {
+    work: Work,
+    /// When the model goes on without it; `None` while it waits for the end.
+    left_at: Option<Instant>,
 }
 
 /// What an open tool call is.
@@ -399,6 +472,12 @@ pub struct AntigravityAcpParser {
     open_prompts: Vec<OpenPrompt>,
     /// The usage of the prompts that have a result.
     spent: Option<Tokens>,
+    steers: Vec<Steer>,
+    forms: Vec<Form>,
+    /// Forms not yet given to the caller.
+    asked: Vec<NativeQuestion>,
+    /// The ids of forms the CLI gave up on, not yet given to the caller.
+    closed: Vec<String>,
     stdin: Vec<String>,
     outcome: TurnOutcome,
     runs: DeltaRuns,
@@ -409,7 +488,9 @@ pub struct AntigravityAcpParser {
     /// Since when an answered turn waits.
     waiting_since: Option<Instant>,
     error: Option<ErrorText>,
-    open_tools: BTreeMap<String, Work>,
+    /// The failure of an older prompt, until the model does something again.
+    prior_failure: Option<Failure>,
+    open_tools: BTreeMap<String, OpenTool>,
     /// The subagents the stream saw start. It never says that one ended.
     launched: usize,
     /// The subagents named in the turn's transcript, and whether each runs.
@@ -446,10 +527,32 @@ impl AntigravityAcpParser {
         }
     }
 
-    /// Whether the root's last act is an answer with its token count. The
-    /// turn's completion, its waits and its deadlines all rest on this.
+    /// Whether the root's last act is an answer with its token count, and no
+    /// steer came after it. The turn's completion, its waits and its deadlines
+    /// all rest on this.
     fn answered(&self) -> bool {
-        matches!(self.answer, Answer::Metered { .. }) && self.error.is_none()
+        matches!(self.answer, Answer::Metered { .. })
+            && self.error.is_none()
+            && matches!(self.owed(), Owed::Nothing | Owed::Perhaps)
+    }
+
+    /// What the model owes to the steers. The last one that was not refused
+    /// tells: an answer to it comes no sooner than one to those before it.
+    fn owed(&self) -> Owed {
+        let mut steers = self.steers.iter().rev();
+        steers
+            .find(|steer| steer.fate != Fate::Refused)
+            .map_or(Owed::Nothing, |steer| steer.owed)
+    }
+
+    /// Whether an answered turn waits for something that can still wake the
+    /// model. When the answer may not be the one to the steer and no work is
+    /// left, a model call runs instead, and its silence is a stall.
+    fn parked(&self) -> bool {
+        self.answered()
+            && (self.owed() == Owed::Nothing
+                || !self.open_tools.is_empty()
+                || self.subagent_running())
     }
 
     fn session(&self) -> &str {
@@ -490,17 +593,48 @@ impl AntigravityAcpParser {
 
     fn send_prompt(&mut self) {
         let prompt = std::mem::take(&mut self.prompt);
-        let params = json!({
-            "sessionId": self.session(),
-            "prompt": [{"type": "text", "text": prompt}],
-        });
-        self.request(PROMPT_ID, "session/prompt", params);
-        self.open_prompts.push(OpenPrompt {
-            id: PROMPT_ID,
-            seen: None,
-        });
+        self.write_prompt(PROMPT_ID, &prompt);
         self.delivery = Delivery::Queued;
         self.phase = Phase::Prompting;
+    }
+
+    fn write_prompt(&mut self, id: u64, text: &str) {
+        let params = json!({
+            "sessionId": self.session(),
+            "prompt": [{"type": "text", "text": text}],
+        });
+        self.request(id, "session/prompt", params);
+        self.open_prompts.push(OpenPrompt { id, seen: None });
+    }
+
+    /// Writes a text into the running turn. `false` when the turn is ending
+    /// or has failed, and while the CLI waits for an answer to a question: it
+    /// refuses a prompt then.
+    fn write_steer(&mut self, step: Option<u64>, text: &str) -> bool {
+        if self.phase != Phase::Prompting
+            || self.open_prompts.is_empty()
+            || self.error.is_some()
+            || !self.forms.is_empty()
+        {
+            return false;
+        }
+        let idle = matches!(self.answer, Answer::Metered { .. })
+            && self.since_tool != Since::Count
+            && !self.waking;
+        let owed = if idle && self.owed() == Owed::Nothing {
+            Owed::Next
+        } else {
+            Owed::AfterThisCall
+        };
+        let id = self.steers.last().map_or(PROMPT_ID, |steer| steer.id) + 1;
+        self.write_prompt(id, &escape_slash_text(text));
+        self.steers.push(Steer {
+            id,
+            step,
+            fate: Fate::Sent,
+            owed,
+        });
+        true
     }
 
     fn read_line(&mut self, line: &str) -> Vec<Event> {
@@ -518,13 +652,21 @@ impl AntigravityAcpParser {
                 method: "session/update",
                 params: Some(params),
             }) => self.on_update(params, line),
+            Some(Inbound::Notification {
+                method: "$/cancel_request",
+                params: Some(params),
+            }) => {
+                let request = params.get("requestId");
+                self.close_forms(|form| Some(&form.request) == request);
+                Vec::new()
+            }
             Some(Inbound::Response { id }) => self.on_response(id, &record, line),
             _ => vec![outside(line)],
         }
     }
 
-    /// Answers a request of the CLI, which waits for it. None is expected:
-    /// permissions are skipped and no question form is advertised.
+    /// Answers a request of the CLI, which waits for it. A question form is
+    /// answered later; permissions are skipped, so no other is expected.
     fn on_request(
         &mut self,
         id: &Value,
@@ -532,6 +674,9 @@ impl AntigravityAcpParser {
         params: Option<&Map<String, Value>>,
         line: &str,
     ) -> Vec<Event> {
+        if method == "elicitation/create" {
+            return self.on_form(id, params, line);
+        }
         let allowed = (method == "session/request_permission")
             .then(|| acp::select_permission(id, params, "allow_once"))
             .flatten();
@@ -548,6 +693,61 @@ impl AntigravityAcpParser {
             .to_string(),
         );
         vec![outside(line)]
+    }
+
+    /// Hands a question form to the caller. One that cannot be shown, such as
+    /// that of a kit's server, is declined, and so is one of a turn that is
+    /// ending. The CLI then tells the model that the user skipped it.
+    fn on_form(
+        &mut self,
+        id: &Value,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+    ) -> Vec<Event> {
+        let call = params
+            .and_then(|params| params.get("toolCallId"))
+            .and_then(Value::as_str);
+        let properties = params
+            .and_then(|params| params.get("requestedSchema"))
+            .and_then(|schema| schema.get("properties"))
+            .and_then(Value::as_object);
+        let (fields, questions): (Vec<Field>, Vec<QuestionSpec>) = properties
+            .map(|properties| (1..).map_while(|n| question(properties, n)).unzip())
+            .unwrap_or_default();
+        let prompting = self.phase == Phase::Prompting;
+        let Some(call) = call.filter(|_| prompting && !questions.is_empty()) else {
+            self.stdin
+                .push(acp::reply(id, json!({"action": "decline"})));
+            return if prompting {
+                vec![outside(line)]
+            } else {
+                Vec::new()
+            };
+        };
+        self.forms.push(Form {
+            request: id.clone(),
+            call: call.to_owned(),
+            fields,
+        });
+        self.asked.push(NativeQuestion {
+            id: call.to_owned(),
+            node: None,
+            questions,
+            is_async: false,
+        });
+        Vec::new()
+    }
+
+    /// Takes the open form with this id.
+    fn take_form(&mut self, id: &str) -> Option<Form> {
+        let at = self.forms.iter().position(|form| form.call == id)?;
+        Some(self.forms.remove(at))
+    }
+
+    /// Drops the forms the CLI no longer waits for.
+    fn close_forms(&mut self, over: impl Fn(&Form) -> bool) {
+        let closed = self.forms.extract_if(.., |form| over(form));
+        self.closed.extend(closed.map(|form| form.call));
     }
 
     fn on_response(&mut self, id: u64, record: &Map<String, Value>, line: &str) -> Vec<Event> {
@@ -652,27 +852,30 @@ impl AntigravityAcpParser {
         if let Some(tokens) = reported.or(prompt.seen) {
             self.spent = Some(self.spent.unwrap_or_default().plus(tokens));
         }
-        if !self.open_prompts.is_empty() {
-            return Vec::new();
-        }
         let stop = result
             .and_then(|result| result.get("stopReason"))
             .and_then(Value::as_str);
+        let refused = error.is_some() && prompt.id != PROMPT_ID;
+        self.mark_steers(prompt.id, error.is_some(), stop);
+        if !self.open_prompts.is_empty() {
+            return self.on_older_end(prompt, error);
+        }
         if matches!(self.phase, Phase::Cancelling { .. }) || stop == Some("cancelled") {
             return self.interrupted();
         }
         if let Some(text) = self.error.take() {
             return self.fail(&Failure::read(&text.raw));
         }
+        // A daemon command can still run here. It ends with the process. A
+        // refused steer leaves the answer before it as it was.
+        if (stop == Some("end_turn") || refused) && self.answered() {
+            let commands = self.open_commands();
+            return self.complete((commands > 0).then_some(commands));
+        }
         if let Some(error) = error {
             return self.fail(&rpc_failure(error));
         }
         match stop {
-            // A daemon command can still run here. It ends with the process.
-            Some("end_turn") if self.answered() => {
-                let commands = self.open_commands();
-                self.complete((commands > 0).then_some(commands))
-            }
             Some("end_turn") => self.fail(&Failure {
                 cause: Cause::Other,
                 shown: "ended without a metered answer".to_owned(),
@@ -684,6 +887,61 @@ impl AntigravityAcpParser {
                     codex_text::error_text(other.unwrap_or("no reason"))
                 ),
             }),
+        }
+    }
+
+    /// Notes what the end of a prompt says about the steers. A result means
+    /// that the CLI has the text. It gives an older prompt its result as it
+    /// takes the next steer, so that one counts as taken too, and those behind
+    /// it do not. The result of a cancel says nothing of the next steer, which
+    /// the CLI can still refuse.
+    ///
+    /// A prompt that ends by itself while a steer is on its way looks the
+    /// same. That steer is lost if the process dies before it reads it.
+    fn mark_steers(&mut self, id: u64, failed: bool, stop: Option<&str>) {
+        if let Some(steer) = self.steers.iter_mut().find(|steer| steer.id == id) {
+            steer.fate = if failed { Fate::Refused } else { Fate::Taken };
+        }
+        if stop == Some("end_turn") {
+            let mut later = self.steers.iter_mut().filter(|steer| steer.id > id);
+            if let Some(next) = later.find(|steer| steer.fate != Fate::Refused) {
+                next.fate = Fate::Taken;
+            }
+        }
+    }
+
+    /// Handles the end of a prompt while a later one is open.
+    fn on_older_end(&mut self, prompt: &OpenPrompt, error: Option<&Value>) -> Vec<Event> {
+        match error {
+            // The turn's own input is not in the conversation, so a steer has
+            // nothing to join.
+            Some(error) if prompt.id == PROMPT_ID && self.phase == Phase::Prompting => {
+                self.stdin.push(acp::cancel(self.session()));
+                self.fail(&rpc_failure(error))
+            }
+            Some(_) => Vec::new(),
+            // The error was that of the older prompt. The CLI begins another
+            // model call for a newer one that came behind the failure, and may
+            // hang on one it took just before.
+            None => {
+                let Some(text) = self.error.take() else {
+                    return Vec::new();
+                };
+                let failure = Failure::read(&text.raw);
+                let mut events = Vec::new();
+                if self.phase == Phase::Prompting {
+                    events.push(log(
+                        "warn",
+                        format!(
+                            "an antigravity model call failed, and the turn goes on with the next \
+                             input: {}",
+                            failure.shown
+                        ),
+                    ));
+                }
+                self.prior_failure = Some(failure);
+                events
+            }
         }
     }
 
@@ -763,12 +1021,13 @@ impl AntigravityAcpParser {
         let commands = self
             .open_tools
             .values()
-            .filter(|work| matches!(work, Work::Requested | Work::Command))
+            .filter(|tool| matches!(tool.work, Work::Requested | Work::Command))
             .count();
         u32::try_from(commands).unwrap_or(u32::MAX)
     }
 
     fn end(&mut self, end: TurnEnd) {
+        self.forms.clear();
         self.outcome.end = Some(end);
         self.phase = Phase::Over;
     }
@@ -800,6 +1059,7 @@ impl AntigravityAcpParser {
             Some("agent_thought_chunk") => match acp::chunk_text(update) {
                 Some(text) => {
                     let mut events = self.release_error();
+                    self.leave_tools();
                     self.answer = Answer::None;
                     self.drop_count();
                     events.extend(self.runs.push_thought(text, &mut self.outcome.final_text));
@@ -821,9 +1081,10 @@ impl AntigravityAcpParser {
         }
     }
 
-    /// Gives a held-back text to the stream after all: more of the turn
-    /// followed, so the model wrote it.
+    /// Notes that the model did something, so the turn goes on. It wrote a
+    /// text that is held back, which the stream gets after all.
     fn release_error(&mut self) -> Vec<Event> {
+        self.prior_failure = None;
         let Some(text) = self.error.take() else {
             return Vec::new();
         };
@@ -835,6 +1096,7 @@ impl AntigravityAcpParser {
 
     fn on_text(&mut self, update: &Map<String, Value>, text: &str) -> Vec<Event> {
         let mut events = self.release_error();
+        self.leave_tools();
         let message = update.get("messageId").and_then(Value::as_str);
         let goes_on = message.is_some()
             && self.message.as_deref() == message
@@ -882,6 +1144,12 @@ impl AntigravityAcpParser {
     }
 
     fn meter(&mut self, ahead: bool) {
+        for steer in &mut self.steers {
+            steer.owed = match steer.owed {
+                Owed::AfterThisCall => Owed::Perhaps,
+                _ => Owed::Nothing,
+            };
+        }
         self.answer = Answer::Metered { ahead };
         self.waiting_since = Some(Instant::now());
     }
@@ -898,7 +1166,9 @@ impl AntigravityAcpParser {
             .and_then(|meta| meta.get("antigravity"))
             .and_then(|meta| meta.get("turnUsage"))
             .and_then(Tokens::read);
-        let (Some(tokens), Some(prompt)) = (tokens, self.open_prompts.last_mut()) else {
+        // The count of a call that ran when a steer was written belongs to
+        // the older prompt until that has its result.
+        let (Some(tokens), Some(prompt)) = (tokens, self.open_prompts.first_mut()) else {
             return Vec::new();
         };
         let another = prompt.seen.replace(tokens) != Some(tokens);
@@ -906,6 +1176,9 @@ impl AntigravityAcpParser {
             return Vec::new();
         }
         let mut events = self.release_error();
+        if another {
+            self.leave_tools();
+        }
         match self.answer {
             Answer::Unmetered => {
                 self.meter(false);
@@ -920,8 +1193,26 @@ impl AntigravityAcpParser {
         events
     }
 
+    /// Notes that a model call sent something. It began without the end of
+    /// the tools that are still open.
+    fn leave_tools(&mut self) {
+        let now = Instant::now();
+        for tool in self.open_tools.values_mut() {
+            tool.left_at = Some(now);
+        }
+    }
+
     /// Notes that a tool call moved, after which a text is no answer.
-    fn on_tool(&mut self) {
+    /// `between_calls` tells that no model call from before runs any more, so
+    /// the next one reads every steer.
+    fn on_tool(&mut self, between_calls: bool) {
+        for steer in &mut self.steers {
+            steer.owed = match steer.owed {
+                Owed::Nothing => Owed::Nothing,
+                Owed::AfterThisCall if !between_calls => Owed::AfterThisCall,
+                _ => Owed::Next,
+            };
+        }
         self.answer = Answer::None;
         self.since_tool = Since::Nothing;
     }
@@ -929,14 +1220,14 @@ impl AntigravityAcpParser {
     fn on_tool_call(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
         let mut events = self.release_error();
         events.extend(self.flush());
-        self.on_tool();
+        self.on_tool(true);
         let Some(Event::ToolStarted(mut started)) = acp::tool_call_event(update, tool_name) else {
             events.push(outside(line));
             return events;
         };
         rename_args(&mut started.args);
         self.open_tools
-            .insert(started.call_id.clone(), work(update));
+            .insert(started.call_id.clone(), open_tool(update));
         events.push(Event::ToolStarted(started));
         // A call that ends at once comes in one frame.
         let ended = update.get("status").and_then(Value::as_str);
@@ -951,7 +1242,10 @@ impl AntigravityAcpParser {
         // answer before it stands, and one still being written goes on.
         let id = update.get("toolCallId").and_then(Value::as_str);
         let running = id.and_then(|id| self.open_tools.get(id));
-        let killed = matches!(running, Some(Work::Requested | Work::Command))
+        let waited_for =
+            running.is_some_and(|tool| tool.left_at.is_none_or(|left_at| Instant::now() < left_at));
+        let killed = running
+            .is_some_and(|tool| matches!(tool.work, Work::Requested | Work::Command))
             && update.get("status").and_then(Value::as_str) == Some("failed")
             && update.get("rawOutput").and_then(exit_code) == Some(-1);
         let mut events = Vec::new();
@@ -959,7 +1253,7 @@ impl AntigravityAcpParser {
             self.waiting_since = Some(Instant::now());
         } else {
             events.extend(self.flush());
-            self.on_tool();
+            self.on_tool(waited_for);
         }
         events.extend(self.finish_tool(update, line));
         events
@@ -971,7 +1265,7 @@ impl AntigravityAcpParser {
         let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
             return vec![outside(line)];
         };
-        let Some(work) = self.open_tools.get(id).copied() else {
+        let Some(OpenTool { work, .. }) = self.open_tools.get(id).copied() else {
             return Vec::new();
         };
         if update.get("status").and_then(Value::as_str) == Some("pending") {
@@ -985,6 +1279,7 @@ impl AntigravityAcpParser {
         match ended {
             ToolUpdate::Finished(event) => {
                 self.open_tools.remove(id);
+                self.close_forms(|form| form.call == id);
                 let completed = update.get("status").and_then(Value::as_str) == Some("completed");
                 if work == Work::Subagent && completed {
                     self.launched += 1;
@@ -1005,16 +1300,17 @@ impl AntigravityAcpParser {
     /// When an answered turn stops waiting; `None` while something that
     /// has no limit of its own can still wake the model.
     fn wait_deadline(&self) -> Option<Instant> {
-        let workflow = self.open_tools.values().any(|work| *work == Work::Workflow);
-        if !self.answered() || self.waking || workflow || self.subagent_running() {
+        let mut open = self.open_tools.values().map(|tool| tool.work);
+        let workflow = open.any(|work| work == Work::Workflow);
+        if !self.parked() || self.waking || workflow || self.subagent_running() {
             return None;
         }
         let requested = !self.open_tools.is_empty()
             && self
                 .open_tools
                 .values()
-                .all(|work| *work == Work::Requested);
-        let grace = if requested {
+                .all(|tool| tool.work == Work::Requested);
+        let grace = if requested && self.owed() == Owed::Nothing {
             REQUESTED_GRACE
         } else {
             MOVED_GRACE
@@ -1182,9 +1478,59 @@ impl TurnParser for AntigravityAcpParser {
         self.window
     }
 
+    fn steer(&mut self, step: u64, message: &str) -> bool {
+        self.write_steer(Some(step), message)
+    }
+
+    fn steered(&self) -> u64 {
+        let taken = self.steers.iter().filter(|s| s.fate == Fate::Taken);
+        taken.filter_map(|steer| steer.step).max().unwrap_or(0)
+    }
+
+    fn steer_text(&mut self, text: &str) -> bool {
+        self.write_steer(None, text)
+    }
+
+    fn unconfirmed_steers(&self) -> Vec<usize> {
+        let texts = self.steers.iter().filter(|steer| steer.step.is_none());
+        texts
+            .enumerate()
+            .filter(|(_, steer)| steer.fate != Fate::Taken)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn take_questions(&mut self) -> Vec<NativeQuestion> {
+        std::mem::take(&mut self.asked)
+    }
+
+    fn take_closed_questions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.closed)
+    }
+
+    fn answer_question(&mut self, id: &str, answers: &Value) -> bool {
+        let Some(form) = self.take_form(id) else {
+            return false;
+        };
+        let content = form_content(&form.fields, answers);
+        let reply = json!({"action": "accept", "content": content});
+        self.stdin.push(acp::reply(&form.request, reply));
+        true
+    }
+
+    fn expire_question(&mut self, id: &str) -> bool {
+        let Some(form) = self.take_form(id) else {
+            return false;
+        };
+        let reply = json!({"action": "decline"});
+        self.stdin.push(acp::reply(&form.request, reply));
+        true
+    }
+
     fn interrupt(&mut self) -> bool {
         match self.phase {
             Phase::Prompting => {
+                self.forms.clear();
                 self.stdin.push(acp::cancel(self.session()));
                 self.phase = Phase::Cancelling {
                     deadline: Instant::now() + CANCEL_GRACE,
@@ -1251,11 +1597,16 @@ impl TurnParser for AntigravityAcpParser {
     }
 
     fn background_wait(&self) -> bool {
-        self.phase == Phase::Prompting && (!self.open_tools.is_empty() || self.answered())
+        self.phase == Phase::Prompting
+            && self.prior_failure.is_none()
+            && (!self.open_tools.is_empty() || self.parked())
     }
 
     fn answer_waiting(&self) -> bool {
-        self.phase == Phase::Prompting && !self.open_prompts.is_empty() && self.answered()
+        self.phase == Phase::Prompting
+            && !self.open_prompts.is_empty()
+            && self.answered()
+            && self.owed() == Owed::Nothing
     }
 
     fn on_ceiling(&mut self) -> Option<(Duration, Vec<Event>)> {
@@ -1274,12 +1625,15 @@ impl TurnParser for AntigravityAcpParser {
     }
 
     fn finish(mut self: Box<Self>) -> TurnOutcome {
-        // The stream can end between an error and the answer to its prompt.
-        if self.outcome.end.is_none()
-            && let Some(text) = self.error.take()
-        {
-            self.classify(&Failure::read(&text.raw));
-            self.outcome.end = Some(TurnEnd::Failed);
+        // The stream can end between an error and the answer to its prompt, or
+        // go silent behind both.
+        if self.outcome.end.is_none() {
+            if let Some(text) = self.error.take() {
+                self.classify(&Failure::read(&text.raw));
+                self.outcome.end = Some(TurnEnd::Failed);
+            } else if let Some(failure) = self.prior_failure.take() {
+                self.classify(&failure);
+            }
         }
         if self.answer_waiting() {
             let _ = self.flush();
@@ -1339,6 +1693,84 @@ fn quoted_after<'a>(text: &'a str, mark: &str) -> Option<&'a str> {
     rest.split('"').nth(1)
 }
 
+/// Question `n` of a form, with what its answer is written back by. The
+/// choices are numbered, with a text field of their own beside them.
+fn question(properties: &Map<String, Value>, n: u32) -> Option<(Field, QuestionSpec)> {
+    let key = format!("q{n}");
+    let property = properties.get(&key)?;
+    let named = |value: &Value, name: &str| {
+        let text = value.get(name).and_then(Value::as_str);
+        text.filter(|text| !text.is_empty()).map(str::to_owned)
+    };
+    let listed = property
+        .get("oneOf")
+        .or_else(|| property.get("items")?.get("anyOf"))
+        .and_then(Value::as_array);
+    let mut choices: Vec<(String, String)> = Vec::new();
+    for choice in listed.into_iter().flatten() {
+        if let (Some(label), Some(value)) = (named(choice, "title"), named(choice, "const"))
+            && !choices.iter().any(|(known, _)| *known == label)
+        {
+            choices.push((label, value));
+        }
+    }
+    let other = Some(format!("{key}_other")).filter(|other| properties.contains_key(other));
+    let many = property.get("type").and_then(Value::as_str) == Some("array");
+    let options: Vec<QuestionOption> = choices
+        .iter()
+        .map(|(label, _)| QuestionOption {
+            label: label.clone(),
+            detail: None,
+        })
+        .collect();
+    let choose = !options.is_empty();
+    let spec = QuestionSpec {
+        id: key.clone(),
+        prompt: named(property, "title").unwrap_or_else(|| key.clone()),
+        options: choose.then_some(options),
+        freeform: (!choose).then_some(true),
+        multi: (choose && many).then_some(true),
+        allow_other: (choose && other.is_some()).then_some(true),
+        notes: None,
+    };
+    let field = Field {
+        key,
+        other,
+        choices,
+        many,
+    };
+    Some((field, spec))
+}
+
+/// The answers in the form's own keys. A question without one is left out,
+/// which the CLI reads as skipped.
+fn form_content(fields: &[Field], answers: &Value) -> Map<String, Value> {
+    let mut content = Map::new();
+    for field in fields {
+        let Some(answer) = answers.get(&field.key) else {
+            continue;
+        };
+        let selected = answer.get("selected").and_then(Value::as_array);
+        let mut picked: Vec<Value> = selected
+            .into_iter()
+            .flatten()
+            .filter_map(|label| field.choices.iter().find(|(known, _)| label == known))
+            .map(|(_, value)| json!(value))
+            .collect();
+        if field.many && !picked.is_empty() {
+            content.insert(field.key.clone(), Value::Array(picked));
+        } else if let Some(value) = picked.pop() {
+            content.insert(field.key.clone(), value);
+        }
+        let text = answer.get("other").or_else(|| answer.get("text"));
+        if let Some(text) = text.filter(|text| **text != "") {
+            let key = field.other.as_ref().unwrap_or(&field.key);
+            content.insert(key.clone(), text.clone());
+        }
+    }
+    content
+}
+
 fn exit_code(output: &Value) -> Option<i64> {
     output.get("exit_code").and_then(Value::as_i64)
 }
@@ -1377,11 +1809,11 @@ fn rename_args(args: &mut Value) {
     }
 }
 
-fn work(update: &Map<String, Value>) -> Work {
-    match update.get("name").and_then(Value::as_str) {
+fn open_tool(update: &Map<String, Value>) -> OpenTool {
+    let input = |key: &str| update.get("rawInput").and_then(|input| input.get(key));
+    let wait = input("WaitMsBeforeAsync").and_then(Value::as_u64);
+    let work = match update.get("name").and_then(Value::as_str) {
         Some("run_command") => {
-            let input = |key: &str| update.get("rawInput").and_then(|input| input.get(key));
-            let wait = input("WaitMsBeforeAsync").and_then(Value::as_u64);
             let asked = wait.is_some_and(|wait| wait <= REQUESTED_WAIT_MS)
                 && input("NotificationTimeoutSeconds").is_none();
             if asked {
@@ -1393,7 +1825,13 @@ fn work(update: &Map<String, Value>) -> Work {
         Some("invoke_subagent") => Work::Subagent,
         Some("run_workflow") => Work::Workflow,
         _ => Work::Other,
-    }
+    };
+    let can_move = matches!(work, Work::Requested | Work::Command | Work::Workflow);
+    let left_at = can_move.then(|| {
+        let wait = wait.unwrap_or(0).min(FOREGROUND_MAX_MS);
+        Instant::now() + Duration::from_millis(wait)
+    });
+    OpenTool { work, left_at }
 }
 
 #[cfg(test)]

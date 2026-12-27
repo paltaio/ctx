@@ -4,6 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use ctx::session::{ManagerConfig, PendingResolution};
 use ctx::store::Store;
 use ctx::wire::{
     AgentStatus, ContextBudget, ContextBudgetPolicy, Delivery, EngineDeathPolicy, Event, Policies,
-    SessionState, TaskPhase,
+    QuestionPolicy, SessionState, TaskPhase,
 };
 use serde_json::{Value, json};
 
@@ -29,8 +30,8 @@ mod common_process;
 
 use common_antigravity as agy;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, gate_line, lines, rig_with, sleep_line,
-    wait_state, wait_text, wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, gate_line, interrupts, lines, rig_with,
+    sleep_line, wait_state, wait_text, wait_until,
 };
 use common_process::{assert_gone, listed};
 
@@ -1899,6 +1900,255 @@ async fn interrupt_settles_once_per_drive() {
     interrupt_grok_acp_scenarios().await;
     interrupt_opencode_run_scenarios().await;
     interrupt_opencode_acp_scenarios().await;
+    Box::pin(interrupt_antigravity_scenarios()).await;
+}
+
+fn antigravity_engine(scripts: &[String]) -> Arc<ScriptEngine> {
+    ScriptEngine::antigravity_acp(scripts).with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    })
+}
+
+/// Text that shows how far a turn is; the thought ends it.
+fn antigravity_mark(words: &str) -> [String; 2] {
+    [agy::text(90, words), agy::thought(91, "hm")]
+}
+
+/// The frames the CLI was sent, as JSON.
+fn sent(recorded: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(recorded).unwrap();
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// The texts of the prompts with this method among the sent frames.
+fn sent_prompts(recorded: &Path) -> Vec<String> {
+    sent(recorded)
+        .iter()
+        .filter(|frame| frame["method"] == "session/prompt")
+        .map(|frame| {
+            let text = frame["params"]["prompt"][0]["text"].as_str();
+            text.unwrap().to_owned()
+        })
+        .collect()
+}
+
+const ANTIGRAVITY_STEER: &str = "look at the logs too";
+
+/// When a steer comes in an interrupted turn.
+#[derive(Clone, Copy, PartialEq)]
+enum Steered {
+    Never,
+    /// Before the interrupt. The CLI says nothing about it.
+    Unanswered,
+    /// Before the interrupt, which waits until the CLI has it.
+    Taken,
+    /// Right behind the interrupt.
+    Late,
+}
+
+/// Whether an event shows that a turn has got as far as it should.
+type Shows = fn(&Event) -> bool;
+
+/// The first text of an antigravity turn, once it is whole.
+fn at_work(event: &Event) -> bool {
+    matches!(event, Event::AgentText(t) if t.text == "at work" && t.r#final == Some(true))
+}
+
+/// Interrupts one antigravity turn and checks how it ends. The interrupt
+/// waits for the event that `reached` tells, if any. The turn runs beside a
+/// child process that ignores SIGTERM and holds the pipes open.
+async fn interrupt_antigravity(
+    name: &str,
+    turn: Vec<String>,
+    reached: Option<Shows>,
+    steered: Steered,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let mut script = vec![format!("#child {} ignore-term hold", pids.display())];
+    script.extend(turn);
+    script.push("#drain".to_owned());
+    let follow_up = agy::resumed_done("handled it");
+    let rig = rig_for(antigravity_engine(&[lines(&script), follow_up]));
+    let mut spec = create_spec("work");
+    // An answer that is still being written shows only in its pieces.
+    spec.deltas = Some(true);
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let procs = listed(&pids, 1).await;
+    if let Some(reached) = reached {
+        wait_until(&rig.store, &sid, |events| events.iter().any(reached)).await;
+    }
+    let steer = || rig.manager.steer(&sid, None, ANTIGRAVITY_STEER, false);
+    if matches!(steered, Steered::Unanswered | Steered::Taken) {
+        assert_eq!(steer().await.unwrap().delivery, Delivery::Injected);
+    }
+    if steered == Steered::Taken {
+        wait_text(&rig.store, &sid, "reads it").await;
+    }
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    if steered == Steered::Late {
+        steer().await.unwrap();
+    }
+    // A session with an open question waits for input too.
+    wait_until(&rig.store, &sid, |events| !interrupts(events).is_empty()).await;
+    // A steer that the CLI may not have runs in a turn of its own.
+    let again = matches!(steered, Steered::Unanswered | Steered::Late);
+    let (state, turns) = if again {
+        (SessionState::Completed, &["work", ANTIGRAVITY_STEER][..])
+    } else {
+        (SessionState::WaitingInput, &["work"][..])
+    };
+    let events = wait_state(&rig.store, &sid, state).await;
+    assert_eq!(interrupts(&events), ["a1"], "{name}: {events:#?}");
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "{name}: {events:#?}"
+    );
+    let count = |shows: Shows| events.iter().filter(|e| shows(e)).count();
+    let asked = count(|e| matches!(e, Event::QuestionAsked(_)));
+    assert_eq!(asked, usize::from(name == "question"), "{name}");
+    let expired = count(|e| matches!(e, Event::QuestionExpired(_)));
+    assert_eq!(expired, asked, "{name}: {events:#?}");
+    let prompts: Vec<String> = rig.engine.specs().into_iter().map(|s| s.prompt).collect();
+    assert_eq!(prompts, turns, "{name}");
+    assert_gone(&procs).await;
+}
+
+async fn interrupt_antigravity_scenarios() {
+    let working = |parts: &[&[String]]| {
+        let begun = [&agy::handshake()[..], &antigravity_mark("at work")].concat();
+        [begun, parts.concat()].concat()
+    };
+    let server = [agy::command("c1", 500)];
+    let waiting = agy::answer(1, "waiting");
+    let woken = [
+        agy::command_ended("c1", "completed", 0),
+        agy::text(3, "so "),
+    ];
+    // The error text ends the text before it and shows nothing itself.
+    let failing = [
+        agy::text(1, "half "),
+        agy::failure(2, "Error 503, Message: busy, Status: UNAVAILABLE"),
+    ];
+    let taken = [
+        format!("#await session/prompt {}", agy::STEER_ID),
+        agy::ended("end_turn"),
+        agy::text(92, "reads it"),
+        agy::thought(93, "hm"),
+    ];
+    let never = |name, turn, reached| interrupt_antigravity(name, turn, reached, Steered::Never);
+    let steered = |name, turn, steered| interrupt_antigravity(name, turn, Some(at_work), steered);
+    let tool: Shows = |e| matches!(e, Event::ToolStarted(_));
+    let piece: Shows =
+        |e| matches!(e, Event::AgentText(t) if t.text == "half " && t.r#final == Some(false));
+    // A text is whole once its count or something else follows.
+    let answered: Shows =
+        |e| matches!(e, Event::AgentText(t) if t.text == "waiting" && t.r#final == Some(true));
+    let awake: Shows = |e| matches!(e, Event::AgentText(t) if t.text == "so ");
+    let question: Shows = |e| matches!(e, Event::QuestionAsked(_));
+    let failed: Shows =
+        |e| matches!(e, Event::AgentText(t) if t.text == "half " && t.r#final == Some(true));
+    tokio::join!(
+        never("handshake", agy::handshake()[..2].to_vec(), None),
+        never("tool", working(&[&[agy::command("c1", 5000)]]), Some(tool)),
+        never("answer", working(&[&[agy::text(1, "half ")]]), Some(piece)),
+        never("wait", working(&[&server, &waiting]), Some(answered)),
+        never("wake", working(&[&server, &waiting, &woken]), Some(awake)),
+        never("question", working(&[&agy::asks("q1")]), Some(question)),
+        never("held error", working(&[&failing]), Some(failed)),
+        steered("steer unanswered", working(&[]), Steered::Unanswered),
+        steered("steer taken", working(&[&taken]), Steered::Taken),
+        steered("steer behind it", working(&[]), Steered::Late),
+    );
+    tokio::join!(
+        backstop_antigravity("reply", None, &["cancelled"]),
+        backstop_antigravity("no reply", None, &[]),
+        backstop_antigravity("steer refused", Some(true), &["refused", "cancelled"]),
+        backstop_antigravity(
+            "steer taken",
+            Some(false),
+            &["cancelled", "cancelled steer"]
+        ),
+    );
+}
+
+/// Runs an antigravity turn past the context budget, which cancels it on
+/// its own channel. `replies` is what the CLI says to the cancel, and
+/// `requeued` whether the steer before it has to run again.
+async fn backstop_antigravity(name: &str, requeued: Option<bool>, replies: &[&str]) {
+    let dir = tempfile::tempdir().unwrap();
+    let (pids, recorded) = (dir.path().join("pids"), dir.path().join("stdin"));
+    let mut script = vec![
+        format!("#child {} ignore-term hold", pids.display()),
+        format!("#record {}", recorded.display()),
+    ];
+    script.extend(agy::handshake());
+    script.extend(antigravity_mark("at work"));
+    if requeued.is_some() {
+        script.push(format!("#await session/prompt {}", agy::STEER_ID));
+    }
+    script.push(agy::count(1_040_000, 0, 50));
+    script.push("#await session/cancel".to_owned());
+    script.extend(replies.iter().map(|reply| match *reply {
+        "refused" => agy::refused(agy::STEER_ID),
+        "cancelled" => agy::ended_as(agy::PROMPT_ID, "cancelled"),
+        _ => agy::ended_as(agy::STEER_ID, "cancelled"),
+    }));
+    script.push("#drain".to_owned());
+    let later = || agy::resumed_done("went on");
+    let rig = rig_for(antigravity_engine(&[lines(&script), later(), later()]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(Policies {
+        context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+            steps: Vec::new(),
+            ..ContextBudget::default()
+        })),
+        ..Policies::default()
+    });
+    let started = tokio::time::Instant::now();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let procs = listed(&pids, 1).await;
+    wait_text(&rig.store, &sid, "at work").await;
+    if requeued.is_some() {
+        let taken = rig.manager.steer(&sid, None, ANTIGRAVITY_STEER, false);
+        assert_eq!(taken.await.unwrap().delivery, Delivery::Injected, "{name}");
+    }
+    let deaths = |events: &[Event]| {
+        let deaths = events.iter().filter_map(|e| match e {
+            Event::EngineDied(d) => Some(d.detail.clone()),
+            _ => None,
+        });
+        deaths.collect::<Vec<_>>()
+    };
+    wait_until(&rig.store, &sid, |events| !deaths(events).is_empty()).await;
+    let took = started.elapsed();
+    if name == "no reply" {
+        // The CLI gets five seconds, and the session would step in after ten.
+        assert!(
+            (Duration::from_secs(5)..Duration::from_secs(9)).contains(&took),
+            "{name}: took {took:?}"
+        );
+    }
+    assert_gone(&procs).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(10)).await;
+    assert_eq!(
+        deaths(&events),
+        ["context-budget backstop interrupted the turn"],
+        "{name}"
+    );
+    let cancels = sent(&recorded)
+        .iter()
+        .filter(|frame| frame["method"] == "session/cancel")
+        .count();
+    assert_eq!(cancels, 1, "{name}");
+    let turns = rig.engine.specs();
+    let again = turns
+        .iter()
+        .filter(|t| t.prompt.contains(ANTIGRAVITY_STEER));
+    assert_eq!(again.count(), usize::from(requeued == Some(true)), "{name}");
 }
 
 fn opencode_acp_interrupt_script(sid: &str, name: &str, pids: &std::path::Path) -> Vec<String> {
@@ -2458,6 +2708,7 @@ async fn late_steer_is_delivered_once() {
     grok_acp_steer_into_wait_and_race_delivers_once().await;
     grok_acp_second_steer_during_fallback_delivers_once().await;
     grok_acp_uninjected_inflight_steer_before_crash_requeues_once().await;
+    Box::pin(antigravity_steers_are_delivered_once()).await;
     opencode_acp_steer_and_flush_delivers_once().await;
     opencode_acp_rejected_and_crash_steer_requeues_once().await;
 }
@@ -2930,4 +3181,320 @@ async fn opencode_acp_questions_round_trip_through_harness() {
         .expect("missing reply for elicitation id 1");
     assert_eq!(reply1["result"]["action"], "accept");
     assert_eq!(reply1["result"]["content"]["q0"], "shorthand reply");
+}
+
+const STEERED: &str = "steered";
+
+/// Steers one antigravity turn, which shows "at work" first, and returns
+/// the prompts of all turns, those the CLI got in the first one, the
+/// events, and how the session took the steer. The gate `STEERED` in `turn`
+/// opens once the session has taken it.
+async fn steer_antigravity(
+    turn: &[String],
+    later: &[String],
+    steer: &str,
+) -> (Vec<String>, Vec<String>, Vec<Event>, Delivery) {
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = dir.path().join("stdin");
+    let mut script = vec![format!("#record {}", recorded.display())];
+    script.extend(agy::handshake());
+    script.extend(antigravity_mark("at work"));
+    script.extend_from_slice(turn);
+    let scripts = [&[lines(&script)][..], later].concat();
+    let rig = rig_for(antigravity_engine(&scripts));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "at work").await;
+    // A question that is on its way is read before the steer comes.
+    if turn.iter().any(|line| line.contains("elicitation/create")) {
+        wait_until(&rig.store, &sid, |events| {
+            events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+        })
+        .await;
+    }
+    let taken = rig.manager.steer(&sid, None, steer, false).await.unwrap();
+    rig.runner.open_gate(STEERED);
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(30)).await;
+    let prompts = rig.engine.specs().into_iter().map(|s| s.prompt).collect();
+    (prompts, sent_prompts(&recorded), events, taken.delivery)
+}
+
+fn result_text(events: &[Event]) -> Option<&str> {
+    events.iter().rev().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    })
+}
+
+/// The steer stays in the turn it was written into.
+async fn antigravity_takes(name: &str, turn: Vec<String>, result: &str) {
+    let (turns, prompts, events, _) = steer_antigravity(&turn, &[], ANTIGRAVITY_STEER).await;
+    assert_eq!(turns, ["work"], "{name}: {events:#?}");
+    assert_eq!(prompts, ["work", ANTIGRAVITY_STEER], "{name}");
+    assert_eq!(result_text(&events), Some(result), "{name}");
+}
+
+/// The steer runs once in a turn of its own. `written` tells whether the
+/// first turn had it on its stdin.
+async fn antigravity_requeues(name: &str, turn: Vec<String>, crashed: bool, written: bool) {
+    let mut later = vec![agy::resumed_done("handled it")];
+    if crashed {
+        later.push(agy::resumed_done("handled it"));
+    }
+    let (turns, prompts, events, _) = steer_antigravity(&turn, &later, ANTIGRAVITY_STEER).await;
+    assert_eq!(prompts.len(), 1 + usize::from(written), "{name}");
+    assert_eq!(turns.len(), 2 + usize::from(crashed), "{name}: {events:#?}");
+    let runs = turns.iter().filter(|p| p.contains(ANTIGRAVITY_STEER));
+    assert_eq!(runs.count(), 1, "{name}: {turns:?}");
+    assert_eq!(result_text(&events), Some("handled it"), "{name}");
+}
+
+async fn antigravity_steers_are_delivered_once() {
+    let steer_read = || format!("#await session/prompt {}", agy::STEER_ID);
+    let end = |id: u64| agy::ended_as(id, "end_turn");
+    let turn = |parts: &[&[String]]| parts.concat();
+    let exchange = |name: &str| {
+        let play = format!("#transcript {}", agy::exchange(name).display());
+        vec![play, "#drain".to_owned()]
+    };
+    let answered = turn(&[
+        &agy::answer(3, "saw it"),
+        &[end(agy::STEER_ID), "#drain".to_owned()],
+    ]);
+    // The CLI ends the older prompt by itself before it reads the steer, and
+    // the session gets that result after it has written the steer.
+    let at_the_end = turn(&[
+        &agy::answer(1, "done"),
+        &[gate_line(STEERED), agy::ended("end_turn"), steer_read()],
+        &answered,
+    ]);
+    let crash = turn(&[&[steer_read(), "#exit 1".to_owned()]]);
+    let crash_after = turn(&[&[steer_read(), end(agy::PROMPT_ID), "#exit 1".to_owned()]]);
+    let refused = turn(&[
+        &[steer_read(), agy::refused(agy::STEER_ID)],
+        &agy::answer(1, "done"),
+        &[agy::ended("end_turn"), "#drain".to_owned()],
+    ]);
+    let asking = turn(&[
+        &agy::asks("q1"),
+        &[gate_line(STEERED), agy::asked("q1", "completed")],
+        &agy::answer(3, "done"),
+        &[agy::ended("end_turn"), "#drain".to_owned()],
+    ]);
+    let slash = async |steer: &str, parked: bool| {
+        let waiting = turn(&[&[agy::command("c1", 500)], &agy::answer(1, "waiting")]);
+        let turn = turn(&[
+            if parked { &waiting } else { &[] },
+            &[steer_read(), agy::ended("end_turn")],
+            &answered,
+        ]);
+        let (turns, prompts, events, taken) = steer_antigravity(&turn, &[], steer).await;
+        assert_eq!(turns, ["work"], "{steer}: {events:#?}");
+        assert_eq!(taken, Delivery::Injected);
+        // The CLI drops the character, so the model reads the text alone.
+        assert_eq!(prompts, ["work".to_owned(), format!("\u{200b}{steer}")]);
+        assert_eq!(result_text(&events), Some("saw it"));
+    };
+    let survives = async {
+        let later = [agy::resumed_done("went on")];
+        let (turns, prompts, events, _) =
+            steer_antigravity(&crash_after, &later, ANTIGRAVITY_STEER).await;
+        assert_eq!(prompts, ["work", ANTIGRAVITY_STEER]);
+        assert_eq!(turns.len(), 2, "{events:#?}");
+        assert!(!turns[1].contains(ANTIGRAVITY_STEER), "{turns:?}");
+    };
+    tokio::join!(
+        antigravity_takes("tool", exchange("steer-during-tool"), "STEER-ANSWER"),
+        antigravity_takes("answer", exchange("steer-during-answer"), "STEER-ANSWER"),
+        antigravity_takes("chunk", exchange("steer-after-last-chunk"), "STEER-ANSWER"),
+        antigravity_takes("parked", exchange("steer-while-parked"), "STEER-2"),
+        antigravity_takes("end of the turn", at_the_end, "saw it"),
+        antigravity_requeues("refused", refused, false, true),
+        antigravity_requeues("crash before a word", crash, true, true),
+        antigravity_requeues("open question", asking, false, false),
+        survives,
+        slash("/compact", false),
+        slash("/usage", false),
+        slash("/goal finish it", false),
+        slash("/compact", true),
+        slash("/usage", true),
+        slash("/goal finish it", true),
+    );
+}
+
+/// The CLI never answers a steer that waited while a model call failed.
+/// The turn ends as failed two seconds after the error text, and keeps the
+/// cause of the failure. The steer is in the conversation by then.
+#[tokio::test]
+async fn antigravity_unanswered_steer_is_cancelled() {
+    let run = async |name: &str, log: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        let (pids, recorded) = (dir.path().join("pids"), dir.path().join("stdin"));
+        let mut script = vec![
+            format!("#child {} ignore-term hold", pids.display()),
+            format!("#record {}", recorded.display()),
+        ];
+        script.extend(agy::handshake());
+        script.extend(log.map(|line| format!("#stderr {line}")));
+        script.extend(antigravity_mark("at work"));
+        script.push(format!("#transcript {}", agy::exchange(name).display()));
+        script.push("#drain".to_owned());
+        let rig = rig_for(antigravity_engine(&[
+            lines(&script),
+            agy::resumed_done("went on"),
+        ]));
+        let mut spec = create_spec("work");
+        spec.policies = Some(no_retry_policies(60));
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        let procs = listed(&pids, 1).await;
+        wait_text(&rig.store, &sid, "at work").await;
+        let started = tokio::time::Instant::now();
+        let taken = rig.manager.steer(&sid, None, ANTIGRAVITY_STEER, false);
+        assert_eq!(taken.await.unwrap().delivery, Delivery::Injected, "{name}");
+        let events = wait_until(&rig.store, &sid, |events| {
+            events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::EngineDied(_) | Event::EngineRetrying(_) | Event::RateLimited(_)
+                )
+            })
+        })
+        .await;
+        let took = started.elapsed();
+        assert!(
+            (Duration::from_secs(2)..Duration::from_secs(5)).contains(&took),
+            "{name}: took {took:?}"
+        );
+        assert_gone(&procs).await;
+        let frames = sent(&recorded);
+        assert_eq!(frames.last().unwrap()["method"], "session/cancel", "{name}");
+        assert_eq!(sent_prompts(&recorded), ["work", ANTIGRAVITY_STEER]);
+        // Whatever runs next, the steer is not sent again.
+        let turns = rig.engine.specs();
+        let again = turns
+            .iter()
+            .filter(|t| t.prompt.contains(ANTIGRAVITY_STEER));
+        assert_eq!(again.count(), 0, "{name}");
+        rig.manager.kill(&sid).await.unwrap();
+        events
+    };
+    let quota_log = "E1225 04:11:24 305 errorreport.go:271] agent executor error: Error 429, \
+                     Message: quota, Details: \
+                     [map[metadata:map[quotaResetTimeStamp:2099-01-01T00:00:00Z]]]";
+    let (login, overload, quota) = tokio::join!(
+        run("steer-then-error-401", None),
+        run("steer-then-error-503", None),
+        run("steer-then-quota", Some(quota_log)),
+    );
+    assert!(
+        login.iter().any(|e| matches!(
+            e,
+            Event::EngineDied(d) if d.detail.contains("failed turn")
+        )),
+        "{login:#?}"
+    );
+    assert!(
+        login
+            .iter()
+            .any(|e| matches!(e, Event::Log(l) if l.message.contains("login expired"))),
+        "{login:#?}"
+    );
+    assert!(
+        overload
+            .iter()
+            .any(|e| matches!(e, Event::EngineRetrying(r) if r.retry_at.is_some())),
+        "{overload:#?}"
+    );
+    assert!(
+        quota.iter().any(|e| matches!(
+            e,
+            Event::RateLimited(l) if l.reset_at.as_deref() == Some("2099-01-01T00:00:00Z")
+        )),
+        "{quota:#?}"
+    );
+}
+
+/// Runs an antigravity turn that plays a captured question, answers it with
+/// `answer` unless it is left to expire, and returns the CLI's reply and
+/// the events.
+async fn ask_antigravity(name: &str, answer: Option<Value>) -> (Value, Vec<Event>) {
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = dir.path().join("stdin");
+    let mut script = vec![format!("#record {}", recorded.display())];
+    script.extend(agy::handshake());
+    script.push(format!("#transcript {}", agy::exchange(name).display()));
+    script.push("#drain".to_owned());
+    let rig = rig_for(antigravity_engine(&[lines(&script)]));
+    let mut spec = create_spec("ask me");
+    spec.policies = Some(Policies {
+        question: Some(QuestionPolicy {
+            ttl_s: answer.is_none().then_some(1),
+            ..QuestionPolicy::default()
+        }),
+        ..no_retry_policies(60)
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let asked = |events: &[Event]| {
+        events.iter().find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q.question_id.clone()),
+            _ => None,
+        })
+    };
+    let events = wait_until(&rig.store, &sid, |events| asked(events).is_some()).await;
+    if let Some(answer) = answer {
+        let id = asked(&events).unwrap();
+        let answered = rig.harness.answer_question(&id, answer).await.unwrap();
+        assert_eq!(answered, PendingResolution::Blocking);
+    }
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(10)).await;
+    assert_eq!(result_text(&events), Some("AFTER-ASK"), "{name}");
+    let frames = sent(&recorded);
+    let mut replies = frames.iter().filter(|frame| frame["id"] == "1");
+    let reply = replies.next().unwrap()["result"].clone();
+    assert_eq!(replies.next(), None, "{name}: one reply");
+    (reply, events)
+}
+
+#[tokio::test]
+async fn antigravity_questions_round_trip_through_harness() {
+    let (choices, texts, one, expired) = tokio::join!(
+        ask_antigravity(
+            "question-answered",
+            Some(json!({
+                "q1": {"selected": ["Red"]},
+                "q2": {"selected": ["A", "C"], "other": "zed, with \"quotes\""},
+            })),
+        ),
+        ask_antigravity(
+            "question-other-text",
+            Some(json!({"q1": {"other": "Green"}, "q2": {"other": "D"}})),
+        ),
+        ask_antigravity(
+            "question-answered",
+            Some(json!({"q2": {"selected": ["B"]}})),
+        ),
+        ask_antigravity("question-declined", None),
+    );
+    let accepted = |content: Value| json!({"action": "accept", "content": content});
+    assert_eq!(
+        choices.0,
+        accepted(json!({"q1": "1", "q2": ["1", "3"], "q2_other": "zed, with \"quotes\""}))
+    );
+    assert_eq!(
+        texts.0,
+        accepted(json!({"q1_other": "Green", "q2_other": "D"}))
+    );
+    assert_eq!(one.0, accepted(json!({"q2": ["2"]})));
+    assert_eq!(expired.0, json!({"action": "decline"}));
+    let expiries = |events: &[Event]| {
+        let expired = events
+            .iter()
+            .filter(|e| matches!(e, Event::QuestionExpired(_)));
+        expired.count()
+    };
+    assert_eq!(expiries(&expired.1), 1);
+    assert_eq!(expiries(&choices.1), 0);
 }

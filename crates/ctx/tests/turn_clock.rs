@@ -246,6 +246,7 @@ async fn background_wait_holds_only_the_stall_timer() {
     Box::pin(opencode_run_background_wait_holds_only_the_stall_timer()).await;
     Box::pin(opencode_acp_background_wait_holds_only_the_stall_timer()).await;
     Box::pin(antigravity_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(a_silent_antigravity_turn_stalls_behind_a_steer()).await;
 }
 
 async fn antigravity_background_wait_holds_only_the_stall_timer() {
@@ -291,6 +292,60 @@ async fn antigravity_background_wait_holds_only_the_stall_timer() {
     assert_eq!(ceiling.status, AgentStatus::Completed);
     assert_eq!(ceiling.result.as_deref(), Some("waiting"));
     assert_eq!(ceiling.death, None);
+}
+
+/// A model call that reads a steer and goes silent is a stall, both behind
+/// the answer to the older prompt and behind its error.
+async fn a_silent_antigravity_turn_stalls_behind_a_steer() {
+    let run = async |turn: Vec<String>, over: fn(&Event) -> bool| {
+        let begun = [agy::text(90, "at work"), agy::thought(91, "hm")];
+        let hang = [sleep_line(30_000)];
+        let script = [&agy::handshake()[..], &begun, &turn, &hang].concat();
+        let engine =
+            ScriptEngine::antigravity_acp(&[lines(&script)]).with_steer_advert(SteerAdvert {
+                main: Some(SteerClass::Injected),
+                native: None,
+            });
+        // The steer has to be there before the limit.
+        let rig = rig_of(engine, STALL * 4);
+        let sid = start(&rig, 60).await;
+        wait_text(&rig.store, &sid, "at work").await;
+        let steer = rig.manager.steer(&sid, None, "one more thing", false);
+        assert_eq!(steer.await.unwrap().delivery, Delivery::Injected);
+        wait_until(&rig.store, &sid, |events| events.iter().any(over)).await
+    };
+    let read = [format!("#await session/prompt {}", agy::STEER_ID)];
+    let begun = [agy::text(1, "one ")];
+    let ended = [agy::ended_unmetered()];
+    let rest = [agy::text(1, "two"), agy::count(600, 400, 50)];
+    let server = [agy::command("c1", 500)];
+    let failed = [agy::failure(
+        1,
+        "Error 503, Message: busy, Status: UNAVAILABLE",
+    )];
+    let answered = [&begun[..], &read, &ended, &rest].concat();
+    let failed = [&server[..], &read, &failed, &ended].concat();
+    let (answered, failed) = tokio::join!(
+        run(answered, |e| matches!(e, Event::EngineDied(_))),
+        run(failed, |e| matches!(e, Event::EngineRetrying(_))),
+    );
+    let death = answered.iter().find_map(|e| match e {
+        Event::EngineDied(d) => Some(d.detail.as_str()),
+        _ => None,
+    });
+    assert!(death.unwrap().contains("no output for"), "{answered:#?}");
+    let retry = failed.iter().find_map(|e| match e {
+        Event::EngineRetrying(r) => Some(r.detail.as_str()),
+        _ => None,
+    });
+    assert_eq!(retry, Some("Error 503 UNAVAILABLE: busy"));
+    // The turn was cut for its silence, not for the error.
+    assert!(
+        !failed
+            .iter()
+            .any(|e| matches!(e, Event::Log(l) if l.level == "error")),
+        "{failed:#?}"
+    );
 }
 
 fn opencode_acp_handshake(sid: &str) -> Vec<String> {
@@ -1276,6 +1331,16 @@ async fn asked(asker: Asker, child: bool, then: Then, ttl_s: Option<u64>) -> Vec
         Asker::Grok => ScriptEngine::grok_acp(&[script]),
         Asker::Opencode => ScriptEngine::opencode_acp(&[script]),
     };
+    answered(engine, then, ttl_s, json!("yes")).await
+}
+
+/// [`asked`] on an engine whose script asks one question.
+async fn answered(
+    engine: Arc<ScriptEngine>,
+    then: Then,
+    ttl_s: Option<u64>,
+    answer: Value,
+) -> Vec<Event> {
     let rig = rig_of(engine, STALL);
     let mut spec = create_spec("go");
     spec.policies = Some(Policies {
@@ -1304,14 +1369,8 @@ async fn asked(asker: Asker, child: bool, then: Then, ttl_s: Option<u64>) -> Vec
             _ => None,
         });
         tokio::time::sleep(STALL * 3).await;
-        let answered = rig
-            .harness
-            .answer_question(&id.unwrap(), json!("yes"))
-            .await;
-        assert!(
-            answered.is_ok(),
-            "{asker:?} child={child} {then:?} ttl={ttl_s:?}: {answered:?}"
-        );
+        let answered = rig.harness.answer_question(&id.unwrap(), answer).await;
+        assert!(answered.is_ok(), "{then:?} ttl={ttl_s:?}: {answered:?}");
     }
     wait_until(&rig.store, &sid, ended).await
 }
@@ -1415,6 +1474,70 @@ async fn a_question_the_engine_closes_expires_and_releases_the_stall_timer() {
             .filter(|e| matches!(e, Event::QuestionExpired(_)))
             .count();
         assert_eq!(expiries, 1, "{case:?}");
+    }
+}
+
+/// The same holds on antigravity, whose question is a tool call of its own.
+#[tokio::test]
+async fn an_antigravity_question_holds_the_stall_timer_until_it_is_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let reply = dir.path().join("reply");
+    fs::write(&reply, "{\"d\":\">\",\"m\":{\"id\":\"1\"}}\n").unwrap();
+    let wait = [format!("#transcript {}", reply.display())];
+    let cancel = json!({"jsonrpc": "2.0", "method": "$/cancel_request",
+        "params": {"requestId": "1"}});
+    let close = [sleep_line(100), cancel.to_string()];
+    let ended = [agy::asked("t1", "completed")];
+    let answer = agy::answer(3, "thanks");
+    let over = [agy::ended("end_turn"), "#drain".to_owned()];
+    // The thought ends the text run, which logs the text.
+    let silent = [
+        agy::text(3, "moving on"),
+        agy::thought(4, "hm"),
+        sleep_line(30_000),
+    ];
+    let run = async |then: Then, ttl_s: Option<u64>, turn: Vec<String>| {
+        let script = [&agy::handshake()[..], &agy::asks("t1"), &turn].concat();
+        let engine = ScriptEngine::antigravity_acp(&[lines(&script)]);
+        let yes = json!({"q1": {"selected": ["Yes"]}});
+        answered(engine, then, ttl_s, yes).await
+    };
+    let done = [&wait[..], &ended, &answer, &over].concat();
+    let quiet = [&wait[..], &ended, &silent].concat();
+    let gone = [&close[..], &ended, &silent].concat();
+    let (answered, in_time, hung, closed) = tokio::join!(
+        run(Then::Answered, None, done.clone()),
+        run(Then::Answered, Some(60), done),
+        run(Then::Silent, None, quiet),
+        run(Then::Closed, None, gone),
+    );
+    let deaths = |events: &[Event]| {
+        let deaths = events.iter().filter_map(|e| match e {
+            Event::EngineDied(d) => Some(d.detail.clone()),
+            _ => None,
+        });
+        deaths.collect::<Vec<_>>()
+    };
+    let expiries = |events: &[Event]| {
+        let expired = |e: &&Event| matches!(e, Event::QuestionExpired(_));
+        events.iter().filter(expired).count()
+    };
+    for events in [&answered, &in_time] {
+        assert_eq!(deaths(events), [""; 0], "{events:#?}");
+        assert_eq!(expiries(events), 0);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::SessionResult(r) if r.text == "thanks")),
+            "{events:#?}"
+        );
+    }
+    // Once it is settled, silence is a stall again.
+    for (events, expired) in [(&hung, 0), (&closed, 1)] {
+        let deaths = deaths(events);
+        assert_eq!(deaths.len(), 1, "{events:#?}");
+        assert!(deaths[0].contains("no output for"), "{deaths:?}");
+        assert_eq!(expiries(events), expired, "{events:#?}");
     }
 }
 

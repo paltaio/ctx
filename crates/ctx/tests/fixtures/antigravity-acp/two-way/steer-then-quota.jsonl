@@ -1,0 +1,5 @@
+{"t":57,"d":"<","m":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}}
+{"t":445,"d":"<","m":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{"sessionUpdate":"session_info_update","title":"Mock title"}}}}
+{"t":1000,"d":">","m":{"jsonrpc":"2.0","id":8,"method":"session/prompt","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","prompt":[{"type":"text","text":"look at the logs too"}]}}}
+{"t":1020,"d":"<","m":{"jsonrpc":"2.0","result":{"stopReason":"end_turn"},"id":7}}
+{"t":3256,"d":"<","m":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n⚠ You have exhausted your quota on this model.\n"},"messageId":"step-1"}}}}

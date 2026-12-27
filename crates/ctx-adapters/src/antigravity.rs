@@ -19,8 +19,8 @@ use serde_json::json;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, InputCap,
     LoginCtx, LoginEnv, LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile,
-    ShadowEntry, TurnParser, TurnSpec, UsageInfo, nonempty, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, unsupported,
+    ShadowEntry, SteerAdvert, SteerClass, TurnParser, TurnSpec, UsageInfo, nonempty, oauth_status,
+    proxy_env, read_credentials_json, remove_credentials_file, unsupported,
 };
 use ctx_image::cache::ANTIGRAVITY_PIN;
 use ctx_image::config::EngineSettingsConfig;
@@ -234,6 +234,15 @@ impl Engine for AntigravityEngine {
     /// The built-in pin itself, the only version that can be fetched.
     fn min_version(&self) -> Option<&'static str> {
         Some(ANTIGRAVITY_PIN)
+    }
+
+    /// The CLI takes text for the running turn. It has no channel to a
+    /// subagent.
+    fn steer_advert(&self) -> SteerAdvert {
+        SteerAdvert {
+            main: Some(SteerClass::Injected),
+            native: None,
+        }
     }
 
     fn provider_domains(&self) -> Vec<String> {
