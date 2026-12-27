@@ -245,12 +245,21 @@ fn transcript_rel(native_id: &str) -> PathBuf {
     Path::new(TRANSCRIPT_ROOT).join(format!("{native_id}.jsonl"))
 }
 
-/// The context window for `[1m]` model names.
+/// The context window for `[1m]` model names and the default window for
+/// current aliases, 5.x models, and unrecognized model ids.
 const WINDOW_1M: u64 = 1_000_000;
 
-/// The context window when neither the map, the `[1m]` rule, nor a
+/// The context window for `claude-haiku-4-5` and its dated ids.
+const WINDOW_200K: u64 = 200_000;
+
+/// The context window when neither the map, a name rule, nor a
 /// configured default names one.
-const WINDOW_DEFAULT: u64 = 200_000;
+const WINDOW_DEFAULT: u64 = WINDOW_1M;
+
+/// Whether a model id names the 200K haiku 4.5 family.
+fn is_200k_model(model: &str) -> bool {
+    model == "claude-haiku-4-5" || model.starts_with("claude-haiku-4-5-")
+}
 
 /// The engine-native settings surface from `[engines.claude.settings]`:
 /// a `permissions.deny` list of bare tool names, the engine disable
@@ -984,11 +993,13 @@ impl Engine for ClaudeEngine {
         if let Some(window) = self.windows.get(model) {
             return Some(*window);
         }
-        Some(if model.ends_with("[1m]") {
-            WINDOW_1M
-        } else {
-            self.default_window.unwrap_or(WINDOW_DEFAULT)
-        })
+        if model.ends_with("[1m]") {
+            return Some(WINDOW_1M);
+        }
+        if is_200k_model(model) {
+            return Some(WINDOW_200K);
+        }
+        Some(self.default_window.unwrap_or(WINDOW_DEFAULT))
     }
 
     fn runtime_window(&self) -> bool {
@@ -1292,9 +1303,11 @@ async fn read_access_token(path: &Path) -> Result<String, EngineError> {
 }
 
 /// The env every claude exec gets: the profile as home, the loopback
-/// proxy bridge, the CLI's disable switches, the subagent depth pin, and
+/// proxy bridge, the CLI's disable switches, the subagent depth pin,
 /// `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` so background subagents and
-/// workflows are not dropped 10 minutes after the last turn.
+/// workflows are not dropped 10 minutes after the last turn, and
+/// `CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP=1` so a torn `.claude.json`
+/// recovers from backup instead of failing every turn on that profile.
 /// `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1` keeps native subagents one
 /// level under the turn's agent (a subagent cannot spawn its own).
 /// `CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT=1` lets a recursive `rm`
@@ -1314,6 +1327,7 @@ fn claude_env() -> Vec<(String, String)> {
             ("CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT", "1"),
             ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
             ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0"),
+            ("CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP", "1"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
@@ -1750,6 +1764,10 @@ pub struct ClaudeParser {
     /// The `command` input of every `Bash` call seen this turn, keyed by
     /// tool use id, for the denial record that may name the call later.
     shell_commands: HashMap<String, String>,
+    /// Display names harvested from tagged child `tool_use_meta` entries on
+    /// the parent stream, keyed by `tool_use` id, for sidechain `ToolStarted`
+    /// events.
+    child_tool_names: HashMap<String, String>,
     /// Tool use ids of `Bash` calls started with `input.run_in_background == true`.
     bg_bash_calls: HashSet<String>,
     /// Background task ids known to belong to a model-backgrounded `Bash` call.
@@ -1806,8 +1824,12 @@ pub struct ClaudeParser {
     /// Per-node sidechain transcript state, keyed by the node key.
     sidechains: HashMap<String, SidechainState>,
     /// The engine session's reported totals at its previous settled
-    /// turn; each `result`'s cumulative report is diffed against it.
+    /// turn; used as a fallback when a `result` lacks
+    /// `model_usage_since_last_result`.
     usage_baseline: Option<TurnUsage>,
+    /// Per-turn usage accumulated across `result.model_usage_since_last_result`
+    /// entries in this process.
+    delta_usage: Option<TurnUsage>,
     /// Set on a resumed turn with no stored baseline, until the first
     /// `result` logs that its report is taken whole.
     note_missing_baseline: bool,
@@ -1933,11 +1955,17 @@ impl TurnParser for ClaudeParser {
                     else {
                         return Vec::new();
                     };
-                    assistant_events(
-                        content,
-                        &tool_display_names(&record),
-                        &mut state.tools_started,
-                    )
+                    let mut display_names = tool_display_names(&record);
+                    for block in content {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                            && let Some(id) = block.get("id").and_then(Value::as_str)
+                            && !display_names.contains_key(id)
+                            && let Some(label) = self.child_tool_names.get(id)
+                        {
+                            display_names.insert(id, label.as_str());
+                        }
+                    }
+                    assistant_events(content, &display_names, &mut state.tools_started)
                 }
             }
             Some("user") => sidechain_user_events(&record, &state.tools_started),
@@ -2308,7 +2336,21 @@ impl ClaudeParser {
             Some("init") => self.on_init(record),
             Some("api_retry") => self.on_api_retry(record),
             Some("permission_denied") => match self.denial_event(record) {
-                Some(denied) => vec![denied],
+                Some(denied) => {
+                    if let Some(key) = record
+                        .get("agent_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| self.has_open_native_node(id))
+                    {
+                        self.native_ops.push(NativeOp::Events {
+                            key: key.to_owned(),
+                            events: vec![denied],
+                        });
+                        Vec::new()
+                    } else {
+                        vec![denied]
+                    }
+                }
                 None => vec![degraded(line)],
             },
             Some("status") => {
@@ -2417,12 +2459,25 @@ impl ClaudeParser {
         }))
     }
 
+    /// Whether `key` names an open native subagent or workflow child node.
+    fn has_open_native_node(&self, key: &str) -> bool {
+        self.native_tasks.contains_key(key)
+            || self.native_tasks.values().any(|task| {
+                matches!(
+                    task,
+                    NativeTask::Workflow { children, .. }
+                        if children.get(key) == Some(&false)
+                )
+            })
+    }
+
     /// A line tagged with `parent_tool_use_id` puts nothing typed on the
     /// carrying stream, except a denial record: its `tool.denied` goes
-    /// through the ops channel to the native node whose spawning call
-    /// the tag names, or to the carrying agent when no node owns it. A
-    /// tagged assistant line's `Bash` commands are kept for such a
-    /// record.
+    /// through the ops channel to the native node named by `agent_id` or
+    /// whose spawning call the tag names, or to the carrying agent when no
+    /// open node owns it. A tagged assistant line's `Bash` commands and
+    /// `tool_use_meta` display names are kept for child denials and
+    /// sidechain tool starts.
     fn on_tagged(
         &mut self,
         record: &Map<String, Value>,
@@ -2457,14 +2512,25 @@ impl ClaudeParser {
                 {
                     keep_shell_commands(content, &mut self.shell_commands, &mut self.bg_bash_calls);
                 }
+                for (id, name) in tool_display_names(record) {
+                    self.child_tool_names.insert(id.to_owned(), name.to_owned());
+                }
             }
             Some("system")
                 if record.get("subtype").and_then(Value::as_str) == Some("permission_denied") =>
             {
                 if let Some(denied) = self.denial_event(record) {
-                    if let Some(key) = tag.and_then(|tag| self.task_calls.get(tag)) {
+                    let target = record
+                        .get("agent_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| self.has_open_native_node(id))
+                        .or_else(|| {
+                            tag.and_then(|tag| self.task_calls.get(tag))
+                                .map(String::as_str)
+                        });
+                    if let Some(key) = target {
                         self.native_ops.push(NativeOp::Events {
-                            key: key.clone(),
+                            key: key.to_owned(),
                             events: vec![denied],
                         });
                         return Vec::new();
@@ -2688,23 +2754,43 @@ impl ClaudeParser {
         {
             self.outcome.final_text = Some(text.to_owned());
         }
-        let reported = result_usage(record);
         let mut events = Vec::new();
-        self.outcome.usage = reported
-            .clone()
-            .map(|reported| turn_usage(reported, self.usage_baseline.as_ref()));
-        if reported.is_some() && self.note_missing_baseline {
-            self.note_missing_baseline = false;
-            let session = self.outcome.engine_session.as_deref().unwrap_or("?");
-            events.push(Event::Log(Log {
-                level: "warn".to_owned(),
-                message: format!(
-                    "claude engine session {session} has no stored usage baseline; \
-                     the reported session totals are taken as this turn's usage"
-                ),
-            }));
+        if let Some(delta) = result_usage_delta(record) {
+            match &mut self.delta_usage {
+                Some(acc) => {
+                    acc.input_tokens = acc.input_tokens.saturating_add(delta.input_tokens);
+                    acc.output_tokens = acc.output_tokens.saturating_add(delta.output_tokens);
+                    if let Some(cached) = delta.cached_input_tokens {
+                        *acc.cached_input_tokens.get_or_insert(0) += cached;
+                    }
+                    if let Some(cost) = delta.cost_usd {
+                        *acc.cost_usd.get_or_insert(0.0) += cost;
+                    }
+                }
+                None => {
+                    self.delta_usage = Some(delta);
+                }
+            }
+            self.outcome.usage = self.delta_usage.clone();
+            self.outcome.reported_totals = None;
+        } else if self.delta_usage.is_none() {
+            let reported = result_usage(record);
+            self.outcome.usage = reported
+                .clone()
+                .map(|reported| turn_usage(reported, self.usage_baseline.as_ref()));
+            if reported.is_some() && self.note_missing_baseline {
+                self.note_missing_baseline = false;
+                let session = self.outcome.engine_session.as_deref().unwrap_or("?");
+                events.push(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!(
+                        "claude engine session {session} has no stored usage baseline; \
+                         the reported session totals are taken as this turn's usage"
+                    ),
+                }));
+            }
+            self.outcome.reported_totals = reported;
         }
-        self.outcome.reported_totals = reported;
         events.extend(self.harvest_runtime_window(record));
         self.open_root_tools.clear();
         self.outcome.end = Some(end);
@@ -3738,6 +3824,28 @@ fn fit_claude_op(mut op: NativeOp) -> NativeOp {
     op
 }
 
+/// Sums tokens and per-model cost across a `modelUsage`-shaped object.
+fn sum_model_usage(per_model: &Map<String, Value>) -> (u64, Option<u64>, u64, Option<f64>) {
+    let mut input = 0;
+    let mut cached = None;
+    let mut output = 0;
+    let mut cost = None;
+    for usage in per_model.values() {
+        let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+        input += count("inputTokens")
+            + count("cacheReadInputTokens")
+            + count("cacheCreationInputTokens");
+        if let Some(read) = usage.get("cacheReadInputTokens").and_then(Value::as_u64) {
+            *cached.get_or_insert(0) += read;
+        }
+        output += count("outputTokens");
+        if let Some(entry_cost) = usage.get("costUSD").and_then(Value::as_f64) {
+            *cost.get_or_insert(0.0) += entry_cost;
+        }
+    }
+    (input, cached, output, cost)
+}
+
 /// The engine session's reported totals from the `result` line: tokens
 /// summed across the `modelUsage` entries, cost from `total_cost_usd`.
 /// `modelUsage` is cumulative across a stream's init/result pairs, and
@@ -3751,29 +3859,16 @@ fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
     let tokens = record
         .get("modelUsage")
         .and_then(Value::as_object)
-        .map(|per_model| {
-            let mut input = 0;
-            let mut cached = None;
-            let mut output = 0;
-            for usage in per_model.values() {
-                let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
-                input += count("inputTokens")
-                    + count("cacheReadInputTokens")
-                    + count("cacheCreationInputTokens");
-                if let Some(read) = usage.get("cacheReadInputTokens").and_then(Value::as_u64) {
-                    *cached.get_or_insert(0) += read;
-                }
-                output += count("outputTokens");
-            }
-            (input, cached, output)
-        });
+        .map(sum_model_usage);
     match (tokens, cost_usd) {
-        (Some((input_tokens, cached_input_tokens, output_tokens)), cost_usd) => Some(TurnUsage {
-            input_tokens,
-            cached_input_tokens,
-            output_tokens,
-            cost_usd,
-        }),
+        (Some((input_tokens, cached_input_tokens, output_tokens, _)), cost_usd) => {
+            Some(TurnUsage {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                cost_usd,
+            })
+        }
         (None, Some(cost)) => Some(TurnUsage {
             input_tokens: 0,
             cached_input_tokens: None,
@@ -3782,6 +3877,32 @@ fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
         }),
         (None, None) => None,
     }
+}
+
+/// One result's per-result token and cost delta from
+/// `model_usage_since_last_result`, when that field is present as an
+/// object. An empty object yields zero tokens, and zero cost when the
+/// result carries `total_cost_usd`.
+fn result_usage_delta(record: &Map<String, Value>) -> Option<TurnUsage> {
+    let per_model = record
+        .get("model_usage_since_last_result")
+        .and_then(Value::as_object)?;
+    let (input_tokens, cached_input_tokens, output_tokens, mut cost_usd) =
+        sum_model_usage(per_model);
+    if per_model.is_empty()
+        && record
+            .get("total_cost_usd")
+            .and_then(Value::as_f64)
+            .is_some()
+    {
+        cost_usd = Some(0.0);
+    }
+    Some(TurnUsage {
+        input_tokens,
+        cached_input_tokens,
+        output_tokens,
+        cost_usd,
+    })
 }
 
 /// A tool result's text, for error reporting: strings pass through,

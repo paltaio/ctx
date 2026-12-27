@@ -149,6 +149,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT", "1"),
         ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
         ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0"),
+        ("CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP", "1"),
         // Both variables at the spec's tool_timeout_s: the pair makes a
         // hard per-call ceiling, one alone does not.
         ("BASH_DEFAULT_TIMEOUT_MS", "120000"),
@@ -179,6 +180,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
         "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+        "CLAUDE_CODE_RESTORE_CONFIG_FROM_BACKUP",
         "BASH_DEFAULT_TIMEOUT_MS",
         "BASH_MAX_TIMEOUT_MS",
     ]
@@ -565,27 +567,70 @@ fn kit_skills_target_the_kit_plugin_dir() {
 }
 
 #[test]
-fn the_window_map_wins_and_the_1m_rule_covers_the_rest() {
-    let engine = ClaudeEngine::with_windows(std::collections::BTreeMap::from([(
-        "haiku".to_owned(),
-        123_000,
-    )]));
+fn the_window_map_wins_and_the_name_rules_cover_the_rest() {
+    let engine = ClaudeEngine::with_windows(std::collections::BTreeMap::from([
+        ("haiku".to_owned(), 123_000),
+        ("claude-haiku-4-5-20251001".to_owned(), 150_000),
+    ]));
     assert_eq!(engine.context_window("haiku"), Some(123_000));
-    assert_eq!(engine.context_window("opus"), Some(200_000));
+    assert_eq!(
+        engine.context_window("claude-haiku-4-5-20251001"),
+        Some(150_000),
+        "the map overrides the legacy 200K rule"
+    );
+    assert_eq!(engine.context_window("opus"), Some(1_000_000));
     assert_eq!(
         engine.context_window("claude-sonnet-4-5[1m]"),
         Some(1_000_000)
     );
     assert_eq!(
-        engine.context_window("claude-sonnet-4-5[1m]-beta"),
-        Some(200_000),
-        "only a [1m] suffix names the large window"
+        ClaudeEngine::new().context_window("haiku"),
+        Some(1_000_000),
+        "haiku targets the 1M window"
     );
     assert_eq!(
-        ClaudeEngine::new().context_window("haiku"),
+        ClaudeEngine::new().context_window("claude-haiku-4-5-20251001"),
         Some(200_000),
-        "an empty map falls straight to the rule"
+        "dated haiku 4.5 keeps its 200K window"
     );
+    assert_eq!(
+        ClaudeEngine::new().context_window("claude-haiku-4-5"),
+        Some(200_000),
+        "canonical haiku 4.5 keeps its 200K window"
+    );
+}
+
+#[test]
+fn catalog_aliases_and_models_resolve_to_their_windows() {
+    let engine = ClaudeEngine::new();
+    for model in [
+        "haiku",
+        "opus",
+        "default",
+        "best",
+        "sonnet",
+        "fable",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+        "claude-fable-5-2",
+        "claude-unknown-9",
+        "my-gateway-model",
+    ] {
+        assert_eq!(
+            engine.context_window(model),
+            Some(1_000_000),
+            "{model} defaults to 1M"
+        );
+    }
+    for legacy in ["claude-haiku-4-5", "claude-haiku-4-5-20251001"] {
+        assert_eq!(
+            engine.context_window(legacy),
+            Some(200_000),
+            "{legacy} stays 200K"
+        );
+    }
 }
 
 #[test]
@@ -603,13 +648,23 @@ fn default_window_covers_models_the_map_and_name_rule_miss() {
     assert_eq!(
         engine.context_window("claude-sonnet-4-5[1m]"),
         Some(1_000_000),
-        "the name rule outranks the default"
+        "the [1m] suffix rule outranks the default"
+    );
+    assert_eq!(
+        engine.context_window("claude-sonnet-4-5[1m]-beta"),
+        Some(500_000),
+        "only a [1m] suffix triggers the suffix rule"
+    );
+    assert_eq!(
+        engine.context_window("claude-haiku-4-5-20251001"),
+        Some(200_000),
+        "the legacy 200K rule outranks the default"
     );
     assert_eq!(engine.context_window("glm-5"), Some(500_000));
     assert_eq!(
         ClaudeEngine::new().context_window("glm-5"),
-        Some(200_000),
-        "unset falls to the built-in window"
+        Some(1_000_000),
+        "unset falls to the built-in 1M window"
     );
 }
 
@@ -1676,6 +1731,88 @@ fn a_multi_pair_stream_diffs_its_final_result_against_the_baseline() {
     );
 }
 
+#[test]
+fn resumed_and_forked_turns_use_model_usage_since_last_result_without_a_baseline() {
+    let line = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ok","session_id":"{CUMULATIVE_SESSION}","total_cost_usd":0.0041,"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":3000,"outputTokens":20,"cacheReadInputTokens":1000,"cacheCreationInputTokens":0,"costUSD":0.0041,"contextWindow":200000}}}},"model_usage_since_last_result":{{"claude-haiku-4-5-20251001":{{"inputTokens":700,"outputTokens":5,"cacheReadInputTokens":300,"cacheCreationInputTokens":0,"costUSD":0.001025,"contextWindow":200000}}}}}}"#
+    );
+    // Resumed turn with no stored baseline: per-result delta wins, no
+    // missing-baseline warning fires, and reported_totals stays None.
+    let (events, outcome) = feed(baseline_parser(Some(CUMULATIVE_SESSION), None), &[&line]);
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_usage(
+        outcome.usage.as_ref(),
+        &TurnUsage {
+            input_tokens: 1000,
+            cached_input_tokens: Some(300),
+            output_tokens: 5,
+            cost_usd: Some(0.001_025),
+        },
+    );
+    assert!(outcome.reported_totals.is_none());
+}
+
+#[test]
+fn multi_result_turns_sum_model_usage_since_last_result_deltas() {
+    // Two results carrying deltas followed by a follow-up result whose
+    // delta object is empty: the deltas sum and the empty object adds zero.
+    let r0 = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result_index":0,"num_turns":1,"result":"part 1","session_id":"{CUMULATIVE_SESSION}","total_cost_usd":0.00205,"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":1800,"outputTokens":10,"cacheReadInputTokens":200,"cacheCreationInputTokens":0,"costUSD":0.00205,"contextWindow":200000}}}},"model_usage_since_last_result":{{"claude-haiku-4-5-20251001":{{"inputTokens":1800,"outputTokens":10,"cacheReadInputTokens":200,"cacheCreationInputTokens":0,"costUSD":0.00205,"contextWindow":200000}}}}}}"#
+    );
+    let r1 = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result_index":1,"num_turns":1,"result":"part 2","session_id":"{CUMULATIVE_SESSION}","total_cost_usd":0.003075,"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":2400,"outputTokens":15,"cacheReadInputTokens":600,"cacheCreationInputTokens":0,"costUSD":0.003075,"contextWindow":200000}}}},"model_usage_since_last_result":{{"claude-haiku-4-5-20251001":{{"inputTokens":600,"outputTokens":5,"cacheReadInputTokens":400,"cacheCreationInputTokens":0,"costUSD":0.001025,"contextWindow":200000}}}}}}"#
+    );
+    let r2 = format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result_index":2,"num_turns":1,"result":"done","session_id":"{CUMULATIVE_SESSION}","total_cost_usd":0.003075,"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":2400,"outputTokens":15,"cacheReadInputTokens":600,"cacheCreationInputTokens":0,"costUSD":0.003075,"contextWindow":200000}}}},"model_usage_since_last_result":{{}}}}"#
+    );
+    let (events, outcome) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(totals(900, 4, 0.001))),
+        &[&r0, &r1, &r2],
+    );
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_usage(
+        outcome.usage.as_ref(),
+        &TurnUsage {
+            input_tokens: 3000,
+            cached_input_tokens: Some(600),
+            output_tokens: 15,
+            cost_usd: Some(0.003_075),
+        },
+    );
+    assert!(outcome.reported_totals.is_none());
+}
+
+#[test]
+fn empty_model_usage_since_last_result_reports_zero_without_baseline_fallback() {
+    let line = format!(
+        r#"{{"type":"result","subtype":"success","is_error":true,"result_index":0,"num_turns":0,"result":"error","session_id":"{CUMULATIVE_SESSION}","total_cost_usd":0.00205,"modelUsage":{{"claude-sonnet-5-5":{{"inputTokens":1000,"outputTokens":5,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":0.00205,"contextWindow":1000000}}}},"model_usage_since_last_result":{{}}}}"#
+    );
+    let (events, outcome) = feed(baseline_parser(Some(CUMULATIVE_SESSION), None), &[&line]);
+    assert!(warnings(&events).is_empty(), "{events:?}");
+    assert_usage(
+        outcome.usage.as_ref(),
+        &TurnUsage {
+            input_tokens: 0,
+            cached_input_tokens: None,
+            output_tokens: 0,
+            cost_usd: Some(0.0),
+        },
+    );
+    assert!(outcome.reported_totals.is_none());
+}
+
+#[test]
+fn missing_model_usage_since_last_result_falls_back_to_baseline() {
+    let baseline = totals(3000, 15, 0.003_075);
+    let line = cumulative_result(4000, 20, 0.0041, "");
+    let (_, outcome) = feed(
+        baseline_parser(Some(CUMULATIVE_SESSION), Some(baseline)),
+        &[&line],
+    );
+    assert_usage(outcome.usage.as_ref(), &totals(1000, 5, 0.001_025));
+    assert_usage(outcome.reported_totals.as_ref(), &totals(4000, 20, 0.0041));
+}
+
 fn denials(events: &[Event]) -> Vec<&ToolDenied> {
     events
         .iter()
@@ -1836,6 +1973,89 @@ fn a_tagged_denial_attributes_to_the_node_owning_the_spawning_call() {
     );
     parser.take_native_ops();
     let events = parser.feed_line(tagged_denial);
+    assert_eq!(denials(&events).len(), 1, "{events:?}");
+    assert!(parser.take_native_ops().is_empty());
+}
+
+#[test]
+fn an_untagged_denial_with_agent_id_attributes_to_the_open_child_node() {
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_started","task_id":"akid01","tool_use_id":"toolu_agent_1","description":"kid","task_type":"local_agent"}"#,
+    );
+    parser.take_native_ops();
+    // The child's Bash call streams inline tagged with the parent tool use,
+    // while the denial arrives untagged carrying `agent_id` equal to the
+    // child's task id.
+    parser.feed_line(
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_agent_1","agent_id":"akid01","message":{"content":[{"type":"tool_use","id":"toolu_kid_hook","name":"Bash","input":{"command":"echo kid > /workspace/kid"}}]}}"#,
+    );
+    let hook_denial = r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_kid_hook","agent_id":"akid01","decision_reason_type":"hook","decision_reason":"[ctx] operator said no","message":"[ctx] operator said no"}"#;
+    let events = parser.feed_line(hook_denial);
+    assert!(denials(&events).is_empty(), "{events:?}");
+    let ops = parser.take_native_ops();
+    let [NativeOp::Events { key, events }] = ops.as_slice() else {
+        panic!("one child events op: {ops:?}");
+    };
+    assert_eq!(key, "akid01");
+    let [denied] = denials(events)[..] else {
+        panic!("one hook denial: {events:?}");
+    };
+    assert_eq!(denied.call_id.as_deref(), Some("toolu_kid_hook"));
+    assert_eq!(denied.tool.as_deref(), Some("bash"));
+    assert_eq!(denied.command.as_deref(), Some("echo kid > /workspace/kid"));
+    assert_eq!(denied.kind, DenialKind::Approval);
+    assert_eq!(denied.reason, "[ctx] operator said no");
+
+    // Mode denial on the same open child node.
+    parser.feed_line(
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_agent_1","agent_id":"akid01","message":{"content":[{"type":"tool_use","id":"toolu_kid_mode","name":"Bash","input":{"command":"echo denied"}}]}}"#,
+    );
+    let mode_denial = r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_kid_mode","agent_id":"akid01","decision_reason_type":"mode","message":"Permission to use Bash has been denied"}"#;
+    let events = parser.feed_line(mode_denial);
+    assert!(denials(&events).is_empty(), "{events:?}");
+    let ops = parser.take_native_ops();
+    let [NativeOp::Events { key, events }] = ops.as_slice() else {
+        panic!("one child events op: {ops:?}");
+    };
+    assert_eq!(key, "akid01");
+    let [denied] = denials(events)[..] else {
+        panic!("one mode denial: {events:?}");
+    };
+    assert_eq!(denied.call_id.as_deref(), Some("toolu_kid_mode"));
+    assert_eq!(denied.command.as_deref(), Some("echo denied"));
+    assert_eq!(denied.kind, DenialKind::Rule);
+
+    // Workflow child nodes tracked via `task_progress` also match `agent_id`.
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_started","task_id":"wf_run_1","tool_use_id":"toolu_wf_1","workflow_name":"flow","task_type":"local_workflow"}"#,
+    );
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_progress","task_id":"wf_run_1","workflow_progress":[{"type":"workflow_agent","agentId":"awfchild1","label":"step","state":"running"}]}"#,
+    );
+    parser.take_native_ops();
+    let wf_denial = r#"{"type":"system","subtype":"permission_denied","tool_name":"Write","tool_use_id":"toolu_wf_write","agent_id":"awfchild1","decision_reason_type":"mode","message":"denied"}"#;
+    let events = parser.feed_line(wf_denial);
+    assert!(denials(&events).is_empty(), "{events:?}");
+    let ops = parser.take_native_ops();
+    let [NativeOp::Events { key, events }] = ops.as_slice() else {
+        panic!("one workflow child events op: {ops:?}");
+    };
+    assert_eq!(key, "awfchild1");
+    assert_eq!(denials(events).len(), 1);
+
+    // An unknown agent_id or one whose child already closed falls back to the
+    // carrying agent instead of dropping.
+    let orphan = hook_denial.replace("akid01", "aunknown");
+    let events = parser.feed_line(&orphan);
+    assert_eq!(denials(&events).len(), 1, "{events:?}");
+    assert!(parser.take_native_ops().is_empty());
+
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"akid01","tool_use_id":"toolu_agent_1","status":"completed","summary":"ok"}"#,
+    );
+    parser.take_native_ops();
+    let events = parser.feed_line(hook_denial);
     assert_eq!(denials(&events).len(), 1, "{events:?}");
     assert!(parser.take_native_ops().is_empty());
 }
@@ -2582,6 +2802,34 @@ fn sidechain_thinking_and_tool_pairs_normalize_like_the_parent_streams() {
     assert!(
         events.is_empty(),
         "the compact summary yields no events: {events:?}"
+    );
+}
+
+#[test]
+fn child_mcp_tool_starts_carry_the_display_name_from_tagged_tool_use_meta() {
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_started","task_id":"akidmcp","tool_use_id":"toolu_spawn","description":"kid","task_type":"local_agent"}"#,
+    );
+    parser.take_native_ops();
+    // The parent stream carries `tool_use_meta` on the tagged child frame.
+    parser.feed_line(
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_spawn","agent_id":"akidmcp","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_kid_mcp","name":"mcp__kit__ping","input":{}}]},"tool_use_meta":[{"id":"toolu_kid_mcp","display_name":"Ping Title","server_display_name":"kit","tool_name":"ping"},{"id":"toolu_kid_override","display_name":"Parent Title"},{"id":"toolu_kid_empty","display_name":""}]}"#,
+    );
+    // The child's sidechain transcript line lacks `tool_use_meta` and picks up
+    // the label harvested from the parent stream; a label on the sidechain line
+    // itself wins, and empty labels are ignored.
+    let events = parser.feed_transcript_line(
+        "akidmcp",
+        r#"{"isSidechain":true,"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_kid_mcp","name":"mcp__kit__ping","input":{}},{"type":"tool_use","id":"toolu_kid_override","name":"mcp__kit__other","input":{}},{"type":"tool_use","id":"toolu_kid_empty","name":"mcp__kit__blank","input":{}}]},"tool_use_meta":[{"id":"toolu_kid_override","display_name":"Sidechain Title"}]}"#,
+    );
+    assert_eq!(
+        display_names(&events),
+        vec![
+            ("mcp__kit__ping", Some("Ping Title")),
+            ("mcp__kit__other", Some("Sidechain Title")),
+            ("mcp__kit__blank", None),
+        ]
     );
 }
 
