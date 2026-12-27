@@ -552,8 +552,10 @@ async fn lost_session_per_drive() {
                 assert_eq!(*session, None, "{} {case}", drive.name);
                 assert!(prompt.ends_with("go on"), "{} {case}: {prompt}", drive.name);
             } else {
-                // The conversation is there and only its lookup failed.
+                // The conversation is there and only its lookup failed, so
+                // the prompt never reached it and goes again on the same thread.
                 assert_eq!(*session, thread, "{} {case}", drive.name);
+                assert_eq!(prompt, "go on", "{} {case}", drive.name);
                 assert_eq!(ends(&events)[1], End::Died, "{} {case}", drive.name);
             }
         }

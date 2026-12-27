@@ -324,6 +324,7 @@ impl Script {
                     phase_title: None,
                     transcript: Some(path),
                     turn_live: true,
+                    steerable: true,
                 });
             }
             "frame" => self.frames.push(words.next().unwrap().to_owned()),

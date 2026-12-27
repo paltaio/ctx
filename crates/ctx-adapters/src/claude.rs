@@ -2623,6 +2623,7 @@ impl ClaudeParser {
             // Task starts announce the node; the stream carries no
             // engine turn for it, so it never reads as steerable.
             turn_live: false,
+            steerable: false,
         });
         self.native_ops.push(NativeOp::Update {
             key: update.task_id.clone(),
@@ -2742,6 +2743,7 @@ impl ClaudeParser {
                     // carries no engine turn for it, so it never reads
                     // as steerable.
                     turn_live: false,
+                    steerable: false,
                 });
             }
             let count = |name: &str| entry.get(name).and_then(Value::as_u64);

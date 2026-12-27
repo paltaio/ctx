@@ -2118,6 +2118,7 @@ fn a_foreground_subagent_derives_a_native_node() {
             phase_title,
             transcript,
             turn_live,
+            ..
         },
         NativeOp::Update {
             key: k1,
@@ -2283,6 +2284,7 @@ fn a_workflow_derives_a_run_node_and_phase_tagged_children() {
             phase_title: pt1,
             transcript: t1,
             turn_live: live1,
+            ..
         },
         NativeOp::Update {
             key: u1,

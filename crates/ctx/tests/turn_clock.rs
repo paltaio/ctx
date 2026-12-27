@@ -175,6 +175,67 @@ async fn background_wait_holds_only_the_stall_timer() {
     assert!(ceiling.0.death.unwrap().contains("turn ran past 2s"));
     assert!(restarts.0.death.unwrap().contains("no output for"));
     assert!(restarts.1 >= STALL * 3, "took {:?}", restarts.1);
+
+    // Codex app-server arm: parent answer followed by child wait longer than
+    // STALL survives and completes via the nudge; silence without background
+    // work stalls; turn ceiling during wait completes with parent's answer.
+    let app_survives = lines(&[
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
+        "#await turn/start 3".to_owned(),
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"waiting"},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+        sleep_line(ms(STALL * 3)),
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#.to_owned(),
+        "#await turn/start 2000001".to_owned(),
+        r#"{"id":2000001,"result":{"turn":{"id":"tu-2","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-2","text":"after child"},"threadId":"th-1","turnId":"tu-2"}}"#.to_owned(),
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"completed"}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]);
+    let app_silent = lines(&[
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+    let app_ceiling = lines(&[
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"initial answer"},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+    let run_app = |script: String, turn_max_s: u64| async move {
+        let rig = rig_of(ScriptEngine::app_server(&[script]), STALL);
+        let sid = start(&rig, turn_max_s).await;
+        end(&rig, &sid).await
+    };
+    let (app_survives, app_silent, app_ceiling) = tokio::join!(
+        run_app(app_survives, 60),
+        run_app(app_silent, 60),
+        run_app(app_ceiling, 2),
+    );
+    assert_eq!(app_survives.status, AgentStatus::Completed);
+    assert_eq!(app_survives.result.as_deref(), Some("after child"));
+    assert_eq!(app_survives.death, None);
+    assert!(
+        app_silent
+            .death
+            .as_deref()
+            .is_some_and(|d| d.contains("no output for")),
+        "{app_silent:?}"
+    );
+    assert_eq!(app_ceiling.status, AgentStatus::Completed);
+    assert_eq!(app_ceiling.result.as_deref(), Some("initial answer"));
+    assert_eq!(app_ceiling.death, None);
 }
 
 /// The process is ended by a signal at the ceiling, and by itself with a

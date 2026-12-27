@@ -937,13 +937,26 @@ fn app_turn_script(tokens: u64, middle: &[String], status: &str) -> String {
 async fn a_driven_turn_scales_the_ladder_from_the_runtime_window() {
     let rig = rig(ScriptEngine::app_server(&[
         // 430 crosses the first default step once the runtime window
-        // (1000 -> C = 500) lands with it; the engine acks the steer,
-        // so no injection turn follows.
+        // (1000 -> C = 500) lands with it; the engine confirms the steer
+        // with its userMessage item, so no injection turn follows.
         app_turn_script(
             430,
             &[
-                sleep_line(500),
+                "#await turn/steer 101".to_owned(),
                 r#"{"id":101,"result":{"turnId":"tu-1"}}"#.to_owned(),
+                serde_json::json!({
+                    "method": "item/started",
+                    "params": {
+                        "item": {
+                            "type": "userMessage",
+                            "id": "u-101",
+                            "content": [{"type": "text", "text": ContextBudget::default().steps[0].message}],
+                        },
+                        "threadId": "th-1",
+                        "turnId": "tu-1",
+                    }
+                })
+                .to_string(),
             ],
             "completed",
         ),

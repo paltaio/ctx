@@ -362,6 +362,10 @@ fn native_open(open: &Value) -> Option<NativeOp> {
             .get("turn_live")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        steerable: open
+            .get("steerable")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     })
 }
 

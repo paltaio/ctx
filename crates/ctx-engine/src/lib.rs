@@ -762,6 +762,11 @@ pub enum NativeOp {
         /// false for a spawn announcement ahead of the node's first
         /// turn, true for a node first seen by its running turn.
         turn_live: bool,
+        /// Whether the node accepts mid-turn steer injections while its
+        /// turn runs. False when the engine refuses direct input for
+        /// this node even though other native nodes on the engine can
+        /// be steered.
+        steerable: bool,
     },
     /// The node open under `key` began an engine turn; it carries an
     /// in-flight turn from here until it closes.
@@ -912,6 +917,15 @@ pub trait TurnParser: Send {
         false
     }
 
+    /// Zero-based indices, in call order, of accepted
+    /// [`TurnParser::steer_text`] calls that the engine never confirmed
+    /// delivering before the turn ended. The caller requeues those
+    /// texts ahead of reporting the turn's end so a steer racing turn
+    /// end or a crash before consumption is not lost.
+    fn unconfirmed_steers(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
     /// Queues text for injection into the in-flight turn of the native
     /// node open under `key`. `false` when the parser has no channel
     /// to the node.
@@ -1041,9 +1055,9 @@ pub trait TurnParser: Send {
     /// or is declared over then counts as completed, with what
     /// [`TurnParser::finish`] returns, so the final text is filled before
     /// this turns true. False once the engine reported that the turn failed
-    /// or was interrupted; such an end stands. Also false from an accepted
-    /// steer until the engine has answered it: a turn that completes does
-    /// not send the text again.
+    /// or was interrupted; such an end stands. Also false while an accepted
+    /// steer is being answered in-turn; unconfirmed steers still pending at
+    /// turn end requeue through [`TurnParser::unconfirmed_steers`].
     fn answer_waiting(&self) -> bool {
         false
     }

@@ -19,7 +19,7 @@
 //! window feeds the gauge, ladder steps steer into the running turn,
 //! and the kill backstop interrupts it (see [`CodexAppServerParser`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt;
@@ -1070,11 +1070,14 @@ const QUERY_REQ_ID: u64 = 2;
 /// back to the ladder step it delivered.
 const STEER_ID_BASE: u64 = 100;
 
-/// `turn/steer` requests injecting `session.steer` text carry
-/// `INJECT_ID_BASE + n`. Delivery was already claimed at accept time,
-/// so their acks and rejects both drop without touching the ladder's
-/// `steered` bookkeeping.
+/// `turn/steer` and idle `turn/start` requests injecting `session.steer`
+/// text carry `INJECT_ID_BASE + n`. Their delivery is confirmed only
+/// when codex emits the matching `userMessage` item.
 const INJECT_ID_BASE: u64 = 1_000_000;
+
+/// Empty-input `turn/start` requests waking an idle parent to receive
+/// finished subagent results carry `NUDGE_ID_BASE + n`.
+const NUDGE_ID_BASE: u64 = 2_000_000;
 
 /// The turn's prompt as codex receives it. A definition's
 /// `system_prompt_extra` has no per-agent system-prompt surface on
@@ -1990,6 +1993,11 @@ pub struct CodexParser {
     stderr: Lines,
     /// Tool calls already announced, by call id.
     tools_started: Vec<String>,
+    /// Shell commands started without a matching completion yet.
+    open_commands: HashSet<String>,
+    /// Whether the engine stream confirmed the initial prompt reached a
+    /// turn (`turn.started` on exec, `turn/start` reply on app-server).
+    prompt_delivery: PromptDelivery,
     /// The last fatal error message logged, so a `turn.failed` restating
     /// the top-level `error` does not log twice.
     fatal_logged: Option<String>,
@@ -2012,6 +2020,14 @@ pub struct CodexParser {
     /// A fixed clock in unix seconds for reading a usage-limit reset;
     /// `None` reads the wall clock.
     now: Option<i64>,
+}
+
+/// Whether the initial prompt reached the engine's conversation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PromptDelivery {
+    #[default]
+    Pending,
+    Accepted,
 }
 
 /// What a provider failure asks the session to wait for.
@@ -2054,7 +2070,7 @@ impl TurnParser for CodexParser {
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        self.into_outcome()
+        self.into_outcome(false)
     }
 }
 
@@ -2077,12 +2093,14 @@ impl CodexParser {
                 Vec::new()
             }
             Some("turn.started") => {
+                self.prompt_delivery = PromptDelivery::Accepted;
                 if self.outcome.end.is_none() {
                     self.outcome.end = Some(TurnEnd::Interrupted);
                 }
                 Vec::new()
             }
             Some("turn.completed") => {
+                self.prompt_delivery = PromptDelivery::Accepted;
                 self.settle(TurnEnd::Completed);
                 let usage = record.get("usage").and_then(Value::as_object);
                 usage.map_or_else(Vec::new, |usage| {
@@ -2093,6 +2111,7 @@ impl CodexParser {
                 })
             }
             Some("turn.failed") => {
+                self.prompt_delivery = PromptDelivery::Accepted;
                 let message = record
                     .get("error")
                     .and_then(|e| e.get("message"))
@@ -2107,15 +2126,19 @@ impl CodexParser {
                 }
             }
             Some("item.started" | "item.updated") => {
+                self.prompt_delivery = PromptDelivery::Accepted;
                 match record.get("item").and_then(Value::as_object) {
                     Some(item) => self.on_item(item, line, ItemPhase::Started),
                     None => vec![degraded(line)],
                 }
             }
-            Some("item.completed") => match record.get("item").and_then(Value::as_object) {
-                Some(item) => self.on_item(item, line, ItemPhase::Completed),
-                None => vec![degraded(line)],
-            },
+            Some("item.completed") => {
+                self.prompt_delivery = PromptDelivery::Accepted;
+                match record.get("item").and_then(Value::as_object) {
+                    Some(item) => self.on_item(item, line, ItemPhase::Completed),
+                    None => vec![degraded(line)],
+                }
+            }
             _ => vec![degraded(line)],
         }
     }
@@ -2217,7 +2240,7 @@ impl CodexParser {
         })]
     }
 
-    fn into_outcome(mut self) -> TurnOutcome {
+    fn into_outcome(mut self, answered: bool) -> TurnOutcome {
         if let Some((limit, detail)) = self.waiting.take() {
             self.flag(limit, detail);
         }
@@ -2225,6 +2248,14 @@ impl CodexParser {
         // Codex also logs a thread as not found when it stops and can no
         // longer record it. A thread the stream opened was there to resume.
         outcome.lost_session |= self.missing_stderr && outcome.engine_session.is_none();
+        if self.prompt_delivery == PromptDelivery::Pending
+            && outcome.end != Some(TurnEnd::Completed)
+        {
+            outcome.input_undelivered = true;
+        }
+        if (outcome.end == Some(TurnEnd::Completed) || answered) && !self.open_commands.is_empty() {
+            outcome.stopped_commands = u32::try_from(self.open_commands.len()).ok();
+        }
         if outcome.final_text.is_none() {
             outcome.final_text = self.async_text;
         }
@@ -2303,17 +2334,7 @@ impl CodexParser {
                     summary: summary.to_owned(),
                 })]
             }
-            Some("command_execution") => {
-                let mut events = self.start_tool(
-                    id,
-                    "bash",
-                    json!({"command": item.get("command").cloned().unwrap_or(Value::Null)}),
-                );
-                if phase == ItemPhase::Completed && !id.is_empty() {
-                    events.push(command_finished(item, id));
-                }
-                events
-            }
+            Some("command_execution") => self.on_command_execution(item, id, phase),
             Some("file_change") => self.on_file_change(item, id, phase),
             Some("web_search") => {
                 let query = item.get("query").cloned().unwrap_or(Value::Null);
@@ -2365,6 +2386,34 @@ impl CodexParser {
             }
             _ => vec![degraded(line)],
         }
+    }
+
+    /// Tracks open shell commands and emits normalized `bash` tool events.
+    fn on_command_execution(
+        &mut self,
+        item: &Map<String, Value>,
+        id: &str,
+        phase: ItemPhase,
+    ) -> Vec<Event> {
+        if !id.is_empty() {
+            match phase {
+                ItemPhase::Started => {
+                    self.open_commands.insert(id.to_owned());
+                }
+                ItemPhase::Completed => {
+                    self.open_commands.remove(id);
+                }
+            }
+        }
+        let mut events = self.start_tool(
+            id,
+            "bash",
+            json!({"command": item.get("command").cloned().unwrap_or(Value::Null)}),
+        );
+        if phase == ItemPhase::Completed && !id.is_empty() {
+            events.push(command_finished(item, id));
+        }
+        events
     }
 
     /// A completed agent message. An app-server message with async
@@ -2706,10 +2755,35 @@ pub struct CodexAppServerParser {
     /// `session.steer` injections written so far; numbers their
     /// request ids above [`INJECT_ID_BASE`].
     injects: u64,
-    over: bool,
+    /// Empty-input `turn/start` nudges written so far; numbers their
+    /// request ids above [`NUDGE_ID_BASE`].
+    nudges: u64,
+    /// Lifecycle of the parent thread inside this ctx turn.
+    state: DriveState,
+    /// Finished children whose results the parent may not have seen yet.
+    unseen_children: UnseenChildren,
+    /// True once `interrupt` was called on this turn.
+    interrupted: bool,
+    /// The text sent in the initial `turn/start`, skipped once when
+    /// codex echoes it as a `userMessage` item.
+    pending_prompt_echo: Option<String>,
+    /// `userMessage` item ids already processed, so `item/started` and
+    /// `item/completed` for the same item do not confirm twice.
+    seen_user_messages: HashSet<String>,
+    /// Ladder steers written to stdin and awaiting their `userMessage`.
+    pending_ladder_steers: Vec<PendingLadderSteer>,
+    /// Accepted `steer_text` calls in call order, numbering each for
+    /// [`TurnParser::unconfirmed_steers`].
+    inject_calls: usize,
+    /// `steer_text` injections written to stdin and awaiting their
+    /// `userMessage`.
+    pending_injects: Vec<PendingInject>,
     /// Collaboration child threads observed this turn, keyed by thread
     /// id.
     children: HashMap<String, ChildThread>,
+    /// Multi-agent v2 child metadata `(name, model)` observed from
+    /// `subAgentActivity` frames, keyed by child thread id.
+    v2_children: HashMap<String, (Option<String>, Option<String>)>,
     /// Native-node lifecycle ops harvested and not yet taken.
     native_ops: Vec<NativeOp>,
     /// Whether the turn owes a carry.
@@ -2740,12 +2814,63 @@ enum CarryInject {
     InFlight { thread: String, send: String },
 }
 
+/// Lifecycle state of the app-server parent thread inside one ctx turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveState {
+    /// A parent turn is starting or running.
+    Active,
+    /// The parent's latest turn completed while live children remain.
+    Idle,
+    /// The ctx turn is over and stdin should close.
+    Over,
+}
+
+/// Finished children whose results the parent may not have seen yet.
+#[derive(Debug, Default)]
+struct UnseenChildren {
+    v1: bool,
+    v2: bool,
+}
+
+impl UnseenChildren {
+    fn any(&self) -> bool {
+        self.v1 || self.v2
+    }
+
+    fn clear(&mut self) {
+        self.v1 = false;
+        self.v2 = false;
+    }
+}
+
+/// One ladder steer written to stdin and awaiting its `userMessage`.
+#[derive(Debug)]
+struct PendingLadderSteer {
+    id: u64,
+    step: u64,
+    text: String,
+    via_turn_start: bool,
+}
+
+/// One `steer_text` injection written to stdin and awaiting its `userMessage`.
+#[derive(Debug)]
+struct PendingInject {
+    index: usize,
+    id: u64,
+    text: String,
+    via_turn_start: bool,
+    rejected: bool,
+}
+
 /// One observed collaboration child thread.
 #[derive(Debug, Default)]
 struct ChildThread {
     /// The node closed; later frames for the thread are bookkeeping,
     /// except a fresh `turn/started`, which resets the entry.
     closed: bool,
+    /// Multi-agent v2 child opened from `subAgentActivity`; direct
+    /// app-server steering is unsupported.
+    v2: bool,
     /// The child's latest completed agent message, carried on its close.
     final_text: Option<String>,
     /// The child's in-flight turn id: set by its `turn/started`
@@ -2774,8 +2899,17 @@ impl CodexAppServerParser {
             compactions: Vec::new(),
             steered: 0,
             injects: 0,
-            over: false,
+            nudges: 0,
+            state: DriveState::Active,
+            unseen_children: UnseenChildren::default(),
+            interrupted: false,
+            pending_prompt_echo: None,
+            seen_user_messages: HashSet::new(),
+            pending_ladder_steers: Vec::new(),
+            inject_calls: 0,
+            pending_injects: Vec::new(),
             children: HashMap::new(),
+            v2_children: HashMap::new(),
             native_ops: Vec::new(),
             reports_carry: t.carry.is_some(),
             carry_pending: t.carry.is_some() && inject.is_none(),
@@ -2784,24 +2918,83 @@ impl CodexAppServerParser {
         }
     }
 
-    /// Writes the `turn/start` request on `thread`; its input is `send`
-    /// when the carry went in by inject, the prompt otherwise.
-    fn start_turn(&mut self, thread: &str, send: Option<&str>) {
+    /// Writes one `turn/start` request on `thread` with the given `input`.
+    fn send_turn_start(&mut self, id: u64, thread: &str, input: Value) {
         let mut params = Map::new();
         params.insert("threadId".to_owned(), json!(thread));
-        params.insert(
-            "input".to_owned(),
-            json!([{"type": "text", "text": send.unwrap_or(&self.prompt)}]),
-        );
+        params.insert("input".to_owned(), input);
         params.insert("model".to_owned(), json!(self.model));
         if let Some(effort) = &self.effort {
             params.insert("effort".to_owned(), json!(effort));
         }
-        self.pending_stdin.push(frame(
-            Some(TURN_REQ_ID),
-            "turn/start",
-            Some(Value::Object(params)),
-        ));
+        self.pending_stdin
+            .push(frame(Some(id), "turn/start", Some(Value::Object(params))));
+    }
+
+    /// Writes the initial `turn/start` request on `thread`; its input is
+    /// `send` when the carry went in by inject, the prompt otherwise.
+    fn start_turn(&mut self, thread: &str, send: Option<&str>) {
+        let text = send.unwrap_or(&self.prompt).to_owned();
+        self.pending_prompt_echo = Some(text.clone());
+        self.send_turn_start(TURN_REQ_ID, thread, json!([{"type": "text", "text": text}]));
+    }
+
+    /// Wakes the idle parent with an empty-input `turn/start` so queued
+    /// child results reach the model inside the same ctx turn.
+    fn start_nudge(&mut self) {
+        let Some(thread) = self.exec.outcome.engine_session.clone() else {
+            return;
+        };
+        self.nudges += 1;
+        self.state = DriveState::Active;
+        self.turn = None;
+        self.send_turn_start(NUDGE_ID_BASE + self.nudges, &thread, json!([]));
+    }
+
+    fn has_live_children(&self) -> bool {
+        self.children.values().any(|child| !child.closed)
+    }
+
+    /// Applies the turn-end rule while the parent is idle: keep stdin
+    /// open for live children, promote any rejected `turn/steer` while
+    /// children are live, wake with an empty `turn/start` if a finished
+    /// child's result may be unseen, otherwise end the turn.
+    fn settle_if_idle(&mut self) {
+        if self.state != DriveState::Idle {
+            return;
+        }
+        if self.interrupted {
+            self.state = DriveState::Over;
+            self.exec.settle(TurnEnd::Interrupted);
+            return;
+        }
+        if self.has_live_children() {
+            if let Some(pos) = self
+                .pending_injects
+                .iter()
+                .position(|s| s.rejected && !s.via_turn_start)
+                && let Some(thread) = self.exec.outcome.engine_session.clone()
+            {
+                self.injects += 1;
+                let new_id = INJECT_ID_BASE + self.injects;
+                let inject = &mut self.pending_injects[pos];
+                inject.id = new_id;
+                inject.via_turn_start = true;
+                inject.rejected = false;
+                let text = inject.text.clone();
+                self.state = DriveState::Active;
+                self.turn = None;
+                self.send_turn_start(new_id, &thread, json!([{"type": "text", "text": text}]));
+            }
+            return;
+        }
+        if self.unseen_children.any() {
+            self.unseen_children.clear();
+            self.start_nudge();
+            return;
+        }
+        self.state = DriveState::Over;
+        self.exec.settle(TurnEnd::Completed);
     }
 
     /// Takes the inject in flight, leaving any other state untouched, so
@@ -2828,9 +3021,10 @@ impl CodexAppServerParser {
         })]
     }
 
-    /// The engine accepted the turn input: an owed carry, which rides
-    /// that input, is delivered.
+    /// The engine accepted the turn input: the initial prompt reached the
+    /// thread, and an owed carry riding that input is delivered.
     fn input_accepted(&mut self) {
+        self.exec.prompt_delivery = PromptDelivery::Accepted;
         if std::mem::take(&mut self.carry_pending) {
             self.carry_delivery = Some(CarryDelivery::Prompt);
         }
@@ -2839,63 +3033,94 @@ impl CodexAppServerParser {
     /// Ends the turn failed and over: the server stays up after an
     /// error, so the caller must still shut it down.
     fn fatal(&mut self, message: Option<&str>, info: Option<&Value>) -> Vec<Event> {
-        self.over = true;
+        self.state = DriveState::Over;
         self.exec.fail(message, info)
+    }
+
+    /// Handles a JSON-RPC error response for request `id`.
+    fn on_response_error(&mut self, id: u64, error: &Value) -> Vec<Event> {
+        let message = error.get("message").and_then(Value::as_str);
+        match id {
+            // A nudge turn/start failure ends the turn failed.
+            id if id >= NUDGE_ID_BASE => self.fatal(message, None),
+            // A rejected inject stays in `pending_injects` so it
+            // requeues at turn end; if the parent is idle waiting on
+            // children after a turn/steer race, `settle_if_idle`
+            // promotes it to `turn/start`.
+            id if id >= INJECT_ID_BASE => {
+                if let Some(pos) = self.pending_injects.iter().position(|s| s.id == id) {
+                    if self.pending_injects[pos].via_turn_start {
+                        return self.fatal(message, None);
+                    }
+                    self.pending_injects[pos].rejected = true;
+                    self.settle_if_idle();
+                }
+                Vec::new()
+            }
+            // A failed steer leaves the step unacknowledged; the
+            // turn-end fallback injects it. If it started an idle turn
+            // that codex refused, return to idle and re-check settle.
+            id if id > STEER_ID_BASE => {
+                if let Some(pos) = self.pending_ladder_steers.iter().position(|s| s.id == id) {
+                    let removed = self.pending_ladder_steers.remove(pos);
+                    if removed.via_turn_start && self.state == DriveState::Active {
+                        self.state = DriveState::Idle;
+                        self.settle_if_idle();
+                    }
+                }
+                Vec::new()
+            }
+            // The engine refused the backstop's interrupt (a stale
+            // turn id, say), but the decision stands: the turn
+            // reports interrupted and over, so the caller shuts the
+            // server down instead of letting the turn burn on.
+            INTERRUPT_REQ_ID => {
+                self.state = DriveState::Over;
+                self.exec.settle(TurnEnd::Interrupted);
+                vec![Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!(
+                        "codex turn/interrupt failed: {}; ending the turn",
+                        error_text(message.unwrap_or_default())
+                    ),
+                })]
+            }
+            // Every inject error is the same `-32600`, so none can
+            // be told apart: the carry falls back to the prompt.
+            CARRY_INJECT_ID => {
+                let Some((thread, _)) = self.take_inflight() else {
+                    return Vec::new();
+                };
+                self.carry_fallback(
+                    &thread,
+                    &format!(
+                        "codex thread/inject_items failed: {}",
+                        error_text(message.unwrap_or_default())
+                    ),
+                )
+            }
+            // Handshake, thread, and turn/start failures end the turn.
+            // Only the answer to the resume can say that the thread is
+            // gone.
+            _ => {
+                self.exec.outcome.lost_session |=
+                    id == THREAD_REQ_ID && message.is_some_and(is_lost_session);
+                self.fatal(message, None)
+            }
+        }
     }
 
     /// One JSON-RPC response, matched to the request ctx wrote by its
     /// deterministic id.
     fn on_response(&mut self, id: u64, record: &Map<String, Value>, line: &str) -> Vec<Event> {
         if let Some(error) = record.get("error") {
-            let message = error.get("message").and_then(Value::as_str);
-            return match id {
-                // A rejected inject is the accept-time race resolving:
-                // the target's turn ended first. Steer is best-effort,
-                // so the reject drops.
-                id if id >= INJECT_ID_BASE => Vec::new(),
-                // A failed steer leaves the step unacknowledged; the
-                // turn-end fallback injects it.
-                id if id > STEER_ID_BASE => Vec::new(),
-                // The engine refused the backstop's interrupt (a stale
-                // turn id, say), but the decision stands: the turn
-                // reports interrupted and over, so the caller shuts the
-                // server down instead of letting the turn burn on.
-                INTERRUPT_REQ_ID => {
-                    self.over = true;
-                    self.exec.settle(TurnEnd::Interrupted);
-                    vec![Event::Log(Log {
-                        level: "warn".to_owned(),
-                        message: format!(
-                            "codex turn/interrupt failed: {}; ending the turn",
-                            error_text(message.unwrap_or_default())
-                        ),
-                    })]
-                }
-                // Every inject error is the same `-32600`, so none can
-                // be told apart: the carry falls back to the prompt.
-                CARRY_INJECT_ID => {
-                    let Some((thread, _)) = self.take_inflight() else {
-                        return Vec::new();
-                    };
-                    self.carry_fallback(
-                        &thread,
-                        &format!(
-                            "codex thread/inject_items failed: {}",
-                            error_text(message.unwrap_or_default())
-                        ),
-                    )
-                }
-                // Handshake, thread, and turn/start failures end the turn.
-                // Only the answer to the resume can say that the thread is
-                // gone.
-                _ => {
-                    self.exec.outcome.lost_session |=
-                        id == THREAD_REQ_ID && message.is_some_and(is_lost_session);
-                    self.fatal(message, None)
-                }
-            };
+            return self.on_response_error(id, error);
         }
         let result = record.get("result");
+        let turn_id = result
+            .and_then(|r| r.get("turn"))
+            .and_then(|t| t.get("id"))
+            .and_then(Value::as_str);
         match id {
             INIT_ID | INTERRUPT_REQ_ID => Vec::new(),
             THREAD_REQ_ID => {
@@ -2939,20 +3164,27 @@ impl CodexAppServerParser {
             }
             TURN_REQ_ID => {
                 self.input_accepted();
-                if let Some(turn) = result
-                    .and_then(|r| r.get("turn"))
-                    .and_then(|t| t.get("id"))
-                    .and_then(Value::as_str)
-                {
+                self.state = DriveState::Active;
+                if let Some(turn) = turn_id {
                     self.turn = Some(turn.to_owned());
                 }
                 Vec::new()
             }
-            // An inject ack carries no bookkeeping; delivery was
-            // claimed at accept time.
-            id if id >= INJECT_ID_BASE => Vec::new(),
+            id if id >= NUDGE_ID_BASE => {
+                self.state = DriveState::Active;
+                if let Some(turn) = turn_id {
+                    self.turn = Some(turn.to_owned());
+                }
+                Vec::new()
+            }
+            // Delivery of a steer is confirmed only by its `userMessage`
+            // item; an idle-steer `turn/start` reply still names the new
+            // turn id.
             id if id > STEER_ID_BASE => {
-                self.steered = self.steered.max(id - STEER_ID_BASE);
+                if let Some(turn) = turn_id {
+                    self.state = DriveState::Active;
+                    self.turn = Some(turn.to_owned());
+                }
                 Vec::new()
             }
             _ => vec![degraded(line)],
@@ -2988,6 +3220,7 @@ impl CodexAppServerParser {
             }
             "turn/started" => {
                 self.input_accepted();
+                self.state = DriveState::Active;
                 if let Some(turn) = params
                     .and_then(|p| p.get("turn"))
                     .and_then(|t| t.get("id"))
@@ -3118,22 +3351,27 @@ impl CodexAppServerParser {
         }
     }
 
-    /// The terminal signal: classifies the turn from `turn.status` and
-    /// reports the stream over so the caller shuts the server down.
+    /// The terminal signal for one parent turn: failed and interrupted
+    /// end the ctx turn at once; completed enters the turn-end rule so
+    /// live children keep stdin open and unseen child results trigger a
+    /// nudge turn.
     fn on_turn_completed(&mut self, params: Option<&Map<String, Value>>) -> Vec<Event> {
         let turn = params.and_then(|p| p.get("turn"));
         let status = turn
             .and_then(|t| t.get("status"))
             .and_then(Value::as_str)
             .unwrap_or("");
+        self.turn = None;
         match status {
             "completed" => {
-                self.over = true;
-                self.exec.settle(TurnEnd::Completed);
+                self.exec.waiting = None;
+                self.state = DriveState::Idle;
+                self.unseen_children.v1 = false;
+                self.settle_if_idle();
                 Vec::new()
             }
             "interrupted" => {
-                self.over = true;
+                self.state = DriveState::Over;
                 self.exec.settle(TurnEnd::Interrupted);
                 Vec::new()
             }
@@ -3219,17 +3457,162 @@ impl CodexAppServerParser {
         else {
             return vec![degraded(line)];
         };
-        match item.get("type").and_then(Value::as_str) {
-            // The turn's own input echoed back, and a pause the model asked
-            // for, carry no new information.
-            Some("userMessage" | "sleep") => return Vec::new(),
+        let kind = item.get("type").and_then(Value::as_str);
+        match kind {
+            Some("userMessage") => {
+                self.on_user_message(item);
+                return Vec::new();
+            }
+            // A pause the model asked for carries no new information.
+            Some("sleep") => return Vec::new(),
             Some("contextCompaction") => return self.on_compaction(line, phase),
+            Some("subAgentActivity") => {
+                self.on_sub_agent_activity(item);
+                return Vec::new();
+            }
             Some("collabAgentToolCall") => self.track_children(item),
             _ => {}
+        }
+        // A synchronous parent tool completing on the active turn lets the
+        // next model request carry queued child results. Yielded shell
+        // commands and late completions from earlier turns do not re-sample
+        // the model, so they keep unseen child results intact.
+        if phase == ItemPhase::Completed
+            && self.state == DriveState::Active
+            && params
+                .and_then(|p| p.get("turnId"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| self.turn.as_deref() == Some(id))
+            && matches!(
+                kind,
+                Some(
+                    "fileChange"
+                        | "webSearch"
+                        | "imageView"
+                        | "mcpToolCall"
+                        | "collabAgentToolCall"
+                )
+            )
+        {
+            self.unseen_children.clear();
         }
         match exec_shaped_item(item) {
             Some(mapped) => self.exec.on_item(&mapped, line, phase),
             None => vec![degraded(line)],
+        }
+    }
+
+    /// Confirms steer delivery when codex echoes the steer text as a
+    /// parent `userMessage` item.
+    fn on_user_message(&mut self, item: &Map<String, Value>) {
+        let Some(text) = user_message_text(item) else {
+            return;
+        };
+        if let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            && !self.seen_user_messages.insert(id.to_owned())
+        {
+            return;
+        }
+        if self.pending_prompt_echo.as_deref() == Some(text.as_str()) {
+            self.pending_prompt_echo = None;
+            return;
+        }
+        if let Some(pos) = self.pending_injects.iter().position(|s| s.text == text) {
+            self.pending_injects.remove(pos);
+            return;
+        }
+        if let Some(pos) = self
+            .pending_ladder_steers
+            .iter()
+            .position(|s| s.text == text)
+        {
+            let steer = self.pending_ladder_steers.remove(pos);
+            self.steered = self.steered.max(steer.step);
+        }
+    }
+
+    /// Tracks multi-agent v2 child identity and metadata from
+    /// `subAgentActivity`, opening on `started` and closing any open child
+    /// on `completed` or `interrupted`.
+    fn on_sub_agent_activity(&mut self, item: &Map<String, Value>) {
+        let Some(thread) = item
+            .get("agentThreadId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let name = item
+            .get("agentPath")
+            .and_then(Value::as_str)
+            .and_then(agent_path_name);
+        let model = item
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        let meta = self.v2_children.entry(thread.to_owned()).or_default();
+        if let Some(name) = name {
+            meta.0 = Some(name);
+        }
+        if let Some(model) = model {
+            meta.1 = Some(model);
+        }
+        let (known_name, known_model) = (meta.0.clone(), meta.1.clone());
+        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "started" => {
+                if let Some(child) = self.children.get_mut(thread) {
+                    child.v2 = true;
+                    return;
+                }
+                let call_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty());
+                self.open_child(
+                    thread,
+                    call_id,
+                    known_name.as_deref(),
+                    None,
+                    known_model.as_deref(),
+                    Some("started"),
+                    false,
+                    true,
+                );
+            }
+            "interacted" => {
+                if let Some(child) = self.children.get_mut(thread) {
+                    child.v2 = true;
+                }
+            }
+            "completed" | "interrupted" => {
+                let mut open_message = None;
+                let mut was_open = false;
+                if let Some(child) = self.children.get_mut(thread) {
+                    child.v2 = true;
+                    if !child.closed {
+                        was_open = true;
+                        open_message = child.final_text.take();
+                    }
+                }
+                if was_open {
+                    let end = if kind == "completed" {
+                        NativeEnd::Completed {
+                            message: open_message.clone(),
+                        }
+                    } else {
+                        NativeEnd::Failed {
+                            message: kind.to_owned(),
+                        }
+                    };
+                    self.finish_child(thread, kind, open_message, end);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3264,6 +3647,8 @@ impl CodexAppServerParser {
             // is never reattached. No spawn prompt exists for the
             // re-driven turn; the fresh node opens bare.
             "turn/started" => {
+                let was_v2 = self.children.get(thread).is_some_and(|c| c.v2)
+                    || self.v2_children.contains_key(thread);
                 if self.children.get(thread).is_some_and(|c| c.closed) {
                     self.children.remove(thread);
                 }
@@ -3274,7 +3659,17 @@ impl CodexAppServerParser {
                         key: thread.to_owned(),
                     });
                 } else {
-                    self.open_child(thread, None, None, None, None, true);
+                    let (name, model) = self.v2_children.get(thread).cloned().unwrap_or_default();
+                    self.open_child(
+                        thread,
+                        None,
+                        name.as_deref(),
+                        None,
+                        model.as_deref(),
+                        None,
+                        true,
+                        was_v2,
+                    );
                 }
                 if let Some(child) = self.children.get_mut(thread) {
                     child.turn = params
@@ -3337,7 +3732,7 @@ impl CodexAppServerParser {
                     Some(detail) => format!("failed: {detail}"),
                     None => "failed".to_owned(),
                 };
-                self.push_child_close(thread, "failed", detail, NativeEnd::Failed { message });
+                self.finish_child(thread, "failed", detail, NativeEnd::Failed { message });
             }
             _ => {}
         }
@@ -3385,7 +3780,26 @@ impl CodexAppServerParser {
                 },
             }
         };
-        self.push_child_close(thread, &status, message, end);
+        self.finish_child(thread, &status, message, end);
+    }
+
+    /// Closes a child on its own turn end, records that its result may
+    /// need delivery to the parent, and advances an idle parent.
+    fn finish_child(
+        &mut self,
+        thread: &str,
+        status: &str,
+        summary: Option<String>,
+        end: NativeEnd,
+    ) {
+        let is_v2 = self.children.get(thread).is_some_and(|c| c.v2);
+        self.push_child_close(thread, status, summary, end);
+        if is_v2 {
+            self.unseen_children.v2 = true;
+        } else {
+            self.unseen_children.v1 = true;
+        }
+        self.settle_if_idle();
     }
 
     /// A compaction of the conversation. Codex reports the size of the new
@@ -3435,24 +3849,32 @@ impl CodexAppServerParser {
                     .and_then(|s| s.get(*thread))
                     .and_then(|entry| entry.get("status"))
                     .and_then(Value::as_str);
-                self.open_child(thread, call_id, prompt, model, initial, false);
+                let name = prompt.and_then(child_name);
+                self.open_child(
+                    thread,
+                    call_id,
+                    name.as_deref(),
+                    prompt,
+                    model,
+                    initial,
+                    false,
+                    false,
+                );
                 opened.push(thread);
             }
         }
-        // States echoed for already-tracked children: a terminal state
-        // closes a node whose own turn end was missed - the wait item
-        // echoes the child's final reply - and any other rides a
-        // node-attributed status update. A sendInput item is exempt:
-        // it completes before the re-driven turn starts, so its echo
-        // is the child's pre-send snapshot, never a receipt, and must
-        // not close a running node.
+        // States echoed for children: a terminal state closes a node whose
+        // own turn end was missed or happened in an earlier turn, and any
+        // non-terminal state on an already-tracked child rides a status
+        // update. A sendInput item is exempt: it completes before the
+        // re-driven turn starts, so its echo is the child's pre-send
+        // snapshot, never a receipt, and must not close a running node.
         if let Some(states) = states
             && tool != Some("sendInput")
         {
+            let mut closed_any = false;
             for (thread, entry) in states {
-                if opened.contains(&thread.as_str())
-                    || self.children.get(thread).is_none_or(|c| c.closed)
-                {
+                if self.children.get(thread).is_none_or(|c| c.closed) {
                     continue;
                 }
                 let reported = entry.get("status").and_then(Value::as_str).unwrap_or("");
@@ -3460,19 +3882,36 @@ impl CodexAppServerParser {
                     .get("message")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if reported == "completed" {
-                    let message = message.or_else(|| {
-                        self.children
-                            .get_mut(thread)
-                            .and_then(|c| c.final_text.take())
-                    });
-                    self.push_child_close(
-                        thread,
-                        reported,
-                        message.clone(),
-                        NativeEnd::Completed { message },
-                    );
-                } else if !reported.is_empty() {
+                if is_terminal_child_status(reported) {
+                    if reported == "completed" {
+                        let message = message.or_else(|| {
+                            self.children
+                                .get_mut(thread)
+                                .and_then(|c| c.final_text.take())
+                        });
+                        self.push_child_close(
+                            thread,
+                            reported,
+                            message.clone(),
+                            NativeEnd::Completed { message },
+                        );
+                    } else {
+                        let detail = message.as_deref().map(error_text).filter(|d| !d.is_empty());
+                        let end_message = match &detail {
+                            Some(detail) => format!("{reported}: {detail}"),
+                            None => reported.to_owned(),
+                        };
+                        self.push_child_close(
+                            thread,
+                            reported,
+                            detail,
+                            NativeEnd::Failed {
+                                message: end_message,
+                            },
+                        );
+                    }
+                    closed_any = true;
+                } else if !opened.contains(&thread.as_str()) && !reported.is_empty() {
                     let mut update = child_update(thread, TaskPhase::Updated);
                     update.status = Some(reported.to_owned());
                     self.native_ops.push(NativeOp::Update {
@@ -3480,6 +3919,9 @@ impl CodexAppServerParser {
                         update,
                     });
                 }
+            }
+            if closed_any {
+                self.settle_if_idle();
             }
         }
     }
@@ -3492,34 +3934,46 @@ impl CodexAppServerParser {
     /// opens bare and live. `transcript` stays `None` - no per-child
     /// transcript source exists, so the node stands on the lifecycle
     /// floor.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "v1 collab items and v2 subAgentActivity carry distinct optional metadata"
+    )]
     fn open_child(
         &mut self,
         thread: &str,
         call_id: Option<&str>,
-        prompt: Option<&str>,
+        name: Option<&str>,
+        description: Option<&str>,
         model: Option<&str>,
         status: Option<&str>,
         turn_live: bool,
+        v2: bool,
     ) {
         if self.children.contains_key(thread) {
             return;
         }
-        self.children
-            .insert(thread.to_owned(), ChildThread::default());
+        self.children.insert(
+            thread.to_owned(),
+            ChildThread {
+                v2,
+                ..ChildThread::default()
+            },
+        );
         self.native_ops.push(NativeOp::Open {
             key: thread.to_owned(),
             parent: None,
-            name: prompt.and_then(child_name),
+            name: name.filter(|n| !n.is_empty()).map(str::to_owned),
             model: model.filter(|m| !m.is_empty()).map(str::to_owned),
             phase_index: None,
             phase_title: None,
             transcript: None,
             turn_live,
+            steerable: !v2,
         });
         let mut update = child_update(thread, TaskPhase::Started);
         update.call_id = call_id.map(str::to_owned);
         update.status = status.map(str::to_owned);
-        update.description = prompt.map(str::to_owned);
+        update.description = description.map(str::to_owned);
         self.native_ops.push(NativeOp::Update {
             key: thread.to_owned(),
             update,
@@ -3556,6 +4010,7 @@ impl CodexAppServerParser {
     ) {
         if let Some(child) = self.children.get_mut(thread) {
             child.closed = true;
+            child.turn = None;
         }
         let mut update = child_update(thread, TaskPhase::Finished);
         update.status = Some(status.to_owned());
@@ -3569,6 +4024,14 @@ impl CodexAppServerParser {
             end,
         });
     }
+}
+
+/// Whether a `collabAgentToolCall` `agentsStates` status is terminal.
+fn is_terminal_child_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "errored" | "failed" | "shutdown" | "interrupted" | "notFound"
+    )
 }
 
 /// A node-attributed task update for a child thread; the session layer
@@ -3592,6 +4055,28 @@ fn child_update(thread: &str, phase: TaskPhase) -> TaskUpdate {
 fn child_name(prompt: &str) -> Option<String> {
     let line = prompt.lines().find(|line| !line.trim().is_empty())?.trim();
     Some(line.chars().take(80).collect())
+}
+
+/// The last non-empty segment of a v2 child's `agentPath` (for example
+/// `"/root/kid"` -> `"kid"`).
+fn agent_path_name(path: &str) -> Option<String> {
+    path.rsplit('/')
+        .find(|part| !part.is_empty())
+        .map(str::to_owned)
+}
+
+/// Joins the text parts of a `userMessage` item's `content` array.
+fn user_message_text(item: &Map<String, Value>) -> Option<String> {
+    let parts = item.get("content")?.as_array()?;
+    let mut text = String::new();
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(chunk) = part.get("text").and_then(Value::as_str)
+        {
+            text.push_str(chunk);
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 /// The normalized tool name for a collaboration operation: the item's
@@ -3655,15 +4140,30 @@ impl TurnParser for CodexAppServerParser {
     }
 
     fn steer(&mut self, step: u64, message: &str) -> bool {
-        if self.over {
+        if self.state == DriveState::Over {
             return false;
         }
-        let (Some(thread), Some(turn)) =
-            (self.exec.outcome.engine_session.clone(), self.turn.clone())
-        else {
+        let Some(thread) = self.exec.outcome.engine_session.clone() else {
             return false;
         };
-        self.push_steer(STEER_ID_BASE + step, &thread, &turn, message);
+        let id = STEER_ID_BASE + step;
+        let via_turn_start = self.state == DriveState::Idle;
+        if via_turn_start {
+            self.state = DriveState::Active;
+            self.turn = None;
+            self.send_turn_start(id, &thread, json!([{"type": "text", "text": message}]));
+        } else {
+            let Some(turn) = self.turn.clone() else {
+                return false;
+            };
+            self.push_steer(id, &thread, &turn, message);
+        }
+        self.pending_ladder_steers.push(PendingLadderSteer {
+            id,
+            step,
+            text: message.to_owned(),
+            via_turn_start,
+        });
         true
     }
 
@@ -3672,29 +4172,62 @@ impl TurnParser for CodexAppServerParser {
     }
 
     fn steer_text(&mut self, text: &str) -> bool {
-        if self.over {
+        if self.state == DriveState::Over {
             return false;
         }
-        let (Some(thread), Some(turn)) =
-            (self.exec.outcome.engine_session.clone(), self.turn.clone())
-        else {
+        let Some(thread) = self.exec.outcome.engine_session.clone() else {
+            return false;
+        };
+        if self.state == DriveState::Idle {
+            self.injects += 1;
+            let id = INJECT_ID_BASE + self.injects;
+            let index = self.inject_calls;
+            self.inject_calls += 1;
+            self.state = DriveState::Active;
+            self.turn = None;
+            self.send_turn_start(id, &thread, json!([{"type": "text", "text": text}]));
+            self.pending_injects.push(PendingInject {
+                index,
+                id,
+                text: text.to_owned(),
+                via_turn_start: true,
+                rejected: false,
+            });
+            return true;
+        }
+        let Some(turn) = self.turn.clone() else {
             return false;
         };
         self.injects += 1;
-        self.push_steer(INJECT_ID_BASE + self.injects, &thread, &turn, text);
+        let id = INJECT_ID_BASE + self.injects;
+        let index = self.inject_calls;
+        self.inject_calls += 1;
+        self.push_steer(id, &thread, &turn, text);
+        self.pending_injects.push(PendingInject {
+            index,
+            id,
+            text: text.to_owned(),
+            via_turn_start: false,
+            rejected: false,
+        });
         true
     }
 
+    fn unconfirmed_steers(&self) -> Vec<usize> {
+        self.pending_injects.iter().map(|s| s.index).collect()
+    }
+
     fn steer_native_text(&mut self, key: &str, text: &str) -> bool {
-        if self.over {
+        if self.state == DriveState::Over {
             return false;
         }
-        // The engine rejects turn/steer at a child with no in-flight
-        // turn, so an idle target refuses here without a round-trip.
+        // The engine rejects turn/steer at a v2 child and at any child
+        // with no in-flight turn, so both refuse here without writing a
+        // frame.
         let Some(child) = self.children.get(key) else {
             return false;
         };
-        if child.closed {
+        if child.closed || child.v2 {
             return false;
         }
         let Some(turn) = child.turn.clone() else {
@@ -3706,19 +4239,39 @@ impl TurnParser for CodexAppServerParser {
     }
 
     fn interrupt(&mut self) -> bool {
-        if self.over {
+        if self.state == DriveState::Over {
             return false;
+        }
+        if self.state == DriveState::Idle {
+            self.interrupted = true;
+            self.state = DriveState::Over;
+            self.exec.settle(TurnEnd::Interrupted);
+            return true;
         }
         let (Some(thread), Some(turn)) = (self.exec.outcome.engine_session.clone(), &self.turn)
         else {
             return false;
         };
+        self.interrupted = true;
         self.pending_stdin.push(frame(
             Some(INTERRUPT_REQ_ID),
             "turn/interrupt",
             Some(json!({"threadId": thread, "turnId": turn})),
         ));
         true
+    }
+
+    fn background_wait(&self) -> bool {
+        self.state == DriveState::Idle && self.has_live_children()
+    }
+
+    fn answer_waiting(&self) -> bool {
+        !matches!(
+            self.exec.outcome.end,
+            Some(TurnEnd::Failed | TurnEnd::Interrupted)
+        ) && (self.state == DriveState::Idle
+            || (self.state == DriveState::Over
+                && self.exec.outcome.end == Some(TurnEnd::Completed)))
     }
 
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
@@ -3739,7 +4292,7 @@ impl TurnParser for CodexAppServerParser {
     }
 
     fn turn_over(&self) -> bool {
-        self.over
+        self.state == DriveState::Over
     }
 
     fn reports_carry(&self) -> bool {
@@ -3751,7 +4304,8 @@ impl TurnParser for CodexAppServerParser {
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
-        self.exec.into_outcome()
+        let answered = self.answer_waiting();
+        self.exec.into_outcome(answered)
     }
 }
 

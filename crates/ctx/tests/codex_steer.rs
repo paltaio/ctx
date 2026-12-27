@@ -25,8 +25,8 @@ use serde_json::json;
 mod common_fake;
 
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, lines, rig, rig_with, sleep_line,
-    wait_state, wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, gate_line, lines, rig, rig_with,
+    sleep_line, wait_state, wait_until,
 };
 
 fn steer_texts(events: &[Event]) -> Vec<(&str, Delivery, &str)> {
@@ -91,11 +91,15 @@ async fn mid_turn_steers_inject_into_the_child_and_the_main_agent() {
         r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
         r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
         r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#.to_owned(),
-        sleep_line(3000),
+        "#await turn/steer 1000001".to_owned(),
+        r#"{"id":1000001,"result":{"turnId":"ct-1"}}"#.to_owned(),
+        "#await turn/steer 1000002".to_owned(),
+        r#"{"id":1000002,"result":{"turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"userMessage","id":"u-2","content":[{"type":"text","text":"focus the main"}]},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
         r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#.to_owned(),
         r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"done","phase":"final_answer"}}}"#.to_owned(),
         r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
-        EXIT_OK.to_owned(),
+        "#drain".to_owned(),
     ]));
     let sid = rig
         .manager
@@ -394,5 +398,56 @@ async fn a_handshake_window_steer_lands_at_the_next_boundary() {
         inputs(&events, "focus"),
         vec!["a1"],
         "the requeue records no second input"
+    );
+}
+
+#[tokio::test]
+async fn a_v2_child_steer_answers_unsupported_without_writing_a_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = dir.path().join("stdin.jsonl");
+    let rig = app_rig(lines(&[
+        format!("#record {}", recorded.display()),
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-v2","agentPath":"/root/kid","model":"gpt-6-luna","reasoningEffort":"low"},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/started","params":{"threadId":"ch-v2","turn":{"id":"ct-1","status":"inProgress"}}}"#.to_owned(),
+        gate_line("after_steer"),
+        r#"{"method":"turn/completed","params":{"threadId":"ch-v2","turn":{"id":"ct-1","status":"completed"}}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","id":"w1","tool":"wait","status":"completed","senderThreadId":"th-1","receiverThreadIds":[],"agentsStates":{}},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"done","phase":"final_answer"},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("collab v2"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a2"))
+    })
+    .await;
+
+    let err = rig
+        .manager
+        .steer(&sid, Some("a2"), "redirect v2", false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, SessionError::SteerUnsupported { .. }),
+        "v2 child must answer unsupported, got {err:?}"
+    );
+    assert_eq!(err.wire_code(), ErrorCode::Unsupported);
+    rig.runner.open_gate("after_steer");
+
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(steer_texts(&events), vec![]);
+    let stdin = std::fs::read_to_string(&recorded).unwrap_or_default();
+    assert!(
+        !stdin.contains("turn/steer"),
+        "refused v2 steer must write no frame: {stdin}"
     );
 }

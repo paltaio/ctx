@@ -989,12 +989,22 @@ async fn a_codex_child_thread_maps_to_a_native_node_end_to_end() {
 
 #[tokio::test]
 async fn a_codex_child_open_at_parent_turn_end_orphans() {
-    let rig = app_rig(&[codex_fixture("native-child-orphan.jsonl")]);
-    let sid = rig
-        .manager
-        .create_session(create_spec("spawn and bail"))
-        .await
-        .unwrap();
+    // The fixture holds 24 lines up through the parent's turn/completed
+    // while the child is still live; holding the stream open past the
+    // turn ceiling completes the turn with the parent's answer and
+    // orphans the still-running child.
+    let prefix: String = codex_fixture("native-child-orphan.jsonl")
+        .lines()
+        .take(24)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rig = app_rig(&[format!("{prefix}\n{}\n", sleep_line(30_000))]);
+    let mut spec = create_spec("spawn and bail");
+    spec.policies = Some(ctx::wire::Policies {
+        turn_max_s: 1,
+        ..ctx::wire::Policies::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
 
     let node = started(&events, "a2");
@@ -1006,7 +1016,7 @@ async fn a_codex_child_open_at_parent_turn_end_orphans() {
     assert_eq!(
         finished(&events, "a2").status,
         AgentStatus::Orphaned,
-        "a child still open when the parent turn ends closes orphaned"
+        "a child still open when the turn ceiling ends the wait closes orphaned"
     );
     assert_eq!(finished(&events, "a1").status, AgentStatus::Completed);
 }

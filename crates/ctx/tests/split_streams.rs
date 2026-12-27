@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnSpec};
 use ctx::sandbox::{
@@ -37,20 +38,41 @@ struct Drive {
     writes_stdin: bool,
 }
 
-const DRIVES: &[Drive] = &[Drive {
-    name: "grok agent stdio",
-    engine: || Box::new(GrokEngine::new()),
-    spec: || TurnSpec {
-        watched: true,
-        ..common_turn::spec("grok-4.5", None)
+const DRIVES: &[Drive] = &[
+    Drive {
+        name: "grok agent stdio",
+        engine: || Box::new(GrokEngine::new()),
+        spec: || TurnSpec {
+            watched: true,
+            ..common_turn::spec("grok-4.5", None)
+        },
+        fixtures: "grok-acp",
+        prepare: |text| {
+            let text = answer_as(&text, "sessionId", 2);
+            answer_as(&text, "stopReason", 4)
+        },
+        writes_stdin: true,
     },
-    fixtures: "grok-acp",
-    prepare: |text| {
-        let text = answer_as(&text, "sessionId", 2);
-        answer_as(&text, "stopReason", 4)
+    Drive {
+        name: "codex exec",
+        engine: || Box::new(CodexEngine::new()),
+        spec: || common_turn::spec("gpt-6-luna", None),
+        fixtures: "codex/exec",
+        prepare: |text| text,
+        writes_stdin: false,
     },
-    writes_stdin: true,
-}];
+    Drive {
+        name: "codex app-server",
+        engine: || Box::new(CodexEngine::new()),
+        spec: || TurnSpec {
+            watched: true,
+            ..common_turn::spec("gpt-6-luna", None)
+        },
+        fixtures: "codex/app-server",
+        prepare: |text| text,
+        writes_stdin: true,
+    },
+];
 
 /// Gives the first response whose result starts with `key` the id the
 /// drive uses for that request. The client that made the captures

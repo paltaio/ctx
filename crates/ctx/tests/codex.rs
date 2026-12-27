@@ -3635,7 +3635,7 @@ fn the_turn_after_one_that_reported_no_usage_counts_both_and_says_so() {
 }
 
 #[test]
-fn steer_targets_the_active_turn_and_the_ack_marks_delivery() {
+fn steer_targets_the_active_turn_and_user_message_marks_delivery() {
     let watched = TurnSpec {
         watched: true,
         ..spec(None)
@@ -3659,7 +3659,19 @@ fn steer_targets_the_active_turn_and_the_ack_marks_delivery() {
 
     assert_eq!(parser.steered(), 0);
     parser.feed_line(r#"{"id":101,"result":{"turnId":"tu-1"}}"#);
-    assert_eq!(parser.steered(), 1, "the ack marks the step delivered");
+    assert_eq!(
+        parser.steered(),
+        0,
+        "the turn/steer reply alone precedes delivery"
+    );
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"userMessage","id":"u-101","content":[{"type":"text","text":"wrap up"}]},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert_eq!(
+        parser.steered(),
+        1,
+        "the userMessage marks the step delivered"
+    );
 }
 
 #[test]
@@ -4531,6 +4543,7 @@ fn a_spawned_child_thread_derives_a_native_node() {
             phase_title,
             transcript,
             turn_live,
+            steerable,
         },
         NativeOp::Update {
             key: k1,
@@ -4560,6 +4573,7 @@ fn a_spawned_child_thread_derives_a_native_node() {
         !turn_live,
         "the announcement opens the node ahead of its first turn"
     );
+    assert!(steerable, "v1 child accepts native steer");
     assert_eq!(
         k_live, CHILD,
         "the child's turn/started marks the announced node live"
@@ -4672,18 +4686,18 @@ fn a_spawned_child_thread_derives_a_native_node() {
 }
 
 #[test]
-fn a_child_still_open_at_the_parent_turn_end_gets_no_engine_close() {
+fn a_child_still_open_at_the_parent_turn_end_keeps_waiting_and_nudges() {
     const CHILD: &str = "019f9023-520a-76b1-a988-33d8330b535b";
     let run = drive_fixture("native-child-orphan.jsonl");
 
-    // The parent's turn/completed ends the feed while the child still
-    // runs, as the turn driver does; the session layer orphans the open
-    // node at turn end.
-    assert!(
-        run.fed < run.total,
-        "the parent's terminal signal ends the feed"
+    // The parent's turn/completed keeps stdin open while the child still
+    // runs; once the child finishes later in the fixture, the parser
+    // wakes the idle parent with an empty turn/start nudge.
+    assert_eq!(
+        run.fed, run.total,
+        "the parent waits past its turn/completed for the live child"
     );
-    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.end, None, "waiting for the nudge turn to end");
     assert_eq!(run.outcome.final_text.as_deref(), Some("spawned"));
 
     let [
@@ -4692,12 +4706,17 @@ fn a_child_still_open_at_the_parent_turn_end_gets_no_engine_close() {
             update: started, ..
         },
         NativeOp::TurnStarted { key: k_live },
+        NativeOp::Update { .. },
+        NativeOp::Update { .. },
+        NativeOp::Update { .. },
+        NativeOp::Close { key: k_close, .. },
     ] = run.ops.as_slice()
     else {
         panic!("unexpected ops: {:#?}", run.ops);
     };
     assert_eq!(key, CHILD);
     assert_eq!(k_live, CHILD);
+    assert_eq!(k_close, CHILD);
     assert_eq!(name.as_deref(), Some("Reply with the single word: done."));
     assert_eq!(started.status.as_deref(), Some("pendingInit"));
 
@@ -4816,6 +4835,7 @@ fn a_send_input_re_drive_reopens_a_fresh_child_node() {
             phase_title: title2,
             transcript: transcript2,
             turn_live: live2,
+            ..
         },
         NativeOp::Update {
             update: started2, ..
@@ -5379,7 +5399,6 @@ fn no_text_of_the_engine_brings_the_answer_of_a_provider_with_it() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
-
 /// The text of a completed child is the model's, not an error.
 #[test]
 fn the_answer_of_a_completed_child_stays_as_it_is() {
@@ -5433,4 +5452,1077 @@ async fn no_engine_error_brings_the_answer_of_a_provider_with_it() {
         wrong.extend(left);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_v2_child_opens_from_sub_agent_activity_and_refuses_steer() {
+    const CHILD: &str = "01a2ab22-8eb2-7470-91df-c3f64e0ad599";
+    let run = drive_fixture("app-server/child-v2.jsonl");
+    assert!(
+        !run.events.iter().any(
+            |e| matches!(e, Event::Log(l) if l.message.contains("unrecognized engine output"))
+        ),
+        "no v2 child line degrades: {:?}",
+        warnings(&run.events)
+    );
+    assert_eq!(run.outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(run.outcome.final_text.as_deref(), Some("root done"));
+
+    let opens: Vec<_> = run
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            NativeOp::Open {
+                key,
+                name,
+                model,
+                turn_live,
+                steerable,
+                ..
+            } => Some((
+                key.as_str(),
+                name.as_deref(),
+                model.as_deref(),
+                *turn_live,
+                *steerable,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        opens.first().copied(),
+        Some((CHILD, Some("kid"), Some("gpt-6-luna"), false, false)),
+        "subAgentActivity opens the v2 child with name, model, and steerable=false: {opens:#?}"
+    );
+    assert!(
+        opens.iter().all(|(_, _, _, _, steerable)| !steerable),
+        "re-driven v2 child stays non-steerable: {opens:#?}"
+    );
+
+    // Steering a live v2 child refuses before writing any stdin frame.
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    let mut parser = CodexAppServerParser::new(&watched);
+    let text = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex/app-server/child-v2.jsonl"),
+    )
+    .unwrap();
+    for line in text.lines() {
+        parser.feed_line(line);
+        if parser.child_turn(CHILD).is_some() {
+            break;
+        }
+    }
+    parser.take_stdin();
+    assert!(
+        !parser.steer_native_text(CHILD, "redirect"),
+        "v2 child must refuse native steer"
+    );
+    assert!(
+        parser.take_stdin().is_empty(),
+        "refused v2 steer must write no frame"
+    );
+}
+
+#[test]
+fn app_server_waits_for_live_children_and_nudges_once_they_end() {
+    for v2 in [false, true] {
+        let mut parser = started_drive();
+        if v2 {
+            parser.feed_line(
+                r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna","reasoningEffort":"low"},"threadId":"th-1","turnId":"tu-1"}}"#,
+            );
+        } else {
+            parser.feed_line(
+                r#"{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","id":"s0","tool":"spawnAgent","status":"completed","senderThreadId":"th-1","receiverThreadIds":["ch-1"],"prompt":"work","model":"gpt-5.6-luna","agentsStates":{"ch-1":{"status":"pendingInit","message":null}}},"threadId":"th-1","turnId":"tu-1"}}"#,
+            );
+        }
+        parser.feed_line(
+            r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"initial answer","phase":"final_answer"},"threadId":"th-1","turnId":"tu-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"tu-1","tokenUsage":{"total":{"totalTokens":2100,"inputTokens":2000,"cachedInputTokens":800,"outputTokens":100},"last":{"totalTokens":1050,"inputTokens":1000,"cachedInputTokens":400,"outputTokens":50},"modelContextWindow":258400}}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+        );
+
+        assert!(!parser.turn_over(), "v2={v2}: waits for live child");
+        assert!(parser.background_wait(), "v2={v2}: holds stall timer");
+        assert!(parser.answer_waiting(), "v2={v2}: parent answer is ready");
+        assert!(parser.take_stdin().is_empty(), "v2={v2}: no nudge yet");
+
+        // Child finishes: parser wakes the idle parent with an empty turn/start.
+        parser.feed_line(
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"mk-1","text":"kid result"},"threadId":"ch-1","turnId":"ct-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#,
+        );
+        assert!(!parser.turn_over(), "v2={v2}: nudge turn is running");
+        assert!(
+            !parser.background_wait(),
+            "v2={v2}: nudge turn is active on parent"
+        );
+        assert!(!parser.answer_waiting(), "v2={v2}: waiting for nudge reply");
+        let frames = parser.take_stdin();
+        assert_eq!(frames.len(), 1, "v2={v2}: one nudge frame");
+        let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(nudge["method"], "turn/start", "v2={v2}");
+        assert_eq!(nudge["params"]["threadId"], "th-1", "v2={v2}");
+        assert_eq!(nudge["params"]["input"], json!([]), "v2={v2}");
+        let nudge_id = nudge["id"].as_u64().unwrap();
+
+        // Nudge turn completes with updated usage and final reply.
+        parser.feed_line(&format!(
+            r#"{{"id":{nudge_id},"result":{{"turn":{{"id":"tu-2","status":"inProgress"}}}}}}"#
+        ));
+        parser.feed_line(
+            r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"inProgress"}}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-2","text":"final after child"},"threadId":"th-1","turnId":"tu-2"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"tu-2","tokenUsage":{"total":{"totalTokens":3150,"inputTokens":3000,"cachedInputTokens":1200,"outputTokens":150},"last":{"totalTokens":1050,"inputTokens":1000,"cachedInputTokens":400,"outputTokens":50},"modelContextWindow":258400}}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"completed"}}}"#,
+        );
+
+        assert!(parser.turn_over(), "v2={v2}: turn ends after nudge");
+        assert!(!parser.background_wait(), "v2={v2}");
+        assert!(parser.take_stdin().is_empty(), "v2={v2}: no second nudge");
+        let outcome = Box::new(parser).finish();
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "v2={v2}");
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("final after child"),
+            "v2={v2}"
+        );
+        assert_eq!(
+            outcome.usage,
+            Some(TurnUsage {
+                input_tokens: 3000,
+                cached_input_tokens: Some(1200),
+                output_tokens: 150,
+                cost_usd: None,
+            }),
+            "v2={v2}: nudge usage accumulates into turn total"
+        );
+    }
+}
+
+#[test]
+fn app_server_nudges_for_v2_child_ending_during_answer_but_not_after_tool() {
+    // v2 child finishes while parent answers, with no parent tool completing after it.
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"initial"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(!parser.turn_over(), "unseen v2 child result needs a nudge");
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(nudge["method"], "turn/start");
+    assert_eq!(nudge["params"]["input"], json!([]));
+
+    // v2 child finishes before a synchronous parent tool completes: already delivered.
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"fileChange","id":"fc-1","changes":[],"status":"inProgress"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"fileChange","id":"fc-1","changes":[],"status":"completed"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"saw it"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(
+        parser.turn_over(),
+        "tool completion already delivered the v2 result"
+    );
+    assert!(parser.take_stdin().is_empty());
+}
+
+#[test]
+fn app_server_failed_child_triggers_nudge_when_parent_idle() {
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(parser.background_wait());
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"failed","error":{"message":"kid broke"}}}}"#,
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(nudge["method"], "turn/start");
+    assert_eq!(nudge["params"]["input"], json!([]));
+}
+
+#[test]
+fn app_server_steer_while_idle_starts_a_turn_and_keeps_ended() {
+    let mut parser = started_drive();
+    // Spawn two v2 children.
+    for (id, thread, path) in [("s0", "ch-1", "/root/k1"), ("s1", "ch-2", "/root/k2")] {
+        parser.feed_line(&format!(
+            r#"{{"method":"item/started","params":{{"item":{{"type":"subAgentActivity","id":"{id}","kind":"started","agentThreadId":"{thread}","agentPath":"{path}","model":"gpt-6-luna"}},"threadId":"th-1","turnId":"tu-1"}}}}"#
+        ));
+        parser.feed_line(&format!(
+            r#"{{"method":"turn/started","params":{{"threadId":"{thread}","turn":{{"id":"ct-{id}","status":"inProgress"}}}}}}"#
+        ));
+    }
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"waiting"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+
+    // First child ends while parent waits.
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-s0","status":"completed"}}}"#,
+    );
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+
+    // Steer arrives while parent is idle: sends turn/start, not turn/steer.
+    assert!(parser.steer_text("check ch-1 too"));
+    assert!(!parser.background_wait());
+    assert!(!parser.answer_waiting());
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let frame: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(frame["method"], "turn/start");
+    assert_eq!(frame["params"]["threadId"], "th-1");
+    assert_eq!(frame["params"]["input"][0]["text"], "check ch-1 too");
+    let steer_id = frame["id"].as_u64().unwrap();
+
+    // Steer turn answers without calling a tool (so queued v2 mail was not sampled).
+    parser.feed_line(&format!(
+        r#"{{"id":{steer_id},"result":{{"turn":{{"id":"tu-2","status":"inProgress"}}}}}}"#
+    ));
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"userMessage","id":"u-2","content":[{"type":"text","text":"check ch-1 too"}]},"threadId":"th-1","turnId":"tu-2"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-2","text":"acknowledged"},"threadId":"th-1","turnId":"tu-2"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"completed"}}}"#,
+    );
+    // ch-2 is still live, so parent waits again and answer_waiting is true again.
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+
+    // Now ch-2 finishes: nudge turn/start with empty input must still fire.
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-2","turn":{"id":"ct-s1","status":"completed"}}}"#,
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(nudge["method"], "turn/start");
+    assert_eq!(nudge["params"]["input"], json!([]));
+}
+
+#[test]
+fn app_server_interrupt_while_waiting_and_terminal_parent_statuses() {
+    // Interrupt while waiting settles interrupted and closes stdin.
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(parser.background_wait());
+    assert!(parser.interrupt());
+    assert!(parser.turn_over());
+    assert!(!parser.background_wait());
+    assert!(!parser.answer_waiting());
+    assert!(parser.take_stdin().is_empty());
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
+
+    // Parent failed or interrupted ends immediately even with a live child.
+    for (status, expected) in [
+        ("failed", TurnEnd::Failed),
+        ("interrupted", TurnEnd::Interrupted),
+    ] {
+        let mut parser = started_drive();
+        parser.feed_line(
+            r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+        );
+        parser.feed_line(&format!(
+            r#"{{"method":"turn/completed","params":{{"threadId":"th-1","turn":{{"id":"tu-1","status":"{status}"}}}}}}"#
+        ));
+        assert!(parser.turn_over(), "status={status}");
+        assert!(!parser.background_wait(), "status={status}");
+        assert!(!parser.answer_waiting(), "status={status}");
+        assert_eq!(
+            Box::new(parser).finish().end,
+            Some(expected),
+            "status={status}"
+        );
+    }
+}
+
+#[test]
+fn commands_left_open_at_turn_end_report_stopped_commands_without_waiting() {
+    // App-server: two commands started, one completed, one left running.
+    let mut app = started_drive();
+    app.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"echo ok","status":"inProgress"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    app.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"echo ok","status":"completed","exitCode":0,"aggregatedOutput":"ok\n"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    app.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c2","command":"sleep 60","status":"inProgress"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    app.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"done"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    app.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(app.turn_over(), "app-server never waits for shell commands");
+    assert!(!app.background_wait());
+    let outcome = Box::new(app).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.stopped_commands, Some(1));
+
+    // Exec: two commands started and left open.
+    let mut exec = CodexParser::default();
+    exec.feed_line(r#"{"type":"thread.started","thread_id":"th-1"}"#);
+    exec.feed_line(r#"{"type":"turn.started"}"#);
+    exec.feed_line(
+        r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"sleep 60","status":"in_progress"}}"#,
+    );
+    exec.feed_line(
+        r#"{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"sleep 90","status":"in_progress"}}"#,
+    );
+    exec.feed_line(
+        r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"done"}}"#,
+    );
+    exec.feed_line(r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}"#);
+    let outcome = Box::new(exec).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.stopped_commands, Some(2));
+}
+
+#[test]
+fn prompt_delivery_and_steer_confirmation_on_codex_drives() {
+    // App-server: EOF or error before turn/start reply marks input_undelivered.
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(Some("th-1"))
+    };
+    let mut before_reply = CodexAppServerParser::new(&watched);
+    before_reply.feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#);
+    before_reply.feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+    assert!(Box::new(before_reply).finish().input_undelivered);
+
+    let mut resume_err = CodexAppServerParser::new(&watched);
+    resume_err.feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#);
+    resume_err.feed_line(r#"{"id":2,"error":{"code":-32603,"message":"failed to read thread"}}"#);
+    let outcome = Box::new(resume_err).finish();
+    assert!(!outcome.lost_session);
+    assert!(outcome.input_undelivered);
+
+    // App-server: after turn/start reply, input_undelivered is false.
+    let mut after_reply = started_drive();
+    after_reply.feed_line(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"boom"}}}}"#,
+    );
+    assert!(!Box::new(after_reply).finish().input_undelivered);
+
+    // Exec: failure before turn.started marks input_undelivered; after turn.started does not.
+    let mut exec_early = CodexParser::default();
+    exec_early
+        .feed_stderr_line("Error: thread/resume: thread/resume failed: failed to read thread");
+    let outcome = Box::new(exec_early).finish();
+    assert!(!outcome.lost_session);
+    assert!(outcome.input_undelivered);
+
+    let mut exec_started = CodexParser::default();
+    exec_started.feed_line(r#"{"type":"thread.started","thread_id":"th-1"}"#);
+    exec_started.feed_line(r#"{"type":"turn.started"}"#);
+    exec_started.feed_line(r#"{"type":"turn.failed","error":{"message":"boom"}}"#);
+    assert!(!Box::new(exec_started).finish().input_undelivered);
+
+    // App-server: turn/steer reply alone does not confirm delivery; userMessage does.
+    let mut parser = started_drive();
+    assert!(parser.steer(1, "wrap up now"));
+    let frames = parser.take_stdin();
+    let steer: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    let id = steer["id"].as_u64().unwrap();
+    parser.feed_line(&format!(r#"{{"id":{id},"result":{{"turnId":"tu-1"}}}}"#));
+    assert_eq!(
+        parser.steered(),
+        0,
+        "turn/steer reply arrives before the model request and must not confirm delivery"
+    );
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"userMessage","id":"u-s1","content":[{"type":"text","text":"wrap up now"}]},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert_eq!(parser.steered(), 1, "userMessage confirms steer delivery");
+}
+
+#[test]
+fn failed_idle_ladder_turn_start_recovers_background_wait() {
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"waiting"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+
+    assert!(parser.steer(1, "wrap up"));
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let req: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(req["method"], "turn/start");
+    let id = req["id"].as_u64().unwrap();
+    assert!(!parser.background_wait());
+
+    let events = parser.feed_line(&format!(
+        r#"{{"id":{id},"error":{{"code":-32600,"message":"cannot start turn"}}}}"#
+    ));
+    assert!(events.is_empty());
+    assert!(!parser.turn_over());
+    assert_eq!(parser.steered(), 0);
+    assert!(
+        parser.background_wait(),
+        "failed idle ladder turn/start must restore background_wait"
+    );
+    assert!(
+        parser.answer_waiting(),
+        "failed idle ladder turn/start must restore answer_waiting"
+    );
+
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#,
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(
+        frames.len(),
+        1,
+        "child completion must still trigger the empty nudge"
+    );
+    let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(nudge["method"], "turn/start");
+    assert_eq!(nudge["params"]["input"], json!([]));
+}
+
+#[test]
+fn rejected_steer_before_turn_completed_promotes_while_child_lives() {
+    // With a live child, a -32600 arriving before turn/completed promotes to
+    // turn/start once turn/completed parks the parent in idle.
+    let mut parser = started_drive();
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    assert!(parser.steer_text("follow up"));
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    let steer: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(steer["method"], "turn/steer");
+    let steer_id = steer["id"].as_u64().unwrap();
+
+    parser.feed_line(&format!(
+        r#"{{"id":{steer_id},"error":{{"code":-32600,"message":"no active turn to steer"}}}}"#
+    ));
+    assert!(
+        parser.take_stdin().is_empty(),
+        "no promotion while the parent turn has not completed yet"
+    );
+
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"waiting"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(!parser.turn_over());
+    assert!(!parser.background_wait());
+    assert!(!parser.answer_waiting());
+    let frames = parser.take_stdin();
+    assert_eq!(
+        frames.len(),
+        1,
+        "rejected steer must promote to turn/start when turn/completed enters idle"
+    );
+    let promoted: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(promoted["method"], "turn/start");
+    assert_eq!(promoted["params"]["input"][0]["text"], "follow up");
+    let promoted_id = promoted["id"].as_u64().unwrap();
+    assert_ne!(promoted_id, steer_id);
+
+    parser.feed_line(&format!(
+        r#"{{"id":{promoted_id},"result":{{"turn":{{"id":"tu-2","status":"inProgress"}}}}}}"#
+    ));
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"userMessage","id":"u-2","content":[{"type":"text","text":"follow up"}]},"threadId":"th-1","turnId":"tu-2"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-2","text":"got it"},"threadId":"th-1","turnId":"tu-2"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"completed"}}}"#,
+    );
+    assert!(parser.unconfirmed_steers().is_empty());
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+
+    // Without live children, a rejected steer is not promoted and stays
+    // unconfirmed for requeuing while answer_waiting stays true.
+    let mut no_child = started_drive();
+    assert!(no_child.steer_text("requeue me"));
+    let frames = no_child.take_stdin();
+    let id = serde_json::from_str::<serde_json::Value>(&frames[0]).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    no_child.feed_line(&format!(
+        r#"{{"id":{id},"error":{{"code":-32600,"message":"no active turn to steer"}}}}"#
+    ));
+    no_child.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"done"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    no_child.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(no_child.turn_over());
+    assert!(no_child.answer_waiting());
+    assert_eq!(no_child.unconfirmed_steers(), vec![0]);
+    assert!(no_child.take_stdin().is_empty());
+}
+
+#[test]
+fn unconfirmed_steer_at_turn_completed_keeps_answer_waiting() {
+    // Without live children: a turn/steer racing turn/completed leaves the
+    // turn completed with answer_waiting true and the steer unconfirmed.
+    let mut parser = started_drive();
+    assert!(parser.steer_text("racing steer"));
+    parser.take_stdin();
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"done"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert!(
+        parser.answer_waiting(),
+        "an unconfirmed turn/steer racing turn/completed must not clear answer_waiting"
+    );
+    assert_eq!(parser.unconfirmed_steers(), vec![0]);
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+
+    // With a live child: an unconfirmed turn/steer in pending_injects during
+    // idle background wait keeps answer_waiting true.
+    let mut waiting = started_drive();
+    waiting.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid0","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    waiting.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    assert!(waiting.steer_text("racing while child lives"));
+    waiting.take_stdin();
+    waiting.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"parent answer"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    waiting.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(!waiting.turn_over());
+    assert!(waiting.background_wait());
+    assert!(
+        waiting.answer_waiting(),
+        "parent answer is ready during child wait even with a racing turn/steer"
+    );
+    assert_eq!(waiting.unconfirmed_steers(), vec![0]);
+}
+
+#[test]
+fn late_command_completion_from_earlier_turn_keeps_unseen_children() {
+    let mut parser = started_drive();
+    // tu-1 starts a yielded command and spawns two v2 children.
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd-1","command":"sleep 5","status":"inProgress"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    for (id, thread, path) in [("s0", "ch-1", "/root/k1"), ("s1", "ch-2", "/root/k2")] {
+        parser.feed_line(&format!(
+            r#"{{"method":"item/started","params":{{"item":{{"type":"subAgentActivity","id":"{id}","kind":"started","agentThreadId":"{thread}","agentPath":"{path}","model":"gpt-6-luna"}},"threadId":"th-1","turnId":"tu-1"}}}}"#
+        ));
+        parser.feed_line(&format!(
+            r#"{{"method":"turn/started","params":{{"threadId":"{thread}","turn":{{"id":"ct-{id}","status":"inProgress"}}}}}}"#
+        ));
+    }
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"waiting"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(parser.background_wait());
+
+    // ch-1 finishes while parent is idle; operator steers into the wait (tu-2).
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-s0","status":"completed"}}}"#,
+    );
+    assert!(parser.steer_text("follow up"));
+    let frames = parser.take_stdin();
+    let steer_id = serde_json::from_str::<serde_json::Value>(&frames[0]).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    parser.feed_line(&format!(
+        r#"{{"id":{steer_id},"result":{{"turn":{{"id":"tu-2","status":"inProgress"}}}}}}"#
+    ));
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"userMessage","id":"u-2","content":[{"type":"text","text":"follow up"}]},"threadId":"th-1","turnId":"tu-2"}}"#,
+    );
+
+    // While tu-2 answers with no tools of its own, ch-2 finishes and the
+    // yielded command from tu-1 emits item/completed under turnId tu-1.
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-2","turn":{"id":"ct-s1","status":"completed"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"cmd-1","command":"sleep 5","status":"completed","exitCode":0,"aggregatedOutput":""},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-2","text":"answered steer"},"threadId":"th-1","turnId":"tu-2"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"completed"}}}"#,
+    );
+
+    assert!(
+        !parser.turn_over(),
+        "late command completion from tu-1 must not clear unseen v2 child results"
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(
+        frames.len(),
+        1,
+        "tu-2 completion must send the empty nudge turn/start"
+    );
+    let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(nudge["method"], "turn/start");
+    assert_eq!(nudge["params"]["input"], json!([]));
+}
+
+#[test]
+fn resumed_turn_sub_agent_activity_interacted_preserves_v2_identity() {
+    let mut parser = started_drive();
+    // Resumed turn receives interacted without a prior started frame.
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"r3","kind":"interacted","agentThreadId":"ch-1","agentPath":"/root/kid","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert!(
+        parser.take_native_ops().is_empty(),
+        "interacted does not open a live child node"
+    );
+    // A subsequent frame with null model keeps the recorded model.
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"subAgentActivity","id":"r3","kind":"interacted","agentThreadId":"ch-1","agentPath":"/root/kid","model":null},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert!(parser.take_native_ops().is_empty());
+
+    // Child turn/started opens the v2 child non-steerable with preserved name and model.
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    let ops = parser.take_native_ops();
+    assert!(
+        matches!(
+            ops.first(),
+            Some(NativeOp::Open {
+                key,
+                name,
+                model,
+                turn_live: true,
+                steerable: false,
+                ..
+            }) if key == "ch-1"
+                && name.as_deref() == Some("kid")
+                && model.as_deref() == Some("gpt-6-luna")
+        ),
+        "expected non-steerable v2 open with preserved metadata, got {ops:#?}"
+    );
+    assert!(
+        !parser.steer_native_text("ch-1", "redirect"),
+        "v2 child must refuse native steer"
+    );
+    assert!(
+        parser.take_stdin().is_empty(),
+        "refused v2 steer writes no stdin frame"
+    );
+
+    // Child completes while parent answers: parent completion triggers empty nudge turn/start.
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"initial"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "unseen v2 child result requires an empty nudge turn"
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1, "expected one empty nudge turn/start");
+    let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(nudge["method"], "turn/start");
+    assert_eq!(nudge["params"]["input"], json!([]));
+}
+
+#[test]
+fn resumed_collab_terminal_states_do_not_hold_background_wait() {
+    for (tool, status, message, expect_completed) in [
+        ("wait", "completed", Some("pong"), true),
+        ("closeAgent", "shutdown", None, false),
+    ] {
+        let mut parser = started_drive();
+        let msg_json = match message {
+            Some(m) => json!(m),
+            None => serde_json::Value::Null,
+        };
+        let frame = json!({
+            "method": "item/completed",
+            "params": {
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "call_r1",
+                    "tool": tool,
+                    "status": "completed",
+                    "senderThreadId": "th-1",
+                    "receiverThreadIds": ["ch-old"],
+                    "prompt": null,
+                    "model": null,
+                    "reasoningEffort": null,
+                    "agentsStates": {
+                        "ch-old": {"status": status, "message": msg_json}
+                    }
+                },
+                "threadId": "th-1",
+                "turnId": "tu-1"
+            }
+        });
+        parser.feed_line(&frame.to_string());
+        let ops = parser.take_native_ops();
+        let closed = ops.iter().find_map(|op| match op {
+            NativeOp::Close { key, end } if key == "ch-old" => Some(end),
+            _ => None,
+        });
+        if expect_completed {
+            assert_eq!(
+                closed,
+                Some(&NativeEnd::Completed {
+                    message: Some("pong".to_owned())
+                }),
+                "tool={tool} status={status}: {ops:#?}"
+            );
+        } else {
+            assert_eq!(
+                closed,
+                Some(&NativeEnd::Failed {
+                    message: status.to_owned()
+                }),
+                "tool={tool} status={status}: {ops:#?}"
+            );
+        }
+        parser.feed_line(
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"done"},"threadId":"th-1","turnId":"tu-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+        );
+        assert!(
+            !parser.background_wait(),
+            "tool={tool} status={status}: terminal child must not hold background_wait"
+        );
+        assert!(
+            parser.turn_over(),
+            "tool={tool} status={status}: turn ends over on parent turn/completed"
+        );
+        assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+    }
+}
+
+#[test]
+fn tracked_child_terminal_agents_states_closes_and_settles_idle_parent() {
+    for (tool, status, raw_message, expected_end) in [
+        (
+            "wait",
+            "errored",
+            Some(format!("unexpected status 500: <html>{BODY}</html>")),
+            "errored: unexpected status 500",
+        ),
+        ("closeAgent", "shutdown", None, "shutdown"),
+    ] {
+        let mut parser = started_drive();
+        parser.feed_line(
+            r#"{"method":"item/completed","params":{"item":{"type":"collabAgentToolCall","id":"call_s1","tool":"spawnAgent","status":"completed","senderThreadId":"th-1","receiverThreadIds":["ch-1"],"prompt":"work","model":"gpt-5.6-luna","agentsStates":{"ch-1":{"status":"pendingInit","message":null}}},"threadId":"th-1","turnId":"tu-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"waiting"},"threadId":"th-1","turnId":"tu-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+        );
+        parser.take_native_ops();
+        assert!(parser.background_wait(), "status={status}");
+
+        let msg_json = match &raw_message {
+            Some(m) => json!(m),
+            None => serde_json::Value::Null,
+        };
+        let frame = json!({
+            "method": "item/completed",
+            "params": {
+                "item": {
+                    "type": "collabAgentToolCall",
+                    "id": "call_s2",
+                    "tool": tool,
+                    "status": "completed",
+                    "senderThreadId": "th-1",
+                    "receiverThreadIds": ["ch-1"],
+                    "prompt": null,
+                    "model": null,
+                    "reasoningEffort": null,
+                    "agentsStates": {
+                        "ch-1": {"status": status, "message": msg_json}
+                    }
+                },
+                "threadId": "th-1",
+                "turnId": "tu-1"
+            }
+        });
+        parser.feed_line(&frame.to_string());
+        let ops = parser.take_native_ops();
+        let closed = ops.iter().find_map(|op| match op {
+            NativeOp::Close { key, end } if key == "ch-1" => Some(end),
+            _ => None,
+        });
+        assert_eq!(
+            closed,
+            Some(&NativeEnd::Failed {
+                message: expected_end.to_owned()
+            }),
+            "status={status}: {ops:#?}"
+        );
+        assert!(
+            !parser.background_wait(),
+            "status={status}: closing last child leaves background_wait false"
+        );
+        assert!(
+            parser.turn_over(),
+            "status={status}: idle parent settles once last child closes"
+        );
+        assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+    }
+}
+
+#[test]
+fn sub_agent_activity_terminal_kind_closes_open_v2_child_and_nudges() {
+    for (kind, expected_end) in [
+        (
+            "completed",
+            NativeEnd::Completed {
+                message: Some("kid partial".to_owned()),
+            },
+        ),
+        (
+            "interrupted",
+            NativeEnd::Failed {
+                message: "interrupted".to_owned(),
+            },
+        ),
+    ] {
+        let mut parser = started_drive();
+        parser.feed_line(
+            r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"mk-1","text":"kid partial"},"threadId":"ch-1","turnId":"ct-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"waiting"},"threadId":"th-1","turnId":"tu-1"}}"#,
+        );
+        parser.feed_line(
+            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+        );
+        parser.take_native_ops();
+        assert!(parser.background_wait(), "kind={kind}");
+
+        // subAgentActivity arrives without a preceding child turn/completed.
+        parser.feed_line(&format!(
+            r#"{{"method":"item/started","params":{{"item":{{"type":"subAgentActivity","id":"s-end","kind":"{kind}","agentThreadId":"ch-1","agentPath":"/root/kid","model":null}},"threadId":"th-1","turnId":"tu-1"}}}}"#
+        ));
+        let ops = parser.take_native_ops();
+        let closed = ops.iter().find_map(|op| match op {
+            NativeOp::Close { key, end } if key == "ch-1" => Some(end),
+            _ => None,
+        });
+        assert_eq!(closed, Some(&expected_end), "kind={kind}: {ops:#?}");
+        assert!(!parser.background_wait(), "kind={kind}");
+        assert!(!parser.turn_over(), "kind={kind}: nudge turn starts");
+        let frames = parser.take_stdin();
+        assert_eq!(frames.len(), 1, "kind={kind}: one empty nudge turn/start");
+        let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(nudge["method"], "turn/start");
+        assert_eq!(nudge["params"]["input"], json!([]));
+
+        // The matching item/completed does not duplicate the close or trigger a second nudge.
+        parser.feed_line(&format!(
+            r#"{{"method":"item/completed","params":{{"item":{{"type":"subAgentActivity","id":"s-end","kind":"{kind}","agentThreadId":"ch-1","agentPath":"/root/kid","model":null}},"threadId":"th-1","turnId":"tu-1"}}}}"#
+        ));
+        assert!(
+            parser.take_native_ops().is_empty(),
+            "kind={kind}: closed child is not closed twice"
+        );
+        assert!(
+            parser.take_stdin().is_empty(),
+            "kind={kind}: closed child does not send a second nudge"
+        );
+    }
+}
+
+#[test]
+fn same_turn_yielded_command_completion_keeps_unseen_v2_children() {
+    let mut parser = started_drive();
+    // cmd-1 starts and yields in tu-1; v2 child ch-1 finishes while tu-1 answers.
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd-1","command":"sleep 5","status":"inProgress"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#,
+    );
+    // Yielded command finishes on the same turnId without re-sampling the model.
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"cmd-1","command":"sleep 5","status":"completed","exitCode":0,"aggregatedOutput":""},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    // An item completion missing turnId also does not clear unseen child results.
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"fileChange","id":"fc-1","changes":[],"status":"completed"},"threadId":"th-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"initial"},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    parser.feed_line(
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "yielded command completion must not clear unseen v2 child results"
+    );
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1, "expected one empty nudge turn/start");
+    let nudge: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(nudge["method"], "turn/start");
+    assert_eq!(nudge["params"]["input"], json!([]));
+}
+
+#[test]
+fn empty_user_message_started_does_not_drop_completed_confirmation() {
+    let mut parser = started_drive();
+    assert!(parser.steer_text("check build"));
+    parser.take_stdin();
+    // An item/started userMessage with empty content must not block item/completed with the same id.
+    parser.feed_line(
+        r#"{"method":"item/started","params":{"item":{"type":"userMessage","id":"u-9","content":[]},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert_eq!(parser.unconfirmed_steers(), vec![0]);
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"item":{"type":"userMessage","id":"u-9","content":[{"type":"text","text":"check build"}]},"threadId":"th-1","turnId":"tu-1"}}"#,
+    );
+    assert!(
+        parser.unconfirmed_steers().is_empty(),
+        "populated item/completed must confirm the steer"
+    );
 }

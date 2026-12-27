@@ -258,6 +258,179 @@ fn attempts(resume_attempts: u32) -> Policies {
     }
 }
 
+struct CodexUndeliveredCase {
+    name: &'static str,
+    app: bool,
+    expected_thread: &'static str,
+    fail_script: String,
+    fail_spawn: bool,
+    expect_original: bool,
+}
+
+fn codex_app_done(reply: &str) -> String {
+    lines(&[
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        format!(
+            r#"{{"method":"item/completed","params":{{"item":{{"type":"agentMessage","id":"m-1","text":"{reply}"}},"threadId":"th-1","turnId":"tu-1"}}}}"#
+        ),
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ])
+}
+
+fn codex_exec_done(reply: &str) -> String {
+    lines(&[
+        r#"{"type":"thread.started","thread_id":"th-1"}"#.to_owned(),
+        r#"{"type":"turn.started"}"#.to_owned(),
+        format!(
+            r#"{{"type":"item.completed","item":{{"id":"item_0","type":"agent_message","text":"{reply}"}}}}"#
+        ),
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}"#.to_owned(),
+    ])
+}
+
+fn codex_undelivered_cases() -> [CodexUndeliveredCase; 8] {
+    [
+        CodexUndeliveredCase {
+            name: "codex app-server eof before turn/start reply",
+            app: true,
+            expected_thread: "th-1",
+            fail_script: lines(&[
+                r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+                r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#,
+            ]),
+            fail_spawn: false,
+            expect_original: true,
+        },
+        CodexUndeliveredCase {
+            name: "codex app-server resume error keeping thread",
+            app: true,
+            expected_thread: "th-1",
+            fail_script: lines(&[
+                r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+                r#"{"id":2,"error":{"code":-32603,"message":"failed to read thread"}}"#,
+            ]),
+            fail_spawn: false,
+            expect_original: true,
+        },
+        CodexUndeliveredCase {
+            name: "codex app-server spawn failure",
+            app: true,
+            expected_thread: "th-1",
+            fail_script: codex_app_done("unused"),
+            fail_spawn: true,
+            expect_original: true,
+        },
+        CodexUndeliveredCase {
+            name: "codex app-server lost session",
+            app: true,
+            expected_thread: "",
+            fail_script: lines(&[
+                r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+                r#"{"id":2,"error":{"code":-32600,"message":"no rollout found for thread id th-1"}}"#,
+            ]),
+            fail_spawn: false,
+            expect_original: true,
+        },
+        CodexUndeliveredCase {
+            name: "codex exec resume error keeping thread",
+            app: false,
+            expected_thread: "th-1",
+            fail_script: lines(&[
+                "#stderr Error: thread/resume: thread/resume failed: failed to read thread",
+                "#exit 1",
+            ]),
+            fail_spawn: false,
+            expect_original: true,
+        },
+        CodexUndeliveredCase {
+            name: "codex exec spawn failure",
+            app: false,
+            expected_thread: "th-1",
+            fail_script: codex_exec_done("unused"),
+            fail_spawn: true,
+            expect_original: true,
+        },
+        CodexUndeliveredCase {
+            name: "codex exec lost session",
+            app: false,
+            expected_thread: "",
+            fail_script: lines(&[
+                "#stderr Error: thread/resume: thread/resume failed: no rollout found for thread id th-1 (code -32600)",
+                "#exit 1",
+            ]),
+            fail_spawn: false,
+            expect_original: true,
+        },
+        CodexUndeliveredCase {
+            name: "codex app-server failure after turn/start reply sends nudge",
+            app: true,
+            expected_thread: "th-1",
+            fail_script: lines(&[
+                r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+                r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#,
+                r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#,
+                r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"failed","error":{"message":"boom"}}}}"#,
+                "#drain",
+            ]),
+            fail_spawn: false,
+            expect_original: false,
+        },
+    ]
+}
+
+async fn run_codex_undelivered_arms() {
+    for case in codex_undelivered_cases() {
+        let world = World::new();
+        let scripts = if case.app {
+            vec![
+                codex_app_done("ready"),
+                case.fail_script,
+                codex_app_done("worked"),
+            ]
+        } else {
+            vec![
+                codex_exec_done("ready"),
+                case.fail_script,
+                codex_exec_done("worked"),
+            ]
+        };
+        let engine = if case.app {
+            ScriptEngine::app_server(&scripts)
+        } else {
+            ScriptEngine::codex_parsed(&scripts)
+        };
+        let daemon = world.daemon(&[&engine]);
+        if case.fail_spawn {
+            daemon.runner.fail_spawn(2);
+        }
+        let sid = daemon.create(create_spec("set up")).await;
+        world.completed(&sid, 1).await;
+        daemon.send(&sid, WORK).await;
+        world.completed(&sid, 2).await;
+
+        let retry_prompt = &daemon.prompts()[2];
+        if case.expect_original {
+            assert!(
+                retry_prompt.ends_with(WORK),
+                "{}: expected original text, got {retry_prompt:?}",
+                case.name
+            );
+        } else {
+            assert_eq!(retry_prompt, NUDGE, "{}", case.name);
+        }
+        let kept = (!case.expected_thread.is_empty()).then_some(case.expected_thread);
+        assert_eq!(
+            daemon.engine.specs()[2].engine_session.as_deref(),
+            kept,
+            "{}",
+            case.name
+        );
+    }
+}
+
 #[tokio::test]
 async fn undelivered_input_is_sent_again() {
     for cause in CAUSES {
@@ -283,6 +456,8 @@ async fn undelivered_input_is_sent_again() {
         assert_eq!(session.as_deref(), kept, "{cause:?}");
         assert!(world.queue(&sid).is_empty(), "{cause:?}");
     }
+
+    run_codex_undelivered_arms().await;
 }
 
 #[tokio::test]

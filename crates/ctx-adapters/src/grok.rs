@@ -2128,6 +2128,7 @@ impl GrokAcpParser {
             phase_title: None,
             transcript: None,
             turn_live: true,
+            steerable: false,
         });
         self.native_ops.push(NativeOp::Update {
             key: key.clone(),
