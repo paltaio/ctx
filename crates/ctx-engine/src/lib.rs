@@ -1081,6 +1081,13 @@ pub trait TurnParser: Send {
         false
     }
 
+    /// True when [`TurnParser::turn_over`] means the process will not exit
+    /// on stdin EOF and the caller must terminate it immediately instead of
+    /// waiting out the exit grace period with stdout unread.
+    fn terminate_on_over(&self) -> bool {
+        false
+    }
+
     /// Whether this parser reports the delivery of the turn's carry
     /// ([`TurnSpec::carry`]) itself. When false, the caller records
     /// prompt delivery as soon as the engine process has spawned.
@@ -1391,6 +1398,7 @@ impl Drop for FlowCleanup {
 }
 
 /// How a login process ended.
+#[derive(Debug)]
 pub struct LoginIoOutcome {
     /// The exit code; `None` when the flow was cancelled mid-run.
     pub exit: Option<i64>,

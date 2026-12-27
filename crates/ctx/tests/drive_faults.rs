@@ -10,6 +10,7 @@ use std::time::Duration;
 use ctx::engine::{SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
+use ctx::store::Store;
 use ctx::wire::{
     AgentStatus, ContextBudget, ContextBudgetPolicy, Delivery, EngineDeathPolicy, Event, Policies,
     SessionState,
@@ -28,6 +29,33 @@ use common_fake::{
 };
 use common_process::{assert_gone, listed};
 
+async fn wait_completed_within(rig: &Rig, sid: &str, timeout: Duration) -> Vec<Event> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let events: Vec<Event> = rig
+            .store
+            .events_after(sid, 0)
+            .unwrap()
+            .into_iter()
+            .map(|frame| Event::decode(&frame.r#type, &frame.data).unwrap())
+            .collect();
+        let mut states = events.iter().filter_map(|e| match e {
+            Event::SessionState(s) => Some(s.state),
+            _ => None,
+        });
+        if states.clone().any(|s| s == SessionState::Completed)
+            && states.next_back() == Some(rig.store.read_meta(sid).unwrap().state)
+        {
+            return events;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for completed state; got: {events:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 fn no_retry_policies(turn_max_s: u64) -> Policies {
     Policies {
         turn_max_s,
@@ -41,6 +69,34 @@ fn app_engine(scripts: &[String]) -> Arc<ScriptEngine> {
         main: Some(SteerClass::Injected),
         native: Some(SteerClass::Injected),
     })
+}
+
+fn claude_engine(scripts: &[String]) -> Arc<ScriptEngine> {
+    ScriptEngine::claude_parsed(200_000, scripts).with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Queued),
+        native: None,
+    })
+}
+
+const CLAUDE_SESSION: &str = "01a2ab20-0000-7000-8000-000000000001";
+
+fn claude_init() -> String {
+    format!(
+        r#"{{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"{CLAUDE_SESSION}"}}"#
+    )
+}
+
+fn claude_text(id: &str, text: &str) -> String {
+    format!(
+        r#"{{"type":"assistant","message":{{"id":"{id}","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{{"type":"text","text":"{text}"}}]}}}}"#
+    )
+}
+
+fn claude_result(text: &str, input: u64, cached: u64, output: u64) -> String {
+    let uncached = input.saturating_sub(cached);
+    format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"{text}","session_id":"{CLAUDE_SESSION}","total_cost_usd":0.01,"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":{uncached},"outputTokens":{output},"cacheReadInputTokens":{cached},"cacheCreationInputTokens":0,"contextWindow":200000}}}}}}"#
+    )
 }
 
 fn rig_for(engine: Arc<ScriptEngine>) -> Rig {
@@ -190,7 +246,7 @@ async fn background_ceiling_completes_with_usage_and_cleans_tree() {
     spec.policies = Some(no_retry_policies(1));
     let sid = rig.manager.create_session(spec).await.unwrap();
     let procs = listed(&pids, 1).await;
-    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
     let result = events.iter().find_map(|e| match e {
         Event::SessionResult(r) => Some(r.text.as_str()),
         _ => None,
@@ -262,11 +318,220 @@ async fn open_commands_end_with_log_and_tree_cleanup() {
     }
 }
 
+async fn claude_background_agent_waits_and_wakes() {
+    let script = lines(&[
+        claude_init(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        claude_text("m-1", "initial"),
+        sleep_line(150),
+        r#"{"type":"system","subtype":"task_updated","task_id":"ag-1","patch":{"status":"completed"}}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_notification","task_id":"ag-1","tool_use_id":"toolu_a1","status":"completed","summary":"kid done"}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+        claude_init(),
+        claude_text("m-2", "final with kid"),
+        claude_result("initial", 3000, 1200, 150),
+        claude_result("final with kid", 3000, 1200, 150),
+    ]);
+    let rig = rig_for(claude_engine(&[script]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 1, "all inside one ctx turn");
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("final with kid"));
+    assert_eq!(root_usage(&events), vec![(3000, Some(1200), 150)]);
+}
+
+async fn claude_background_shell_settles_at_five_seconds_and_cleans_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let script = lines(&[
+        format!("#child {} ignore-term hold", pids.display()),
+        claude_init(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"sleep 300","run_in_background":true}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"sh-1","task_type":"local_bash","description":"dev server"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"sh-1","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_b1","description":"dev server"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_b1","content":"started"}]},"tool_use_result":{"backgroundTaskId":"sh-1"}}"#.to_owned(),
+        claude_text("m-1", "server running"),
+        claude_result("server running", 1000, 400, 50),
+        sleep_line(30_000),
+    ]);
+    let rig = rig_for(claude_engine(&[script]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(60));
+    let started = tokio::time::Instant::now();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let procs = listed(&pids, 1).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(9),
+        "5s shell deadline must terminate immediately without waiting out exit grace (elapsed {elapsed:?})"
+    );
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("server running"));
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "dev server settle must not emit engine.died: {events:#?}"
+    );
+    let info_logs = infos(&events);
+    assert!(
+        info_logs
+            .iter()
+            .any(|m| m.contains("commands stopped with it: 1")),
+        "expected stopped_commands info log, got {info_logs:?}"
+    );
+    assert_eq!(root_usage(&events), vec![(1000, Some(400), 50)]);
+    assert_gone(&procs).await;
+}
+
+async fn claude_background_shell_kills_before_delayed_wake_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let wake_marker = dir.path().join("woke");
+    let script = lines(&[
+        claude_init(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"sleep 6","run_in_background":true}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"sh-1","task_type":"local_bash","description":"short bg"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"sh-1","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_b1","description":"short bg"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_b1","content":"started"}]},"tool_use_result":{"backgroundTaskId":"sh-1"}}"#.to_owned(),
+        claude_text("m-1", "server running"),
+        claude_result("server running", 1000, 400, 50),
+        sleep_line(6_000),
+        format!("#pid {}", wake_marker.display()),
+        claude_text("m-2", "unread wake"),
+        claude_result("unread wake", 2000, 800, 100),
+    ]);
+    let rig = rig_for(claude_engine(&[script]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(60));
+    let started = tokio::time::Instant::now();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(9),
+        "5s shell deadline must settle promptly without exit grace (elapsed {elapsed:?})"
+    );
+    assert!(
+        !wake_marker.exists(),
+        "process stayed alive past 5s deadline and ran an unread wake turn at 6s"
+    );
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("server running"));
+    let info_logs = infos(&events);
+    assert!(
+        info_logs
+            .iter()
+            .any(|m| m.contains("commands stopped with it: 1")),
+        "expected stopped_commands info log, got {info_logs:?}"
+    );
+}
+
+async fn claude_background_ceiling_completes_with_usage_and_cleans_tree() {
+    // Pre-result local_agent wait hitting turn_max_s completes with the root's
+    // answer, marks the child orphaned, and cleans the process tree.
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let agent_script = lines(&[
+        format!("#child {} ignore-term hold", pids.display()),
+        claude_init(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        claude_text("m-1", "parent answer"),
+        sleep_line(30_000),
+    ]);
+    let rig = rig_for(claude_engine(&[agent_script]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(1));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let procs = listed(&pids, 1).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("parent answer"));
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "pre-result agent ceiling must not emit engine.died: {events:#?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::AgentFinished(f) if f.agent_id == "a2" && f.status == AgentStatus::Orphaned
+    )));
+    assert_gone(&procs).await;
+
+    // Post-result engine-moved local_bash wait hitting turn_max_s completes
+    // with reported usage, stopped command count, and tree cleanup.
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let moved_script = lines(&[
+        format!("#child {} ignore-term hold", pids.display()),
+        claude_init(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"sleep 300"}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"sh-1","task_type":"local_bash","description":"long build"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"sh-1","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_b1","description":"long build"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_b1","content":"moved to background"}]}}"#.to_owned(),
+        claude_text("m-1", "build running"),
+        claude_result("build running", 1000, 400, 50),
+        sleep_line(30_000),
+    ]);
+    let rig = rig_for(claude_engine(&[moved_script]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(1));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let procs = listed(&pids, 1).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("build running"));
+    assert_eq!(root_usage(&events), vec![(1000, Some(400), 50)]);
+    let info_logs = infos(&events);
+    assert!(
+        info_logs
+            .iter()
+            .any(|m| m.contains("commands stopped with it: 1")),
+        "expected stopped_commands info log, got {info_logs:?}"
+    );
+    assert_gone(&procs).await;
+}
+
 #[tokio::test]
 async fn background_work_follows_the_table() {
-    background_wait_and_nudge().await;
-    background_ceiling_completes_with_usage_and_cleans_tree().await;
-    open_commands_end_with_log_and_tree_cleanup().await;
+    tokio::join!(
+        async {
+            background_wait_and_nudge().await;
+            background_ceiling_completes_with_usage_and_cleans_tree().await;
+            open_commands_end_with_log_and_tree_cleanup().await;
+        },
+        async {
+            claude_background_agent_waits_and_wakes().await;
+            claude_background_ceiling_completes_with_usage_and_cleans_tree().await;
+        },
+        claude_background_shell_settles_at_five_seconds_and_cleans_tree(),
+        claude_background_shell_kills_before_delayed_wake_turn(),
+    );
 }
 
 fn interrupt_scenario_script(name: &str, pids: &std::path::Path) -> Vec<String> {
@@ -425,10 +690,119 @@ async fn interrupt_exec_during_tool() {
     assert_gone(&procs).await;
 }
 
+fn claude_interrupt_script(name: &str, pids: &std::path::Path) -> Vec<String> {
+    let mut s = vec![format!("#pid {}", pids.display()), claude_init()];
+    match name {
+        "during tool" => {
+            s.push(r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 60"}},{"type":"text","text":"running tool"}]}}"#.to_owned());
+        }
+        "during answer" => {
+            s.push(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"answering"}}}"#.to_owned());
+            s.push(claude_text("m-1", "answering"));
+        }
+        "during wait" => {
+            s.extend([
+                r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#.to_owned(),
+                r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
+                r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#.to_owned(),
+                r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+                claude_text("m-1", "waiting for kid"),
+            ]);
+        }
+        "during wake" => {
+            s.extend([
+                r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#.to_owned(),
+                r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
+                r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#.to_owned(),
+                r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+                claude_text("m-1", "waiting for kid"),
+                r#"{"type":"system","subtype":"task_notification","task_id":"ag-1","tool_use_id":"toolu_a1","status":"completed","summary":"kid done"}"#.to_owned(),
+                r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+                claude_init(),
+                r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"waking after kid"}}}"#.to_owned(),
+                claude_text("m-2", "waking after kid"),
+            ]);
+        }
+        "steer race" => {
+            s.push(claude_text("m-0", "ready for steer"));
+        }
+        _ => unreachable!(),
+    }
+    s.push(sleep_line(30_000));
+    s
+}
+
+async fn interrupt_claude_scenarios() {
+    let scenarios: [(&str, &str, bool); 5] = [
+        ("during tool", "running tool", false),
+        ("during answer", "answering", false),
+        ("during wait", "waiting for kid", false),
+        ("during wake", "waking after kid", false),
+        ("steer race", "ready for steer", true),
+    ];
+    for (name, marker, send_steer) in scenarios {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        let s = claude_interrupt_script(name, &pids);
+        let scripts = if send_steer {
+            let t2 = lines(&[
+                claude_init(),
+                claude_text("m-2", "handled racing steer"),
+                claude_result("handled racing steer", 100, 0, 20),
+            ]);
+            vec![lines(&s), t2]
+        } else {
+            vec![lines(&s)]
+        };
+
+        let rig = rig_for(claude_engine(&scripts));
+        let sid = rig
+            .manager
+            .create_session(create_spec("work"))
+            .await
+            .unwrap();
+        let procs = listed(&pids, 1).await;
+        wait_text(&rig.store, &sid, marker).await;
+        if send_steer {
+            let ok = rig
+                .manager
+                .steer(&sid, None, "racing steer", false)
+                .await
+                .unwrap();
+            assert_eq!(ok.delivery, Delivery::Queued);
+        }
+        rig.manager.interrupt(&sid, None).await.unwrap();
+        let expected = if send_steer {
+            SessionState::Completed
+        } else {
+            SessionState::WaitingInput
+        };
+        let events = wait_state(&rig.store, &sid, expected).await;
+        let interrupted_count = events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnInterrupted(i) if i.agent_id == "a1"))
+            .count();
+        assert_eq!(interrupted_count, 1, "claude {name}: {events:#?}");
+        if send_steer {
+            let specs = rig.engine.specs();
+            assert_eq!(
+                specs.len(),
+                2,
+                "claude {name}: queued steer must drive one follow-up turn"
+            );
+            assert_eq!(specs[1].prompt, "racing steer");
+        }
+        assert_gone(&procs).await;
+    }
+}
+
 #[tokio::test]
 async fn interrupt_settles_once_per_drive() {
     interrupt_app_server_scenarios().await;
     interrupt_exec_during_tool().await;
+    interrupt_claude_scenarios().await;
 }
 
 async fn steer_into_background_wait_uses_turn_start() {
@@ -580,11 +954,85 @@ async fn steer_unconfirmed_before_crash_requeues_once() {
     );
 }
 
+async fn claude_steer_during_wait_and_turn_end_delivers_once() {
+    // Steer sent during a pre-result background wait queues and runs once
+    // after the wake completes.
+    let t1 = lines(&[
+        claude_init(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        claude_text("m-1", "waiting on agent"),
+        gate_line("finish-wait"),
+        r#"{"type":"system","subtype":"task_notification","task_id":"ag-1","tool_use_id":"toolu_a1","status":"completed","summary":"kid done"}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+        claude_init(),
+        claude_text("m-2", "wake done"),
+        claude_result("waiting on agent", 200, 0, 40),
+        claude_result("wake done", 200, 0, 40),
+    ]);
+    let t2 = lines(&[
+        claude_init(),
+        claude_text("m-3", "handled queued steer"),
+        claude_result("handled queued steer", 300, 0, 60),
+    ]);
+    let rig = rig_for(claude_engine(&[t1, t2]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "waiting on agent").await;
+    let ok = rig
+        .manager
+        .steer(&sid, None, "follow-up steer", false)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Queued);
+    rig.runner.open_gate("finish-wait");
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let prompts: Vec<String> = rig.engine.specs().into_iter().map(|s| s.prompt).collect();
+    assert_eq!(prompts, ["work", "follow-up steer"]);
+
+    // Steer racing turn end queues and runs once on the next turn.
+    let r1 = lines(&[
+        claude_init(),
+        claude_text("m-1", "almost done"),
+        gate_line("end-turn"),
+        claude_result("almost done", 100, 0, 20),
+    ]);
+    let r2 = lines(&[
+        claude_init(),
+        claude_text("m-2", "got racing steer"),
+        claude_result("got racing steer", 200, 0, 40),
+    ]);
+    let rig = rig_for(claude_engine(&[r1, r2]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "almost done").await;
+    let ok = rig
+        .manager
+        .steer(&sid, None, "late claude steer", false)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Queued);
+    rig.runner.open_gate("end-turn");
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let prompts: Vec<String> = rig.engine.specs().into_iter().map(|s| s.prompt).collect();
+    assert_eq!(prompts, ["work", "late claude steer"]);
+}
+
 #[tokio::test]
 async fn late_steer_is_delivered_once() {
     steer_into_background_wait_uses_turn_start().await;
     steer_rejected_at_turn_end_requeues_once().await;
     steer_unconfirmed_before_crash_requeues_once().await;
+    claude_steer_during_wait_and_turn_end_delivers_once().await;
 }
 
 async fn steer_unconfirmed_before_backstop_cancel_requeues_once() {

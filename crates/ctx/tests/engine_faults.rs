@@ -16,8 +16,9 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ctx::engine::claude::ClaudeParser;
 use ctx::engine::codex::CodexEngine;
-use ctx::engine::{Engine, ProfileAuth};
+use ctx::engine::{Engine, ProfileAuth, TurnParser};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::Store;
@@ -62,6 +63,16 @@ struct Drive {
     /// What `rest` is for a turn that fails with a text about a model whose
     /// name reads like a missing conversation.
     odd_failure: &'static str,
+    /// Case name for a rate-limit wait that stalls.
+    stalled_limit: &'static str,
+    /// Case name for an overload wait.
+    stalled_overload: &'static str,
+    /// Checks logs on a turn that recovered and completed.
+    check_completed: fn(&str, &[Event]),
+    /// Checks logs on proxy refusal cases.
+    check_proxy: fn(&str, &[Event]),
+    /// Checks expected error and warning logs for each body-redaction case.
+    check_body: fn(&str, &[Event]),
     /// An engine that parses its turns as this drive does.
     engine: fn(&[String]) -> Arc<ScriptEngine>,
     /// What the session makes of each case.
@@ -137,6 +148,140 @@ const CODEX_DEATHS: &[&str] = &[
     "compact_503",
 ];
 
+const CLAUDE_LIMITS: &[&str] = &["oauth_rejected", "x429", "x429_direct", "x429_stall"];
+
+const CLAUDE_OVERLOADS: &[&str] = &["x529", "x529_direct", "x529_stall"];
+
+const CLAUDE_DEATHS: &[&str] = &[
+    "x500",
+    "x401",
+    "x400",
+    "x404",
+    "prompt_long",
+    "proxy403",
+    "refused",
+    "r429_then_500",
+    "silent",
+];
+
+fn check_codex_completed(case: &str, events: &[Event]) {
+    assert_eq!(logs(events, "error"), [""; 0], "codex {case}");
+    let retries = logs(events, "warn");
+    assert_eq!(
+        retries,
+        [
+            "codex: Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too \
+             Many Requests)"
+        ],
+        "codex {case}",
+    );
+}
+
+fn check_claude_completed(case: &str, events: &[Event]) {
+    assert_eq!(logs(events, "error"), [""; 0], "claude {case}");
+}
+
+fn check_codex_proxy(case: &str, events: &[Event]) {
+    let reason = "Connection failed: error sending request";
+    let retries: Vec<String> = (1..=5)
+        .map(|n| format!("codex: Reconnecting... {n}/5 ({reason})"))
+        .collect();
+    assert_eq!(logs(events, "warn"), retries, "codex {case}");
+    assert_eq!(
+        logs(events, "error"),
+        [format!("codex turn failed: {reason}")],
+        "codex {case}",
+    );
+}
+
+fn check_claude_proxy(case: &str, events: &[Event]) {
+    let expected = match case {
+        "proxy403" => "ERR_PROXY_TUNNEL",
+        "refused" => "ECONNREFUSED",
+        other => panic!("unexpected proxy case {other}"),
+    };
+    let errors = logs(events, "error");
+    assert_eq!(errors.len(), 1, "claude {case}: {errors:?}");
+    assert!(
+        errors[0].contains(expected),
+        "claude {case}: expected {expected} in {:?}",
+        errors[0]
+    );
+}
+
+fn check_codex_body(case: &str, events: &[Event]) {
+    let sentence = "see [redacted] now";
+    let failure = match case {
+        "b400" => format!("Bad field, {sentence}"),
+        "b404" => format!("The model `x` does not exist, {sentence}"),
+        "b401" => "unexpected status 401 Unauthorized".to_owned(),
+        "b403html" => "unexpected status 403 Forbidden".to_owned(),
+        "b503json" => "unexpected status 503 Service Unavailable".to_owned(),
+        "b400html" | "b400detail" => "the provider's answer holds no error message".to_owned(),
+        "bsrate" => format!("rate limit exceeded: {sentence}"),
+        "bsother" => format!("stream disconnected before completion: {sentence}"),
+        "bspend" | "bcontent" => sentence.to_owned(),
+        "compact_json" | "compact_array" => {
+            format!("Error running remote compact task: Bad field, {sentence}")
+        }
+        "compact_html" => "Error running remote compact task: unexpected status 503 \
+                           Service Unavailable"
+            .to_owned(),
+        "websocket" | "child_json" | "child_html" | "refresh_json" | "refresh_html" => {
+            String::new()
+        }
+        other => panic!("no text for {other}"),
+    };
+    let failures: Vec<String> = (!failure.is_empty())
+        .then(|| format!("codex turn failed: {failure}"))
+        .into_iter()
+        .collect();
+    assert_eq!(logs(events, "error"), failures, "codex {case}");
+    let warning = match case {
+        "websocket" => {
+            "Falling back from WebSockets to HTTPS transport. unexpected status 403 \
+             Forbidden"
+        }
+        "refresh_json" => "failed to refresh available models: unexpected status 401 Unauthorized",
+        "refresh_html" => {
+            "failed to refresh available models: unexpected status 503 Service Unavailable"
+        }
+        _ => return,
+    };
+    let warnings = logs(events, "warn");
+    assert!(
+        warnings.iter().any(|text| text.ends_with(warning)),
+        "codex {case}: {warnings:#?}",
+    );
+}
+
+fn check_claude_body(case: &str, events: &[Event]) {
+    let expected = match case {
+        "b400_json" => "claude turn failed: API Error: 400: Bad field, see [redacted] now",
+        "b400_html" => "claude turn failed: API Error: 400",
+        "b401_plain" => "claude turn failed: Failed to authenticate. API Error: 401",
+        "b429_plain" => "claude turn failed: API Error: Request rejected (429)",
+        "b500_html" | "b_retry_and_warn" => "claude turn failed: API Error: 500",
+        "b529_plain" => "claude turn failed: API Error: 529",
+        "b_child_tagged" => "claude subagent error: API Error: 500",
+        other => panic!("no text for claude {other}"),
+    };
+    assert_eq!(logs(events, "error"), [expected], "claude {case}");
+    if case == "b_retry_and_warn" {
+        let warnings = logs(events, "warn");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("https://[redacted]@proxy.example/v1")),
+            "claude {case}: expected redacted url warning, got {warnings:?}"
+        );
+    }
+}
+
+fn claude_engine(scripts: &[String]) -> Arc<ScriptEngine> {
+    ScriptEngine::claude_parsed(200_000, scripts)
+}
+
 const DRIVES: &[Drive] = &[
     Drive {
         name: "codex exec",
@@ -156,6 +301,11 @@ const DRIVES: &[Drive] = &[
         odd_failure: r#"{"type":"error","message":"The model `thread-9` does not exist"}
 {"type":"turn.failed","error":{"message":"The model `thread-9` does not exist"}}
 #exit 1"#,
+        stalled_limit: "h429_ra_long",
+        stalled_overload: "overload503_ra",
+        check_completed: check_codex_completed,
+        check_proxy: check_codex_proxy,
+        check_body: check_codex_body,
         engine: ScriptEngine::codex_parsed,
         expected: &[
             (End::Completed, &["h429_recovers"]),
@@ -182,6 +332,11 @@ const DRIVES: &[Drive] = &[
         answered: r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"done"}}}
 {"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
         odd_failure: r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"The model `thread-9` does not exist","codexErrorInfo":"modelNotFound"}}}}"#,
+        stalled_limit: "h429_ra_long",
+        stalled_overload: "overload503_ra",
+        check_completed: check_codex_completed,
+        check_proxy: check_codex_proxy,
+        check_body: check_codex_body,
         engine: ScriptEngine::app_server,
         expected: &[
             (End::Completed, &["h429_recovers"]),
@@ -189,6 +344,35 @@ const DRIVES: &[Drive] = &[
             (End::Limited, CODEX_LIMITS),
             (End::Overloaded, CODEX_OVERLOADS),
             (End::Died, CODEX_DEATHS),
+        ],
+    },
+    Drive {
+        name: "claude",
+        faults: "claude/provider-faults/exec.jsonl",
+        bodies: "claude/provider-faults/exec-bodies.jsonl",
+        lookups: "claude/lookups/exec.jsonl",
+        opened: |rest| {
+            format!(
+                r#"{{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"{THREAD}"}}
+{rest}
+"#
+            )
+        },
+        answered: r#"{"type":"assistant","message":{"id":"m-1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"done"}]}}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"done","session_id":"01a2ab20-0000-7000-8000-000000000001","total_cost_usd":0.01,"modelUsage":{"claude-haiku-4-5-20251001":{"inputTokens":10,"outputTokens":2,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"contextWindow":200000}}}"#,
+        odd_failure: r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"01a2ab20-0000-7000-8000-000000000001","errors":["No conversation found with session ID: 01a2ab20-0000-7000-8000-000000000001"]}
+#exit 1"#,
+        stalled_limit: "x429_stall",
+        stalled_overload: "x529_stall",
+        check_completed: check_claude_completed,
+        check_proxy: check_claude_proxy,
+        check_body: check_claude_body,
+        engine: claude_engine,
+        expected: &[
+            (End::Completed, &["r429", "r529", "cut", "empty"]),
+            (End::Limited, CLAUDE_LIMITS),
+            (End::Overloaded, CLAUDE_OVERLOADS),
+            (End::Died, CLAUDE_DEATHS),
         ],
     },
 ];
@@ -266,7 +450,7 @@ async fn run(
 fn ends(events: &[Event]) -> Vec<End> {
     let ends = events.iter().filter_map(|event| match event {
         Event::RateLimited(_) => Some(End::Limited),
-        Event::EngineRetrying(_) => Some(End::Overloaded),
+        Event::EngineRetrying(retry) if retry.retry_at.is_some() => Some(End::Overloaded),
         Event::EngineDied(_) => Some(End::Died),
         Event::AgentFinished(f) if f.status == AgentStatus::Completed => Some(End::Completed),
         _ => None,
@@ -323,17 +507,7 @@ async fn provider_faults_map_per_engine() {
                 );
             }
             if end == End::Completed {
-                assert_eq!(logs(&events, "error"), [""; 0], "{} {case}", drive.name);
-                let retries = logs(&events, "warn");
-                assert_eq!(
-                    retries,
-                    [
-                        "codex: Reconnecting... 1/5 (exceeded retry limit, last status: 429 Too \
-                      Many Requests)"
-                    ],
-                    "{} {case}",
-                    drive.name
-                );
+                (drive.check_completed)(case, &events);
             }
         }))
         .await;
@@ -357,17 +531,7 @@ async fn proxy_refusal_per_engine() {
             let (_rig, events) =
                 run(drive, &[script], None, |events| !ends(events).is_empty()).await;
             assert_eq!(ends(&events), [End::Died], "{} {case}", drive.name);
-            let cause = "Connection failed: error sending request";
-            let retries: Vec<String> = (1..=5)
-                .map(|n| format!("codex: Reconnecting... {n}/5 ({cause})"))
-                .collect();
-            assert_eq!(logs(&events, "warn"), retries, "{} {case}", drive.name);
-            assert_eq!(
-                logs(&events, "error"),
-                [format!("codex turn failed: {cause}")],
-                "{} {case}",
-                drive.name
-            );
+            (drive.check_proxy)(case, &events);
         }
     }
 }
@@ -378,13 +542,13 @@ async fn a_wait_the_engine_was_in_does_not_outlive_its_turn() {
         let mut faults = faults(drive.faults);
         // The turn after it dies without a word.
         faults.get_mut("silent").unwrap().exit = Some(1);
-        let scripts = ["h429_ra_long", "silent"].map(|case| faults[case].script());
+        let scripts = [drive.stalled_limit, "silent"].map(|case| faults[case].script());
         let (rig, events) = run(drive, &scripts, None, |events| ends(events).len() == 2).await;
         assert_eq!(ends(&events), [End::Limited, End::Died], "{}", drive.name);
         assert_eq!(rig.engine.specs().len(), 2, "{}", drive.name);
         let limit = limits(&events)[0];
         assert_eq!(limit.action, RateLimitedAction::Waiting, "{}", drive.name);
-        assert_eq!(limit.reset_at, None, "codex states no time while it waits");
+        assert_eq!(limit.reset_at, None, "engine states no time while it waits");
         assert!(limit.retry_at.is_some(), "{}", drive.name);
     }
 }
@@ -396,7 +560,7 @@ async fn a_stalled_wait_under_a_spent_cap_finishes_the_agent() {
             max_turns_per_agent: Some(1),
             ..Caps::default()
         };
-        for case in ["h429_ra_long", "overload503_ra"] {
+        for case in [drive.stalled_limit, drive.stalled_overload] {
             let script = faults(drive.faults)[case].script();
             let finished = |events: &[Event]| {
                 events
@@ -438,56 +602,57 @@ async fn engine_errors_carry_no_bodies() {
             clean("meta.json", &serde_json::to_string(&meta).unwrap());
 
             // The part of the engine stays, and the provider's own sentence.
-            let sentence = "see [redacted] now";
-            let failure = match case.as_str() {
-                "b400" => format!("Bad field, {sentence}"),
-                "b404" => format!("The model `x` does not exist, {sentence}"),
-                "b401" => "unexpected status 401 Unauthorized".to_owned(),
-                "b403html" => "unexpected status 403 Forbidden".to_owned(),
-                "b503json" => "unexpected status 503 Service Unavailable".to_owned(),
-                "b400html" | "b400detail" => {
-                    "the provider's answer holds no error message".to_owned()
-                }
-                "bsrate" => format!("rate limit exceeded: {sentence}"),
-                "bsother" => format!("stream disconnected before completion: {sentence}"),
-                "bspend" | "bcontent" => sentence.to_owned(),
-                "compact_json" | "compact_array" => {
-                    format!("Error running remote compact task: Bad field, {sentence}")
-                }
-                "compact_html" => "Error running remote compact task: unexpected status 503 \
-                                   Service Unavailable"
-                    .to_owned(),
-                "websocket" | "child_json" | "child_html" | "refresh_json" | "refresh_html" => {
-                    String::new()
-                }
-                other => panic!("no text for {other}"),
-            };
-            let failures: Vec<String> = (!failure.is_empty())
-                .then(|| format!("codex turn failed: {failure}"))
-                .into_iter()
-                .collect();
-            assert_eq!(logs(&events, "error"), failures, "{} {case}", drive.name);
-            let warning = match case.as_str() {
-                "websocket" => {
-                    "Falling back from WebSockets to HTTPS transport. unexpected status 403 \
-                     Forbidden"
-                }
-                "refresh_json" => {
-                    "failed to refresh available models: unexpected status 401 Unauthorized"
-                }
-                "refresh_html" => {
-                    "failed to refresh available models: unexpected status 503 Service Unavailable"
-                }
-                _ => return,
-            };
-            let warnings = logs(&events, "warn");
-            assert!(
-                warnings.iter().any(|text| text.ends_with(warning)),
-                "{} {case}: {warnings:#?}",
-                drive.name
-            );
+            (drive.check_body)(case, &events);
         }))
         .await;
+    }
+
+    // Claude sidechain transcripts carrying synthetic API errors emit
+    // scrubbed error logs instead of raw AgentText containing bodies or tokens.
+    let mut parser = ClaudeParser::default();
+    let sidechain_lines = [
+        (
+            "json",
+            format!(
+                r#"{{"type":"assistant","isApiErrorMessage":true,"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"API Error: 400 {{\"type\":\"error\",\"error\":{{\"message\":\"Bad field, see sk-ant-api03-{TOKEN}0123456789abcdef now\"}},\"detail\":\"{BODY}\"}}"}}]}}}}"#
+            ),
+            "claude subagent error: API Error: 400: Bad field, see [redacted] now",
+        ),
+        (
+            "html",
+            format!(
+                r#"{{"type":"assistant","is_api_error_message":true,"message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"API Error: 500 <html><body>{BODY} sk-ant-api03-{TOKEN}0123456789abcdef</body></html>"}}]}}}}"#
+            ),
+            "claude subagent error: API Error: 500",
+        ),
+        (
+            "plain",
+            format!(
+                r#"{{"type":"assistant","message":{{"model":"<synthetic>","role":"assistant","content":[{{"type":"text","text":"API Error: 529 {BODY} Authorization: Bearer {TOKEN}0123456789"}}]}}}}"#
+            ),
+            "claude subagent error: API Error: 529",
+        ),
+    ];
+    for (case, line, expected) in sidechain_lines {
+        let events = parser.feed_transcript_line("ag-1", &line);
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::AgentText(_))),
+            "claude sidechain {case}: synthetic error must not emit AgentText: {events:?}"
+        );
+        for event in &events {
+            let serialized = event.to_data().unwrap().to_string();
+            for marker in [BODY, TOKEN] {
+                assert!(
+                    !serialized.contains(marker),
+                    "claude sidechain {case}: leaked {marker} in {serialized}"
+                );
+            }
+        }
+        assert_eq!(
+            logs(&events, "error"),
+            [expected],
+            "claude sidechain {case}"
+        );
     }
 }
 

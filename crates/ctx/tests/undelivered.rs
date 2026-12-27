@@ -431,6 +431,89 @@ async fn run_codex_undelivered_arms() {
     }
 }
 
+fn claude_done(reply: &str) -> String {
+    lines(&[
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#.to_owned(),
+        format!(
+            r#"{{"type":"assistant","message":{{"id":"m-1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{{"type":"text","text":"{reply}"}}]}}}}"#
+        ),
+        format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"{reply}","session_id":"01a2ab20-0000-7000-8000-000000000001","total_cost_usd":0.01,"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":10,"outputTokens":2,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"contextWindow":200000}}}}}}"#
+        ),
+    ])
+}
+
+async fn run_claude_undelivered_arms() {
+    let cases = [
+        (
+            "claude spawn failure",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            claude_done("unused"),
+            true,
+            true,
+        ),
+        (
+            "claude lost session on resume",
+            None,
+            lines(&[
+                r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"01a2ab20-0000-7000-8000-000000000001","errors":["No conversation found with session ID: 01a2ab20-0000-7000-8000-000000000001"]}"#,
+                "#exit 1",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "claude pre-init config error keeps session",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            lines(&[
+                r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"01a2ab20-0000-7000-8000-000000000001","errors":["Configuration error in /ctx/profile/claude/.claude.json"]}"#,
+                "#exit 1",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "claude failure after init sends nudge",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            lines(&[
+                r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+                r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"terminal_reason":"api_error","api_error_status":500,"result":"API Error: 500 server error","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+                "#exit 1",
+            ]),
+            false,
+            false,
+        ),
+    ];
+    for (name, expected_session, fail_script, fail_spawn, expect_original) in cases {
+        let world = World::new();
+        let scripts = vec![claude_done("ready"), fail_script, claude_done("worked")];
+        let engine = ScriptEngine::claude_parsed(200_000, &scripts);
+        let daemon = world.daemon(&[&engine]);
+        if fail_spawn {
+            daemon.runner.fail_spawn(2);
+        }
+        let sid = daemon.create(create_spec("set up")).await;
+        world.completed(&sid, 1).await;
+        daemon.send(&sid, WORK).await;
+        world.completed(&sid, 2).await;
+
+        let retry_prompt = &daemon.prompts()[2];
+        if expect_original {
+            assert!(
+                retry_prompt.ends_with(WORK),
+                "{name}: expected original text, got {retry_prompt:?}"
+            );
+        } else {
+            assert_eq!(retry_prompt, NUDGE, "{name}");
+        }
+        assert_eq!(
+            daemon.engine.specs()[2].engine_session.as_deref(),
+            expected_session,
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn undelivered_input_is_sent_again() {
     for cause in CAUSES {
@@ -458,6 +541,7 @@ async fn undelivered_input_is_sent_again() {
     }
 
     run_codex_undelivered_arms().await;
+    run_claude_undelivered_arms().await;
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnSpec};
@@ -39,6 +40,14 @@ struct Drive {
 }
 
 const DRIVES: &[Drive] = &[
+    Drive {
+        name: "claude",
+        engine: || Box::new(ClaudeEngine::new()),
+        spec: || common_turn::spec("claude-sonnet-5-5", None),
+        fixtures: "claude",
+        prepare: |text| text,
+        writes_stdin: false,
+    },
     Drive {
         name: "grok agent stdio",
         engine: || Box::new(GrokEngine::new()),

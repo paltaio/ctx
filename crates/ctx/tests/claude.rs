@@ -2853,6 +2853,60 @@ fn an_exhausted_overload_result_flags_the_overload_and_clears_the_rate_limit() {
 }
 
 #[test]
+fn overload_result_with_status_529_does_not_require_api_error_terminal_reason() {
+    // Missing terminal_reason still preserves the overload signal on status 529.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-opus-5-6","claude_code_version":"2.1.358","session_id":"11111111-2222-3333-4444-555555555555"}"#,
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":529,"error":"overloaded_error"}"#,
+        r#"{"type":"assistant","is_api_error_message":true,"api_error_status":529,"message":{"id":"m1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error_status":529,"result":"API Error: 529 overloaded","session_id":"11111111-2222-3333-4444-555555555555"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.rate_limit, None);
+    let signal = outcome
+        .overload
+        .expect("status 529 result without terminal_reason sets overload");
+    assert!(
+        signal.detail.starts_with("API Error: 529"),
+        "{}",
+        signal.detail
+    );
+
+    // A non-api_error terminal_reason with explicit status 529 still sets overload.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-opus-5-6","claude_code_version":"2.1.358","session_id":"11111111-2222-3333-4444-555555555555"}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error_status":529,"terminal_reason":"other","result":"API Error: 529 overloaded","session_id":"11111111-2222-3333-4444-555555555555"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.rate_limit, None);
+    assert!(
+        outcome.overload.is_some(),
+        "status 529 result with non-api_error terminal_reason sets overload"
+    );
+
+    // Without a numeric status, the retry fallback still requires terminal_reason "api_error".
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-opus-5-6","claude_code_version":"2.1.358","session_id":"11111111-2222-3333-4444-555555555555"}"#,
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":529,"error":"overloaded_error"}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"terminal_reason":"other","result":"stopped","session_id":"11111111-2222-3333-4444-555555555555"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.overload, None);
+}
+
+#[test]
 fn a_synthetic_assistant_model_never_triggers_divergence_or_overwrites_served_model() {
     let (events, _) = parse_fixture("exhausted-overload-synthetic.jsonl");
     assert!(
@@ -3825,4 +3879,616 @@ async fn a_dropped_login_flow_still_cleans_up() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_shell_deadlines_follow_origin_and_non_shell_waits() {
+    assert_model_and_moved_shell_deadlines().await;
+    assert_mixed_and_agent_transition_deadlines();
+}
+
+async fn assert_model_and_moved_shell_deadlines() {
+    // Model-backgrounded Bash (run_in_background: true) arms a 5s deadline.
+    let bash_capture =
+        fs::read_to_string(common_turn::fixture_path("claude", "bgwait-bash.jsonl")).unwrap();
+    let mut parser = ClaudeParser::default();
+    for line in bash_capture.lines().take(11) {
+        parser.feed_line(line);
+    }
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    assert!(!parser.turn_over());
+    let due = parser.deadline().expect("model-bg shell arms 5s deadline");
+    assert_eq!(
+        due.saturating_duration_since(tokio::time::Instant::now()),
+        Duration::from_secs(5)
+    );
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(parser.on_deadline().is_empty());
+    assert!(parser.turn_over());
+    assert_eq!(parser.deadline(), None);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("done"));
+    assert_eq!(outcome.stopped_commands, Some(1));
+
+    // Engine-moved Bash (no run_in_background: true) arms a 600s deadline.
+    let moved_capture =
+        fs::read_to_string(common_turn::fixture_path("claude", "shell-moved.jsonl")).unwrap();
+    let mut parser = ClaudeParser::default();
+    for line in moved_capture.lines().take(11) {
+        parser.feed_line(line);
+    }
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    let due = parser
+        .deadline()
+        .expect("engine-moved shell arms 600s deadline");
+    assert_eq!(
+        due.saturating_duration_since(tokio::time::Instant::now()),
+        Duration::from_mins(10)
+    );
+    tokio::time::advance(Duration::from_secs(599)).await;
+    assert!(!parser.turn_over());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    parser.on_deadline();
+    assert!(parser.turn_over());
+    assert_eq!(Box::new(parser).finish().stopped_commands, Some(1));
+}
+
+fn assert_mixed_and_agent_transition_deadlines() {
+    // Mixed (one model-bg + one engine-moved) arms 600s and stops both.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"sleep 60","run_in_background":true}},{"type":"tool_use","id":"toolu_mv","name":"Bash","input":{"command":"sleep 60"}}]}}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t_bg","task_type":"local_bash"},{"task_id":"t_mv","task_type":"local_bash"}]}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"t_bg","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_bg"}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"t_mv","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_mv"}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg","content":"started"},{"type":"tool_result","tool_use_id":"toolu_mv","content":"moved"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"both open"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"both open","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let due = parser.deadline().expect("mixed shells arm 600s deadline");
+    assert_eq!(
+        due.saturating_duration_since(tokio::time::Instant::now()),
+        Duration::from_mins(10)
+    );
+    parser.on_deadline();
+    assert_eq!(Box::new(parser).finish().stopped_commands, Some(2));
+
+    // Pre-result live local_agent paired with a model-bg shell arms no
+    // deadline; once the agent finishes leaving only the shell, wait state
+    // and the 5s deadline hold off until the completed result frame arrives.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}},{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"sleep 60","run_in_background":true}}]}}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent"},{"task_id":"sh-1","task_type":"local_bash"}]}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1"}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"sh-1","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_bg"}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"},{"type":"tool_result","tool_use_id":"toolu_bg","content":"started"}]}}"#,
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"waiting"}]}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    assert_eq!(parser.deadline(), None);
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"ag-1","tool_use_id":"toolu_a1","status":"completed","summary":"done"}"#,
+    );
+    parser.feed_line(
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"sh-1","task_type":"local_bash"}]}"#,
+    );
+    assert_eq!(parser.deadline(), None);
+    assert!(!parser.background_wait());
+    assert!(!parser.answer_waiting());
+    parser.feed_line(
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"waiting","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    );
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    let due = parser
+        .deadline()
+        .expect("remaining model-bg shell arms 5s deadline after result");
+    assert_eq!(
+        due.saturating_duration_since(tokio::time::Instant::now()),
+        Duration::from_secs(5)
+    );
+
+    // All tasks ending before the deadline clears deadline and background_wait;
+    // a subsequent wake clears answer_waiting and outcome.end until the next result.
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"sh-1","tool_use_id":"toolu_bg","status":"completed","summary":"done"}"#,
+    );
+    parser.feed_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#);
+    assert_eq!(parser.deadline(), None);
+    assert!(!parser.background_wait());
+    parser.feed_line(
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    );
+    assert!(!parser.answer_waiting());
+    assert_eq!(Box::new(parser).finish().end, None);
+
+    // Real bgwait-agent.jsonl: at line 10 (assistant "done", before result),
+    // background_wait and answer_waiting are both true with no shell deadline.
+    let agent_capture =
+        fs::read_to_string(common_turn::fixture_path("claude", "bgwait-agent.jsonl")).unwrap();
+    let mut parser = ClaudeParser::default();
+    for line in agent_capture.lines().take(10) {
+        parser.feed_line(line);
+    }
+    assert!(
+        parser.background_wait(),
+        "bgwait-agent line 10 must suspend stall timer before result"
+    );
+    assert!(
+        parser.answer_waiting(),
+        "bgwait-agent line 10 must mark root answer waiting before result"
+    );
+    assert_eq!(parser.deadline(), None);
+    for line in agent_capture.lines().skip(10) {
+        parser.feed_line(line);
+    }
+    let agent_outcome = Box::new(parser).finish();
+    assert_eq!(agent_outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(agent_outcome.final_text.as_deref(), Some("done"));
+
+    // Full sanitized capture bgwait-bash.jsonl replays cleanly.
+    let (_, bash_outcome) = parse_fixture("bgwait-bash.jsonl");
+    assert_eq!(bash_outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(bash_outcome.final_text.as_deref(), Some("noted"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_counts_live_background_shells_before_deadline() {
+    // Engine-moved 600 s bash finished early (for example at turn_max_s)
+    // without on_deadline() still reports the live shell count.
+    let moved_capture =
+        fs::read_to_string(common_turn::fixture_path("claude", "shell-moved.jsonl")).unwrap();
+    let mut parser = ClaudeParser::default();
+    for line in moved_capture.lines().take(11) {
+        parser.feed_line(line);
+    }
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    assert!(parser.deadline().is_some());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.stopped_commands, Some(1));
+
+    // A pre-result live local_agent paired with two local_bash tasks arms no
+    // deadline, keeps the root answer, and finish() counts only the shells.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent"},{"task_id":"sh-1","task_type":"local_bash"},{"task_id":"sh-2","task_type":"local_bash"}]}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"waiting"}]}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    assert_eq!(parser.deadline(), None);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.final_text.as_deref(), Some("waiting"));
+    assert_eq!(outcome.stopped_commands, Some(2));
+
+    // Only a pre-result live local_agent leaves stopped_commands as None.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent"}]}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"waiting"}]}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.final_text.as_deref(), Some("waiting"));
+    assert_eq!(outcome.stopped_commands, None);
+
+    // Mid-wake EOF clears post_result and outcome.end, so stopped_commands stays None.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"sh-1","task_type":"local_bash"}]}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"waiting","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, None);
+    assert_eq!(outcome.stopped_commands, None);
+}
+
+#[test]
+fn workflow_waits_pre_result_and_foreground_agents_stay_out_of_live_tasks() {
+    // local_workflow omits is_backgrounded on task_started and waits before result.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"Workflow","input":{"script":"return 1"}}]}}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"wf-1","task_type":"local_workflow","description":"probe"}]}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"wf-1","task_type":"local_workflow","workflow_name":"probe-flow","tool_use_id":"toolu_w1","description":"probe"}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_w1","content":"launched"}]}}"#,
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"done"}]}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    assert_eq!(parser.deadline(), None);
+
+    // Trailing end_turn message_delta, message_stop, and ping keep root_answered.
+    for line in [
+        r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+        r#"{"type":"stream_event","event":{"type":"ping"}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+
+    // A non-end_turn message_delta or new message_start clears the wait state.
+    parser.feed_line(
+        r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"}}}"#,
+    );
+    assert!(!parser.background_wait());
+    assert!(!parser.answer_waiting());
+
+    // Foreground Agent (is_backgrounded: false) is not inserted into live_tasks,
+    // so aborting it without task_notification never leaves a stuck background wait.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_fg","name":"Agent","input":{"description":"fg","run_in_background":false}}]}}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"fg-1","task_type":"local_agent","is_backgrounded":false,"tool_use_id":"toolu_fg","description":"fg"}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fg","is_error":true,"content":"aborted"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"fg failed"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"fg failed","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    assert!(!parser.background_wait());
+}
+
+#[test]
+fn local_command_synthetic_assistant_emits_no_failure_log() {
+    let mut parser = ClaudeParser::default();
+    let mut events = Vec::new();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"<synthetic>","role":"assistant","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},"content":[{"type":"text","text":"Error: No messages to compact"}]},"parent_tool_use_id":null,"local_command_source":"<local-command-stderr>Error: No messages to compact</local-command-stderr>","session_id":"01a2ab20-0000-7000-8000-000000000001","local_command_run":{"command":"compact","args":""},"local_command_outcome":{"kind":"failed"}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":0,"result":"Error: No messages to compact","local_command":"compact","session_id":"01a2ab20-0000-7000-8000-000000000001","total_cost_usd":0,"modelUsage":{}}"#,
+    ] {
+        events.extend(parser.feed_line(line));
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Log(log) if log.level == "error")),
+        "local_command_run synthetic frame must not emit an error log: {events:?}"
+    );
+    assert!(diverged(&events).is_empty(), "{events:?}");
+    assert_eq!(parser.occupancy(), None);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        outcome.final_text.as_deref(),
+        Some("Error: No messages to compact")
+    );
+}
+
+#[test]
+fn synthetic_and_retry_signals_stay_consistent_across_status_less_results() {
+    // Direct 529 synthetic assistant without api_retry preserves overload
+    // across a status-less api_error result.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","is_api_error_message":true,"api_error_status":529,"message":{"id":"m1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"terminal_reason":"api_error","result":"API Error: 529 overloaded","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert!(outcome.overload.is_some());
+    assert_eq!(outcome.rate_limit, None);
+
+    // Direct 429 synthetic assistant without api_retry preserves rate_limit
+    // across a status-less api_error result.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","is_api_error_message":true,"api_error_status":429,"message":{"id":"m1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 429 rate_limit"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"terminal_reason":"api_error","result":"API Error: 429 rate_limit","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert!(outcome.rate_limit.is_some());
+    assert_eq!(outcome.overload, None);
+
+    // result with api_error: "overloaded" sets overload without api_error_status.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error":"overloaded","result":"overloaded","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert!(outcome.overload.is_some());
+    assert_eq!(outcome.rate_limit, None);
+
+    // Explicit non-429/529 error_status on api_retry ignores substring hits in error text.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":500,"error":"server error req_42900_52900"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.rate_limit, None);
+    assert_eq!(outcome.overload, None);
+
+    // A rejected rate_limit_event followed by a 529 api_retry never leaves both
+    // rate_limit and overload set at the same time.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1783242000,"rateLimitType":"five_hour"}}"#,
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":529,"error":"overloaded"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert!(outcome.rate_limit.is_some());
+    assert_eq!(outcome.overload, None);
+
+    // A synthetic 529 after a rejected rate_limit_event clears rejected_rate_limit
+    // so a subsequent non-overload result does not leave a stale rate_limit.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1783242000,"rateLimitType":"five_hour"}}"#,
+        r#"{"type":"assistant","is_api_error_message":true,"api_error_status":529,"message":{"id":"m1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 529 overloaded"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"api_error_status":500,"result":"API Error: 500 server","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.rate_limit, None);
+    assert_eq!(outcome.overload, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn downgrading_shell_deadline_clamps_to_existing_budget() {
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"sleep 900","run_in_background":true}},{"type":"tool_use","id":"toolu_mv","name":"Bash","input":{"command":"sleep 900"}}]}}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t_bg","task_type":"local_bash"},{"task_id":"t_mv","task_type":"local_bash"}]}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"t_bg","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_bg"}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"t_mv","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_mv"}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg","content":"started"},{"type":"tool_result","tool_use_id":"toolu_mv","content":"moved"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"both open"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"both open","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let initial_due = parser.deadline().expect("mixed shells arm 600s deadline");
+    assert_eq!(
+        initial_due.saturating_duration_since(tokio::time::Instant::now()),
+        Duration::from_mins(10)
+    );
+
+    // At T = 598s, the engine-moved shell exits without waking; downgrading to
+    // the model-bg shell keeps the 600s cap (2s left, never 5s).
+    tokio::time::advance(Duration::from_secs(598)).await;
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"t_mv","tool_use_id":"toolu_mv","status":"stopped","summary":"killed"}"#,
+    );
+    parser.feed_line(
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t_bg","task_type":"local_bash"}]}"#,
+    );
+    let downgraded_due = parser
+        .deadline()
+        .expect("remaining model-bg shell keeps deadline");
+    assert_eq!(
+        downgraded_due, initial_due,
+        "downgrading deadline must clamp to the 600s cap"
+    );
+
+    // Early downgrade at T = 10s still shortens to 5s from now (T = 15s).
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"sleep 900","run_in_background":true}},{"type":"tool_use","id":"toolu_mv","name":"Bash","input":{"command":"sleep 900"}}]}}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t_bg","task_type":"local_bash"},{"task_id":"t_mv","task_type":"local_bash"}]}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"t_bg","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_bg"}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"t_mv","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_mv"}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg","content":"started"},{"type":"tool_result","tool_use_id":"toolu_mv","content":"moved"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"both open"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"both open","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    tokio::time::advance(Duration::from_secs(10)).await;
+    parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"t_mv","tool_use_id":"toolu_mv","status":"stopped","summary":"killed"}"#,
+    );
+    parser.feed_line(
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t_bg","task_type":"local_bash"}]}"#,
+    );
+    let shortened_due = parser.deadline().expect("early downgrade shortens to 5s");
+    assert_eq!(
+        shortened_due.saturating_duration_since(tokio::time::Instant::now()),
+        Duration::from_secs(5)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pre_result_text_with_live_local_bash_does_not_arm_wait_or_deadline() {
+    let lines = [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_bg","name":"Bash","input":{"command":"sleep 60","run_in_background":true}}]}}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"sh-1","task_type":"local_bash"}]}"#,
+        r#"{"type":"system","subtype":"task_started","task_id":"sh-1","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_bg"}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_bg","content":"started"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"Checking logs next."}]}}"#,
+    ];
+    let mut parser = ClaudeParser::default();
+    for line in lines {
+        parser.feed_line(line);
+    }
+    assert!(!parser.answer_waiting());
+    assert!(!parser.background_wait());
+    assert_eq!(parser.deadline(), None);
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(parser.on_deadline().is_empty());
+    assert!(!parser.turn_over());
+
+    // Once the completed result arrives, the 5s model-bg shell deadline arms.
+    parser.feed_line(
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"Checking logs next.","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    );
+    assert!(parser.answer_waiting());
+    assert!(parser.background_wait());
+    let due = parser
+        .deadline()
+        .expect("model-bg shell arms 5s deadline after result");
+    assert_eq!(
+        due.saturating_duration_since(tokio::time::Instant::now()),
+        Duration::from_secs(5)
+    );
+
+    // Finishing before result never reports stopped_commands.
+    let mut unfinished = ClaudeParser::default();
+    for line in lines {
+        unfinished.feed_line(line);
+    }
+    assert_eq!(Box::new(unfinished).finish().stopped_commands, None);
+}
+
+#[test]
+fn non_rate_limit_synthetic_and_connection_failed_result_clear_pending_retry() {
+    // api_retry(429) followed by proxy403 synthetic error and connection_failed
+    // result clears rate_limit and overload.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":2,"retry_delay_ms":500,"error_status":429,"error":"rate_limit"}"#,
+        r#"{"type":"assistant","is_api_error_message":true,"error":"server_error","api_error":"connection_failed","message":{"id":"m1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL)"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"terminal_reason":"api_error","api_error_status":null,"api_error":"connection_failed","result":"API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL)","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.rate_limit, None);
+    assert_eq!(outcome.overload, None);
+
+    // Same sequence starting from api_retry(529).
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":2,"retry_delay_ms":500,"error_status":529,"error":"overloaded"}"#,
+        r#"{"type":"assistant","is_api_error_message":true,"error":"server_error","api_error":"connection_failed","message":{"id":"m1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL)"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"terminal_reason":"api_error","api_error_status":null,"api_error":"connection_failed","result":"API Error: Couldn't connect through your proxy (ERR_PROXY_TUNNEL)","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.rate_limit, None);
+    assert_eq!(outcome.overload, None);
+
+    // Without an intervening synthetic assistant, a status-less result carrying
+    // an unrelated api_error still refuses the retry fallback.
+    for (status, retry_err) in [(429, "rate_limit"), (529, "overloaded")] {
+        let mut parser = ClaudeParser::default();
+        for line in [
+            r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#.to_owned(),
+            format!(
+                r#"{{"type":"system","subtype":"api_retry","attempt":1,"error_status":{status},"error":"{retry_err}"}}"#
+            ),
+            r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"terminal_reason":"api_error","api_error_status":null,"api_error":"connection_failed","result":"API Error: connection failed","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#.to_owned(),
+        ] {
+            parser.feed_line(&line);
+        }
+        let outcome = Box::new(parser).finish();
+        assert_eq!(outcome.rate_limit, None, "status {status}");
+        assert_eq!(outcome.overload, None, "status {status}");
+    }
+
+    // EOF after a non-429/529 synthetic error clears transient retry state.
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-sonnet-5-5","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":429,"error":"rate_limit"}"#,
+        r#"{"type":"assistant","is_api_error_message":true,"api_error_status":500,"api_error_type":"api_error","error":"server_error","message":{"id":"m1","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 500 server error"}]}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.rate_limit, None);
+    assert_eq!(outcome.overload, None);
+}
+
+#[test]
+fn failed_non_native_task_update_scrubs_summary() {
+    let mut parser = ClaudeParser::default();
+    parser.feed_line(
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+    );
+    let events = parser.feed_line(
+        r#"{"type":"system","subtype":"task_notification","task_id":"sh-9","status":"failed","summary":"API Error: 500 <html><body>raw-body-sentinel sk-ant-api03-secret0123456789abcdef</body></html>"}"#,
+    );
+    let [Event::TaskUpdate(update)] = events.as_slice() else {
+        panic!("expected TaskUpdate event, got {events:?}");
+    };
+    assert_eq!(update.phase, TaskPhase::Finished);
+    let summary = update.summary.as_deref().unwrap_or("");
+    assert!(
+        !summary.contains("raw-body-sentinel"),
+        "leaked body: {summary}"
+    );
+    assert!(
+        !summary.contains("sk-ant-api03-secret0123456789abcdef"),
+        "leaked token: {summary}"
+    );
+    assert_eq!(summary, "API Error: 500");
+}
+
+#[test]
+fn synthetic_error_clears_root_answered_while_background_agent_live() {
+    let mut parser = ClaudeParser::default();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#,
+        r#"{"type":"assistant","message":{"id":"m0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#,
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent"}]}"#,
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"waiting"}]}}"#,
+    ] {
+        parser.feed_line(line);
+    }
+    assert!(parser.answer_waiting());
+    assert!(parser.background_wait());
+    parser.feed_line(
+        r#"{"type":"assistant","is_api_error_message":true,"api_error_status":500,"error":"server_error","message":{"id":"m2","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 500 server error"}]}}"#,
+    );
+    assert!(!parser.answer_waiting());
+    assert!(!parser.background_wait());
 }

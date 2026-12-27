@@ -3003,7 +3003,9 @@ async fn run_turn(job: TurnJob) {
         }
     };
     let answered = parser.answer_waiting();
-    let exit = if matches!(stop, Stop::Eof | Stop::Over) {
+    let exit = if matches!(stop, Stop::Eof)
+        || (matches!(stop, Stop::Over) && !parser.terminate_on_over())
+    {
         let Some(exit) = wait_for_exit(process.as_mut(), &token).await else {
             end_cancelled(
                 parser,

@@ -19,7 +19,7 @@
 //! confirms it; the parser re-harvests the id from every streamed message
 //! that carries one, which is the authoritative source.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use ctx_engine::{
@@ -36,10 +37,11 @@ use ctx_engine::{
     LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo,
     NativeEnd, NativeOp, OverloadSignal, PermissionHook, Profile, ProfileAuth, RateLimitSignal,
     Sandbox, SessionFile, SettingsFile, ShadowEntry, SilenceDeadline, SteerAdvert, SteerClass,
-    SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    credentials_fresh, credentials_mtime, degraded, error_message, failed, line_echoes_value,
-    nonempty, now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
-    rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
+    SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
+    UNRECOGNIZED_OUTPUT, UsageInfo, credentials_fresh, credentials_mtime, degraded, error_message,
+    failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
+    uuid_v4,
 };
 use ctx_image::cache::CLAUDE_PIN;
 use ctx_image::config::EngineSettingsConfig;
@@ -50,6 +52,7 @@ use ctx_wire::wire::{
     Log, TaskPhase, TaskUpdate, TaskUsage, ToolDenied, ToolFinished, ToolStarted, error_chain,
 };
 
+use crate::codex_text;
 use crate::helpers::turn_usage;
 
 pub const ENGINE_ID: &str = "claude";
@@ -1456,7 +1459,7 @@ async fn login_exec(
     }
     let mut message = format!("claude login failed (exit {code})");
     if let Some(line) = outcome.last_line {
-        let _ = write!(message, ": {line}");
+        let _ = write!(message, ": {}", scrub_claude_text(&line));
     }
     Err(failed(message))
 }
@@ -1466,6 +1469,7 @@ async fn login_exec(
 /// deadline fired while the engine owed output. The unsettled ends
 /// carry whether a code was submitted; the caller pairs that with
 /// artifact freshness to judge them.
+#[derive(Debug)]
 enum LoginIoEnd {
     Process {
         outcome: LoginIoOutcome,
@@ -1688,6 +1692,43 @@ struct OauthExpiry {
     rate_limit_tier: Option<String>,
 }
 
+/// How long a turn waits after a completed answer when only shell commands
+/// the model started with `run_in_background: true` remain open.
+const MODEL_BG_SHELL_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a turn waits after a completed answer when remaining shell
+/// commands include any engine-moved or unknown-origin task.
+const MOVED_BG_SHELL_WAIT: Duration = Duration::from_mins(10);
+
+/// Maximum characters kept in a scrubbed error text.
+const ERROR_TEXT_MAX: usize = 500;
+
+/// Placeholder `codex_text::shown` returns for a body carrying no error message.
+const UNREADABLE_BODY: &str = "the provider's answer holds no error message";
+
+/// Parser deadline kind while waiting post-`result` on `local_bash` tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BgWaitKind {
+    /// Only `Bash` calls started with `run_in_background: true` remain (5 s).
+    ModelBackground,
+    /// At least one engine-moved or unknown-origin `local_bash` task remains (600 s).
+    EngineMoved,
+}
+
+/// Active post-`result` deadline waiting on live `local_bash` tasks.
+#[derive(Debug, Clone, Copy)]
+struct BgDeadline {
+    at: Instant,
+    kind: BgWaitKind,
+}
+
+/// Cause of the turn's most recent `system/api_retry` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingRetry {
+    RateLimited,
+    Overloaded,
+}
+
 /// The claude stream-json normalizer; one per turn.
 ///
 /// Text deltas are emitted as non-final [`Event::AgentText`] frames as
@@ -1709,6 +1750,24 @@ pub struct ClaudeParser {
     /// The `command` input of every `Bash` call seen this turn, keyed by
     /// tool use id, for the denial record that may name the call later.
     shell_commands: HashMap<String, String>,
+    /// Tool use ids of `Bash` calls started with `input.run_in_background == true`.
+    bg_bash_calls: HashSet<String>,
+    /// Background task ids known to belong to a model-backgrounded `Bash` call.
+    model_bg_tasks: HashSet<String>,
+    /// Currently live background tasks: task id to `task_type`.
+    live_tasks: HashMap<String, String>,
+    /// Root tool calls opened by `assistant` frames and not yet closed by a
+    /// matching `user` `tool_result`.
+    open_root_tools: HashSet<String>,
+    /// True after a non-synthetic root `assistant` frame emitted text with no
+    /// `tool_use` blocks, until a wake or new-activity frame starts a new step.
+    root_answered: bool,
+    /// True after a completed `result` until a wake frame starts a new round.
+    post_result: bool,
+    /// Parser deadline armed when only `local_bash` tasks remain after an answer.
+    bg_deadline: Option<BgDeadline>,
+    /// True once `on_deadline` declared the turn over.
+    turn_over: bool,
     /// The spawning call of every task backing a still-open native node:
     /// tool use id to task id, the node's key.
     task_calls: HashMap<String, String>,
@@ -1755,9 +1814,17 @@ pub struct ClaudeParser {
     /// Whether a `system/init` line arrived this turn; a resume of a
     /// missing conversation fails before the CLI emits one.
     saw_init: bool,
-    /// Whether the turn's most recent `system/api_retry` retried an
-    /// overloaded API; a failed `result` without a status reads it.
-    retry_overloaded: bool,
+    /// Whether an authoritative `rate_limit_event` with `status: "rejected"`
+    /// arrived this turn.
+    rejected_rate_limit: bool,
+    /// Cause of the turn's most recent `system/api_retry` when it retried a
+    /// rate limit or an overloaded API; a failed `result` without a status
+    /// reads it.
+    pending_retry: Option<PendingRetry>,
+    /// Whether a turn-failure log event has already been emitted for the
+    /// current round, preventing duplicate logs across synthetic assistant
+    /// and `result` frames.
+    error_logged: bool,
 }
 
 /// What kind of native node a task backs.
@@ -1789,7 +1856,7 @@ struct SidechainState {
 impl TurnParser for ClaudeParser {
     fn feed_line(&mut self, line: &str) -> Vec<Event> {
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
-            return vec![degraded(line)];
+            return fit_claude_events(vec![degraded(line)]);
         };
         // A running tool's elapsed-time heartbeat. It can carry the tool's
         // own id as `parent_tool_use_id`, so it is matched before the
@@ -1802,10 +1869,10 @@ impl TurnParser for ClaudeParser {
         // parent's conversation, so it feeds neither the text events nor
         // the occupancy gauge.
         if let Some(tag) = record.get("parent_tool_use_id").filter(|id| !id.is_null()) {
-            return self.on_tagged(&record, tag.as_str(), line);
+            return fit_claude_events(self.on_tagged(&record, tag.as_str(), line));
         }
         self.harvest_session(&record);
-        match record.get("type").and_then(Value::as_str) {
+        let events = match record.get("type").and_then(Value::as_str) {
             Some("system") => self.on_system(&record, line),
             Some("stream_event") => self.on_stream_event(&record, line),
             Some("assistant") => self.on_assistant(&record),
@@ -1817,12 +1884,19 @@ impl TurnParser for ClaudeParser {
                     return Vec::new();
                 }
                 self.harvest_workflow_run(&record);
-                on_user(&record, &self.tools_started)
+                self.harvest_background_bash_result(&record);
+                self.close_root_tools(&record);
+                let events = on_user(&record, &self.tools_started);
+                if !events.is_empty() {
+                    self.on_wake_frame();
+                }
+                events
             }
             Some("result") => self.on_result(&record),
             Some("rate_limit_event") => self.on_rate_limit(&record),
             _ => vec![degraded(line)],
-        }
+        };
+        fit_claude_events(events)
     }
 
     fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
@@ -1836,26 +1910,42 @@ impl TurnParser for ClaudeParser {
             state.dead = true;
             return Vec::new();
         };
-        match record.get("type").and_then(Value::as_str) {
+        let events = match record.get("type").and_then(Value::as_str) {
             Some("assistant") => {
-                let Some(content) = record
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_array)
-                else {
-                    return Vec::new();
-                };
-                assistant_events(
-                    content,
-                    &tool_display_names(&record),
-                    &mut state.tools_started,
-                )
+                if is_synthetic_api_error(&record) {
+                    let text = assistant_text(&record);
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Event::Log(Log {
+                            level: "error".to_owned(),
+                            message: format!("claude subagent error: {trimmed}"),
+                        })]
+                    }
+                } else if is_synthetic_assistant(&record) {
+                    Vec::new()
+                } else {
+                    let Some(content) = record
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    else {
+                        return Vec::new();
+                    };
+                    assistant_events(
+                        content,
+                        &tool_display_names(&record),
+                        &mut state.tools_started,
+                    )
+                }
             }
             Some("user") => sidechain_user_events(&record, &state.tools_started),
             // Attachment lines are raw-log-only, and any other line
             // shape puts nothing typed on the stream.
             _ => Vec::new(),
-        }
+        };
+        fit_claude_events(events)
     }
 
     fn engine_session(&self) -> Option<String> {
@@ -1870,20 +1960,205 @@ impl TurnParser for ClaudeParser {
         self.runtime_window
     }
 
+    fn deadline(&self) -> Option<Instant> {
+        self.bg_deadline.map(|deadline| deadline.at)
+    }
+
+    fn on_deadline(&mut self) -> Vec<Event> {
+        if self.bg_deadline.take().is_none() {
+            return Vec::new();
+        }
+        self.turn_over = true;
+        self.outcome.stopped_commands = Some(self.live_shell_count());
+        Vec::new()
+    }
+
+    fn background_wait(&self) -> bool {
+        self.waiting_on_bg()
+    }
+
+    fn answer_waiting(&self) -> bool {
+        (self.post_result && self.outcome.end == Some(TurnEnd::Completed)) || self.waiting_on_bg()
+    }
+
+    fn turn_over(&self) -> bool {
+        self.turn_over
+    }
+
+    fn terminate_on_over(&self) -> bool {
+        self.turn_over
+    }
+
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
         std::mem::take(&mut self.native_ops)
+            .into_iter()
+            .map(fit_claude_op)
+            .collect()
     }
 
     fn take_compactions(&mut self) -> Vec<Compaction> {
         std::mem::take(&mut self.compactions)
     }
 
-    fn finish(self: Box<Self>) -> TurnOutcome {
-        self.outcome
+    fn finish(mut self: Box<Self>) -> TurnOutcome {
+        if self.answer_waiting() && self.outcome.stopped_commands.is_none() {
+            let shells = self.live_shell_count();
+            if shells > 0 {
+                self.outcome.stopped_commands = Some(shells);
+            }
+        }
+        fit_claude_outcome(self.outcome)
     }
 }
 
 impl ClaudeParser {
+    /// True while any non-shell background task (such as `local_agent` or
+    /// `local_workflow`) is live.
+    fn has_live_non_shell_task(&self) -> bool {
+        self.live_tasks
+            .values()
+            .any(|kind| kind.as_str() != "local_bash")
+    }
+
+    /// True while background tasks are live and the root has produced a
+    /// complete answer, either via a completed `result` (shell waits) or via
+    /// a root text reply with no open root tool calls while a non-shell task
+    /// is live (subagent and workflow waits, where claude withholds `result`
+    /// until background work ends).
+    fn waiting_on_bg(&self) -> bool {
+        !self.live_tasks.is_empty()
+            && ((self.post_result && self.outcome.end == Some(TurnEnd::Completed))
+                || (self.root_answered
+                    && self.open_root_tools.is_empty()
+                    && self.has_live_non_shell_task()
+                    && !matches!(
+                        self.outcome.end,
+                        Some(TurnEnd::Failed | TurnEnd::Interrupted)
+                    )))
+    }
+
+    /// Removes tool ids closed by `tool_result` blocks in a root `user` frame.
+    fn close_root_tools(&mut self, record: &Map<String, Value>) {
+        let Some(content) = record
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        for block in content {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
+            {
+                self.open_root_tools.remove(id);
+            }
+        }
+    }
+
+    /// Count of currently live `local_bash` background tasks.
+    fn live_shell_count(&self) -> u32 {
+        let shells = self
+            .live_tasks
+            .values()
+            .filter(|kind| kind.as_str() == "local_bash")
+            .count();
+        u32::try_from(shells).unwrap_or(u32::MAX)
+    }
+
+    /// Clears answer-wait state when a wake turn or new model/tool activity
+    /// begins. Still-live background tasks stay tracked for the next answer.
+    fn on_wake_frame(&mut self) {
+        if self.post_result || self.root_answered {
+            self.post_result = false;
+            self.root_answered = false;
+            self.bg_deadline = None;
+            self.turn_over = false;
+            self.outcome.end = None;
+            self.outcome.stopped_commands = None;
+        }
+    }
+
+    /// Recomputes the background-shell deadline from `live_tasks`.
+    /// Only arms after a completed `result` when all live tasks are
+    /// `local_bash`: 5 s if all were started with `Bash`
+    /// `run_in_background: true`, else 600 s. Downgrading from an existing
+    /// deadline clamps to it so the wait never exceeds 600 s from the last
+    /// answer.
+    fn sync_bg_wait(&mut self) {
+        if !self.post_result
+            || self.outcome.end != Some(TurnEnd::Completed)
+            || self.live_tasks.is_empty()
+            || self.has_live_non_shell_task()
+        {
+            self.bg_deadline = None;
+            return;
+        }
+        let kind = if self
+            .live_tasks
+            .keys()
+            .all(|id| self.model_bg_tasks.contains(id))
+        {
+            BgWaitKind::ModelBackground
+        } else {
+            BgWaitKind::EngineMoved
+        };
+        if self
+            .bg_deadline
+            .is_some_and(|deadline| deadline.kind == kind)
+        {
+            return;
+        }
+        let wait = match kind {
+            BgWaitKind::ModelBackground => MODEL_BG_SHELL_WAIT,
+            BgWaitKind::EngineMoved => MOVED_BG_SHELL_WAIT,
+        };
+        let candidate = Instant::now() + wait;
+        let at = match self.bg_deadline {
+            Some(existing) if kind == BgWaitKind::ModelBackground => existing.at.min(candidate),
+            _ => candidate,
+        };
+        self.bg_deadline = Some(BgDeadline { at, kind });
+    }
+
+    /// Clears transient retry-derived rate-limit and overload signals once
+    /// real model progress arrives, preserving an authoritative rejected
+    /// `rate_limit_event`.
+    fn clear_pending_retry_signals(&mut self) {
+        self.pending_retry = None;
+        self.outcome.overload = None;
+        if !self.rejected_rate_limit {
+            self.outcome.rate_limit = None;
+        }
+    }
+
+    /// Links `tool_use_result.backgroundTaskId` back to a model-backgrounded
+    /// `Bash` call when its `tool_result` block names one.
+    fn harvest_background_bash_result(&mut self, record: &Map<String, Value>) {
+        let Some(task_id) = record
+            .get("tool_use_result")
+            .and_then(|res| res.get("backgroundTaskId"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let from_model_bg = record
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block.get("type").and_then(Value::as_str) == Some("tool_result")
+                        && block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| self.bg_bash_calls.contains(id))
+                })
+            });
+        if from_model_bg {
+            self.model_bg_tasks.insert(task_id.to_owned());
+        }
+    }
+
     /// Records a workflow launch's run id from the user line carrying
     /// its `tool_result`: the structured `tool_use_result` names the
     /// workflow task and the `wf_<run>` directory its children's
@@ -1913,7 +2188,9 @@ impl ClaudeParser {
     }
 
     fn on_init(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        self.on_wake_frame();
         self.saw_init = true;
+        self.error_logged = false;
         let model = record.get("model").and_then(Value::as_str).unwrap_or("?");
         // `init.model` is the requested id, not the serving one:
         // it does not flip on a provider swap, so it anchors the
@@ -1969,56 +2246,93 @@ impl ClaudeParser {
         events
     }
 
-    fn on_system(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
-        match record.get("subtype").and_then(Value::as_str) {
-            Some("init") => self.on_init(record),
-            Some("api_retry") => {
-                let attempt = record
-                    .get("attempt")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
-                    .unwrap_or(1);
-                let error = record
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("api retry")
-                    .to_owned();
-                self.retry_overloaded = error == "overloaded";
-                // A retry driven by a rate limit flags the turn, so a turn
-                // that then fails goes to the rate-limit policy; retries
-                // for other transient errors stay engine-death material.
-                if is_rate_limit_text(&error) {
+    fn on_api_retry(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let attempt = record
+            .get("attempt")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(1);
+        let error_status = record.get("error_status").and_then(Value::as_u64);
+        let error = record
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("api retry")
+            .to_owned();
+        let retry = match error_status {
+            Some(429) => Some(PendingRetry::RateLimited),
+            Some(529) => Some(PendingRetry::Overloaded),
+            None if is_rate_limit_text(&error) => Some(PendingRetry::RateLimited),
+            None if is_overload_text(&error) => Some(PendingRetry::Overloaded),
+            Some(_) | None => None,
+        };
+        self.pending_retry = retry;
+        match retry {
+            Some(PendingRetry::RateLimited) => {
+                self.outcome.overload = None;
+                if !self.rejected_rate_limit {
                     self.outcome.rate_limit = Some(RateLimitSignal {
                         reset_unix: self.outcome.rate_limit.as_ref().and_then(|s| s.reset_unix),
                         detail: error.clone(),
                     });
                 }
-                let mut detail = error;
-                if let Some(delay) = record.get("retry_delay_ms").and_then(Value::as_u64) {
-                    let _ = write!(detail, " (retrying in {delay} ms)");
-                }
-                vec![Event::EngineRetrying(EngineAttempt {
-                    agent_id: String::new(),
-                    attempt,
-                    detail,
-                    retry_at: None,
-                })]
             }
+            Some(PendingRetry::Overloaded) => {
+                if !self.rejected_rate_limit {
+                    self.outcome.rate_limit = None;
+                    self.outcome.overload = Some(OverloadSignal {
+                        detail: error.clone(),
+                    });
+                }
+            }
+            None => {
+                self.outcome.overload = None;
+                if !self.rejected_rate_limit {
+                    self.outcome.rate_limit = None;
+                }
+            }
+        }
+        let mut detail = scrub_claude_text(&error);
+        if let Some(delay) = record.get("retry_delay_ms").and_then(Value::as_u64) {
+            let _ = write!(detail, " (retrying in {delay} ms)");
+        }
+        vec![Event::EngineRetrying(EngineAttempt {
+            agent_id: String::new(),
+            attempt,
+            detail,
+            retry_at: None,
+        })]
+    }
+
+    fn on_system(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        match record.get("subtype").and_then(Value::as_str) {
+            Some("init") => self.on_init(record),
+            Some("api_retry") => self.on_api_retry(record),
             Some("permission_denied") => match self.denial_event(record) {
                 Some(denied) => vec![denied],
                 None => vec![degraded(line)],
             },
-            // Request-cycle and thinking-budget telemetry, model fallback
-            // notices, and background-task bookkeeping; the raw log keeps
-            // the payloads. `model_refusal_fallback` and
-            // `model_refusal_no_fallback` join them so claude-shaped
+            Some("status") => {
+                if record
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| !status.is_empty())
+                {
+                    self.on_wake_frame();
+                }
+                Vec::new()
+            }
+            Some("background_tasks_changed") => {
+                self.on_background_tasks_changed(record);
+                Vec::new()
+            }
+            // Request-cycle and thinking-budget telemetry and model fallback
+            // notices; the raw log keeps the payloads. `model_refusal_fallback`
+            // and `model_refusal_no_fallback` join them so claude-shaped
             // refusal metadata never leaks onto an engine-agnostic core.
             // Any served model swap surfaces as `agent.model_diverged`
             // from the assistant stream.
             Some(
-                "status"
-                | "thinking_tokens"
-                | "background_tasks_changed"
+                "thinking_tokens"
                 | "model_fallback"
                 | "model_refusal_fallback"
                 | "model_refusal_no_fallback",
@@ -2117,12 +2431,31 @@ impl ClaudeParser {
     ) -> Vec<Event> {
         match record.get("type").and_then(Value::as_str) {
             Some("assistant") => {
+                if is_synthetic_api_error(record) {
+                    let text = assistant_text(record);
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        return Vec::new();
+                    }
+                    let event = Event::Log(Log {
+                        level: "error".to_owned(),
+                        message: format!("claude subagent error: {trimmed}"),
+                    });
+                    if let Some(key) = tag.and_then(|tag| self.task_calls.get(tag)) {
+                        self.native_ops.push(NativeOp::Events {
+                            key: key.clone(),
+                            events: vec![event],
+                        });
+                        return Vec::new();
+                    }
+                    return vec![event];
+                }
                 if let Some(content) = record
                     .get("message")
                     .and_then(|m| m.get("content"))
                     .and_then(Value::as_array)
                 {
-                    keep_shell_commands(content, &mut self.shell_commands);
+                    keep_shell_commands(content, &mut self.shell_commands, &mut self.bg_bash_calls);
                 }
             }
             Some("system")
@@ -2144,8 +2477,38 @@ impl ClaudeParser {
         vec![degraded(line)]
     }
 
+    fn on_background_tasks_changed(&mut self, record: &Map<String, Value>) {
+        let Some(tasks) = record.get("tasks").and_then(Value::as_array) else {
+            return;
+        };
+        let mut live = HashMap::with_capacity(tasks.len());
+        for entry in tasks {
+            let Some(task_id) = entry.get("task_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let task_type = entry
+                .get("task_type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            live.insert(task_id.to_owned(), task_type);
+        }
+        self.live_tasks = live;
+        self.model_bg_tasks
+            .retain(|id| self.live_tasks.contains_key(id));
+        self.sync_bg_wait();
+    }
+
     fn on_assistant(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        if is_synthetic_api_error(record) {
+            return self.on_synthetic_assistant(record);
+        }
+        if is_synthetic_assistant(record) {
+            return Vec::new();
+        }
         let message = record.get("message");
+        self.on_wake_frame();
+        self.clear_pending_retry_signals();
         // Every assistant snapshot's message.usage carries the three
         // input-side counters; their sum is the conversation's occupancy,
         // a whole-conversation snapshot where the latest wins.
@@ -2164,14 +2527,7 @@ impl ClaudeParser {
             self.occupancy = Some(tokens);
         }
         // The serving model rides every assistant snapshot's message.model.
-        // API-error turns emit `<synthetic>` as a placeholder id; ignore it
-        // so it neither overwrites the served model nor triggers a false
-        // `agent.model_diverged`.
-        if let Some(model) = message
-            .and_then(|m| m.get("model"))
-            .and_then(Value::as_str)
-            .filter(|model| *model != "<synthetic>")
-        {
+        if let Some(model) = message.and_then(|m| m.get("model")).and_then(Value::as_str) {
             self.served_model = Some(model.to_owned());
         }
         let content = message
@@ -2203,20 +2559,95 @@ impl ClaudeParser {
         }
         let mut events = self.divergence_event();
         if let Some(content) = content {
-            keep_shell_commands(content, &mut self.shell_commands);
+            keep_shell_commands(content, &mut self.shell_commands, &mut self.bg_bash_calls);
+            let mut has_tool_use = false;
+            for block in content {
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    has_tool_use = true;
+                    if let Some(id) = block.get("id").and_then(Value::as_str) {
+                        self.open_root_tools.insert(id.to_owned());
+                    }
+                }
+            }
             let normalized = assistant_events(
                 content,
                 &tool_display_names(record),
                 &mut self.tools_started,
             );
+            let mut has_text = false;
             for event in &normalized {
                 if let Event::AgentText(text) = event {
                     self.outcome.final_text = Some(text.text.clone());
+                    has_text = true;
                 }
+            }
+            if has_text && !has_tool_use {
+                self.root_answered = true;
+                self.sync_bg_wait();
             }
             events.extend(normalized);
         }
         events
+    }
+
+    /// Handles a `<synthetic>` / `is_api_error_message` assistant frame:
+    /// captures rate-limit or overload metadata and emits a single scrubbed
+    /// error log instead of treating provider errors as model text.
+    fn on_synthetic_assistant(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        self.root_answered = false;
+        let raw_text = assistant_text(record);
+        let status = record.get("api_error_status").and_then(Value::as_u64);
+        let error_type = record.get("api_error_type").and_then(Value::as_str);
+        let error_kind = record.get("error").and_then(Value::as_str);
+        let api_error = record.get("api_error").and_then(Value::as_str);
+        let trimmed = raw_text.trim();
+        if status == Some(529)
+            || error_type == Some("overloaded_error")
+            || error_kind == Some("overloaded")
+            || api_error == Some("overloaded")
+        {
+            self.pending_retry = Some(PendingRetry::Overloaded);
+            self.rejected_rate_limit = false;
+            self.outcome.rate_limit = None;
+            self.outcome.overload = Some(OverloadSignal {
+                detail: if trimmed.is_empty() {
+                    "overloaded".to_owned()
+                } else {
+                    trimmed.to_owned()
+                },
+            });
+        } else if status == Some(429)
+            || error_type == Some("rate_limit_error")
+            || error_kind == Some("rate_limit")
+            || matches!(api_error, Some("rate_limit" | "usage_limit_reached"))
+        {
+            self.pending_retry = Some(PendingRetry::RateLimited);
+            self.outcome.overload = None;
+            if !self.rejected_rate_limit {
+                self.outcome.rate_limit = Some(RateLimitSignal {
+                    reset_unix: self.outcome.rate_limit.as_ref().and_then(|s| s.reset_unix),
+                    detail: if trimmed.is_empty() {
+                        "rate_limit".to_owned()
+                    } else {
+                        trimmed.to_owned()
+                    },
+                });
+            }
+        } else if status.is_some()
+            || error_type.is_some()
+            || error_kind.is_some()
+            || record.get("api_error").is_some_and(|v| !v.is_null())
+        {
+            self.clear_pending_retry_signals();
+        }
+        if !trimmed.is_empty() && !self.error_logged {
+            self.error_logged = true;
+            return vec![Event::Log(Log {
+                level: "error".to_owned(),
+                message: format!("claude turn failed: {trimmed}"),
+            })];
+        }
+        Vec::new()
     }
 
     /// Emits `agent.model_diverged` once per turn, on the first assistant
@@ -2246,7 +2677,15 @@ impl ClaudeParser {
     }
 
     fn on_result(&mut self, record: &Map<String, Value>) -> Vec<Event> {
-        if let Some(text) = record.get("result").and_then(Value::as_str) {
+        let end = classify_result(record);
+        let is_error = record
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !is_error
+            && end == TurnEnd::Completed
+            && let Some(text) = record.get("result").and_then(Value::as_str)
+        {
             self.outcome.final_text = Some(text.to_owned());
         }
         let reported = result_usage(record);
@@ -2267,19 +2706,55 @@ impl ClaudeParser {
         }
         self.outcome.reported_totals = reported;
         events.extend(self.harvest_runtime_window(record));
-        self.outcome.end = Some(classify_result(record));
-        if is_overloaded_result(record, self.retry_overloaded) {
-            let detail = record
-                .get("result")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-                .unwrap_or("overloaded")
-                .to_owned();
-            self.outcome.rate_limit = None;
-            self.outcome.overload = Some(OverloadSignal { detail });
-        }
-        if !self.saw_init && is_lost_session(record) {
-            self.outcome.lost_session = true;
+        self.open_root_tools.clear();
+        self.outcome.end = Some(end);
+        if is_error || end != TurnEnd::Completed {
+            self.post_result = false;
+            self.root_answered = false;
+            self.bg_deadline = None;
+            let err_text = result_error_text(record);
+            if is_overloaded_result(record, self.pending_retry == Some(PendingRetry::Overloaded)) {
+                let detail = err_text.clone().unwrap_or_else(|| "overloaded".to_owned());
+                self.rejected_rate_limit = false;
+                self.outcome.rate_limit = None;
+                self.outcome.overload = Some(OverloadSignal { detail });
+            } else if is_rate_limit_result(
+                record,
+                self.pending_retry == Some(PendingRetry::RateLimited),
+            ) {
+                self.outcome.overload = None;
+                if !self.rejected_rate_limit {
+                    let detail = err_text.clone().unwrap_or_else(|| "rate_limit".to_owned());
+                    self.outcome.rate_limit = Some(RateLimitSignal {
+                        reset_unix: self.outcome.rate_limit.as_ref().and_then(|s| s.reset_unix),
+                        detail,
+                    });
+                }
+            } else {
+                self.outcome.overload = None;
+                if !self.rejected_rate_limit {
+                    self.outcome.rate_limit = None;
+                }
+            }
+            if !self.error_logged
+                && let Some(detail) = err_text
+            {
+                self.error_logged = true;
+                events.push(Event::Log(Log {
+                    level: "error".to_owned(),
+                    message: format!("claude turn failed: {detail}"),
+                }));
+            }
+            if !self.saw_init && is_lost_session(record) {
+                self.outcome.lost_session = true;
+                self.outcome.input_undelivered = true;
+            } else if !self.saw_init && is_pre_init_error(record) {
+                self.outcome.input_undelivered = true;
+            }
+        } else {
+            self.clear_pending_retry_signals();
+            self.post_result = true;
+            self.sync_bg_wait();
         }
         events
     }
@@ -2324,18 +2799,40 @@ impl ClaudeParser {
             return vec![degraded(line)];
         };
         match event.get("type").and_then(Value::as_str) {
-            Some("content_block_delta") => on_delta(event, line),
-            Some("message_start") => self.on_message_start(event),
-            // Block framing and message close carry no content of their own
-            // (the assistant snapshots that follow are the truth), and ping
-            // is the streaming API's empty keepalive.
-            Some(
-                "content_block_start"
-                | "content_block_stop"
-                | "message_delta"
-                | "message_stop"
-                | "ping",
-            ) => Vec::new(),
+            Some("content_block_delta") => {
+                self.on_wake_frame();
+                self.clear_pending_retry_signals();
+                on_delta(event, line)
+            }
+            Some("message_start") => {
+                self.on_wake_frame();
+                if event
+                    .get("message")
+                    .and_then(|m| m.get("model"))
+                    .and_then(Value::as_str)
+                    != Some("<synthetic>")
+                {
+                    self.clear_pending_retry_signals();
+                }
+                self.on_message_start(event)
+            }
+            Some("content_block_start") => {
+                self.on_wake_frame();
+                Vec::new()
+            }
+            Some("message_delta") => {
+                let stop_reason = event
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str);
+                if stop_reason != Some("end_turn") {
+                    self.on_wake_frame();
+                }
+                Vec::new()
+            }
+            // Block close, message close, and keepalive pings carry no new
+            // turn activity and preserve a pre-result wait answer.
+            Some("content_block_stop" | "message_stop" | "ping") => Vec::new(),
             _ => vec![degraded(line)],
         }
     }
@@ -2463,17 +2960,31 @@ fn tool_display_names(record: &Map<String, Value>) -> HashMap<&str, &str> {
         .collect()
 }
 
-fn keep_shell_commands(content: &[Value], commands: &mut HashMap<String, String>) {
+fn keep_shell_commands(
+    content: &[Value],
+    commands: &mut HashMap<String, String>,
+    bg_bash_calls: &mut HashSet<String>,
+) {
     for block in content {
         if block.get("type").and_then(Value::as_str) == Some("tool_use")
             && block.get("name").and_then(Value::as_str) == Some("Bash")
             && let Some(id) = block.get("id").and_then(Value::as_str)
-            && let Some(command) = block
+        {
+            if let Some(command) = block
                 .get("input")
                 .and_then(|input| input.get("command"))
                 .and_then(Value::as_str)
-        {
-            commands.insert(id.to_owned(), command.to_owned());
+            {
+                commands.insert(id.to_owned(), command.to_owned());
+            }
+            if block
+                .get("input")
+                .and_then(|input| input.get("run_in_background"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                bg_bash_calls.insert(id.to_owned());
+            }
         }
     }
 }
@@ -2630,7 +3141,20 @@ impl ClaudeParser {
         let Some(update) = task_payload(record, TaskPhase::Started) else {
             return vec![degraded(line)];
         };
-        let (name, transcript) = match record.get("task_type").and_then(Value::as_str) {
+        let task_type = record.get("task_type").and_then(Value::as_str);
+        if record.get("is_backgrounded").and_then(Value::as_bool) != Some(false) {
+            self.live_tasks
+                .insert(update.task_id.clone(), task_type.unwrap_or("").to_owned());
+            if update
+                .call_id
+                .as_deref()
+                .is_some_and(|id| self.bg_bash_calls.contains(id))
+            {
+                self.model_bg_tasks.insert(update.task_id.clone());
+            }
+            self.sync_bg_wait();
+        }
+        let (name, transcript) = match task_type {
             Some("local_agent") => {
                 self.native_tasks
                     .insert(update.task_id.clone(), NativeTask::Agent);
@@ -2691,6 +3215,14 @@ impl ClaudeParser {
         let Some(update) = task_payload(record, TaskPhase::Updated) else {
             return vec![degraded(line)];
         };
+        if matches!(
+            update.status.as_deref(),
+            Some("completed" | "failed" | "stopped" | "killed" | "cancelled" | "canceled")
+        ) {
+            self.live_tasks.remove(&update.task_id);
+            self.model_bg_tasks.remove(&update.task_id);
+            self.sync_bg_wait();
+        }
         if self.native_tasks.contains_key(&update.task_id) {
             self.native_ops.push(NativeOp::Update {
                 key: update.task_id.clone(),
@@ -2712,6 +3244,9 @@ impl ClaudeParser {
         let Some(update) = task_payload(record, TaskPhase::Finished) else {
             return vec![degraded(line)];
         };
+        self.live_tasks.remove(&update.task_id);
+        self.model_bg_tasks.remove(&update.task_id);
+        self.sync_bg_wait();
         if self.native_tasks.remove(&update.task_id).is_none() {
             return vec![Event::TaskUpdate(update)];
         }
@@ -2864,6 +3399,8 @@ impl ClaudeParser {
             let _ = write!(message, ", resets at {reset}");
         }
         if status == Some("rejected") {
+            self.rejected_rate_limit = true;
+            self.outcome.overload = None;
             self.outcome.rate_limit = Some(RateLimitSignal {
                 reset_unix,
                 detail: message.clone(),
@@ -2885,14 +3422,27 @@ fn is_rate_limit_text(error: &str) -> bool {
         || error.contains("usage limit")
 }
 
-/// How the `result` line ends the turn. Success is its own subtype; the
-/// rest is classified by curated error-text patterns, since the stream
-/// reports interruptions and cancellations through the same error
-/// subtypes as real failures.
+/// Whether an api error text describes a provider capacity overload.
+fn is_overload_text(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("overloaded") || error.contains("529")
+}
+
+/// How the `result` line ends the turn. Non-error success completes the
+/// turn; API errors fail; the rest is classified by curated error-text
+/// patterns, since the stream reports interruptions and cancellations
+/// through the same error subtypes as real failures.
 fn classify_result(record: &Map<String, Value>) -> TurnEnd {
     let subtype = record.get("subtype").and_then(Value::as_str).unwrap_or("");
-    if subtype == "success" {
+    let is_error = record
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if subtype == "success" && !is_error {
         return TurnEnd::Completed;
+    }
+    if record.get("terminal_reason").and_then(Value::as_str) == Some("api_error") {
+        return TurnEnd::Failed;
     }
     let mut errors = String::new();
     if let Some(list) = record.get("errors").and_then(Value::as_array) {
@@ -2919,19 +3469,122 @@ fn classify_result(record: &Map<String, Value>) -> TurnEnd {
     TurnEnd::Failed
 }
 
-/// Whether a `result` line ends the turn on an overloaded API once the
-/// CLI's own retries ran out: an `api_error` terminal error whose
-/// status is 529, or that carries no status after the turn's latest
-/// `system/api_retry` retried an overload.
-fn is_overloaded_result(record: &Map<String, Value>, retry_overloaded: bool) -> bool {
-    if record.get("is_error").and_then(Value::as_bool) != Some(true)
-        || record.get("terminal_reason").and_then(Value::as_str) != Some("api_error")
+/// The error text carried by a failed `result` line, from `result` or the
+/// first non-empty entry in `errors[]`.
+fn result_error_text(record: &Map<String, Value>) -> Option<String> {
+    if let Some(text) = record
+        .get("result")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
     {
+        return Some(text.to_owned());
+    }
+    record
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| {
+            errors
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|text| !text.trim().is_empty())
+        })
+        .map(str::to_owned)
+}
+
+/// Whether a `result` line ends the turn on a rate limit: status 429,
+/// `api_error_type` `rate_limit_error`, `api_error` `rate_limit` or
+/// `usage_limit_reached`, or an `api_error` without status, `api_error`,
+/// or `api_error_type` after a rate-limit `api_retry`.
+fn is_rate_limit_result(record: &Map<String, Value>, retry_rate_limited: bool) -> bool {
+    if record.get("is_error").and_then(Value::as_bool) != Some(true) {
         return false;
+    }
+    if record.get("api_error_type").and_then(Value::as_str) == Some("rate_limit_error")
+        || matches!(
+            record.get("api_error").and_then(Value::as_str),
+            Some("rate_limit" | "usage_limit_reached")
+        )
+    {
+        return true;
+    }
+    match record.get("api_error_status").and_then(Value::as_u64) {
+        Some(status) => status == 429,
+        None => {
+            record.get("terminal_reason").and_then(Value::as_str) == Some("api_error")
+                && record.get("api_error").is_none_or(Value::is_null)
+                && record.get("api_error_type").is_none_or(Value::is_null)
+                && retry_rate_limited
+        }
+    }
+}
+
+/// Concatenates the text blocks of an assistant message record.
+fn assistant_text(record: &Map<String, Value>) -> String {
+    record
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Whether an assistant record carries the `<synthetic>` model id.
+fn is_synthetic_assistant(record: &Map<String, Value>) -> bool {
+    record
+        .get("message")
+        .and_then(|m| m.get("model"))
+        .and_then(Value::as_str)
+        == Some("<synthetic>")
+}
+
+/// Whether an assistant record is a synthetic API error frame on either the
+/// parent stream (`is_api_error_message`) or a sidechain transcript
+/// (`isApiErrorMessage`).
+fn is_synthetic_api_error(record: &Map<String, Value>) -> bool {
+    if record.get("is_api_error_message").and_then(Value::as_bool) == Some(true)
+        || record.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if !is_synthetic_assistant(record) {
+        return false;
+    }
+    record.get("error").is_some()
+        || record.get("api_error_status").is_some()
+        || record.get("api_error_type").is_some()
+        || assistant_text(record)
+            .trim_start()
+            .starts_with("API Error:")
+}
+
+/// Whether a `result` line ends the turn on an overloaded API once the
+/// CLI's own retries ran out: status 529, `api_error_type`
+/// `overloaded_error`, `api_error` `overloaded`, or an `api_error` without
+/// status, `api_error`, or `api_error_type` after an overload `api_retry`.
+fn is_overloaded_result(record: &Map<String, Value>, retry_overloaded: bool) -> bool {
+    if record.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if record.get("api_error_type").and_then(Value::as_str) == Some("overloaded_error")
+        || record.get("api_error").and_then(Value::as_str) == Some("overloaded")
+    {
+        return true;
     }
     match record.get("api_error_status").and_then(Value::as_u64) {
         Some(status) => status == 529,
-        None => retry_overloaded,
+        None => {
+            record.get("terminal_reason").and_then(Value::as_str) == Some("api_error")
+                && record.get("api_error").is_none_or(Value::is_null)
+                && record.get("api_error_type").is_none_or(Value::is_null)
+                && retry_overloaded
+        }
     }
 }
 
@@ -2939,14 +3592,20 @@ fn is_overloaded_result(record: &Map<String, Value>, retry_overloaded: bool) -> 
 /// cannot find.
 const LOST_SESSION_PREFIX: &str = "No conversation found with session ID: ";
 
+/// Whether a `result` line is a pre-init execution error that ran zero
+/// turns, meaning the prompt never reached the conversation.
+fn is_pre_init_error(record: &Map<String, Value>) -> bool {
+    record.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
+        && record.get("is_error").and_then(Value::as_bool) == Some(true)
+        && record.get("num_turns").and_then(Value::as_u64) == Some(0)
+}
+
 /// Whether a `result` line is the failed resume of a missing
 /// conversation: an `error_during_execution` error that ran no turns
 /// and names the session. The caller also requires that no
 /// `system/init` preceded it.
 fn is_lost_session(record: &Map<String, Value>) -> bool {
-    record.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
-        && record.get("is_error").and_then(Value::as_bool) == Some(true)
-        && record.get("num_turns").and_then(Value::as_u64) == Some(0)
+    is_pre_init_error(record)
         && record
             .get("errors")
             .and_then(Value::as_array)
@@ -2956,6 +3615,127 @@ fn is_lost_session(record: &Map<String, Value>) -> bool {
                     .filter_map(Value::as_str)
                     .any(|error| error.starts_with(LOST_SESSION_PREFIX))
             })
+}
+
+/// Splits claude's `API Error: <3-digit> <body...>` or
+/// `API Error: Request rejected (<3-digit>) ...` forms into the engine
+/// prefix up through the status and the trailing provider body.
+fn split_claude_api_error(raw: &str) -> Option<(&str, &str)> {
+    const MARKER: &str = "API Error: ";
+    const REJECTED: &str = "Request rejected (";
+    let at = raw.find(MARKER)?;
+    let body_start = at + MARKER.len();
+    let after = &raw[body_start..];
+    if let Some(rest) = after.strip_prefix(REJECTED) {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 4
+            && matches!(bytes[0], b'3'..=b'5')
+            && bytes[1].is_ascii_digit()
+            && bytes[2].is_ascii_digit()
+            && bytes[3] == b')'
+        {
+            let prefix_end = body_start + REJECTED.len() + 4;
+            let tail = raw[prefix_end..]
+                .trim_start_matches(|c: char| c.is_whitespace() || "\u{00b7}:-".contains(c));
+            return Some((&raw[..prefix_end], tail));
+        }
+    }
+    let bytes = after.as_bytes();
+    if bytes.len() >= 3
+        && matches!(bytes[0], b'3'..=b'5')
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && bytes
+            .get(3)
+            .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'-'))
+    {
+        let prefix_end = body_start + 3;
+        let tail = raw[prefix_end..].trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+        return Some((&raw[..prefix_end], tail));
+    }
+    None
+}
+
+fn truncate_error(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(ERROR_TEXT_MAX) {
+        text.truncate(end);
+        text.push_str("...");
+    }
+    text
+}
+
+/// Strips provider response bodies and masks credentials in a claude
+/// error or diagnostic string.
+fn scrub_claude_text(raw: &str) -> String {
+    if let Some((prefix, rest)) = split_claude_api_error(raw) {
+        let prefix = codex_text::shown(prefix);
+        let trimmed = rest.trim();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            let sentence = codex_text::shown(trimmed);
+            if sentence != UNREADABLE_BODY && !sentence.is_empty() {
+                return truncate_error(format!("{prefix}: {sentence}"));
+            }
+        }
+        return truncate_error(prefix);
+    }
+    codex_text::error_text(raw)
+}
+
+fn fit_claude_event(mut event: Event) -> Event {
+    match &mut event {
+        Event::Log(log) => {
+            log.message = match log.message.strip_prefix(UNRECOGNIZED_OUTPUT) {
+                Some(line) => format!(
+                    "{UNRECOGNIZED_OUTPUT}{}",
+                    codex_text::fit_json_line(line, scrub_claude_text)
+                ),
+                None => scrub_claude_text(&log.message),
+            };
+        }
+        Event::ToolDenied(denied) => {
+            denied.reason = scrub_claude_text(&denied.reason);
+        }
+        Event::TaskUpdate(update)
+            if update.phase == TaskPhase::Finished
+                && update.status.as_deref() != Some("completed") =>
+        {
+            update.summary = update.summary.as_deref().map(scrub_claude_text);
+        }
+        _ => {}
+    }
+    event
+}
+
+fn fit_claude_events(events: Vec<Event>) -> Vec<Event> {
+    events.into_iter().map(fit_claude_event).collect()
+}
+
+fn fit_claude_outcome(mut outcome: TurnOutcome) -> TurnOutcome {
+    if let Some(limit) = &mut outcome.rate_limit {
+        limit.detail = scrub_claude_text(&limit.detail);
+    }
+    if let Some(overload) = &mut outcome.overload {
+        overload.detail = scrub_claude_text(&overload.detail);
+    }
+    outcome
+}
+
+fn fit_claude_op(mut op: NativeOp) -> NativeOp {
+    match &mut op {
+        NativeOp::Close {
+            end: NativeEnd::Failed { message },
+            ..
+        } => *message = scrub_claude_text(message),
+        NativeOp::Update { update, .. }
+            if update.phase == TaskPhase::Finished
+                && update.status.as_deref() != Some("completed") =>
+        {
+            update.summary = update.summary.as_deref().map(scrub_claude_text);
+        }
+        NativeOp::Events { events, .. } => *events = fit_claude_events(std::mem::take(events)),
+        _ => {}
+    }
+    op
 }
 
 /// The engine session's reported totals from the `result` line: tokens
@@ -3048,6 +3828,7 @@ pub fn is_uuid(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3223,13 +4004,13 @@ mod tests {
                 .expect("code sent");
         };
         let (end, ()) = tokio::join!(flow, feeder);
-        assert!(matches!(
+        assert_matches!(
             end.expect("clean io"),
             LoginIoEnd::Process {
                 outcome: LoginIoOutcome { exit: Some(0), .. },
                 code_submitted: true,
             }
-        ));
+        );
         assert!(
             ch.prompts.try_recv().is_err(),
             "exactly one prompt per login link"

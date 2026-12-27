@@ -236,6 +236,140 @@ async fn background_wait_holds_only_the_stall_timer() {
     assert_eq!(app_ceiling.status, AgentStatus::Completed);
     assert_eq!(app_ceiling.result.as_deref(), Some("initial answer"));
     assert_eq!(app_ceiling.death, None);
+
+    Box::pin(claude_background_wait_holds_only_the_stall_timer()).await;
+}
+
+fn claude_bg_wait_scripts() -> [String; 5] {
+    let claude_init = r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#;
+    let claude_result = |idx: u64, text: &str| {
+        format!(
+            r#"{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"{text}","result_index":{idx},"session_id":"01a2ab20-0000-7000-8000-000000000001","total_cost_usd":0.01,"modelUsage":{{"claude-haiku-4-5-20251001":{{"inputTokens":100,"outputTokens":20,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"contextWindow":200000}}}}}}"#
+        )
+    };
+    let claude_survives = lines(&[
+        claude_init.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"waiting"}]}}"#.to_owned(),
+        sleep_line(ms(STALL * 3)),
+        r#"{"type":"system","subtype":"task_updated","task_id":"ag-1","patch":{"status":"completed"}}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_notification","task_id":"ag-1","tool_use_id":"toolu_a1","status":"completed","summary":"kid done"}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+        claude_init.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-2","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"after agent"}]}}"#.to_owned(),
+        claude_result(0, "waiting"),
+        claude_result(1, "after agent"),
+    ]);
+    let claude_workflow_survives = lines(&[
+        claude_init.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_w1","name":"Workflow","input":{"script":"return 1"}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"wf-1","task_type":"local_workflow","description":"probe"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"wf-1","task_type":"local_workflow","workflow_name":"probe-flow","tool_use_id":"toolu_w1","description":"probe"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_w1","content":"launched"}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"workflow running"}]}}"#.to_owned(),
+        sleep_line(ms(STALL * 3)),
+        r#"{"type":"system","subtype":"task_updated","task_id":"wf-1","patch":{"status":"completed"}}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_notification","task_id":"wf-1","tool_use_id":"toolu_w1","status":"completed","summary":"workflow done"}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+        claude_init.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-2","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"after workflow"}]}}"#.to_owned(),
+        claude_result(0, "workflow running"),
+        claude_result(1, "after workflow"),
+    ]);
+    let claude_silent = lines(&[
+        claude_init.to_owned(),
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+    let claude_killed_cmd_with_agent = lines(&[
+        claude_init.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}},{"type":"tool_use","id":"toolu_b1","name":"Bash","input":{"command":"sleep 60","run_in_background":true}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"},{"task_id":"sh-1","task_type":"local_bash","description":"bg"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"sh-1","task_type":"local_bash","is_backgrounded":true,"tool_use_id":"toolu_b1","description":"bg"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"},{"type":"tool_result","tool_use_id":"toolu_b1","content":"started"}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"both running"}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_updated","task_id":"sh-1","patch":{"status":"killed"}}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_notification","task_id":"sh-1","tool_use_id":"toolu_b1","status":"stopped","summary":"killed"}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
+        sleep_line(ms(STALL * 3)),
+        r#"{"type":"system","subtype":"task_updated","task_id":"ag-1","patch":{"status":"completed"}}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_notification","task_id":"ag-1","tool_use_id":"toolu_a1","status":"completed","summary":"kid done"}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#.to_owned(),
+        claude_init.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-2","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"survived signal"}]}}"#.to_owned(),
+        claude_result(0, "both running"),
+        claude_result(1, "survived signal"),
+    ]);
+    let claude_ceiling = lines(&[
+        claude_init.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
+        r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#.to_owned(),
+        r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"initial answer"}]}}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+    [
+        claude_survives,
+        claude_workflow_survives,
+        claude_silent,
+        claude_killed_cmd_with_agent,
+        claude_ceiling,
+    ]
+}
+
+async fn claude_background_wait_holds_only_the_stall_timer() {
+    // Claude arm: answer followed by background subagent or workflow wait
+    // (before any trailing result) longer than STALL survives; silence without
+    // background work stalls; a background shell killed by a signal while a
+    // subagent runs keeps waiting and completes; turn ceiling during a
+    // pre-result wait completes with the initial answer.
+    let [
+        claude_survives,
+        claude_workflow_survives,
+        claude_silent,
+        claude_killed_cmd_with_agent,
+        claude_ceiling,
+    ] = claude_bg_wait_scripts();
+    let run_claude = |script: String, turn_max_s: u64| async move {
+        let rig = rig_of(ScriptEngine::claude_parsed(200_000, &[script]), STALL);
+        let sid = start(&rig, turn_max_s).await;
+        end(&rig, &sid).await
+    };
+    let (claude_survives, claude_workflow, claude_silent, claude_killed_cmd, claude_ceiling) = tokio::join!(
+        run_claude(claude_survives, 60),
+        run_claude(claude_workflow_survives, 60),
+        run_claude(claude_silent, 60),
+        run_claude(claude_killed_cmd_with_agent, 60),
+        run_claude(claude_ceiling, 2),
+    );
+    assert_eq!(claude_survives.status, AgentStatus::Completed);
+    assert_eq!(claude_survives.result.as_deref(), Some("after agent"));
+    assert_eq!(claude_survives.death, None);
+    assert_eq!(claude_workflow.status, AgentStatus::Completed);
+    assert_eq!(claude_workflow.result.as_deref(), Some("after workflow"));
+    assert_eq!(claude_workflow.death, None);
+    assert!(
+        claude_silent
+            .death
+            .as_deref()
+            .is_some_and(|d| d.contains("no output for")),
+        "{claude_silent:?}"
+    );
+    assert_eq!(claude_killed_cmd.status, AgentStatus::Completed);
+    assert_eq!(claude_killed_cmd.result.as_deref(), Some("survived signal"));
+    assert_eq!(claude_killed_cmd.death, None);
+    assert_eq!(claude_ceiling.status, AgentStatus::Completed);
+    assert_eq!(claude_ceiling.result.as_deref(), Some("initial answer"));
+    assert_eq!(claude_ceiling.death, None);
 }
 
 /// The process is ended by a signal at the ceiling, and by itself with a

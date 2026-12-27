@@ -165,34 +165,42 @@ pub(crate) fn fit_op(mut op: NativeOp) -> NativeOp {
 /// A line of output that the adapter does not know: as it came when no
 /// string in it holds an answer or a credential.
 fn unrecognized(line: &str) -> String {
+    fit_json_line(line, shown)
+}
+
+/// Scrubs every string in a JSON line using `scrub` and redacts `body`,
+/// `server_message`, and credential-named fields, returning the original
+/// line unchanged when nothing was modified. Non-JSON lines pass directly
+/// to `scrub`.
+pub(crate) fn fit_json_line(line: &str, scrub: fn(&str) -> String) -> String {
     let Ok(mut frame) = serde_json::from_str::<Value>(line) else {
-        return shown(line);
+        return scrub(line);
     };
-    if fit_strings(&mut frame) {
+    if fit_strings_with(&mut frame, scrub) {
         frame.to_string()
     } else {
         line.to_owned()
     }
 }
 
-/// Makes every string below `value` fit, and returns whether that changed
-/// any.
-fn fit_strings(value: &mut Value) -> bool {
+/// Makes every string below `value` fit using `scrub`, and returns whether
+/// that changed any.
+fn fit_strings_with(value: &mut Value, scrub: fn(&str) -> String) -> bool {
     match value {
         Value::String(text) => {
-            let fit = shown(text);
+            let fit = scrub(text);
             let changed = fit != *text;
             *text = fit;
             changed
         }
-        Value::Array(values) => values
-            .iter_mut()
-            .fold(false, |changed, value| fit_strings(value) | changed),
+        Value::Array(values) => values.iter_mut().fold(false, |changed, value| {
+            fit_strings_with(value, scrub) | changed
+        }),
         Value::Object(fields) => fields.iter_mut().fold(false, |changed, (name, value)| {
             let hidden = match secret_name(name) {
                 Some(_) => MASK,
-                None if name == "body" => UNREADABLE,
-                None => return fit_strings(value) | changed,
+                None if matches!(name.as_str(), "body" | "server_message") => UNREADABLE,
+                None => return fit_strings_with(value, scrub) | changed,
             };
             match value {
                 Value::String(text) if text != hidden => {
@@ -200,7 +208,7 @@ fn fit_strings(value: &mut Value) -> bool {
                     true
                 }
                 Value::String(_) => changed,
-                other => fit_strings(other) | changed,
+                other => fit_strings_with(other, scrub) | changed,
             }
         }),
         _ => false,
@@ -740,7 +748,7 @@ mod tests {
             assert_eq!(message(line), format!("{UNRECOGNIZED_OUTPUT}{line}"));
         }
         let line = format!(
-            r#"{{"method":"new/failure","params":{{"text":"unexpected status 500: {BODY}","body":"{BODY}","apiKey":"{TOKEN}","n":[{{"why":"{KEY}"}}]}}}}"#
+            r#"{{"method":"new/failure","params":{{"text":"unexpected status 500: {BODY}","body":"{BODY}","server_message":"{BODY} plain","apiKey":"{TOKEN}","n":[{{"why":"{KEY}"}}]}}}}"#
         );
         let text = message(&line);
         assert!(!text.contains(BODY) && !text.contains(TOKEN), "{text}");
