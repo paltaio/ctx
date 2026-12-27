@@ -1067,6 +1067,379 @@ async fn a_turn_ended_with_its_answer_completes_whatever_the_exit_status() {
     }
 }
 
+/// Two drives whose engine asks a question and waits for the answer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Asker {
+    Grok,
+    Opencode,
+}
+
+/// What follows the question in the script.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Then {
+    /// The answer arrives and the turn completes.
+    Answered,
+    /// The answer arrives and the engine goes silent.
+    Silent,
+    /// The engine closes the question itself, sends text and goes silent.
+    Closed,
+}
+
+const QUESTION_SESSION: &str = "01a2ab20-0000-7000-8000-000000000001";
+
+/// The frames that end a turn whose root has answered.
+fn question_end(asker: Asker) -> Vec<String> {
+    let sid = QUESTION_SESSION;
+    let mut end = match asker {
+        Asker::Grok => vec![
+            json!({"jsonrpc": "2.0", "method": "session/update",
+                "params": {"sessionId": sid, "update": {
+                    "sessionUpdate": "turn_completed", "prompt_id": "p-1",
+                    "stop_reason": "end_turn",
+                    "usage": {"inputTokens": 100, "outputTokens": 20}}}})
+            .to_string(),
+            json!({"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn",
+                "_meta": {"sessionId": sid, "promptId": "p-1", "inputTokens": 100}}})
+            .to_string(),
+        ],
+        Asker::Opencode => vec![
+            r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110}}}"#.to_owned(),
+            "#await _session/steering 100".to_owned(),
+            r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+            "#await session/prompt 101".to_owned(),
+            r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        ],
+    };
+    end.push("#drain".to_owned());
+    end
+}
+
+/// The script of a turn whose root, or child, asks one question.
+/// `reply` names a file for the wait on the answer.
+fn question_script(asker: Asker, child: bool, then: Then, reply: &Path) -> String {
+    let sid = QUESTION_SESSION;
+    let from = if child { "kid-1" } else { sid };
+    let request = match asker {
+        Asker::Grok => 7,
+        Asker::Opencode => 0,
+    };
+    fs::write(
+        reply,
+        format!("{}\n", json!({"d": ">", "m": {"id": request}})),
+    )
+    .unwrap();
+    let update = |update: Value| {
+        json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": sid, "update": update}})
+        .to_string()
+    };
+    let text = |id: &str, text: &str| {
+        update(
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": id,
+            "content": {"type": "text", "text": text}}),
+        )
+    };
+    let thought = update(json!({"sessionUpdate": "agent_thought_chunk",
+        "content": {"type": "text", "text": "hm"}}));
+    let kid = |status: &str| match (asker, status) {
+        (Asker::Grok, "running") => update(json!({"sessionUpdate": "subagent_spawned",
+            "subagent_id": "kid-1", "subagent_type": "general-purpose",
+            "description": "kid", "model": "grok-4.5"})),
+        (Asker::Grok, _) => update(json!({"sessionUpdate": "subagent_finished",
+            "subagent_id": "kid-1", "status": "completed", "tool_calls": 0,
+            "duration_ms": 50, "tokens_used": 50, "output": "kid done",
+            "will_wake": false})),
+        (Asker::Opencode, status) => json!({"jsonrpc": "2.0",
+            "method": "opencode/session/child_update",
+            "params": {"rootSessionId": sid, "childSessionId": "kid-1",
+                "parentSessionId": sid, "depth": 1, "title": "kid",
+                "type": "status", "status": status}})
+        .to_string(),
+    };
+
+    let mut script = match asker {
+        Asker::Grok => vec![
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+            "#await session/new 2".to_owned(),
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": sid}}).to_string(),
+            "#await session/prompt 4".to_owned(),
+            json!({"jsonrpc": "2.0", "method": "_x.ai/queue/changed",
+                "params": {"sessionId": sid, "entries": [], "runningPromptId": "p-1"}})
+            .to_string(),
+        ],
+        Asker::Opencode => opencode_acp_handshake(sid),
+    };
+    if child {
+        script.push(kid("running"));
+    }
+    script.push(
+        match asker {
+            Asker::Grok => json!({"jsonrpc": "2.0", "id": request,
+                "method": "_x.ai/ask_user_question",
+                "params": {"sessionId": from, "toolCallId": "call-q",
+                    "questions": [{"question": "Proceed?", "options": []}]}}),
+            Asker::Opencode => json!({"jsonrpc": "2.0", "id": request,
+                "method": "elicitation/create",
+                "params": {"mode": "form", "sessionId": from, "toolCallId": "call-q",
+                    "message": "Proceed", "requestedSchema": {"type": "object",
+                        "properties": {"q0": {"type": "string", "title": "Proceed",
+                            "description": "Proceed?"}}, "required": []}}}),
+        }
+        .to_string(),
+    );
+    if then == Then::Closed {
+        script.push(sleep_line(100));
+        script.push(
+            match asker {
+                Asker::Grok => json!({"jsonrpc": "2.0",
+                    "method": "_x.ai/session_notification",
+                    "params": {"sessionId": from, "update": {
+                        "sessionUpdate": "interaction_resolved",
+                        "tool_call_id": "call-q"}}}),
+                Asker::Opencode => json!({"jsonrpc": "2.0", "method": "$/cancel_request",
+                    "params": {"requestId": request}}),
+            }
+            .to_string(),
+        );
+    } else {
+        script.push(format!("#transcript {}", reply.display()));
+    }
+    if child {
+        script.push(kid("completed"));
+    }
+    if then != Then::Answered {
+        // The thought ends the text run, which logs the text.
+        script.extend([text("m1", "moving on"), thought, sleep_line(30_000)]);
+        return lines(&script);
+    }
+    script.push(text("m1", "thanks"));
+    script.extend(question_end(asker));
+    lines(&script)
+}
+
+/// Runs a turn that asks, answers it after three stall limits unless the
+/// engine closes the question, and returns the events up to its end.
+async fn asked(asker: Asker, child: bool, then: Then, ttl_s: Option<u64>) -> Vec<Event> {
+    let dir = tempfile::tempdir().unwrap();
+    let script = question_script(asker, child, then, &dir.path().join("reply"));
+    let engine = match asker {
+        Asker::Grok => ScriptEngine::grok_acp(&[script]),
+        Asker::Opencode => ScriptEngine::opencode_acp(&[script]),
+    };
+    let rig = rig_of(engine, STALL);
+    let mut spec = create_spec("go");
+    spec.policies = Some(Policies {
+        turn_max_s: 60,
+        engine_death: Some(EngineDeathPolicy { resume_attempts: 0 }),
+        question: Some(QuestionPolicy {
+            ttl_s,
+            ..QuestionPolicy::default()
+        }),
+        ..Policies::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let ended = |events: &[Event]| {
+        events.iter().any(|e| {
+            matches!(e, Event::SessionState(s)
+                if matches!(s.state, SessionState::Completed | SessionState::Failed))
+        })
+    };
+    if then != Then::Closed {
+        let events = wait_until(&rig.store, &sid, |events| {
+            events.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+        })
+        .await;
+        let id = events.iter().find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q.question_id.clone()),
+            _ => None,
+        });
+        tokio::time::sleep(STALL * 3).await;
+        let answered = rig
+            .harness
+            .answer_question(&id.unwrap(), json!("yes"))
+            .await;
+        assert!(
+            answered.is_ok(),
+            "{asker:?} child={child} {then:?} ttl={ttl_s:?}: {answered:?}"
+        );
+    }
+    wait_until(&rig.store, &sid, ended).await
+}
+
+/// While the engine waits for an answer its silence is not a stall. The
+/// limit on silence runs again once the question is settled.
+#[tokio::test]
+async fn an_open_engine_question_holds_the_stall_timer() {
+    let mut cases = Vec::new();
+    for asker in [Asker::Grok, Asker::Opencode] {
+        for child in [false, true] {
+            for ttl_s in [None, Some(60)] {
+                cases.push((asker, child, Then::Answered, ttl_s));
+            }
+            cases.push((asker, child, Then::Silent, None));
+        }
+    }
+    let runs = cases
+        .into_iter()
+        .map(async |case @ (asker, child, then, ttl_s)| {
+            (case, asked(asker, child, then, ttl_s).await)
+        });
+    for (case, events) in join_all(runs).await {
+        let asked_by = events.iter().find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q.agent_id.as_str()),
+            _ => None,
+        });
+        assert_eq!(asked_by, Some(if case.1 { "a2" } else { "a1" }), "{case:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::QuestionExpired(_))),
+            "{case:?}: {events:#?}"
+        );
+        let death = events.iter().find_map(|e| match e {
+            Event::EngineDied(d) => Some(d.detail.as_str()),
+            _ => None,
+        });
+        if case.2 == Then::Silent {
+            assert!(
+                death.is_some_and(|d| d.contains("no output for")),
+                "{case:?}: {events:#?}"
+            );
+        } else {
+            assert_eq!(death, None, "{case:?}");
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::SessionResult(r) if r.text == "thanks")),
+                "{case:?}: {events:#?}"
+            );
+        }
+    }
+}
+
+/// A question the engine closes by itself expires while the turn goes on,
+/// and no longer holds the stall timer.
+#[tokio::test]
+async fn a_question_the_engine_closes_expires_and_releases_the_stall_timer() {
+    let cases = [
+        (Asker::Grok, false),
+        (Asker::Grok, true),
+        (Asker::Opencode, false),
+        (Asker::Opencode, true),
+    ];
+    let runs = cases.map(async |(asker, child)| asked(asker, child, Then::Closed, None).await);
+    for (case, events) in cases.into_iter().zip(join_all(runs).await) {
+        let at = |what: &str, found: Option<usize>| {
+            found.unwrap_or_else(|| panic!("{case:?}: no {what} in {events:#?}"))
+        };
+        let expired = at(
+            "expiry",
+            events
+                .iter()
+                .position(|e| matches!(e, Event::QuestionExpired(_))),
+        );
+        let running = at(
+            "return to running",
+            events.iter().rposition(
+                |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Running),
+            ),
+        );
+        let text = at(
+            "text",
+            events.iter().position(
+                |e| matches!(e, Event::AgentText(t) if t.text == "moving on" && t.r#final == Some(true)),
+            ),
+        );
+        let death = at(
+            "stall",
+            events.iter().position(
+                |e| matches!(e, Event::EngineDied(d) if d.detail.contains("no output for")),
+            ),
+        );
+        assert!(
+            expired < running && running < text && text < death,
+            "{case:?}: {events:#?}"
+        );
+        let expiries = events
+            .iter()
+            .filter(|e| matches!(e, Event::QuestionExpired(_)))
+            .count();
+        assert_eq!(expiries, 1, "{case:?}");
+    }
+}
+
+/// A process that lingers after its answer costs nothing but the stall
+/// limit. One that never answered, or that waits out a provider limit, dies.
+#[tokio::test]
+async fn a_process_that_lingers_after_its_answer_completes_the_turn() {
+    let answered = |more: &[String]| {
+        let mut script = vec![usage_line(0.01), final_line("the answer")];
+        script.extend_from_slice(more);
+        script.push(sleep_line(30_000));
+        script
+    };
+    let waiting = || record("answer_waiting", json!(true));
+    let reported = answered(&[EXIT_OK.to_owned(), waiting()]);
+    let unreported = answered(&[waiting()]);
+    let unanswered = answered(&[EXIT_OK.to_owned()]);
+    let failed = answered(&[EXIT_FAILED.to_owned(), waiting()]);
+    let (reported, unreported, unanswered, failed) = tokio::join!(
+        run(&reported, STALL, 60),
+        run(&unreported, STALL, 60),
+        run(&unanswered, STALL, 60),
+        run(&failed, STALL, 60),
+    );
+    for (name, (end, _)) in [("reported", reported), ("unreported", unreported)] {
+        assert_eq!(end.status, AgentStatus::Completed, "{name}: {end:?}");
+        assert_eq!(end.result.as_deref(), Some("the answer"), "{name}");
+        assert_eq!(end.death, None, "{name}");
+        assert_eq!(end.costs, [Some(0.01)], "{name}");
+    }
+    for (name, (end, _)) in [("unanswered", unanswered), ("failed", failed)] {
+        assert_eq!(end.status, AgentStatus::Failed, "{name}: {end:?}");
+        assert!(end.death.unwrap().contains("no output for"), "{name}");
+    }
+
+    for limit in [
+        r#"{"rate_limit":{"detail":"limit reached"}}"#,
+        r#"{"overload":{"detail":"overloaded"}}"#,
+    ] {
+        let script = answered(&[waiting(), limit.to_owned()]);
+        let rig = rig(&lines(&script), STALL);
+        let sid = start(&rig, 60).await;
+        let events = wait_until(&rig.store, &sid, |events| {
+            events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::RateLimited(_)
+                        | Event::EngineRetrying(_)
+                        | Event::EngineDied(_)
+                        | Event::SessionResult(_)
+                )
+            })
+        })
+        .await;
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::SessionResult(_))),
+            "{limit}: {events:#?}"
+        );
+    }
+
+    // The real shape: a successful `result`, and a process that stays.
+    let lingering = lines(&[
+        r#"{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"01a2ab20-0000-7000-8000-000000000001"}"#.to_owned(),
+        r#"{"type":"assistant","message":{"id":"m-1","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"all done"}]}}"#.to_owned(),
+        r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"all done","session_id":"01a2ab20-0000-7000-8000-000000000001","total_cost_usd":0.01,"modelUsage":{"claude-haiku-4-5-20251001":{"inputTokens":100,"outputTokens":20,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"contextWindow":200000}}}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+    let rig = rig_of(ScriptEngine::claude_parsed(200_000, &[lingering]), STALL);
+    let sid = start(&rig, 60).await;
+    let end = end(&rig, &sid).await;
+    assert_eq!(end.status, AgentStatus::Completed, "{end:?}");
+    assert_eq!(end.result.as_deref(), Some("all done"));
+    assert_eq!(end.death, None);
+}
+
 #[tokio::test]
 async fn a_turn_ended_without_its_answer_dies() {
     let minute = Duration::from_mins(1);

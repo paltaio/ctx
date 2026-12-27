@@ -666,14 +666,17 @@ impl ForkStaging {
     /// inherited state. A native fork stores the planted id under
     /// `engine_sessions`, so its first turn execs the engine's ordinary
     /// resume, and its first anchor carries the planted transcript's
-    /// native extension; a carry fork's anchor is boundary-only. A
-    /// native fork also inherits the anchor's usage baseline under the
-    /// planted id, since the planted prefix carries the parent's
-    /// engine-reported totals.
+    /// native extension; a carry fork's anchor is boundary-only. The
+    /// planted conversation holds everything up to the fork, so its engine
+    /// is marked at the lineage seq, where a bridge after a visit to
+    /// another engine starts. A native fork also inherits the anchor's
+    /// usage baseline under the planted id, since the planted prefix
+    /// carries the parent's engine-reported totals.
     fn root_row(&self, anchor_seq: u64, native: Option<&str>) -> AgentMeta {
         let engine = self.meta.config.engine.clone();
         let model = self.meta.config.model.clone().unwrap_or_default();
         let mut engine_sessions = BTreeMap::new();
+        let mut engine_marks = BTreeMap::new();
         let mut usage_baselines = BTreeMap::new();
         let mut anchor = ForkAnchor {
             seq: anchor_seq,
@@ -687,6 +690,7 @@ impl ForkStaging {
         };
         if let Some(id) = native {
             engine_sessions.insert(engine.clone(), id.to_owned());
+            engine_marks.insert(engine.clone(), anchor_seq);
             anchor.native_session = Some(id.to_owned());
             anchor.path.clone_from(&self.anchor.path);
             anchor.bytes = self.anchor.bytes;
@@ -716,7 +720,7 @@ impl ForkStaging {
             depth: 0,
             status: None,
             engine_sessions,
-            engine_marks: BTreeMap::new(),
+            engine_marks,
             turns_used: 0,
             spent_usd: 0.0,
             native: None,

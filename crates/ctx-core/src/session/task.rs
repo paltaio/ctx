@@ -525,6 +525,12 @@ enum TurnMsg {
         turn: u32,
         questions: Vec<NativeQuestion>,
     },
+    /// Questions the engine closed by itself while the turn runs on.
+    QuestionsClosed {
+        agent: String,
+        turn: u32,
+        ids: Vec<String>,
+    },
     /// A native question's answer arrived on the ctx question surface;
     /// the running turn's parser delivers it to the engine.
     QuestionAnswered {
@@ -573,6 +579,7 @@ impl TurnMsg {
             | Self::InjectRefused { agent, turn, .. }
             | Self::Native { agent, turn, .. }
             | Self::Questions { agent, turn, .. }
+            | Self::QuestionsClosed { agent, turn, .. }
             | Self::QuestionAnswered { agent, turn, .. }
             | Self::Spent { agent, turn, .. }
             | Self::Ended { agent, turn, .. } => Some((agent, *turn)),
@@ -2217,6 +2224,19 @@ async fn forward_events(
     {
         return Err(None);
     }
+    let closed = parser.take_closed_questions();
+    if !closed.is_empty()
+        && tx
+            .send(TurnMsg::QuestionsClosed {
+                agent: agent.to_owned(),
+                turn,
+                ids: closed,
+            })
+            .await
+            .is_err()
+    {
+        return Err(None);
+    }
     // Compactions emit mid-turn at the marker line, one event per
     // observed marker.
     let compactions = parser.take_compactions();
@@ -2398,17 +2418,20 @@ enum Exit {
 
 /// Classifies the end of a turn. `answered` is whether the parser held a
 /// complete answer when the loop stopped. Such a turn counts as completed
-/// at its ceiling or once it is over, unless the engine reported another
-/// end. At the ceiling a reported completion alone does not count: it can
-/// be that of a step, with the next one running. A process that was
-/// terminated because it still ran reads as a success, so the parsed stream
-/// alone classifies the turn.
+/// at its ceiling, once it is over, or after a stall, unless the engine
+/// reported another end. A stall under a provider limit stays one, so that
+/// limit is waited out. At the ceiling and after a stall a reported
+/// completion alone does not count: it can be that of a step, with the next
+/// one running. A process that was terminated because it still ran reads as
+/// a success, so the parsed stream alone classifies the turn.
 fn classify(stop: Stop, answered: bool, mut outcome: TurnOutcome, exit: Exit) -> TurnEnded {
     let exit_ok = matches!(exit, Exit::Success | Exit::Terminated);
     let terminated = matches!(exit, Exit::Terminated | Exit::Unread);
     let completed =
         answered && !matches!(outcome.end, Some(TurnEnd::Failed | TurnEnd::Interrupted));
-    if completed && matches!(stop, Stop::Ceiling | Stop::Over) {
+    let limited = outcome.rate_limit.is_some() || outcome.overload.is_some();
+    let lingered = matches!(stop, Stop::Stalled) && completed && !limited;
+    if lingered || (completed && matches!(stop, Stop::Ceiling | Stop::Over)) {
         outcome.end = Some(TurnEnd::Completed);
         // The native transcript can be torn unless the process exited by
         // itself, and a count keeps it out of the fork anchor.
@@ -2418,9 +2441,10 @@ fn classify(stop: Stop, answered: bool, mut outcome: TurnOutcome, exit: Exit) ->
     }
     match stop {
         Stop::Ceiling if !completed => TurnEnded::Overran { outcome },
+        Stop::Stalled if !lingered => TurnEnded::Stalled { outcome },
         // A process that is stopped while it waits for commands can fail
         // for that alone.
-        Stop::Ceiling | Stop::Over => TurnEnded::Finished {
+        Stop::Ceiling | Stop::Over | Stop::Stalled => TurnEnded::Finished {
             exit_ok: exit_ok || answered || outcome.stopped_commands.is_some(),
             terminated,
             outcome,
@@ -2432,7 +2456,6 @@ fn classify(stop: Stop, answered: bool, mut outcome: TurnOutcome, exit: Exit) ->
         },
         Stop::Clock(detail) => TurnEnded::ParserClock { outcome, detail },
         Stop::LineTooLong(detail) => TurnEnded::LineTooLong { outcome, detail },
-        Stop::Stalled => TurnEnded::Stalled { outcome },
     }
 }
 
@@ -2501,10 +2524,10 @@ struct TurnJob {
     /// session-owned state dir.
     tails: TranscriptTails,
     stall: Duration,
-    /// True while the agent holds a pending `native_tool` approval: the
-    /// engine is parked in its permission hook with its stream silent,
-    /// so the stall timer is suspended, and re-armed in full when the
-    /// hold drops.
+    /// True while the engine waits for an answer with its stream silent:
+    /// parked in its permission hook on a pending `native_tool` approval,
+    /// or on a question it asked. The stall timer is suspended, and
+    /// re-armed in full when the hold drops.
     stall_hold: watch::Receiver<bool>,
     turn_max: Duration,
     token: CancellationToken,
@@ -5776,10 +5799,12 @@ impl SessionTask {
             r#async: is_async,
         }))
         .await;
-        self.recompute("question asked").await;
         if is_async {
+            self.recompute("question asked").await;
             return;
         }
+        // The route holds the owner's stall timer, so it is in place before
+        // the recompute that syncs the holds.
         let cancel = CancellationToken::new();
         self.native_questions.insert(
             id.clone(),
@@ -5789,6 +5814,7 @@ impl SessionTask {
                 cancel: cancel.clone(),
             },
         );
+        self.recompute("question asked").await;
         let ttl = self.question_ttl_s().map(Duration::from_secs);
         let tx = self.turn_tx.clone();
         let agent = reporter.to_owned();
@@ -6063,6 +6089,24 @@ impl SessionTask {
             .filter(|(_, route)| route.owner == agent)
             .map(|(id, _)| id.clone())
             .collect();
+        self.expire_routed_questions(ids).await;
+    }
+
+    /// Expires the questions the engine closed by itself. The parser has
+    /// dropped its records, so nothing goes back to it. An id with no route
+    /// of the agent is settled already, or was never registered.
+    async fn on_questions_closed(&mut self, agent: &str, mut ids: Vec<String>) {
+        ids.retain(|id| {
+            self.native_questions
+                .get(id)
+                .is_some_and(|route| route.owner == agent)
+        });
+        self.expire_routed_questions(ids).await;
+    }
+
+    /// Drops the routes of engine-asked questions and expires those whose
+    /// watch no answer has claimed.
+    async fn expire_routed_questions(&mut self, ids: Vec<String>) {
         let mut expired = false;
         for id in ids {
             if let Some(route) = self.native_questions.remove(&id) {
@@ -6205,15 +6249,21 @@ impl SessionTask {
         }
     }
 
-    /// Points each running turn's stall hold at whether its agent holds
-    /// a pending `native_tool` approval. A hold that drops re-arms the
-    /// turn's stall timer in full.
+    /// Points each running turn's stall hold at whether its engine waits
+    /// for an answer: the agent holds a pending `native_tool` approval, or
+    /// its turn reported a question, of its own or of a native node, that
+    /// is still open. A hold that drops re-arms the turn's stall timer in
+    /// full.
     fn sync_stall_holds(&self) {
         for (id, agent) in &self.agents {
             let Some(sender) = &agent.stall_hold else {
                 continue;
             };
-            let held = self.pendings.values().any(|p| p.native && p.agent == *id);
+            let held = self.pendings.values().any(|p| p.native && p.agent == *id)
+                || self
+                    .native_questions
+                    .iter()
+                    .any(|(qid, route)| route.owner == *id && self.pendings.contains_key(qid));
             sender.send_if_modified(|current| {
                 let changed = *current != held;
                 *current = held;
@@ -6640,6 +6690,9 @@ impl SessionTask {
                 questions,
             } => {
                 self.on_native_questions(&agent, turn, questions).await;
+            }
+            TurnMsg::QuestionsClosed { agent, ids, .. } => {
+                self.on_questions_closed(&agent, ids).await;
             }
             TurnMsg::QuestionAnswered {
                 agent, id, answers, ..
@@ -7391,9 +7444,13 @@ impl SessionTask {
             .outcome()
             .filter(|_| !ended.completed() && !matches!(ended, TurnEnded::RawLog { .. }));
         let lost = was_resume && outcome.is_some_and(|o| o.lost_session);
+        // A fresh turn that died before its engine session was known left no
+        // conversation to continue: the retry opens another one, where a
+        // nudge would be all there is.
+        let unknown = !was_resume && outcome.is_some_and(|o| o.engine_session.is_none());
         let undelivered = match &ended {
             TurnEnded::NotRun { .. } => true,
-            _ => lost || outcome.is_some_and(|o| o.input_undelivered),
+            _ => lost || unknown || outcome.is_some_and(|o| o.input_undelivered),
         };
         self.cancel_native_waits(id);
         // The turn's streamed events all preceded this end report, so the
@@ -8946,13 +9003,14 @@ impl SessionTask {
         // The fork root holds a prefix snapshot: the fork boundary is
         // history that exists outside this session's log.
         let fork_root = id == ROOT_AGENT && self.meta.lineage.is_some();
-        let (engine, engine_name, model, stored, mark) = {
+        let (engine, engine_name, model, stored, mark, foreign) = {
             let agent = self.agents.get(id)?;
+            let foreign = agent.engine_marks.keys().any(|e| e != &agent.engine_name);
             // Marks name the engines the agent has run on or left; with
             // no mark beyond the current engine nothing is owed, and the
             // carry machinery must not even read the log. The fork
             // root is exempt: its inherited history predates every mark.
-            if !fork_root && !agent.engine_marks.keys().any(|e| e != &agent.engine_name) {
+            if !fork_root && !foreign {
                 return None;
             }
             let stored = agent.engine_sessions.contains_key(&agent.engine_name);
@@ -8968,12 +9026,27 @@ impl SessionTask {
                 agent.model.clone(),
                 stored,
                 agent.engine_marks.get(&agent.engine_name).copied(),
+                foreign,
             )
         };
         let (after, framing) = if stored {
-            // A stored session without a mark predates mark keeping;
-            // resuming it untouched beats bridging it its own history.
-            (mark?, CarryFraming::Bridge)
+            let Some(mark) = mark else {
+                // A stored session without a mark predates mark keeping;
+                // resuming it untouched beats bridging it its own history.
+                if foreign {
+                    self.emit(Event::Log(Log {
+                        level: "warn".to_owned(),
+                        message: format!(
+                            "agent {id}: engine-switch carry skipped: the resumed \
+                             {engine_name} session has no mark to start from, so it does \
+                             not know what other engines did"
+                        ),
+                    }))
+                    .await;
+                }
+                return None;
+            };
+            (mark, CarryFraming::Bridge)
         } else {
             (0, CarryFraming::Replay)
         };

@@ -962,6 +962,14 @@ pub trait TurnParser: Send {
         Vec::new()
     }
 
+    /// Ids of questions surfaced through [`TurnParser::take_questions`]
+    /// that the engine closed by itself and that were not yet taken;
+    /// drained beside them. No answer can reach the engine any more, so
+    /// the caller expires each one.
+    fn take_closed_questions(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Delivers the answers object that resolved a question surfaced
     /// through [`TurnParser::take_questions`], keyed by the form's
     /// question ids; the parser replies to the engine on its own
@@ -1051,8 +1059,9 @@ pub trait TurnParser: Send {
     /// True while the engine holds the turn open although its answer is
     /// complete, no model call or tool of the root agent is known to run,
     /// and at most background work is left. That includes a final answer
-    /// with nothing left running. A turn that reaches its time limit
-    /// or is declared over then counts as completed, with what
+    /// with nothing left running. A turn that reaches its time limit, goes
+    /// silent past the limit on silence with no provider limit reported, or
+    /// is declared over then counts as completed, with what
     /// [`TurnParser::finish`] returns, so the final text is filled before
     /// this turns true. False once the engine reported that the turn failed
     /// or was interrupted; such an end stands. Also false while an accepted
@@ -1161,7 +1170,9 @@ pub struct TurnOutcome {
     /// turn dies, the session layer sends the same input again instead of a
     /// nudge and forgets an engine session first seen in the turn. Set only
     /// when that is certain: input that did arrive would be delivered twice.
-    /// A completed or cancelled turn ignores it.
+    /// A completed or cancelled turn ignores it. The session layer treats a
+    /// fresh turn that dies without an `engine_session` the same way: no
+    /// conversation is known that a nudge could continue.
     pub input_undelivered: bool,
     /// The engine-reported session-cumulative totals at turn end, for
     /// engines whose report is cumulative across invocations of one

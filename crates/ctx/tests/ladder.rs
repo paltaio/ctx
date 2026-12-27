@@ -24,7 +24,7 @@ use ctx::wire::{
 mod common_fake;
 use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, occupancy_line, overload_line,
-    rig_with, sleep_line, wait_state, wait_until,
+    rig_with, session_line, sleep_line, wait_state, wait_until,
 };
 
 /// The handoff nudge a backstop-interrupted agent is resumed with.
@@ -662,6 +662,7 @@ async fn a_backstop_death_ignores_an_overload_signal_and_takes_the_handoff_resum
         false,
         &[
             lines(&[
+                session_line("es-1"),
                 occupancy_line(520),
                 sleep_line(300),
                 overload_line("Selected model is at capacity"),

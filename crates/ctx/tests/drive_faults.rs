@@ -210,6 +210,18 @@ fn claude_text(id: &str, text: &str) -> String {
     )
 }
 
+fn claude_message_start(id: &str, input: u64, created: u64, read: u64) -> String {
+    format!(
+        r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{{"type":"message_start","message":{{"id":"{id}","model":"claude-haiku-4-5-20251001","role":"assistant","content":[],"usage":{{"input_tokens":{input},"cache_creation_input_tokens":{created},"cache_read_input_tokens":{read},"output_tokens":1}}}}}}}}"#
+    )
+}
+
+fn claude_message_delta(stop_reason: &str, output: u64) -> String {
+    format!(
+        r#"{{"type":"stream_event","parent_tool_use_id":null,"event":{{"type":"message_delta","delta":{{"stop_reason":"{stop_reason}"}},"usage":{{"output_tokens":{output}}}}}}}"#
+    )
+}
+
 fn claude_result(text: &str, input: u64, cached: u64, output: u64) -> String {
     let uncached = input.saturating_sub(cached);
     format!(
@@ -680,12 +692,17 @@ async fn claude_background_ceiling_completes_with_usage_and_cleans_tree() {
     let agent_script = lines(&[
         format!("#child {} ignore-term hold", pids.display()),
         claude_init(),
-        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}]}}"#.to_owned(),
+        claude_message_start("m-0", 10, 300, 700),
+        r#"{"type":"assistant","message":{"id":"m-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"tool_use","id":"toolu_a1","name":"Agent","input":{"description":"kid","run_in_background":true}}],"usage":{"input_tokens":10,"cache_creation_input_tokens":300,"cache_read_input_tokens":700,"output_tokens":1}}}"#.to_owned(),
+        claude_message_delta("tool_use", 40),
         r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent","description":"kid"}]}"#.to_owned(),
         r#"{"type":"system","subtype":"task_started","task_id":"ag-1","task_type":"local_agent","is_backgrounded":true,"tool_use_id":"toolu_a1","description":"kid"}"#.to_owned(),
         r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a1","content":"launched"}]}}"#.to_owned(),
         r#"{"type":"system","subtype":"status","status":"requesting"}"#.to_owned(),
+        r#"{"type":"assistant","parent_tool_use_id":"toolu_a1","message":{"id":"k-0","model":"claude-haiku-4-5-20251001","role":"assistant","content":[{"type":"text","text":"on it"}],"usage":{"input_tokens":500,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}}}"#.to_owned(),
+        claude_message_start("m-1", 20, 0, 1000),
         claude_text("m-1", "parent answer"),
+        claude_message_delta("end_turn", 60),
         sleep_line(30_000),
     ]);
     let rig = rig_for(claude_engine(&[agent_script]));
@@ -699,6 +716,21 @@ async fn claude_background_ceiling_completes_with_usage_and_cleans_tree() {
         _ => None,
     });
     assert_eq!(result, Some("parent answer"));
+    // No `result` arrived, so the usage is what the messages of the root and
+    // of the child streamed, and carries no cost.
+    let usage: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Usage(u) => Some((
+                u.input_tokens,
+                u.cached_input_tokens,
+                u.output_tokens,
+                u.cost_usd,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usage, vec![(2530, Some(1700), 105, None)]);
     assert!(
         !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
         "pre-result agent ceiling must not emit engine.died: {events:#?}"
@@ -942,7 +974,54 @@ async fn opencode_run_background_work_and_ceiling() {
     });
     assert_eq!(result, Some("parent answer"));
     assert_eq!(root_usage(&events), vec![(1000, Some(200), 50)]);
+    let info_logs = infos(&events);
+    assert!(
+        info_logs
+            .iter()
+            .any(|m| m.contains("commands stopped with it: 1")),
+        "opencode run: expected one stopped command, got {info_logs:?}"
+    );
     assert_gone(&procs).await;
+}
+
+/// The engine can print `background_wait` ahead of the answer it follows.
+/// The ceiling still counts its shell, until a later step shows that the
+/// model went on.
+async fn opencode_run_ceiling_counts_a_wait_printed_early() {
+    let answered = [
+        r#"{"type":"step_start","timestamp":7687,"sessionID":"ses_oc3","part":{"type":"step-start"}}"#,
+        r#"{"type":"tool_use","timestamp":8082,"sessionID":"ses_oc3","part":{"id":"call_1","type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"sleep 300"},"output":"moved","metadata":{"metadata":{"status":"running"}}}}}"#,
+        r#"{"type":"step_finish","timestamp":8087,"sessionID":"ses_oc3","part":{"type":"step-finish","reason":"tool-calls","tokens":{"input":10,"output":2}}}"#,
+        r#"{"type":"background_wait","timestamp":8240,"sessionID":"ses_oc3","jobs":[{"id":"sh_1","kind":"shell","title":"sleep 300"}]}"#,
+        r#"{"type":"step_start","timestamp":8198,"sessionID":"ses_oc3","part":{"type":"step-start"}}"#,
+        r#"{"type":"text","timestamp":8210,"sessionID":"ses_oc3","part":{"type":"text","text":"started"}}"#,
+        r#"{"type":"step_finish","timestamp":8215,"sessionID":"ses_oc3","part":{"type":"step-finish","reason":"stop","tokens":{"input":10,"output":2}}}"#,
+    ];
+    let woken = [
+        r#"{"type":"step_start","timestamp":10130,"sessionID":"ses_oc3","part":{"type":"step-start"}}"#,
+        r#"{"type":"text","timestamp":10142,"sessionID":"ses_oc3","part":{"type":"text","text":"finished"}}"#,
+        r#"{"type":"step_finish","timestamp":10152,"sessionID":"ses_oc3","part":{"type":"step-finish","reason":"stop","tokens":{"input":10,"output":2}}}"#,
+    ];
+    for (wake, answer, stopped) in [(&[][..], "started", 1), (&woken[..], "finished", 0)] {
+        let mut script: Vec<String> = answered.iter().chain(wake).map(|&l| l.to_owned()).collect();
+        script.push(sleep_line(30_000));
+        let rig = rig_for(ScriptEngine::opencode_parsed(&[lines(&script)]));
+        let mut spec = create_spec("work");
+        spec.policies = Some(no_retry_policies(1));
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
+        let result = events.iter().find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.as_str()),
+            _ => None,
+        });
+        assert_eq!(result, Some(answer));
+        let info_logs = infos(&events);
+        let expected = format!("commands stopped with it: {stopped}");
+        assert!(
+            info_logs.iter().any(|m| m.contains(&expected)),
+            "{answer}: expected {expected:?}, got {info_logs:?}"
+        );
+    }
 }
 
 async fn opencode_acp_background_work_and_ceiling() {
@@ -1044,6 +1123,37 @@ async fn opencode_acp_background_work_and_ceiling() {
     assert_gone(&procs2).await;
 }
 
+/// The ceiling cuts the wait for two shells the engine moved to the
+/// background, before the plugin could count them.
+async fn opencode_acp_ceiling_counts_moved_shells() {
+    let sid = "ses_oc_bg_2";
+    let mut moved = opencode_acp_handshake(sid);
+    for call in ["c1", "c2"] {
+        moved.extend([
+            format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"{call}","name":"shell","status":"pending","rawInput":{{}}}}}}}}"#),
+            format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"{call}","status":"completed","content":[],"rawOutput":{{"metadata":{{"status":"running","shellID":"sh_{call}","pid":99}}}}}}}}}}"#),
+        ]);
+    }
+    moved.extend([
+        opencode_acp_text(sid, "builds running"),
+        "#await session/cancel".to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"cancelled","usage":{"inputTokens":800,"outputTokens":50,"totalTokens":850}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]);
+    let rig = rig_for(opencode_acp_engine(&[lines(&moved)]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(1));
+    let session_id = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_completed_within(&rig, &session_id, Duration::from_secs(20)).await;
+    assert!(
+        infos(&events)
+            .iter()
+            .any(|msg| msg.contains("commands stopped with it: 2")),
+        "expected both moved shells in the info log: {:?}",
+        infos(&events)
+    );
+}
+
 #[tokio::test]
 async fn background_work_follows_the_table() {
     tokio::join!(
@@ -1055,7 +1165,9 @@ async fn background_work_follows_the_table() {
             grok_acp_background_child_waits_and_wakes().await;
             grok_acp_timeout_and_mixed_commands_and_ceiling().await;
             opencode_run_background_work_and_ceiling().await;
+            opencode_run_ceiling_counts_a_wait_printed_early().await;
             opencode_acp_background_work_and_ceiling().await;
+            opencode_acp_ceiling_counts_moved_shells().await;
         },
         async {
             claude_background_agent_waits_and_wakes().await;

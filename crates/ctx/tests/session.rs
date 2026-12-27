@@ -2731,7 +2731,7 @@ async fn a_failed_childs_kept_queue_leaves_the_session_quiet_and_rides_its_reviv
             EXIT_OK.to_owned(),
         ]),
         // Child: fails outright while a send waits behind its turn.
-        lines(&[sleep_line(400), EXIT_FAILED.to_owned()]),
+        lines(&[session_line("c"), sleep_line(400), EXIT_FAILED.to_owned()]),
         // Root turn 2: the failure notice; quiet end.
         lines(&[final_line("handled"), EXIT_OK.to_owned()]),
         // Child revival turn.

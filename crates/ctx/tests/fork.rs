@@ -51,8 +51,8 @@ mod common_wire;
 use common_driver::FakeDriver;
 use common_events::completions;
 use common_fake::{
-    EXIT_FAILED, EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, sleep_line, text_line,
-    usage_line, wait_state, wait_until, write_kit,
+    EXIT_FAILED, EXIT_OK, ScriptEngine, create_spec, final_line, lines, rig, session_line,
+    sleep_line, text_line, usage_line, wait_state, wait_until, write_kit,
 };
 use common_wire::{Client, connect};
 
@@ -1237,7 +1237,11 @@ async fn anchor_and_usage_rules_resolve_identical_inherited_history() {
     // failure. Both rules see all three boundaries.
     let rig = rig(&[
         lines(&[usage_line(0.01), final_line("one"), EXIT_OK.to_owned()]),
-        lines(&[usage_line(0.01), EXIT_FAILED.to_owned()]),
+        lines(&[
+            session_line("es-1"),
+            usage_line(0.01),
+            EXIT_FAILED.to_owned(),
+        ]),
         lines(&[usage_line(0.01), final_line("two"), EXIT_OK.to_owned()]),
     ]);
     let mut spec = create_spec("start");

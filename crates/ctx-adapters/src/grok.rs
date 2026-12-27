@@ -1135,7 +1135,8 @@ fn rfc3339_secs(value: &str) -> Option<i64> {
 /// other `stopReason` settles completed and degrades to a log warning.
 /// An `error` event fails the turn: `Not signed in.` names a rejected
 /// credential, `http_status` 503 or 529 raises the overload signal,
-/// and a pre-open error marks `input_undelivered` (with `lost_session`
+/// and a turn that ends before the session opened, by an error or
+/// without one, marks `input_undelivered` (with `lost_session`
 /// only for missing local or remote session prefixes). `sessionId`
 /// rides only `end` and is a consistency cross-check against the id
 /// ctx minted: a mismatched `end` is foreign - excluded from
@@ -1356,6 +1357,11 @@ impl TurnParser for GrokParser {
         // A run truncated mid-chunk leaves its buffers unflushed; the
         // turn is interrupted and the raw log keeps the partial data.
         let mut outcome = self.outcome;
+        // Killed or crashed before the session opened, so the prompt is in
+        // no conversation.
+        if !self.saw_session_open && outcome.end != Some(TurnEnd::Completed) {
+            outcome.input_undelivered = true;
+        }
         if outcome.end == Some(TurnEnd::Completed) && !self.background_tasks.is_empty() {
             outcome.stopped_commands = u32::try_from(self.background_tasks.len()).ok();
         }
@@ -2037,6 +2043,9 @@ pub struct GrokAcpParser {
     /// Questions surfaced from `_x.ai/ask_user_question` and not yet
     /// taken.
     pending_questions: Vec<NativeQuestion>,
+    /// Ids of surfaced questions the engine closed by itself, not yet
+    /// taken.
+    closed_questions: Vec<String>,
     /// Native-node ops harvested from the `subagent_*` notifications
     /// and not yet taken.
     native_ops: Vec<NativeOp>,
@@ -2109,6 +2118,7 @@ impl GrokAcpParser {
             steered: 0,
             injects: 0,
             pending_questions: Vec::new(),
+            closed_questions: Vec::new(),
             native_ops: Vec::new(),
             asks: Vec::new(),
         }
@@ -3281,12 +3291,22 @@ impl GrokAcpParser {
     /// cross-check, wake/steer usage accumulation, wake-error survival
     /// after an answer, active-wake cancellation, and settle checks.
     fn on_turn_completed(&mut self, update: &Map<String, Value>) -> Vec<Event> {
-        let mut events = self.flush();
         let prompt_id = update
             .get("prompt_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let stop_reason = update.get("stop_reason").and_then(Value::as_str);
+        // The text a failed wake left open does not replace the answer the
+        // turn has, so it must not be the last final message in the log.
+        if self.initial_completed()
+            && prompt_id.is_none_or(is_wake_prompt_id)
+            && !self.interrupted
+            && matches!(stop_reason, Some("error" | "rate_limit"))
+            && self.last_completed_final_text.is_some()
+        {
+            self.runs = DeltaRuns::default();
+        }
+        let mut events = self.flush();
         if let Some(pid) = prompt_id {
             self.ended_prompts.insert(pid.to_owned());
             self.owed.remove(pid);
@@ -3489,7 +3509,8 @@ impl GrokAcpParser {
     /// update closes, matched on `tool_call_id`. The engine's own ask
     /// timeout sends no cancellation for the outstanding request, so
     /// this is the only close signal short of the terminal set; a
-    /// resolution arriving later targets a dead id and drops.
+    /// resolution arriving later targets a dead id and drops. The ids of
+    /// its unanswered entries go to the caller, which expires them.
     fn note_interaction_resolved(&mut self, params: Option<&Map<String, Value>>) {
         let resolved = params
             .and_then(|p| p.get("update"))
@@ -3499,7 +3520,13 @@ impl GrokAcpParser {
             .and_then(|u| u.get("tool_call_id"))
             .and_then(Value::as_str);
         if let Some(tool_call_id) = resolved {
-            self.asks.retain(|ask| ask.tool_call_id != tool_call_id);
+            for ask in self
+                .asks
+                .extract_if(.., |ask| ask.tool_call_id == tool_call_id)
+            {
+                let open = ask.entries.into_iter().filter(|e| e.answer.is_none());
+                self.closed_questions.extend(open.map(|e| e.question_id));
+            }
         }
     }
 
@@ -3854,6 +3881,10 @@ impl TurnParser for GrokAcpParser {
 
     fn take_questions(&mut self) -> Vec<NativeQuestion> {
         std::mem::take(&mut self.pending_questions)
+    }
+
+    fn take_closed_questions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.closed_questions)
     }
 
     fn answer_question(&mut self, id: &str, answers: &Value) -> bool {

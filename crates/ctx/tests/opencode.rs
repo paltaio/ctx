@@ -1244,6 +1244,85 @@ fn v2_retry_recovered_and_pre_session_error_parse_cleanly() {
     assert!(log.message.contains("Expected a string starting with"));
 }
 
+/// Record orders and timestamps of four captured 2.6.7 runs that moved one
+/// shell to the background. The wait record is always newer than the answer
+/// and older than the wake, wherever it is printed.
+#[test]
+fn waiting_shells_follow_timestamps_in_every_captured_order() {
+    let record = |kind: &str, at: Option<u64>| {
+        let mut record = match kind {
+            "wait" => json!({"type": "background_wait", "jobs": [{"id": "sh_1", "kind": "shell"}]}),
+            "start" => json!({"type": "step_start", "part": {"type": "step-start"}}),
+            "text" => json!({"type": "text", "part": {"type": "text", "text": "ok"}}),
+            reason => json!({"type": "step_finish", "part": {"reason": reason}}),
+        };
+        record["sessionID"] = json!("ses_1");
+        if let Some(at) = at {
+            record["timestamp"] = json!(at);
+        }
+        record.to_string()
+    };
+    let stopped = |records: &[(&str, u64)], timed: &dyn Fn(&str) -> bool| {
+        let mut parser = OpencodeParser::default();
+        for &(kind, at) in records {
+            let _ = parser.feed_line(&record(kind, timed(kind).then_some(at)));
+        }
+        assert!(parser.background_wait(), "{records:?}");
+        Box::new(parser).finish().stopped_commands
+    };
+
+    let bg_none = [
+        ("tool-calls", 71_480),
+        ("start", 71_509),
+        ("text", 71_520),
+        ("stop", 71_526),
+        ("wait", 71_565),
+        ("start", 73_853),
+        ("text", 73_891),
+        ("stop", 73_897),
+    ];
+    let bg_nohold = [
+        ("tool-calls", 78_087),
+        ("wait", 78_240),
+        ("start", 78_198),
+        ("text", 78_210),
+        ("stop", 78_215),
+        ("start", 80_130),
+        ("text", 80_142),
+        ("stop", 80_152),
+    ];
+    let moved_none = [
+        ("tool-calls", 97_257),
+        ("start", 97_327),
+        ("wait", 97_395),
+        ("text", 97_346),
+        ("stop", 97_354),
+        ("start", 100_278),
+        ("text", 100_291),
+        ("stop", 100_300),
+    ];
+    let moved_nohold = [
+        ("tool-calls", 4_565),
+        ("start", 4_616),
+        ("wait", 4_693),
+        ("text", 4_632),
+        ("stop", 4_643),
+        ("start", 7_899),
+        ("text", 7_913),
+        ("stop", 7_923),
+    ];
+    for run in [bg_none, bg_nohold, moved_none, moved_nohold] {
+        // Without a timestamp to compare, a step after the final stop is
+        // the wake.
+        let timings: [&dyn Fn(&str) -> bool; 3] =
+            [&|_| true, &|kind| kind != "wait", &|kind| kind == "wait"];
+        for timed in timings {
+            assert_eq!(stopped(&run[..5], timed), Some(1), "waiting: {run:?}");
+            assert_eq!(stopped(&run, timed), None, "woken: {run:?}");
+        }
+    }
+}
+
 #[test]
 fn late_error_step_finish_preserves_occupancy_and_background_wait() {
     let mut parser = OpencodeParser::default();
@@ -2276,6 +2355,8 @@ fn acp_questions_accept_custom_decline_and_expiry() {
     let _ = parser
         .feed_line(r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":6}}"#);
     assert!(parser.take_stdin().is_empty());
+    assert_eq!(parser.take_closed_questions(), [qs[0].id.as_str()]);
+    assert!(parser.take_closed_questions().is_empty(), "reported once");
     assert!(!parser.answer_question(
         &qs[0].id,
         &json!({"q0": {"selected": ["A"], "source": "operator"}}),

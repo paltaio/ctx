@@ -1830,6 +1830,12 @@ pub struct ClaudeParser {
     /// Per-turn usage accumulated across `result.model_usage_since_last_result`
     /// entries in this process.
     delta_usage: Option<TurnUsage>,
+    /// Tokens streamed per message id, the root's and its subagents'; the
+    /// turn's usage when it ends without a `result`.
+    streamed: HashMap<String, StreamedTokens>,
+    /// The root message the latest `message_start` opened; a
+    /// `message_delta` names none.
+    current_message: Option<String>,
     /// Set on a resumed turn with no stored baseline, until the first
     /// `result` logs that its report is taken whole.
     note_missing_baseline: bool,
@@ -1847,6 +1853,28 @@ pub struct ClaudeParser {
     /// current round, preventing duplicate logs across synthetic assistant
     /// and `result` frames.
     error_logged: bool,
+}
+
+/// The token counts of one streamed message. A message restates them as
+/// it grows, so each keeps its highest value.
+#[derive(Debug, Default)]
+struct StreamedTokens {
+    input: u64,
+    cache_creation: u64,
+    cache_read: u64,
+    output: u64,
+}
+
+impl StreamedTokens {
+    fn raise(&mut self, usage: &Value) {
+        let count = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
+        self.input = self.input.max(count("input_tokens"));
+        self.cache_creation = self
+            .cache_creation
+            .max(count("cache_creation_input_tokens"));
+        self.cache_read = self.cache_read.max(count("cache_read_input_tokens"));
+        self.output = self.output.max(count("output_tokens"));
+    }
 }
 
 /// What kind of native node a task backs.
@@ -2035,11 +2063,44 @@ impl TurnParser for ClaudeParser {
                 self.outcome.stopped_commands = Some(shells);
             }
         }
+        // Killed or crashed before `system/init`, so the prompt is in no
+        // conversation.
+        if !self.saw_init && self.outcome.end != Some(TurnEnd::Completed) {
+            self.outcome.input_undelivered = true;
+        }
+        if self.outcome.usage.is_none() {
+            self.outcome.usage = self.streamed_usage();
+        }
         fit_claude_outcome(self.outcome)
     }
 }
 
 impl ClaudeParser {
+    /// Records the token counts a streamed `message` object carries.
+    fn note_message_usage(&mut self, message: Option<&Value>) {
+        if let Some(message) = message
+            && let Some(id) = message.get("id").and_then(Value::as_str)
+            && let Some(usage) = message.get("usage")
+        {
+            self.streamed.entry(id.to_owned()).or_default().raise(usage);
+        }
+    }
+
+    /// The turn's usage as its messages streamed it; `None` when none
+    /// carried a count. The stream names no cost.
+    fn streamed_usage(&self) -> Option<TurnUsage> {
+        if self.streamed.is_empty() {
+            return None;
+        }
+        let sum = |field: fn(&StreamedTokens) -> u64| self.streamed.values().map(field).sum();
+        Some(TurnUsage {
+            input_tokens: sum(|t| t.input + t.cache_creation + t.cache_read),
+            cached_input_tokens: Some(sum(|t| t.cache_read)),
+            output_tokens: sum(|t| t.output),
+            cost_usd: None,
+        })
+    }
+
     /// True while any non-shell background task (such as `local_agent` or
     /// `local_workflow`) is live.
     fn has_live_non_shell_task(&self) -> bool {
@@ -2515,6 +2576,7 @@ impl ClaudeParser {
                 for (id, name) in tool_display_names(record) {
                     self.child_tool_names.insert(id.to_owned(), name.to_owned());
                 }
+                self.note_message_usage(record.get("message"));
             }
             Some("system")
                 if record.get("subtype").and_then(Value::as_str) == Some("permission_denied") =>
@@ -2575,6 +2637,7 @@ impl ClaudeParser {
         let message = record.get("message");
         self.on_wake_frame();
         self.clear_pending_retry_signals();
+        self.note_message_usage(message);
         // Every assistant snapshot's message.usage carries the three
         // input-side counters; their sum is the conversation's occupancy,
         // a whole-conversation snapshot where the latest wins.
@@ -2833,9 +2896,6 @@ impl ClaudeParser {
             }
             if !self.saw_init && is_lost_session(record) {
                 self.outcome.lost_session = true;
-                self.outcome.input_undelivered = true;
-            } else if !self.saw_init && is_pre_init_error(record) {
-                self.outcome.input_undelivered = true;
             }
         } else {
             self.clear_pending_retry_signals();
@@ -2900,6 +2960,12 @@ impl ClaudeParser {
                 {
                     self.clear_pending_retry_signals();
                 }
+                let message = event.get("message");
+                self.current_message = message
+                    .and_then(|m| m.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.note_message_usage(message);
                 self.on_message_start(event)
             }
             Some("content_block_start") => {
@@ -2913,6 +2979,9 @@ impl ClaudeParser {
                     .and_then(Value::as_str);
                 if stop_reason != Some("end_turn") {
                     self.on_wake_frame();
+                }
+                if let (Some(id), Some(usage)) = (&self.current_message, event.get("usage")) {
+                    self.streamed.entry(id.clone()).or_default().raise(usage);
                 }
                 Vec::new()
             }
@@ -3678,20 +3747,14 @@ fn is_overloaded_result(record: &Map<String, Value>, retry_overloaded: bool) -> 
 /// cannot find.
 const LOST_SESSION_PREFIX: &str = "No conversation found with session ID: ";
 
-/// Whether a `result` line is a pre-init execution error that ran zero
-/// turns, meaning the prompt never reached the conversation.
-fn is_pre_init_error(record: &Map<String, Value>) -> bool {
-    record.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
-        && record.get("is_error").and_then(Value::as_bool) == Some(true)
-        && record.get("num_turns").and_then(Value::as_u64) == Some(0)
-}
-
 /// Whether a `result` line is the failed resume of a missing
 /// conversation: an `error_during_execution` error that ran no turns
 /// and names the session. The caller also requires that no
 /// `system/init` preceded it.
 fn is_lost_session(record: &Map<String, Value>) -> bool {
-    is_pre_init_error(record)
+    record.get("subtype").and_then(Value::as_str) == Some("error_during_execution")
+        && record.get("is_error").and_then(Value::as_bool) == Some(true)
+        && record.get("num_turns").and_then(Value::as_u64) == Some(0)
         && record
             .get("errors")
             .and_then(Value::as_array)

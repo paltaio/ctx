@@ -1378,6 +1378,45 @@ fn feed(mut parser: Box<dyn TurnParser>, lines: &[&str]) -> (Vec<Event>, TurnOut
     (events, finish_replay(parser))
 }
 
+/// The captures up to their first `result`, as a process killed there leaves
+/// them. The input side equals what the `result` then reported. The output
+/// side falls short for a child, whose messages stream no closing count.
+#[test]
+fn a_turn_cut_before_its_result_reports_the_streamed_tokens() {
+    for (file, input, cached, output, reported_output) in [
+        ("bgwait-agent.jsonl", 2000, 0, 10, 10),
+        ("native-background.jsonl", 84_411, 62_259, 757, 793),
+    ] {
+        let text = fs::read_to_string(common_turn::fixture_path("claude", file)).unwrap();
+        let mut parser = ClaudeParser::default();
+        let mut whole = ClaudeParser::default();
+        let mut cut = false;
+        for line in text.lines() {
+            cut |= line.contains(r#""type":"result""#);
+            if !cut {
+                let _ = parser.feed_line(line);
+            }
+            let _ = whole.feed_line(line);
+        }
+        assert!(cut, "{file} holds no result");
+        let outcome = Box::new(parser).finish();
+        let usage = outcome.usage.unwrap_or_else(|| panic!("{file}: no usage"));
+        assert_eq!(usage.input_tokens, input, "{file}");
+        assert_eq!(usage.cached_input_tokens, Some(cached), "{file}");
+        assert_eq!(usage.output_tokens, output, "{file}");
+        assert_eq!(usage.cost_usd, None, "{file}");
+        assert_eq!(outcome.reported_totals, None, "{file}");
+
+        // With the `result` its own figures stand.
+        let usage = Box::new(whole).finish().usage.unwrap();
+        assert_eq!(usage.input_tokens, input, "{file}");
+        assert_eq!(usage.output_tokens, reported_output, "{file}");
+        assert!(usage.cost_usd.is_some(), "{file}");
+    }
+    let nothing = Box::new(ClaudeParser::default()).finish();
+    assert_eq!(nothing.usage, None);
+}
+
 fn feed_fixture(parser: Box<dyn TurnParser>, name: &str) -> (Vec<Event>, TurnOutcome) {
     let text = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))

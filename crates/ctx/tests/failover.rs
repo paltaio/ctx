@@ -40,8 +40,8 @@ mod common_fake;
 use common_events::{completions, nth_turn_start};
 use common_fake::{
     EXIT_FAILED, EXIT_OK, FaultStore, RecordingRunner, ScriptEngine, create_spec, final_line,
-    gate_line, interrupts, lines, overload_line, rate_limit_line, seq_log, spawn_spec, text_line,
-    two_engine_spec, unix_now, wait_root_row, wait_state, wait_until,
+    gate_line, interrupts, lines, overload_line, rate_limit_line, seq_log, session_line,
+    spawn_spec, text_line, two_engine_spec, unix_now, wait_root_row, wait_state, wait_until,
 };
 
 const NUDGE: &str =
@@ -55,7 +55,11 @@ fn done(text: &str) -> String {
 }
 
 fn limited(reset: Option<i64>) -> String {
-    lines(&[&rate_limit_line(reset, "limited"), EXIT_FAILED])
+    lines(&[
+        &session_line("es-1"),
+        &rate_limit_line(reset, "limited"),
+        EXIT_FAILED,
+    ])
 }
 
 /// A turn that says `mark` and then waits for the gate of that name.

@@ -4483,16 +4483,26 @@ async fn advance_settle_clock(
     }
 }
 
+fn settle_capture(file: &str) -> Vec<TimedSettleFrame> {
+    let path = common_turn::fixture_path("grok-acp/settle", file);
+    let text = fs::read_to_string(path).unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
 async fn replay_settle_capture(
     file: &str,
     expect_wake_before_settle: bool,
 ) -> (TurnOutcome, Vec<Event>, usize, usize) {
-    let path = common_turn::fixture_path("grok-acp/settle", file);
-    let text = fs::read_to_string(path).unwrap();
-    let entries: Vec<TimedSettleFrame> = text
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    replay_settle_frames(file, &settle_capture(file), expect_wake_before_settle).await
+}
+
+async fn replay_settle_frames(
+    file: &str,
+    entries: &[TimedSettleFrame],
+    expect_wake_before_settle: bool,
+) -> (TurnOutcome, Vec<Event>, usize, usize) {
     let mut parser = GrokAcpParser::new(&watched_spec(None));
     let mut events = Vec::new();
     let mut settles = 0;
@@ -4501,7 +4511,7 @@ async fn replay_settle_capture(
     let mut cursor = 0.0_f64;
     let start = tokio::time::Instant::now();
 
-    for entry in &entries {
+    for entry in entries {
         let target = entry.t.max(cursor);
         advance_settle_clock(
             &mut parser,
@@ -4678,6 +4688,46 @@ async fn settle_captures_replay_without_premature_settles_or_dropped_wakes() {
         let outcome = Box::new(parser).finish();
         assert_eq!(outcome.end, Some(TurnEnd::Completed));
         assert_eq!(outcome.stopped_commands, Some(1));
+    }
+}
+
+/// A wake that fails after it streamed some text leaves the answer before it
+/// as the last final message, for either stop reason.
+#[tokio::test(start_paused = true)]
+async fn a_failed_wake_leaves_the_answer_as_the_last_final_text() {
+    for stop_reason in ["error", "rate_limit"] {
+        let file = "wake-fail400.jsonl";
+        let mut entries = settle_capture(file);
+        let failed = entries
+            .iter()
+            .rposition(|e| e.frame["params"]["update"]["sessionUpdate"] == "turn_completed")
+            .unwrap();
+        assert_eq!(
+            entries[failed].frame["params"]["update"]["stop_reason"],
+            "error"
+        );
+        entries[failed].frame["params"]["update"]["stop_reason"] = stop_reason.into();
+        let partial = TimedSettleFrame {
+            t: entries[failed].t,
+            dir: "in".to_owned(),
+            frame: serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": entries[failed].frame["params"]["sessionId"],
+                "update": {"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "I will now"}}}}),
+        };
+        entries.insert(failed, partial);
+        let (outcome, events, ..) = replay_settle_frames(file, &entries, true).await;
+        assert_eq!(outcome.end, Some(TurnEnd::Completed), "{stop_reason}");
+        assert_eq!(
+            outcome.final_text.as_deref(),
+            Some("THE ANSWER"),
+            "{stop_reason}"
+        );
+        let last = events.iter().rev().find_map(|e| match e {
+            Event::AgentText(t) if t.r#final == Some(true) => Some(t.text.as_str()),
+            _ => None,
+        });
+        assert_eq!(last, Some("THE ANSWER"), "{stop_reason}");
     }
 }
 
@@ -4995,6 +5045,8 @@ fn a_child_sessions_interaction_resolved_closes_the_childs_ask() {
         events.is_empty(),
         "a child frame is consumed untyped: {events:?}"
     );
+    assert_eq!(parser.take_closed_questions(), ["tc-child.0"]);
+    assert!(parser.take_closed_questions().is_empty(), "reported once");
     assert!(
         !parser.answer_question("tc-child.0", &serde_json::json!({"Proceed?": "yes"})),
         "a resolution after the close targets a dead id"
@@ -5003,6 +5055,25 @@ fn a_child_sessions_interaction_resolved_closes_the_childs_ask() {
         parser.take_stdin().is_empty(),
         "nothing answers a closed request"
     );
+}
+
+#[test]
+fn a_closed_ask_reports_only_its_unanswered_entries() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":0,"method":"_x.ai/ask_user_question","params":{"sessionId":"s-1","toolCallId":"tc-1","questions":[{"question":"First?","options":[]},{"question":"Second?","options":[]}]}}"#,
+    );
+    assert_eq!(parser.take_questions().len(), 2);
+    assert!(parser.answer_question("tc-1.0", &serde_json::json!({"First?": {"text": "yes"}})));
+    let resolved = |call: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"interaction_resolved","tool_call_id":"{call}"}}}}}}"#
+        )
+    };
+    let _ = parser.feed_line(&resolved("tc-other"));
+    assert!(parser.take_closed_questions().is_empty());
+    let _ = parser.feed_line(&resolved("tc-1"));
+    assert_eq!(parser.take_closed_questions(), ["tc-1.1"]);
 }
 
 #[test]

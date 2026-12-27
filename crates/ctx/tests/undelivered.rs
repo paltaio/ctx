@@ -473,6 +473,13 @@ async fn run_claude_undelivered_arms() {
             true,
         ),
         (
+            "claude killed before init",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            lines(&["#signal KILL"]),
+            false,
+            true,
+        ),
+        (
             "claude failure after init sends nudge",
             Some("01a2ab20-0000-7000-8000-000000000001"),
             lines(&[
@@ -558,6 +565,13 @@ async fn run_grok_undelivered_arms() {
                 r#"{"type":"error","message":"Failed to restore session from remote: 503 Service Unavailable"}"#,
                 "#exit 1",
             ]),
+            false,
+            true,
+        ),
+        (
+            "grok exec killed before the session opened",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            lines(&["#signal KILL"]),
             false,
             true,
         ),
@@ -795,6 +809,95 @@ async fn run_opencode_run_undelivered_arms() {
             "{name}"
         );
     }
+}
+
+/// A first turn that dies before its engine session is known leaves no
+/// conversation a nudge could continue.
+#[tokio::test]
+async fn a_first_turn_that_dies_without_a_session_sends_its_input_again() {
+    let opened = r#"{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}"#;
+    let grok_text = r#"{"type":"text","data":"working on it"}"#;
+    let grok_500 = r#"{"type":"error","message":"Internal error: {\"message\":\"API error (status 500 Internal Server Error): boom\",\"http_status\":500}","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2},"total_cost_usd":0.25}"#;
+    let grok_503 = r#"{"type":"error","message":"Internal error: {\"message\":\"API error (status 503 Service Unavailable): busy\",\"http_status\":503}"}"#;
+    let grok: fn(&[String]) -> Arc<ScriptEngine> = ScriptEngine::grok_parsed;
+    let claude: fn(&[String]) -> Arc<ScriptEngine> =
+        |scripts| ScriptEngine::claude_parsed(200_000, scripts);
+    let opencode: fn(&[String]) -> Arc<ScriptEngine> = ScriptEngine::opencode_parsed;
+    let cases = [
+        (
+            "grok exec, empty stdout",
+            grok,
+            lines(&["#exit 1"]),
+            grok_exec_done("worked"),
+        ),
+        (
+            "grok exec, killed after some text",
+            grok,
+            lines(&[opened, grok_text, "#signal KILL"]),
+            grok_exec_done("worked"),
+        ),
+        (
+            "grok exec, server error",
+            grok,
+            lines(&[opened, grok_text, grok_500, "#exit 1"]),
+            grok_exec_done("worked"),
+        ),
+        (
+            "grok exec, overloaded",
+            grok,
+            lines(&[opened, grok_503, "#exit 1"]),
+            grok_exec_done("worked"),
+        ),
+        (
+            "claude, empty stdout",
+            claude,
+            lines(&["#stderr crashed at startup", "#exit 1"]),
+            claude_done("worked"),
+        ),
+        (
+            "opencode run, empty stdout",
+            opencode,
+            lines(&["#stderr crashed at startup", "#exit 1"]),
+            opencode_run_done("worked"),
+        ),
+    ];
+    for (name, engine, dies, works) in cases {
+        let world = World::new();
+        let engine = engine(&[dies, works]);
+        let daemon = world.daemon(&[&engine]);
+        let sid = daemon.create(create_spec(WORK)).await;
+        let events = world.completed(&sid, 1).await;
+
+        assert_eq!(daemon.prompts(), [WORK, WORK], "{name}");
+        assert_eq!(engine.specs()[1].engine_session, None, "{name}");
+        assert!(world.queue(&sid).is_empty(), "{name}");
+        let costs: Vec<f64> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Usage(u) => u.cost_usd,
+                _ => None,
+            })
+            .collect();
+        // What the dead turn spent still counts.
+        assert_eq!(
+            costs.contains(&0.25),
+            name == "grok exec, server error",
+            "{name}: {costs:?}"
+        );
+    }
+}
+
+/// With its engine session known, the conversation holds the input.
+#[tokio::test]
+async fn a_first_turn_that_dies_with_a_session_sends_the_nudge() {
+    let world = World::new();
+    let engine = ScriptEngine::new(&[lines(&[&session_line("es-1"), EXIT_FAILED]), done("worked")]);
+    let daemon = world.daemon(&[&engine]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    world.completed(&sid, 1).await;
+
+    assert_eq!(daemon.prompts(), [WORK, NUDGE]);
+    assert_eq!(engine.specs()[1].engine_session.as_deref(), Some("es-1"));
 }
 
 #[tokio::test]

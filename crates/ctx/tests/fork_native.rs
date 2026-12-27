@@ -6,7 +6,11 @@
 //! engine or model override rides carry without touching the native
 //! path.
 
-#![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests unwrap and panic on failure"
+)]
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -19,7 +23,7 @@ use ctx::config::Config;
 use ctx::engine::Engine;
 use ctx::sandbox::SandboxDriver;
 use ctx::store::{ForkAnchor, FsStore, Store, UsageBaseline};
-use ctx::wire::{Event, ForkMechanism, ForkWorkspace, Log, SessionLineage};
+use ctx::wire::{Event, ForkMechanism, ForkWorkspace, Log, SessionCreate, SessionLineage};
 use ctx::{Ctx, ForkSpec};
 use tempfile::TempDir;
 
@@ -36,11 +40,13 @@ mod common_fake;
 use common_driver::FakeDriver;
 use common_events::completions;
 use common_fake::{
-    EXIT_OK, ScriptEngine, create_spec, final_line, lines, session_line, sleep_line, usage_line,
-    usage_totals, wait_until,
+    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, ScriptEngine, create_spec, final_line, lines, session_line,
+    sleep_line, text_line, two_engine_spec, usage_line, usage_totals, wait_until,
 };
 
 const REPLAY_BEGIN: &str = "=== begin inherited context ===";
+const BRIDGE_BEGIN: &str = "=== begin interim context ===";
+const BRIDGE_END: &str = "=== end interim context ===";
 
 /// The transcript bytes armed as the parent's native prefix.
 const PREFIX: &[u8] = b"{\"input\":\"start the task\"}\n{\"text\":\"phase one\"}\n";
@@ -53,18 +59,22 @@ struct ForkRig {
 }
 
 async fn rig(engine: &Arc<ScriptEngine>) -> ForkRig {
+    rig_of(&[engine]).await
+}
+
+async fn rig_of(engines: &[&Arc<ScriptEngine>]) -> ForkRig {
     let dir = TempDir::new().unwrap();
     let state_dir = dir.path().to_owned();
-    let ctx = Ctx::builder()
+    let mut builder = Ctx::builder()
         .config(Config {
             state_dir: state_dir.clone(),
             ..Config::default()
         })
-        .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
-        .engine(Arc::clone(engine) as Arc<dyn Engine>)
-        .build()
-        .await
-        .unwrap();
+        .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>);
+    for engine in engines {
+        builder = builder.engine(Arc::clone(engine) as Arc<dyn Engine>);
+    }
+    let ctx = builder.build().await.unwrap();
     let store = FsStore::open(&state_dir).unwrap();
     ForkRig {
         ctx,
@@ -116,16 +126,17 @@ async fn wait_native_anchor(store: &FsStore, sid: &str, n: usize) -> Vec<ForkAnc
 /// extension over [`PREFIX`]: the transcript is written between the
 /// turns, so the second settle resolves and digests it.
 async fn native_parent(r: &ForkRig) -> (String, Vec<ForkAnchor>) {
-    let parent = r
-        .ctx
-        .create_session(create_spec("start the task"))
-        .await
-        .unwrap();
+    native_parent_of(r, create_spec("start the task")).await
+}
+
+async fn native_parent_of(r: &ForkRig, spec: SessionCreate) -> (String, Vec<ForkAnchor>) {
+    let engine = spec.engine.clone();
+    let parent = r.ctx.create_session(spec).await.unwrap();
     let sid = parent.id().to_owned();
     wait_until(&r.store, &sid, |events| completions(events) == 1).await;
     let dir = r
         .store
-        .engine_state_dir(&sid, "fake")
+        .engine_state_dir(&sid, &engine)
         .unwrap()
         .join("transcripts");
     std::fs::create_dir_all(&dir).unwrap();
@@ -268,6 +279,57 @@ async fn a_native_forks_first_turn_resumes_carry_free() {
         !events.iter().any(|e| matches!(e, Event::AgentCarry(_))),
         "a native fork's resume carries nothing: {events:#?}"
     );
+}
+
+#[tokio::test]
+async fn a_native_fork_that_starts_on_another_engine_bridges_its_work_back() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[turn("one"), turn("two"), turn("three")],
+    );
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[
+            session_line("beta-1"),
+            text_line("beta interim work"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let r = rig_of(&[&alpha, &beta]).await;
+    let spec = two_engine_spec("start the task", "beta");
+    let (parent, _) = native_parent_of(&r, spec).await;
+
+    let fork = r.ctx.fork_session(fork_spec(&parent)).await.unwrap();
+    assert_eq!(fork.mechanism, ForkMechanism::Native);
+    let sid = fork.session.id().to_owned();
+    fork.session
+        .send_with_engine("over to beta", "beta", Some("fake-2"), None)
+        .await
+        .unwrap();
+    wait_until(&r.store, &sid, |events| completions(events) == 1).await;
+    fork.session
+        .send_with_engine("back to alpha", "alpha", Some("fake-1"), None)
+        .await
+        .unwrap();
+    wait_until(&r.store, &sid, |events| completions(events) == 2).await;
+
+    // The planted conversation already holds the parent's history, so the
+    // bridge covers only what came after the fork.
+    let specs = alpha.specs();
+    let last = specs.last().unwrap();
+    assert_eq!(last.engine_session.as_deref(), Some("es1"));
+    let (bridge, rest) = last
+        .prompt
+        .split_once(BRIDGE_END)
+        .unwrap_or_else(|| panic!("no bridge in {:?}", last.prompt));
+    assert!(bridge.contains(BRIDGE_BEGIN), "got {bridge}");
+    assert!(bridge.contains("over to beta"), "got {bridge}");
+    assert!(bridge.contains("beta interim work"), "got {bridge}");
+    assert!(!bridge.contains("start the task"), "got {bridge}");
+    assert!(!bridge.contains("again"), "got {bridge}");
+    assert!(rest.ends_with("back to alpha"), "got {rest}");
 }
 
 #[tokio::test]

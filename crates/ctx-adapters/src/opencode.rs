@@ -931,6 +931,10 @@ pub struct OpencodeParser {
     lookup_marker: Option<LookupMarker>,
     /// Tracks multiline provider bodies across stderr lines.
     stderr_lines: codex_text::Lines,
+    /// Shell jobs in the latest `background_wait` record and the record's
+    /// timestamp, until the model goes on. The record can be printed ahead
+    /// of the answer it follows, so only the timestamps give the order.
+    waiting_shells: Option<(usize, Option<u64>)>,
 }
 
 impl OpencodeParser {
@@ -995,11 +999,11 @@ impl TurnParser for OpencodeParser {
         let part = record.get("part").and_then(Value::as_object);
         match record_type {
             Some("step_start") => {
-                self.on_progress();
+                self.on_progress(&record);
                 Vec::new()
             }
             Some("text") => {
-                self.on_progress();
+                self.on_progress(&record);
                 let text = part
                     .and_then(|p| p.get("text"))
                     .and_then(Value::as_str)
@@ -1015,7 +1019,7 @@ impl TurnParser for OpencodeParser {
                 })]
             }
             Some("reasoning") => {
-                self.on_progress();
+                self.on_progress(&record);
                 let summary = part
                     .and_then(|p| p.get("text"))
                     .and_then(Value::as_str)
@@ -1029,7 +1033,7 @@ impl TurnParser for OpencodeParser {
                 })]
             }
             Some("tool_use") => {
-                self.on_progress();
+                self.on_progress(&record);
                 match part.and_then(tool_pair) {
                     Some(events) => events,
                     None => vec![fit_opencode_event(degraded(line))],
@@ -1040,7 +1044,10 @@ impl TurnParser for OpencodeParser {
                 Vec::new()
             }
             Some("retry") => self.on_retry(&record),
-            Some("background_wait") => on_background_wait(&record),
+            Some("background_wait") => {
+                self.waiting_shells = Some((shell_jobs(&record), timestamp(&record)));
+                on_background_wait(&record)
+            }
             Some("error") => self.fail(record.get("error")),
             _ => {
                 // Unknown owned shapes degrade, and as the last owned
@@ -1122,6 +1129,11 @@ impl TurnParser for OpencodeParser {
                 }
             }
         }
+        if self.background_wait()
+            && let Some((shells @ 1.., _)) = self.waiting_shells
+        {
+            self.outcome.stopped_commands = Some(u32::try_from(shells).unwrap_or(u32::MAX));
+        }
         // Only the lookup wrapper's markers arriving before any owned
         // stdout classify a missing session or pre-exec lookup failure.
         if let Some(session) = self.phase.into_session() {
@@ -1153,7 +1165,17 @@ impl TurnParser for OpencodeParser {
 impl OpencodeParser {
     /// Marks forward progress within a turn: clears any prior terminal
     /// completion, leaves background wait, and drops pending retry signals.
-    fn on_progress(&mut self) {
+    /// The waiting shells are dropped by a record newer than theirs, or by
+    /// any record after a final stop when either timestamp is missing.
+    fn on_progress(&mut self, record: &Map<String, Value>) {
+        let waited_at = self.waiting_shells.and_then(|(_, at)| at);
+        let moved_on = match (waited_at, timestamp(record)) {
+            (Some(waited_at), Some(at)) => at > waited_at,
+            _ => self.phase.is_waiting_bg(),
+        };
+        if moved_on {
+            self.waiting_shells = None;
+        }
         self.outcome.end = None;
         self.phase.set_active();
         self.pending_retry = None;
@@ -1361,6 +1383,22 @@ fn parse_v2_error(error: Option<&Value>) -> ParsedError {
         status,
         retry_after_ms,
     }
+}
+
+/// When the engine made a `run` record, in milliseconds.
+fn timestamp(record: &Map<String, Value>) -> Option<u64> {
+    record.get("timestamp").and_then(Value::as_u64)
+}
+
+/// How many shell commands a `background_wait` record lists.
+fn shell_jobs(record: &Map<String, Value>) -> usize {
+    record
+        .get("jobs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|job| job.get("kind").and_then(Value::as_str) == Some("shell"))
+        .count()
 }
 
 /// Logs a `background_wait` record without changing turn completion or
@@ -1729,6 +1767,9 @@ pub struct OpencodeAcpParser {
     open_root_tools: BTreeMap<String, PendingTool>,
     last_root_frame_is_text: bool,
     root_shell_hold_until: Option<Instant>,
+    /// Root shell commands the engine moved to the background. Their ends
+    /// are not on the stream, so it counts those that ended as well.
+    moved_shells: u32,
     live_children: BTreeSet<String>,
     opened_children: BTreeSet<String>,
     child_states: BTreeMap<String, ChildState>,
@@ -1746,6 +1787,9 @@ pub struct OpencodeAcpParser {
     pending_ladders: Vec<PendingLadder>,
     steered: u64,
     pending_questions: Vec<NativeQuestion>,
+    /// Ids of surfaced questions the engine closed by itself, not yet
+    /// taken.
+    closed_questions: Vec<String>,
     elicitations: Vec<OutstandingElicitation>,
     elicitation_seq: u64,
     native_ops: Vec<NativeOp>,
@@ -1773,6 +1817,7 @@ impl OpencodeAcpParser {
             open_root_tools: BTreeMap::new(),
             last_root_frame_is_text: false,
             root_shell_hold_until: None,
+            moved_shells: 0,
             live_children: BTreeSet::new(),
             opened_children: BTreeSet::new(),
             child_states: BTreeMap::new(),
@@ -1790,6 +1835,7 @@ impl OpencodeAcpParser {
             pending_ladders: Vec::new(),
             steered: 0,
             pending_questions: Vec::new(),
+            closed_questions: Vec::new(),
             elicitations: Vec::new(),
             elicitation_seq: 0,
             native_ops: Vec::new(),
@@ -2141,7 +2187,10 @@ impl OpencodeAcpParser {
             "opencode/session/child_update" => self.on_child_update(params, line),
             "$/cancel_request" => {
                 if let Some(req_id) = params.and_then(|p| p.get("requestId")) {
-                    self.elicitations.retain(|e| &e.request_id != req_id);
+                    let closed = self
+                        .elicitations
+                        .extract_if(.., |e| &e.request_id == req_id);
+                    self.closed_questions.extend(closed.map(|e| e.form_id));
                 }
                 Vec::new()
             }
@@ -2274,6 +2323,7 @@ impl OpencodeAcpParser {
             )
         {
             self.root_shell_hold_until = Some(Instant::now() + ACP_SHELL_HOLD_MAX);
+            self.moved_shells = self.moved_shells.saturating_add(1);
         }
         events.extend(tool_events);
         events
@@ -3107,6 +3157,10 @@ impl TurnParser for OpencodeAcpParser {
         std::mem::take(&mut self.pending_questions)
     }
 
+    fn take_closed_questions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.closed_questions)
+    }
+
     fn answer_question(&mut self, id: &str, answers: &Value) -> bool {
         let Some(pos) = self.elicitations.iter().position(|e| e.form_id == id) else {
             return false;
@@ -3314,6 +3368,10 @@ impl TurnParser for OpencodeAcpParser {
     fn on_ceiling(&mut self) -> Option<(Duration, Vec<Event>)> {
         if !self.answer_waiting() {
             return None;
+        }
+        // The ceiling skips the query that names the dropped commands.
+        if self.root_shell_hold_until.is_some() && self.outcome.stopped_commands.is_none() {
+            self.outcome.stopped_commands = Some(self.moved_shells.max(1));
         }
         let prompt_id = match self.phase {
             AcpPhase::Prompting { prompt_id }

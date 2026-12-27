@@ -1265,6 +1265,59 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
     }
 }
 
+/// A row can hold an engine session without its mark, as earlier releases
+/// stored a native fork. The session resumes without a bridge, and the log
+/// says so.
+#[tokio::test]
+async fn a_resumed_session_without_a_mark_warns_that_it_gets_no_bridge() {
+    let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[]);
+    let beta = ScriptEngine::configured_windowed(
+        "beta",
+        BETA_WINDOW,
+        &[lines(&[final_line("picked up"), EXIT_OK.to_owned()])],
+    );
+    let rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut meta = stored_meta(
+        two_engine_spec("adopt me", "beta"),
+        &[("alpha", "alpha-s1"), ("beta", "beta-s1")],
+    );
+    let root = meta.agents.get_mut("a1").unwrap();
+    root.engine_marks = BTreeMap::from([("alpha".to_owned(), 1)]);
+    rig.store
+        .create_session("s-unmarked", &meta, &BTreeMap::new())
+        .unwrap();
+
+    rig.manager.adopt_session("s-unmarked").await.unwrap();
+    rig.manager
+        .send(
+            "s-unmarked",
+            None,
+            "switch back to beta",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, "s-unmarked", SessionState::Completed).await;
+
+    let specs = beta.specs();
+    assert_eq!(specs[0].engine_session.as_deref(), Some("beta-s1"));
+    assert_eq!(specs[0].prompt, "switch back to beta");
+    let warnings = events.iter().filter(|e| {
+        matches!(e, Event::Log(l) if l.level == "warn"
+            && l.message.contains("beta session has no mark"))
+    });
+    assert_eq!(warnings.count(), 1, "{events:#?}");
+}
+
 #[tokio::test]
 async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
     let alpha = ScriptEngine::configured_windowed("alpha", ALPHA_WINDOW, &[]);
