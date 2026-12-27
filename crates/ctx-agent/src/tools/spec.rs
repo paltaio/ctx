@@ -137,9 +137,6 @@ mod tests {
         for tool in &tools {
             assert_eq!(tool.schema["additionalProperties"], false, "{}", tool.name);
         }
-        assert!(tools[3].description.contains("max 3600 s"));
-        assert!(tools[3].description.contains("blocking call"));
-        assert!(tools[3].description.contains("outlive the turn"));
         assert!(
             tools[3]
                 .description

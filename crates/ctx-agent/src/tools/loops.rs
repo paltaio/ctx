@@ -200,6 +200,7 @@ mod tests {
                 assert_eq!(window.push(1, QUICK), Detection::None);
             }
         }
+        assert_eq!(window.push(1, QUICK), Detection::First);
     }
 
     #[test]

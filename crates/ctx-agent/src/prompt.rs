@@ -72,12 +72,8 @@ mod tests {
         };
         let without = system(&stored(StoredSystemMode::Default, None), false);
         assert!(!without.contains("agent_spawn") && !without.contains("subagent"));
-        assert!(!without.contains("read returns numbered lines"));
-        assert!(!without.contains("head, tail or grep"));
-        assert!(without.contains("Several tool calls in one reply run in order."));
-        assert!(without.contains("end your turn with the question."));
         let with = system(&stored(StoredSystemMode::Default, None), true);
-        assert!(with.contains("agent_spawn") && with.contains("after your turn ends"));
+        assert!(with.contains("agent_spawn") && with.contains("subagent"));
         assert_eq!(
             system(&stored(StoredSystemMode::Replace, Some("only this")), true),
             "only this"

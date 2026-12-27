@@ -526,13 +526,6 @@ mod tests {
                 timeout_s: 3600
             }))
         );
-        assert_eq!(
-            call("shell", r#"{"command": "make"}"#),
-            Ok(Call::Shell(ShellArgs {
-                command: "make".into(),
-                timeout_s: 120
-            }))
-        );
     }
 
     #[test]

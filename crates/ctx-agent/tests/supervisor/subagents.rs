@@ -564,7 +564,7 @@ fn agent_calls_meet_the_caps_and_the_subagent_checks() {
 }
 
 #[test]
-fn subagents_are_off_by_default_and_follow_config_and_request() {
+fn subagents_are_off_by_default_and_enabled_by_request() {
     let env = Env::new("");
     let (mut sup, mut client) = stdio(&env, Hold::None);
     env.fake.push(text_step("default off"));

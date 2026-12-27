@@ -151,6 +151,7 @@ efforts = ["none", "low"]
     assert_eq!(config.start.limits.max_depth, 0);
     assert_eq!(config.live.default_provider.as_deref(), Some("anthropic"));
     assert!(!config.live.show_reasoning);
+    assert!(config.live.subagents);
     assert_eq!(config.live.cache_ttl, CacheTtl::OneHour);
     assert_eq!(config.live.compaction.percent, 100);
     let p = &config.live.providers;

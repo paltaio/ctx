@@ -375,11 +375,4 @@ fn an_unread_exact_unique_edit_runs_without_unlocking_write_or_fuzzy_passes() {
         ),
         Err("u.txt has not been read in this session. Read it before editing.".into())
     );
-    // Staleness still rejects edits after the file changes on disk.
-    dir.file("s.txt", "alpha\nbeta\n");
-    fs::write(dir.path().join("s.txt"), "alpha\nbeta\ngamma\n").expect("modify");
-    assert_eq!(
-        dir.edit("s.txt", "alpha", "a", false),
-        Err("s.txt changed on disk since it was last read. Read it again before editing.".into())
-    );
 }

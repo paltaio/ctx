@@ -97,7 +97,7 @@ impl fmt::Display for UsageError {
             Self::NotUtf8 => write!(f, "ctx-agent: arguments must be valid UTF-8"),
             Self::NoSubcommand => write!(
                 f,
-                "ctx-agent: missing subcommand (serve, stdio, send, update, version)"
+                "ctx-agent: missing subcommand (serve, stdio, send, update, version, help)"
             ),
             Self::UnknownSubcommand(name) => write!(f, "ctx-agent: unknown subcommand '{name}'"),
             Self::UnknownArgument { command, arg } => {

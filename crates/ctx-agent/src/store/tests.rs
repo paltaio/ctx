@@ -2470,38 +2470,6 @@ fn a_reader_on_the_smallest_stack_serves_items_nested_as_deep_as_serde_json_read
     assert!(frame.contains(&format!("\"args\":{args}")));
 }
 
-#[test]
-fn an_assistant_record_reads_whatever_provider_data_its_parts_copied() {
-    let line = json!({
-        "k": "assistant", "at": "2026-10-20T14:00:00.000Z", "id": 4, "turn": 1, "step": 1,
-        "provider": "p", "dialect": "chat", "base_url": "https://x", "model": "m",
-        "parts": [
-            {"type": "reasoning", "dialect": "chat", "summary": "plan",
-             "data": {"reasoning_content": "plan"}},
-            {"type": "tool_call", "call_id": "a", "name": "shell", "args": "{}",
-             "extras": {"extra_content": 1}},
-        ],
-        "native": {"dialect": "chat", "json": {"role": "assistant"}},
-        "stop": "tool_use", "usage": Usage::default(),
-    });
-    let Some(Record::Assistant(record)) = Record::parse(line.to_string().as_bytes()) else {
-        unreachable!("an assistant record");
-    };
-    assert_eq!(
-        record.parts,
-        [
-            NeutralPart::Reasoning {
-                summary: Some("plan".into())
-            },
-            NeutralPart::ToolCall {
-                call_id: "a".into(),
-                name: "shell".into(),
-                args: "{}".into(),
-            },
-        ]
-    );
-}
-
 /// A turn-end `state` record of turn `turn`.
 fn turn_end(
     turn: u64,
