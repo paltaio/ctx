@@ -129,6 +129,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("GROK_HOME", "/ctx/profile/grok"),
         ("GROK_SUBAGENTS", "0"),
         ("GROK_WORKFLOWS", "0"),
+        ("GROK_GOAL", "0"),
         ("GROK_FEEDBACK_ENABLED", "0"),
         ("GROK_TELEMETRY_ENABLED", "0"),
         ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
@@ -334,6 +335,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "GROK_HOME",
         "GROK_SUBAGENTS",
         "GROK_WORKFLOWS",
+        "GROK_GOAL",
         "GROK_FEEDBACK_ENABLED",
         "GROK_TELEMETRY_ENABLED",
         "GROK_TELEMETRY_TRACE_UPLOAD",
@@ -423,7 +425,7 @@ fn the_steer_advert_branches_on_the_effective_watched_predicate() {
     };
     assert_eq!(engine.turn_steer(&carry), SteerAdvert::default());
     let oversize = TurnSpec {
-        prompt: "p".repeat(24_577),
+        prompt: "p".repeat(96 * 1024 + 1),
         ..watched_spec(None)
     };
     assert_eq!(engine.turn_steer(&oversize), SteerAdvert::default());
@@ -772,7 +774,11 @@ async fn a_device_auth_flow_prompts_url_and_code_and_settles_on_the_artifact() {
         // The operator approves in the browser and the CLI's poll lands
         // the credential; the scripted stand-in cannot write into the
         // profile itself, so the file appears here mid-flow.
-        fs::write(rig.profile.join("auth.json"), b"{\"k\":\"placeholder\"}").unwrap();
+        fs::write(
+            rig.profile.join("auth.json"),
+            scope_file("2099-01-01T00:00:00Z", Some("placeholder-refresh")),
+        )
+        .unwrap();
     };
     let (result, ()) = tokio::join!(flow, feeder);
     assert_eq!(result.unwrap(), None);
@@ -2294,6 +2300,10 @@ fn a_watched_first_turn_execs_the_agent_drive_with_initialize_on_stdin() {
         argv,
         [
             "/ctx/engine-bin/grok/grok",
+            "--deny",
+            "scheduler_create",
+            "--deny",
+            "update_goal",
             "agent",
             "--always-approve",
             "-m",
@@ -2356,6 +2366,10 @@ fn the_watched_argv_orders_agent_flags_before_the_mode() {
         argv,
         [
             "/ctx/engine-bin/grok/grok",
+            "--deny",
+            "scheduler_create",
+            "--deny",
+            "update_goal",
             "agent",
             "--always-approve",
             "-m",
@@ -2416,6 +2430,7 @@ fn the_watched_env_leaves_the_subagent_tool_enabled() {
         ("HOME", "/ctx/profile/grok"),
         ("GROK_HOME", "/ctx/profile/grok"),
         ("GROK_WORKFLOWS", "0"),
+        ("GROK_GOAL", "0"),
         ("GROK_FEEDBACK_ENABLED", "0"),
         ("GROK_TELEMETRY_ENABLED", "0"),
         ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
@@ -2442,12 +2457,12 @@ fn the_effective_watched_predicate_measures_the_composed_block() {
     let engine = GrokEngine::new();
     let drive_mode = |t: &TurnSpec| {
         let TurnExec { argv, .. } = sandbox_exec(engine.turn_command(t));
-        argv[1] == "agent"
+        argv.iter().any(|arg| arg == "agent")
     };
 
-    // Exactly 24576 bytes stays watched, with no prompt file.
+    // Exactly 96 KiB stays watched, with no prompt file.
     let at_limit = TurnSpec {
-        prompt: "x".repeat(24576),
+        prompt: "x".repeat(96 * 1024),
         ..watched_spec(None)
     };
     assert!(drive_mode(&at_limit));
@@ -2456,7 +2471,7 @@ fn the_effective_watched_predicate_measures_the_composed_block() {
     // One byte over demotes to the exec path: prompt file, exec argv,
     // and the exec env's subagent pin.
     let over = TurnSpec {
-        prompt: "x".repeat(24577),
+        prompt: "x".repeat(96 * 1024 + 1),
         ..watched_spec(None)
     };
     assert!(!drive_mode(&over));
@@ -2466,12 +2481,12 @@ fn the_effective_watched_predicate_measures_the_composed_block() {
 
     // The measure is UTF-8 bytes, not characters.
     let multibyte_at_limit = TurnSpec {
-        prompt: "\u{e9}".repeat(12288),
+        prompt: "\u{e9}".repeat(48 * 1024),
         ..watched_spec(None)
     };
     assert!(drive_mode(&multibyte_at_limit));
     let multibyte_over = TurnSpec {
-        prompt: "\u{e9}".repeat(12289),
+        prompt: "\u{e9}".repeat(48 * 1024 + 1),
         ..watched_spec(None)
     };
     assert!(!drive_mode(&multibyte_over));
@@ -2523,7 +2538,12 @@ fn every_watched_resume_demotes_to_the_exec_path() {
         prologue: Some("harness instructions".to_owned()),
         ..watched_spec(None)
     };
-    assert_eq!(sandbox_exec(engine.turn_command(&fresh)).argv[1], "agent");
+    assert!(
+        sandbox_exec(engine.turn_command(&fresh))
+            .argv
+            .iter()
+            .any(|arg| arg == "agent")
+    );
 
     // A resume composing no rules runs the exec path too.
     let bare = watched_spec(Some(stored));
@@ -3865,8 +3885,9 @@ fn the_handshake_capture_binds_the_session_and_maps_nothing_typed() {
 
 /// The watched baseline toolset: the default `grok-build-plan` list
 /// with `spawn_subagent`, present because the drive's env leaves
-/// `GROK_SUBAGENTS` unset.
-const WATCHED_TOOLSET: [&str; 26] = [
+/// `GROK_SUBAGENTS` unset and `config.toml` disables `send_feedback`
+/// and `web_search`.
+const WATCHED_TOOLSET: [&str; 24] = [
     "run_terminal_command",
     "read_file",
     "search_replace",
@@ -3886,8 +3907,6 @@ const WATCHED_TOOLSET: [&str; 26] = [
     "enter_plan_mode",
     "exit_plan_mode",
     "ask_user_question",
-    "send_feedback",
-    "web_search",
     "image_gen",
     "image_edit",
     "image_to_video",
@@ -3933,16 +3952,17 @@ fn a_divergent_toolset_inventory_warns_naming_the_delta() {
     let mut tools: Vec<&str> = WATCHED_TOOLSET
         .iter()
         .copied()
-        .filter(|name| *name != "web_search")
+        .filter(|name| *name != "image_gen")
         .collect();
-    tools.push("chartreuse");
+    tools.push("web_search");
     let events = parser.feed_line(&commands_update_line(&tools));
     let [Event::Log(warn), Event::Log(info)] = events.as_slice() else {
         panic!("expected the delta warning and the standing log, got {events:?}");
     };
     assert_eq!(warn.level, "warn");
     assert!(
-        warn.message.contains("web_search") && warn.message.contains("chartreuse"),
+        warn.message.contains("missing [\"image_gen\"]")
+            && warn.message.contains("unexpected [\"web_search\"]"),
         "the warning names the delta: {}",
         warn.message
     );
@@ -3990,19 +4010,21 @@ fn status_chatter_frames() -> Vec<String> {
         .collect()
 }
 
-/// Whether a captured status frame is the background task completion,
-/// the one status frame that still degrades.
-fn is_task_completed(frame: &str) -> bool {
-    frame.contains(r#""method":"_x.ai/task_completed""#)
+/// Whether a captured status frame tracks background command state
+/// (handled by the settle rule rather than pure status chatter).
+fn is_background_task_frame(frame: &str) -> bool {
+    frame.contains(r#""method":"_x.ai/task_backgrounded""#)
+        || frame.contains(r#""method":"_x.ai/task_completed""#)
+        || frame.contains(r#""sessionUpdate":"background_tasks""#)
 }
 
 #[test]
 fn status_chatter_stays_silent_inside_a_text_run_and_after_the_settle() {
     let frames: Vec<String> = status_chatter_frames()
         .into_iter()
-        .filter(|frame| !is_task_completed(frame))
+        .filter(|frame| !is_background_task_frame(frame))
         .collect();
-    assert_eq!(frames.len(), 13);
+    assert_eq!(frames.len(), 11);
     for frame in &frames {
         let mut parser = started_acp_drive();
         let opened = parser.feed_line(&text_chunk_line("Hel"));
@@ -4041,7 +4063,7 @@ fn status_chatter_stays_silent_inside_a_text_run_and_after_the_settle() {
 fn status_chatter_stays_silent_before_the_session_binds() {
     let frames: Vec<String> = status_chatter_frames()
         .into_iter()
-        .filter(|frame| !is_task_completed(frame))
+        .filter(|frame| !is_background_task_frame(frame))
         .collect();
     for frame in &frames {
         let mut parser = GrokAcpParser::new(&watched_spec(None));
@@ -4136,11 +4158,18 @@ fn integer_response_ids_still_route_past_an_engine_internal_response() {
 }
 
 #[test]
-fn a_completed_background_task_degrades_to_log_without_splitting_the_run() {
+fn a_completed_background_task_drives_the_settle_rule_without_splitting_the_run() {
     let frames = status_chatter_frames();
-    let [frame] = frames
+    let [bg_frame] = frames
         .iter()
-        .filter(|frame| is_task_completed(frame))
+        .filter(|frame| frame.contains(r#""method":"_x.ai/task_backgrounded""#))
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("the capture holds one task_backgrounded frame");
+    };
+    let [done_frame] = frames
+        .iter()
+        .filter(|frame| frame.contains(r#""method":"_x.ai/task_completed""#))
         .collect::<Vec<_>>()[..]
     else {
         panic!("the capture holds one task_completed frame");
@@ -4149,16 +4178,8 @@ fn a_completed_background_task_degrades_to_log_without_splitting_the_run() {
     let opened = parser.feed_line(&text_chunk_line("Hel"));
     assert_eq!(agent_texts(&opened), [("Hel", Some(false))]);
 
-    let events = parser.feed_line(frame);
-    let [Event::Log(log)] = events.as_slice() else {
-        panic!("expected one log for the frame, got {events:?}");
-    };
-    assert_eq!(log.level, "warn");
-    assert!(
-        log.message.contains("_x.ai/task_completed") && log.message.contains("bg-done"),
-        "the log keeps the method and the command output: {}",
-        log.message
-    );
+    assert!(parser.feed_line(bg_frame).is_empty());
+    assert!(parser.feed_line(done_frame).is_empty());
 
     let closed = parser.feed_line(&text_chunk_line("lo"));
     assert_eq!(agent_texts(&closed), [("lo", Some(false))]);
@@ -4168,11 +4189,7 @@ fn a_completed_background_task_degrades_to_log_without_splitting_the_run() {
     assert_eq!(final_texts(&settled), ["Hello"]);
     assert!(parser.turn_over());
 
-    let late = parser.feed_line(frame);
-    let [Event::Log(log)] = late.as_slice() else {
-        panic!("expected one log after the settle, got {late:?}");
-    };
-    assert_eq!(log.level, "warn");
+    assert!(parser.feed_line(done_frame).is_empty());
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(outcome.final_text.as_deref(), Some("Hello"));
@@ -4188,15 +4205,20 @@ fn a_live_shell_turn_with_status_chatter_degrades_nothing() {
     );
 
     assert_eq!(run.fed, run.total);
-    let warnings: Vec<&str> = run
+    let degraded: Vec<&str> = run
         .events
         .iter()
         .filter_map(|e| match e {
-            Event::Log(log) if log.level == "warn" => Some(log.message.as_str()),
+            Event::Log(log)
+                if log.level == "warn"
+                    && !log.message.contains("grok watched toolset diverges") =>
+            {
+                Some(log.message.as_str())
+            }
             _ => None,
         })
         .collect();
-    assert!(warnings.is_empty(), "no frame degrades: {warnings:?}");
+    assert!(degraded.is_empty(), "no frame degrades: {degraded:?}");
     assert_eq!(
         final_texts(&run.events),
         ["Running the requested shell command.", "done"]
@@ -4212,7 +4234,6 @@ fn a_live_shell_turn_with_status_chatter_degrades_nothing() {
 
 #[test]
 fn an_mcp_elicitation_request_is_answered_cancel() {
-    // Synthetic: no capture configures an MCP server that elicits.
     let mut parser = started_acp_drive();
     let events = parser.feed_line(
         r#"{"jsonrpc":"2.0","id":7,"method":"_x.ai/mcp/elicit","params":{"sessionId":"s-1","serverName":"forms","message":"Pick a branch","requestedSchema":{"type":"object","properties":{"branch":{"type":"string"}}}}}"#,
@@ -4224,7 +4245,7 @@ fn an_mcp_elicitation_request_is_answered_cancel() {
     let replies = reply_frames(&parser.take_stdin());
     assert_eq!(
         replies,
-        [serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {"action": "cancel"}})]
+        [serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {"outcome": "cancel"}})]
     );
     assert!(!parser.turn_over(), "the reply never settles the turn");
 }
@@ -4297,11 +4318,10 @@ fn a_session_new_meta_model_stays_ignored_and_nothing_chases_it() {
 }
 
 #[test]
-fn retry_state_maps_to_the_rate_limit_signal() {
+fn retry_state_maps_only_rate_limited_and_clears_on_other_causes() {
     let mut parser = started_acp_drive();
-    // The shape is offline-derived; no capture carries a live one.
     let events = parser.feed_line(
-        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"rate_limit","attempt":2,"max_retries":10,"reason":"Rate limited by upstream"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":15,"reason":"API error (status 429 Too Many Requests): Too many requests for team","error_type":"rate_limited"}}}"#,
     );
     let [Event::Log(log)] = events.as_slice() else {
         panic!("expected one warning, got {events:?}");
@@ -4309,7 +4329,7 @@ fn retry_state_maps_to_the_rate_limit_signal() {
     assert_eq!(log.level, "warn");
     assert_eq!(
         log.message,
-        "grok rate limited: Rate limited by upstream (attempt 2 of 10)"
+        "grok rate limited: API error (status 429 Too Many Requests) (attempt 1 of 15)"
     );
     assert!(!parser.turn_over(), "the signal never classifies");
     let _ = parser.feed_line(
@@ -4321,9 +4341,344 @@ fn retry_state_maps_to_the_rate_limit_signal() {
         outcome.rate_limit,
         Some(ctx::engine::RateLimitSignal {
             reset_unix: None,
-            detail: "Rate limited by upstream".to_owned(),
+            detail: "API error (status 429 Too Many Requests)".to_owned(),
         })
     );
+
+    // Non-rate-limited causes never raise rate_limit, and clear an earlier one.
+    let non_rate_causes = [
+        r#"{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":50,"reason":"API error (status 500 Internal Server Error): internal","error_type":"api"}"#,
+        r#"{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":50,"reason":"API error (status 502 Bad Gateway): bad gateway","error_type":"api"}"#,
+        r#"{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":50,"reason":"request error: Connection refused","error_type":"http"}"#,
+        r#"{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":3,"reason":"Response stalled; retrying request","error_type":"idle_timeout"}"#,
+        r#"{"sessionUpdate":"retry_state","type":"failed","error_type":"api","message":"API error (status 400 Bad Request): bad"}"#,
+        r#"{"sessionUpdate":"retry_state","type":"failed","error_type":"auth","message":"Unauthorized (401) from https://api.x.ai/v1/responses: no"}"#,
+        r#"{"sessionUpdate":"retry_state","type":"failed","error_type":"context_length","message":"API error (status 400 Bad Request): too long"}"#,
+    ];
+    for cause in non_rate_causes {
+        let mut parser = started_acp_drive();
+        let _ = parser.feed_line(
+            r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":15,"reason":"API error (status 429 Too Many Requests): slow","error_type":"rate_limited"}}}"#,
+        );
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"s-1","update":{cause}}}}}"#
+        );
+        let events = parser.feed_line(&line);
+        assert_eq!(events.len(), 1, "{cause}: {events:?}");
+        let outcome = Box::new(parser).finish();
+        assert_eq!(
+            outcome.rate_limit, None,
+            "{cause} must clear prior rate_limit signal"
+        );
+        assert_eq!(
+            outcome.overload, None,
+            "{cause} must not set overload signal"
+        );
+    }
+
+    // 503 and 529 final failures set overload and clear rate_limit.
+    for status in [503_u64, 529] {
+        let mut parser = started_acp_drive();
+        let _ = parser.feed_line(
+            r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":15,"reason":"API error (status 429 Too Many Requests): slow","error_type":"rate_limited"}}}"#,
+        );
+        let _ = parser.feed_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"s-1","update":{{"sessionUpdate":"retry_state","type":"failed","error_type":"api","message":"API error (status {status} Overloaded): busy"}}}}}}"#
+        ));
+        let _ = parser.feed_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":4,"error":{{"code":-32603,"message":"Internal error","data":{{"message":"API error (status {status} Overloaded): busy","http_status":{status}}}}}}}"#
+        ));
+        let outcome = Box::new(parser).finish();
+        assert_eq!(outcome.end, Some(TurnEnd::Failed));
+        assert_eq!(outcome.rate_limit, None, "mutually exclusive with overload");
+        assert!(
+            outcome.overload.is_some(),
+            "status {status} must raise overload"
+        );
+    }
+}
+
+#[test]
+fn acp_auto_compact_completed_maps_to_compaction_and_cached_tokens() {
+    let text = fs::read_to_string(common_turn::fixture_path(
+        "grok-acp",
+        "auto-compact-1.0.116.jsonl",
+    ))
+    .unwrap();
+    let mut parser = GrokAcpParser::new(&watched_spec(None));
+    let mut compactions = Vec::new();
+    let mut events = Vec::new();
+    for line in text.lines() {
+        events.extend(parser.feed_line(line));
+        let _ = parser.take_stdin();
+        compactions.extend(parser.take_compactions());
+    }
+    assert_eq!(
+        compactions,
+        [ctx::engine::Compaction {
+            tokens_before: 450_022,
+            tokens_after: 450_020,
+            trigger: None,
+        }]
+    );
+    let warnings: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log(l)
+                if l.level == "warn" && !l.message.contains("grok watched toolset diverges") =>
+            {
+                Some(l.message.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        warnings.is_empty(),
+        "1.0.116 compact capture degrades nothing: {warnings:?}"
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    let usage = outcome.usage.expect("usage settled");
+    assert_eq!(usage.input_tokens, 452_000);
+    assert_eq!(usage.cached_input_tokens, Some(113_000));
+    assert_eq!(usage.output_tokens, 40);
+}
+
+#[derive(serde::Deserialize)]
+struct TimedSettleFrame {
+    t: f64,
+    dir: String,
+    frame: serde_json::Value,
+}
+
+async fn advance_settle_clock(
+    parser: &mut GrokAcpParser,
+    start: tokio::time::Instant,
+    target: f64,
+    events: &mut Vec<Event>,
+    settles: &mut usize,
+    was_over: &mut bool,
+) {
+    loop {
+        let now_s = start.elapsed().as_secs_f64();
+        let target_inst = start + std::time::Duration::from_secs_f64(target);
+        if let Some(dl) = parser.deadline()
+            && dl <= target_inst
+        {
+            let now = tokio::time::Instant::now();
+            if dl > now {
+                tokio::time::advance(dl - now).await;
+            }
+            events.extend(parser.on_deadline());
+            if parser.turn_over() && !*was_over {
+                *settles += 1;
+                *was_over = true;
+            }
+            continue;
+        }
+        if target > now_s {
+            tokio::time::advance(std::time::Duration::from_secs_f64(target - now_s)).await;
+        }
+        break;
+    }
+}
+
+async fn replay_settle_capture(
+    file: &str,
+    expect_wake_before_settle: bool,
+) -> (TurnOutcome, Vec<Event>, usize, usize) {
+    let path = common_turn::fixture_path("grok-acp/settle", file);
+    let text = fs::read_to_string(path).unwrap();
+    let entries: Vec<TimedSettleFrame> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let mut parser = GrokAcpParser::new(&watched_spec(None));
+    let mut events = Vec::new();
+    let mut settles = 0;
+    let mut was_over = false;
+    let mut wakes_seen = 0;
+    let mut cursor = 0.0_f64;
+    let start = tokio::time::Instant::now();
+
+    for entry in &entries {
+        let target = entry.t.max(cursor);
+        advance_settle_clock(
+            &mut parser,
+            start,
+            target,
+            &mut events,
+            &mut settles,
+            &mut was_over,
+        )
+        .await;
+        cursor = target;
+
+        if entry.dir == "out" {
+            if entry
+                .frame
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                == Some("_x.ai/interject")
+            {
+                let text = entry.frame["params"]["text"].as_str().unwrap_or("steer");
+                assert!(
+                    parser.steer_text(text),
+                    "{file}: steer in wait must be accepted at t={}",
+                    entry.t
+                );
+                let _ = parser.take_stdin();
+            }
+            continue;
+        }
+
+        let mut frame = entry.frame.clone();
+        if frame.get("method").is_none()
+            && frame.get("id").and_then(serde_json::Value::as_u64) == Some(101)
+        {
+            frame["id"] = serde_json::json!(1_000_001);
+        }
+        if frame.get("method").and_then(serde_json::Value::as_str) == Some("_x.ai/queue/changed")
+            && let Some(pid) = frame["params"]
+                .get("runningPromptId")
+                .and_then(serde_json::Value::as_str)
+            && (pid.starts_with("subagent-completed-")
+                || pid.starts_with("task-completed-")
+                || pid.starts_with("interject-fallback-"))
+        {
+            if expect_wake_before_settle {
+                assert!(
+                    !parser.turn_over(),
+                    "{file}: settled prematurely before wake {pid} at t={}",
+                    entry.t
+                );
+            }
+            if !parser.turn_over() {
+                wakes_seen += 1;
+            }
+        }
+        events.extend(parser.feed_line(&frame.to_string()));
+        let _ = parser.take_stdin();
+        if parser.turn_over() && !was_over {
+            settles += 1;
+            was_over = true;
+        }
+    }
+    for _ in 0..8 {
+        if parser.turn_over() {
+            break;
+        }
+        let Some(dl) = parser.deadline() else {
+            break;
+        };
+        let now = tokio::time::Instant::now();
+        if dl > now {
+            tokio::time::advance(dl - now).await;
+        }
+        events.extend(parser.on_deadline());
+        if parser.turn_over() && !was_over {
+            settles += 1;
+            was_over = true;
+        }
+    }
+    assert!(
+        parser.turn_over(),
+        "{file}: parser never settled after replay"
+    );
+    (Box::new(parser).finish(), events, settles, wakes_seen)
+}
+
+#[tokio::test(start_paused = true)]
+async fn settle_captures_replay_without_premature_settles_or_dropped_wakes() {
+    for (file, min_wakes, expect_warn) in [
+        ("plain-5.jsonl", 2, false),
+        ("ties-4.jsonl", 3, false),
+        ("steer-5.jsonl", 3, false),
+        ("kid-bgshell.jsonl", 2, false),
+        ("wake-fail400.jsonl", 1, true),
+        ("sh-yield5.jsonl", 1, false),
+    ] {
+        let (outcome, events, settles, wakes_seen) = replay_settle_capture(file, true).await;
+        assert_eq!(settles, 1, "{file}: expected exactly one settle");
+        assert!(
+            wakes_seen >= min_wakes,
+            "{file}: expected at least {min_wakes} wakes before settle, saw {wakes_seen}"
+        );
+        assert_eq!(
+            outcome.end,
+            Some(TurnEnd::Completed),
+            "{file}: expected Completed outcome"
+        );
+        let usage = outcome.usage.expect("summed usage");
+        assert!(
+            usage.input_tokens >= 2000,
+            "{file}: expected summed usage across prompt + wakes, got {usage:?}"
+        );
+        assert!(
+            usage.cached_input_tokens.is_some(),
+            "{file}: expected cached_input_tokens"
+        );
+        if expect_warn {
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    Event::Log(l) if l.level == "warn" && l.message.contains("wake turn failed")
+                )),
+                "{file}: expected wake failure warning, got {events:?}"
+            );
+            assert!(
+                outcome.final_text.is_some(),
+                "{file}: wake error must keep the initial answer"
+            );
+        }
+    }
+
+    // sh-5.jsonl runs a 5.1 s requested background command, so the 5 s
+    // requested-command deadline fires before its 6.1 s completion and
+    // settles once with stopped_commands = 1.
+    let (sh5_outcome, _, sh5_settles, sh5_wakes) = replay_settle_capture("sh-5.jsonl", false).await;
+    assert_eq!(sh5_settles, 1);
+    assert_eq!(sh5_wakes, 0);
+    assert_eq!(sh5_outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(sh5_outcome.stopped_commands, Some(1));
+
+    // Truncating sh-5 (requested) vs sh-yield5 (timeout) right after id=4
+    // verifies the 5 s vs 600 s shell deadlines and stopped_commands count.
+    for (file, expected_secs) in [("sh-5.jsonl", 5_u64), ("sh-yield5.jsonl", 600_u64)] {
+        let path = common_turn::fixture_path("grok-acp/settle", file);
+        let text = fs::read_to_string(path).unwrap();
+        let mut parser = GrokAcpParser::new(&watched_spec(None));
+        for line in text.lines() {
+            let entry: TimedSettleFrame = serde_json::from_str(line).unwrap();
+            if entry.dir != "in" {
+                continue;
+            }
+            let _ = parser.feed_line(&entry.frame.to_string());
+            let _ = parser.take_stdin();
+            if entry.frame.get("id").and_then(serde_json::Value::as_u64) == Some(4) {
+                break;
+            }
+        }
+        assert!(
+            !parser.turn_over(),
+            "{file}: must hold open while shell runs"
+        );
+        assert!(parser.background_wait(), "{file}: background_wait active");
+        assert!(parser.answer_waiting(), "{file}: answer_waiting active");
+        let dl = parser.deadline().expect("shell deadline armed");
+        let delta = dl.saturating_duration_since(tokio::time::Instant::now());
+        assert_eq!(
+            delta,
+            std::time::Duration::from_secs(expected_secs),
+            "{file}: expected {expected_secs}s shell deadline"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(expected_secs)).await;
+        let _ = parser.on_deadline();
+        assert!(parser.turn_over(), "{file}: settles when deadline fires");
+        let outcome = Box::new(parser).finish();
+        assert_eq!(outcome.end, Some(TurnEnd::Completed));
+        assert_eq!(outcome.stopped_commands, Some(1));
+    }
 }
 
 #[test]
@@ -4509,6 +4864,16 @@ fn a_steer_a_model_call_follows_counts_delivered() {
     let mut parser = started_acp_drive();
     assert!(parser.steer_text("focus"));
     let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"focus"}}"#,
+    );
+    // First response_completed finishes the initial in-flight model call; the
+    // second model call consumes and confirms the interjection.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":8000,"output_tokens":20,"cache_read_input_tokens":100}}}}"#,
+    );
     let _ = parser.feed_line(
         r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":9000,"output_tokens":20,"cache_read_input_tokens":100}}}}"#,
     );
@@ -4780,7 +5145,7 @@ fn steers_outside_a_running_turn_refuse_and_the_gate_holds_at_turn_end() {
     // before the prompt and after the first terminal announcement.
     let calls = [
         (0, DriveCall::SteerText("before anything")),
-        (80, DriveCall::SteerText("after the turn ended")),
+        (125, DriveCall::SteerText("after the turn ended")),
     ];
     let run = drive_capture_calling(
         &watched_spec(None),
@@ -4885,4 +5250,1056 @@ fn an_interrupt_mid_capture_settles_midturnabort_and_repeats_stay_idempotent() {
     assert_eq!(through.calls, [Some(true), Some(true)]);
     assert_eq!(through.outcome.end, Some(TurnEnd::Interrupted));
     assert_eq!(folded(&through.outcome), (11_256, 63));
+}
+
+#[tokio::test(start_paused = true)]
+async fn shell_deadline_expired_during_owed_wake_settles_after_wake_grace() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-2","background_reason":"requested"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(!parser.turn_over());
+    assert!(parser.background_wait());
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        parser.deadline(),
+        Some(start + std::time::Duration::from_secs(5))
+    );
+
+    tokio::time::advance(std::time::Duration::from_millis(4500)).await;
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-2","will_wake":true}}"#,
+    );
+    assert_eq!(
+        parser.deadline(),
+        Some(start + std::time::Duration::from_secs(5)),
+        "shell deadline arrives before the 1 s wake grace"
+    );
+
+    tokio::time::advance(std::time::Duration::from_millis(500)).await;
+    let _ = parser.on_deadline();
+    assert!(
+        !parser.turn_over(),
+        "owed wake still holds the turn open until T+5.5s"
+    );
+    assert_eq!(
+        parser.deadline(),
+        Some(start + std::time::Duration::from_millis(5500)),
+        "wake deadline remains armed after shell deadline expires"
+    );
+
+    tokio::time::advance(std::time::Duration::from_millis(500)).await;
+    let _ = parser.on_deadline();
+    assert!(
+        parser.turn_over(),
+        "turn settles once wake grace clears owed wakes after shell expiry"
+    );
+    assert!(parser.deadline().is_none());
+    assert!(!parser.background_wait());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.stopped_commands, Some(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupt_racing_prompt_result_settles_interrupted() {
+    // Interrupt while Active, then id=4 arrives with stopReason end_turn
+    // before session/cancel is processed.
+    let mut parser = started_acp_drive();
+    assert!(parser.interrupt());
+    let frames = parser.take_stdin();
+    assert_eq!(frames.len(), 1);
+    assert!(frames[0].contains("session/cancel"));
+
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert!(parser.deadline().is_none());
+    assert!(!parser.steer_text("after interrupt"));
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Interrupted));
+
+    // Interrupt while a wake turn is already running ahead of id=4 arms
+    // the 2 s cancel deadline and settles interrupted when it expires.
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":10,"tokens_used":10,"output":"done","will_wake":true}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"subagent-completed-kid-1"}}"#,
+    );
+    assert!(parser.interrupt());
+    let _ = parser.take_stdin();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(!parser.turn_over());
+    let dl = parser.deadline().expect("cancel deadline armed");
+    assert_eq!(
+        dl.saturating_duration_since(tokio::time::Instant::now()),
+        std::time::Duration::from_secs(2)
+    );
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    let _ = parser.on_deadline();
+    assert!(parser.turn_over());
+    assert!(parser.deadline().is_none());
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
+}
+
+#[test]
+fn unacknowledged_steer_survives_inflight_response_completed_and_requeues_on_reject() {
+    let mut parser = started_acp_drive();
+    assert!(parser.steer_text("late steer"));
+    let _ = parser.take_stdin();
+    // Already-in-flight response_completed arrives before the engine
+    // reads or replies to the _x.ai/interject request.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    // Engine then rejects the interject.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":1000001,"error":{"code":-32600,"message":"turn already ended"}}"#,
+    );
+    assert_eq!(parser.unconfirmed_steers(), vec![0]);
+
+    // Once acknowledged and echoed via `_x.ai/session/interjection` during TTFT
+    // of the initial model call, the in-flight response_completed does not
+    // confirm it; the next model call's response_completed does.
+    let mut acked = started_acp_drive();
+    assert!(acked.steer_text("delivered steer"));
+    let _ = acked.take_stdin();
+    let _ = acked
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = acked.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"delivered steer"}}"#,
+    );
+    let _ = acked.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert_eq!(acked.unconfirmed_steers(), vec![0]);
+    let _ = acked.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":120,"output_tokens":12,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert!(acked.unconfirmed_steers().is_empty());
+}
+
+#[test]
+fn settling_via_last_background_item_closes_gate_and_drains_pending_steers() {
+    // Settling via subagent_finished(will_wake: false).
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":0,"method":"_x.ai/ask_user_question","params":{"sessionId":"s-1","toolCallId":"tc-1","questions":[{"question":"Proceed?","options":[],"multiSelect":false}]}}"#,
+    );
+    assert!(parser.steer(2, "wrap up"));
+    let _ = parser.take_stdin();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(!parser.turn_over());
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":10,"tokens_used":10,"output":"done","will_wake":false}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert_eq!(parser.steered(), 2);
+    assert!(
+        log_messages(&events)
+            .iter()
+            .any(|m| m.contains("grok steer undelivered") && m.contains("ladder step 2")),
+        "settling via subagent_finished must drain pending steers: {events:?}"
+    );
+    assert!(
+        !parser.answer_question("tc-1.0", &serde_json::json!({"Proceed?": "yes"})),
+        "close_gate drops outstanding asks"
+    );
+
+    // Settling via task_completed(will_wake: false).
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    assert!(parser.steer(3, "finish up"));
+    let _ = parser.take_stdin();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(!parser.turn_over());
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":false}}"#,
+    );
+    assert!(parser.turn_over());
+    assert_eq!(parser.steered(), 3);
+    assert!(
+        log_messages(&events)
+            .iter()
+            .any(|m| m.contains("grok steer undelivered") && m.contains("ladder step 3")),
+        "settling via task_completed must drain pending steers: {events:?}"
+    );
+}
+
+#[test]
+fn transient_retry_faults_clear_after_model_progress() {
+    let retries = [
+        (
+            "429",
+            r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":15,"reason":"API error (status 429 Too Many Requests): slow","error_type":"rate_limited"}}}"#,
+        ),
+        (
+            "503",
+            r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":15,"reason":"API error (status 503 Service Unavailable): overloaded","error_type":"api"}}}"#,
+        ),
+    ];
+    let progress_frames = [
+        ("agent_message_chunk", text_chunk_line("resumed")),
+        (
+            "agent_thought_chunk",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}"#.to_owned(),
+        ),
+        (
+            "tool_call_delta_chunk",
+            r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_delta_chunk","tool_call_id":"call-1","tool_index":0,"name":"read_file"}}}"#.to_owned(),
+        ),
+        (
+            "tool_call",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"read_file","rawInput":{"path":"a.rs"},"_meta":{"x.ai/tool":{"name":"read_file"}}}}}"#.to_owned(),
+        ),
+        (
+            "response_completed",
+            r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#.to_owned(),
+        ),
+    ];
+    for (fault_name, retry_frame) in retries {
+        for (progress_name, progress_frame) in &progress_frames {
+            let mut parser = started_acp_drive();
+            let _ = parser.feed_line(retry_frame);
+            let _ = parser.feed_line(progress_frame);
+            let outcome = Box::new(parser).finish();
+            assert!(
+                outcome.rate_limit.is_none() && outcome.overload.is_none(),
+                "{fault_name} followed by {progress_name} must clear transient signals: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn steer_sent_during_running_fallback_or_child_wake_is_not_dropped() {
+    // Part 1: steer #2 sent after response_completed of interject-fallback-1
+    // is neither confirmed nor wiped by turn_completed(interject-fallback-1).
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(parser.steer_text("first steer"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"first steer"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"interject-fallback-1","runningText":"first steer"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":10,"tokens_used":10,"output":"done","will_wake":false}}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("reply 1"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert!(parser.unconfirmed_steers().is_empty());
+
+    // Steer #2 arrives and is acknowledged before turn_completed(interject-fallback-1).
+    assert!(parser.steer_text("second steer"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000002,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"interject-fallback-1","stop_reason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "turn must not settle while steer #2 waits for interject-fallback-2"
+    );
+    assert_eq!(parser.unconfirmed_steers(), vec![1]);
+    assert!(parser.deadline().is_some(), "1 s wake grace must be armed");
+
+    // Now interject-fallback-2 runs and completes steer #2.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"second steer"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"interject-fallback-2","runningText":"second steer"}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("reply 2"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"interject-fallback-2","stop_reason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert!(parser.unconfirmed_steers().is_empty());
+
+    // Part 2: steer sent after response_completed of a child wake
+    // (subagent-completed-kid-1) holds the 1 s grace until interject-fallback-1
+    // starts, and requeues if the turn ends before it starts.
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":10,"tokens_used":10,"output":"done","will_wake":true}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"subagent-completed-kid-1"}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("wake reply"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert!(parser.steer_text("after child wake"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"subagent-completed-kid-1","stop_reason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "child wake completion must not drop a queued steer"
+    );
+    assert_eq!(parser.unconfirmed_steers(), vec![0]);
+    let dl = parser.deadline().expect("1 s wake grace armed");
+    assert_eq!(
+        dl.saturating_duration_since(tokio::time::Instant::now()),
+        std::time::Duration::from_secs(1)
+    );
+    // If no fallback turn ever starts, wake grace settles and keeps steer
+    // unconfirmed for requeue.
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let _ = parser.on_deadline();
+    assert!(parser.turn_over());
+    assert_eq!(parser.unconfirmed_steers(), vec![0]);
+}
+
+#[test]
+fn acknowledged_steer_during_inflight_model_call_is_not_falsely_confirmed() {
+    // Case A (TTFT before first chunk): steer acknowledged without
+    // `_x.ai/session/interjection` is not confirmed by an in-flight
+    // `response_completed`.
+    let mut parser = started_acp_drive();
+    assert!(parser.steer_text("change direction"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert_eq!(
+        parser.unconfirmed_steers(),
+        vec![0],
+        "in-flight response_completed without interjection receipt must not confirm steer"
+    );
+
+    // Case B (already streaming chunks): even if `_x.ai/session/interjection`
+    // arrives mid-stream, the already-streaming model call's
+    // `response_completed` must not confirm it; only the next model call does.
+    let mut streaming = started_acp_drive();
+    let _ = streaming.feed_line(&text_chunk_line("streaming now"));
+    assert!(streaming.steer_text("mid-stream steer"));
+    let _ = streaming.take_stdin();
+    let _ = streaming
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = streaming.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"mid-stream steer"}}"#,
+    );
+    let _ = streaming.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert_eq!(
+        streaming.unconfirmed_steers(),
+        vec![0],
+        "already-streaming model call did not receive the mid-stream steer"
+    );
+    // Next model call completes and confirms it.
+    let _ = streaming.feed_line(&text_chunk_line("acknowledged steer"));
+    let _ = streaming.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":120,"output_tokens":15,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert!(streaming.unconfirmed_steers().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn cross_phase_steer_rejection_preserves_post_answer_wait_steer() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}"#,
+    );
+    // Steer A sent during Active.
+    assert!(parser.steer_text("steer A"));
+    let _ = parser.take_stdin();
+    // Enter Answered while kid-1 holds the turn open.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    // Steer B sent during Answered.
+    assert!(parser.steer_text("steer B"));
+    let _ = parser.take_stdin();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":10,"tokens_used":10,"output":"done","will_wake":false}}}"#,
+    );
+    assert!(!parser.turn_over());
+    let deadline_before = parser.deadline().expect("wake deadline armed for steer B");
+
+    // Reject Steer A (sent during Active): must not decrement Steer B's wait.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":1000001,"error":{"code":-32600,"message":"too late"}}"#,
+    );
+    assert!(!parser.turn_over(), "steer B must still hold turn open");
+    assert_eq!(parser.deadline(), Some(deadline_before));
+    assert_eq!(parser.unconfirmed_steers(), vec![0, 1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn steer_sent_during_initial_completed_holds_turn_open_past_prompt_result() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    // During InitialCompleted: steer sent, then non-waking task finishes before id: 4.
+    assert!(parser.steer_text("steer during initial completed"));
+    let _ = parser.take_stdin();
+    assert!(
+        parser.deadline().is_none(),
+        "wake deadline must not arm before Answered"
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":false}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "steer sent during InitialCompleted must prevent premature settle on id: 4"
+    );
+    let dl = parser.deadline().expect("1 s wake grace armed on Answered");
+    assert_eq!(
+        dl.saturating_duration_since(tokio::time::Instant::now()),
+        std::time::Duration::from_secs(1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_tasks_completed_snapshot_ahead_of_task_completed_holds_wake() {
+    // Part 1 (ties-4 ordering): sh-1 killed (will_wake: false), then
+    // background_tasks([sh-1: killed, sh-2: completed]) arrives before
+    // task_completed(sh-2, will_wake: true).
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-2","background_reason":"requested"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":false}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"background_tasks","tasks":[{"task_id":"sh-1","status":"killed"},{"task_id":"sh-2","status":"completed"}]}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "completed snapshot for sh-2 must owe its wake instead of settling prematurely"
+    );
+    assert!(parser.deadline().is_some());
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-2","will_wake":true}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"task-completed-sh-2"}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("sh-2 wake answer"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"task-completed-sh-2","stop_reason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert_eq!(
+        Box::new(parser).finish().final_text.as_deref(),
+        Some("sh-2 wake answer")
+    );
+
+    // Part 2: single-task completed snapshot ahead of task_completed(will_wake: true).
+    let mut single = started_acp_drive();
+    let _ = single.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    let _ = single.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = single.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    let _ = single.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"background_tasks","tasks":[{"task_id":"sh-1","status":"completed"}]}}}"#,
+    );
+    assert!(!single.turn_over());
+    let _ = single.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":true}}"#,
+    );
+    let _ = single.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"task-completed-sh-1"}}"#,
+    );
+    let _ = single.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"task-completed-sh-1","stop_reason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(single.turn_over());
+
+    // Part 3: non-waking completed snapshot without a wake settles after 1 s WAKE_GRACE.
+    let mut non_waking = started_acp_drive();
+    let _ = non_waking.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    let _ = non_waking.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = non_waking.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    let _ = non_waking.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"background_tasks","tasks":[{"task_id":"sh-1","status":"completed"}]}}}"#,
+    );
+    assert!(!non_waking.turn_over());
+    let dl = non_waking.deadline().expect("1 s wake grace armed");
+    assert_eq!(
+        dl.saturating_duration_since(tokio::time::Instant::now()),
+        std::time::Duration::from_secs(1)
+    );
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let _ = non_waking.on_deadline();
+    assert!(non_waking.turn_over());
+    assert_eq!(Box::new(non_waking).finish().end, Some(TurnEnd::Completed));
+}
+
+#[test]
+fn prompt_result_after_wake_start_does_not_truncate_wake_text() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("Initial"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":true}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"task-completed-sh-1"}}"#,
+    );
+    let mut wake_events = parser.feed_line(&text_chunk_line("Part 1 "));
+    // id: 4 lands mid-wake: must not flush the wake's buffered text run.
+    wake_events.extend(parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","promptId":"p-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    ));
+    wake_events.extend(parser.feed_line(&text_chunk_line("Part 2")));
+    wake_events.extend(parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"task-completed-sh-1","stop_reason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    ));
+    assert!(parser.turn_over());
+    let finals: Vec<&str> = wake_events
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentText(t) if t.r#final == Some(true) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finals, vec!["Part 1 Part 2"]);
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.final_text.as_deref(), Some("Part 1 Part 2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_frame_while_answered_idle_restarts_shell_deadline_and_wake_guards_hold() {
+    // Late model/tool frames arriving during Answered with running == None
+    // must restart the 5 s shell_deadline rather than leaving deadline == None.
+    let late_frames = [
+        ("agent_message_chunk", text_chunk_line("late text")),
+        (
+            "agent_thought_chunk",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"late thought"}}}}"#.to_owned(),
+        ),
+        (
+            "tool_call",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-late","title":"read_file","rawInput":{"path":"a.rs"},"_meta":{"x.ai/tool":{"name":"read_file"}}}}}"#.to_owned(),
+        ),
+    ];
+    for (name, frame) in late_frames {
+        let mut parser = started_acp_drive();
+        let _ = parser.feed_line(
+            r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+        );
+        let _ = parser.feed_line(
+            r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+        );
+        let _ = parser.feed_line(
+            r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+        );
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        let _ = parser.feed_line(&frame);
+        let dl = parser
+            .deadline()
+            .unwrap_or_else(|| panic!("{name}: shell_deadline must restart, not vanish"));
+        assert_eq!(
+            dl.saturating_duration_since(tokio::time::Instant::now()),
+            std::time::Duration::from_secs(5),
+            "{name}: expected fresh 5 s shell_deadline"
+        );
+    }
+
+    // arm_wake_deadline must not arm before Answered or when interrupted.
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":10,"tokens_used":10,"output":"done","will_wake":true}}}"#,
+    );
+    assert!(
+        parser.deadline().is_none(),
+        "owed wake during InitialCompleted must not arm wake_deadline before id: 4"
+    );
+    assert!(parser.interrupt());
+    let _ = parser.take_stdin();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":true}}"#,
+    );
+    assert!(
+        parser.deadline().is_none(),
+        "interrupted parser must not arm wake_deadline"
+    );
+}
+
+#[test]
+fn classify_rpc_error_clears_stale_faults_and_detects_inline_overload() {
+    // Transient 429 followed by id: 4 JSON-RPC error without http_status clears
+    // stale rate_limit rather than misclassifying the fatal error.
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"retrying","attempt":1,"max_retries":4,"reason":"API error (status 429 Too Many Requests): slow","error_type":"rate_limited"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"proxy refused connection"}}"#,
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(
+        outcome.rate_limit.is_none() && outcome.overload.is_none(),
+        "stale rate_limit must be cleared on unrelated RPC error without http_status: {outcome:?}"
+    );
+
+    // Inline 503 error without structured data.http_status raises overload.
+    let mut overload_parser = started_acp_drive();
+    let _ = overload_parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"API error (status 503 Service Unavailable): backend busy"}}"#,
+    );
+    let outcome = Box::new(overload_parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(outcome.rate_limit.is_none());
+    assert!(
+        outcome.overload.is_some(),
+        "inline 503 without http_status must raise overload: {outcome:?}"
+    );
+}
+
+#[test]
+fn wake_ttft_interjection_is_not_confirmed_by_inflight_wake_response() {
+    // Reproduces a steer arriving during a wake turn's TTFT before any chunk:
+    // queue/changed starts the wake, the interjection echoes immediately, and
+    // the in-flight wake model call finishes before EOF.
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":10,"tokens_used":10,"output":"done","will_wake":true}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"subagent-completed-kid-1"}}"#,
+    );
+    // Steer arrives during wake TTFT (before any agent_message_chunk).
+    assert!(parser.steer_text("STEERTEXT"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"STEERTEXT"}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("wake output without steer"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":150,"output_tokens":12,"cache_read_input_tokens":0}}}}"#,
+    );
+    // EOF before a follow-up model call sees the steer.
+    assert_eq!(
+        parser.unconfirmed_steers(),
+        vec![0],
+        "wake TTFT interjection must remain unconfirmed after the in-flight wake response"
+    );
+}
+
+#[test]
+fn tool_only_response_interjection_is_not_confirmed_by_same_call() {
+    // Model call #1 finishes, a tool runs and completes, then model call #2
+    // emits only tool_call_delta_chunk (no text/thought chunks). An
+    // interjection arriving during tool_call_delta_chunk must not be confirmed
+    // by that same model call's response_completed.
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_delta_chunk","tool_call_id":"call-2","tool_index":0,"name":"run_terminal_command"}}}"#,
+    );
+    assert!(parser.steer_text("tool-only steer"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"tool-only steer"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":120,"output_tokens":15,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert_eq!(
+        parser.unconfirmed_steers(),
+        vec![0],
+        "interjection during tool_call_delta_chunk must not confirm on that same call"
+    );
+}
+
+#[test]
+fn tool_execution_window_interjection_confirms_on_next_model_call() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-sleep","title":"run_terminal_command","rawInput":{"command":"sleep 5"},"_meta":{"x.ai/tool":{"name":"run_terminal_command"}}}}}"#,
+    );
+    // Steer #0 arrives while the tool executes (model call is idle).
+    assert!(parser.steer_text("stop sleeping"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"stop sleeping"}}"#,
+    );
+    // Tool finishes: grok immediately starts the next model call.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-sleep","status":"completed","content":[{"type":"content","content":{"type":"text","text":""}}],"rawOutput":{"type":"Bash","exit_code":0}}}}"#,
+    );
+    // Steer #1 arrives after tool completion (during next model call TTFT).
+    assert!(parser.steer_text("post-tool ttft steer"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000002,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"post-tool ttft steer"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":140,"output_tokens":15,"cache_read_input_tokens":0}}}}"#,
+    );
+    // Steer #0 (from tool window) is confirmed; Steer #1 (from TTFT) is not.
+    assert_eq!(parser.unconfirmed_steers(), vec![1]);
+    // Following model call confirms Steer #1 as well.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":160,"output_tokens":15,"cache_read_input_tokens":0}}}}"#,
+    );
+    assert!(parser.unconfirmed_steers().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn double_idle_interjections_bind_one_per_fallback_turn_by_running_text() {
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    // Two steers arrive while idle in Answered and both echo before fallback-1 starts.
+    assert!(parser.steer_text("steer 1"));
+    assert!(parser.steer_text("steer 2"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"steer 1"}}"#,
+    );
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000002,"result":{"result":{"status":"queued"}}}"#);
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{"sessionId":"s-1","text":"steer 2"}}"#,
+    );
+
+    // Fallback turn 1 starts for "steer 1" only.
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"interject-fallback-1","runningText":"steer 1"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":10,"tokens_used":10,"output":"done","will_wake":false}}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("reply to steer 1"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":120,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"interject-fallback-1","stop_reason":"end_turn","usage":{"inputTokens":120,"outputTokens":10,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "steer 2 must remain in wait_steers after interject-fallback-1 finishes"
+    );
+    assert_eq!(parser.unconfirmed_steers(), vec![1]);
+    let dl = parser.deadline().expect("1 s wake grace armed for steer 2");
+    assert_eq!(
+        dl.saturating_duration_since(tokio::time::Instant::now()),
+        std::time::Duration::from_secs(1)
+    );
+
+    // Fallback turn 2 starts and completes "steer 2".
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"interject-fallback-2","runningText":"steer 2"}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("reply to steer 2"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":140,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"interject-fallback-2","stop_reason":"end_turn","usage":{"inputTokens":140,"outputTokens":10,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert!(parser.unconfirmed_steers().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_phase_steer_followed_by_pre_result_fallback_confirms_without_duplicate() {
+    // Part 1: active-phase steer acknowledged before turn_completed("p-1")
+    // promotes to wait_steers, keeps gate open, confirms via interject-fallback-1,
+    // and settles once after fallback completes.
+    let mut parser = started_acp_drive();
+    assert!(parser.steer_text("check foo"));
+    let _ = parser.take_stdin();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    assert!(
+        !log_messages(&events)
+            .iter()
+            .any(|m| m.contains("undelivered")),
+        "acknowledged active-phase steer must hold gate open across turn_completed: {events:?}"
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"interject-fallback-1","runningText":"check foo"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","promptId":"p-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "id: 4 must not settle while fallback runs"
+    );
+    let _ = parser.feed_line(&text_chunk_line("checked foo"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":120,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"interject-fallback-1","stop_reason":"end_turn","usage":{"inputTokens":120,"outputTokens":10,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert!(parser.unconfirmed_steers().is_empty());
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+
+    // Part 2: unacknowledged active-phase steer where turn_completed closes
+    // the gate, yet interject-fallback-1 still starts ahead of id: 4;
+    // pending_injects remains decoupled and confirms without duplicate.
+    let mut closed_early = started_acp_drive();
+    assert!(closed_early.steer_text("check bar"));
+    let _ = closed_early.take_stdin();
+    let _ = closed_early.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = closed_early.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"interject-fallback-1","runningText":"check bar"}}"#,
+    );
+    let _ = closed_early.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","promptId":"p-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(!closed_early.turn_over());
+    let _ = closed_early.feed_line(&text_chunk_line("checked bar"));
+    let _ = closed_early.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"input_tokens":120,"output_tokens":10,"cache_read_input_tokens":0}}}}"#,
+    );
+    let _ = closed_early.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"interject-fallback-1","stop_reason":"end_turn","usage":{"inputTokens":120,"outputTokens":10,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(closed_early.turn_over());
+    assert!(closed_early.unconfirmed_steers().is_empty());
+
+    // Part 3: acknowledged active-phase steer when id: 4 arrives before
+    // queue/changed("interject-fallback-1") holds the 1 s WAKE_GRACE.
+    let mut grace = started_acp_drive();
+    assert!(grace.steer_text("check grace"));
+    let _ = grace.take_stdin();
+    let _ = grace
+        .feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    let _ = grace.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = grace.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","promptId":"p-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    assert!(!grace.turn_over());
+    let dl = grace.deadline().expect("1 s wake grace armed after id: 4");
+    assert_eq!(
+        dl.saturating_duration_since(tokio::time::Instant::now()),
+        std::time::Duration::from_secs(1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_tasks_failed_snapshot_ahead_of_task_completed_holds_wake() {
+    // Part 1: non-zero exit command reported as "failed" in background_tasks
+    // ahead of task_completed(will_wake: true) holds WAKE_GRACE and wakes.
+    let mut parser = started_acp_drive();
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"background_tasks","tasks":[{"task_id":"sh-1","status":"failed","exit_code":4}]}}}"#,
+    );
+    assert!(
+        !parser.turn_over(),
+        "failed task snapshot must owe its wake instead of settling early"
+    );
+    let dl = parser.deadline().expect("1 s wake grace armed");
+    assert_eq!(
+        dl.saturating_duration_since(tokio::time::Instant::now()),
+        std::time::Duration::from_secs(1)
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":true}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"task-completed-sh-1"}}"#,
+    );
+    let _ = parser.feed_line(&text_chunk_line("handled exit 4"));
+    let _ = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"task-completed-sh-1","stop_reason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"cachedReadTokens":0,"costUsdTicks":0}}}}"#,
+    );
+    assert!(parser.turn_over());
+    assert_eq!(
+        Box::new(parser).finish().final_text.as_deref(),
+        Some("handled exit 4")
+    );
+
+    // Part 2: task_completed(will_wake: false) clears the owed wake from a
+    // prior "failed" snapshot and settles immediately.
+    let mut cleared = started_acp_drive();
+    let _ = cleared.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
+    );
+    let _ = cleared.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#,
+    );
+    let _ = cleared.feed_line(
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"s-1","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12,"costUsdTicks":0}}}}"#,
+    );
+    let _ = cleared.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"background_tasks","tasks":[{"task_id":"sh-1","status":"failed","exit_code":4}]}}}"#,
+    );
+    assert!(!cleared.turn_over());
+    let _ = cleared.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":false}}"#,
+    );
+    assert!(
+        cleared.turn_over(),
+        "explicit will_wake: false must clear the owed wake and settle immediately"
+    );
+    assert_eq!(Box::new(cleared).finish().end, Some(TurnEnd::Completed));
 }

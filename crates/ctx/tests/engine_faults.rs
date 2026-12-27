@@ -54,8 +54,9 @@ struct Drive {
     /// provider, the websocket, a child, and the refresh of the models,
     /// which only stderr reports.
     bodies: &'static str,
-    /// Captures of resumes that find no usable conversation.
-    lookups: &'static str,
+    /// Captures of resumes that find no usable conversation, when this
+    /// drive supports resuming stored sessions.
+    lookups: Option<&'static str>,
     /// The script of a turn that opens the conversation [`THREAD`] and
     /// goes on with `rest`.
     opened: fn(rest: &str) -> String,
@@ -182,6 +183,33 @@ const GROK_DEATHS: &[&str] = &[
     "silent",
 ];
 
+const GROK_ACP_LIMITS: &[&str] = &["r429", "r429_stall"];
+
+const GROK_ACP_OVERLOADS: &[&str] = &[
+    "r503_retrying",
+    "r503_failed",
+    "r529_retrying",
+    "r529_failed",
+    "r429_then_503",
+];
+
+const GROK_ACP_DEATHS: &[&str] = &[
+    "r500_retrying",
+    "r500_failed",
+    "r502_retrying",
+    "r400",
+    "r401",
+    "r402",
+    "r403",
+    "r404",
+    "ctxlen",
+    "r429_then_400",
+    "r503_then_400",
+    "proxy403",
+    "refused",
+    "silent",
+];
+
 fn check_codex_completed(case: &str, events: &[Event]) {
     assert_eq!(logs(events, "error"), [""; 0], "codex {case}");
     let retries = logs(events, "warn");
@@ -237,6 +265,21 @@ fn check_grok_proxy(case: &str, events: &[Event]) {
     assert!(
         errors[0].contains("headless retry deadline"),
         "grok {case}: expected retry deadline in {:?}",
+        errors[0]
+    );
+}
+
+fn check_grok_acp_proxy(case: &str, events: &[Event]) {
+    let expected = match case {
+        "proxy403" => "proxy tunnel failed with status 403",
+        "refused" => "Connection refused",
+        other => panic!("unexpected grok ACP proxy case {other}"),
+    };
+    let errors = logs(events, "error");
+    assert_eq!(errors.len(), 1, "grok ACP {case}: {errors:?}");
+    assert!(
+        errors[0].contains(expected),
+        "grok ACP {case}: expected {expected} in {:?}",
         errors[0]
     );
 }
@@ -335,6 +378,40 @@ fn check_grok_body(case: &str, events: &[Event]) {
     assert_eq!(logs(events, "error"), [expected], "grok {case}");
 }
 
+fn check_grok_acp_body(case: &str, events: &[Event]) {
+    if case == "b_wake_fail" {
+        assert_eq!(logs(events, "error"), [""; 0], "grok ACP {case}");
+        let warnings = logs(events, "warn");
+        assert!(
+            warnings.iter().any(|w| w.contains("grok wake turn failed")),
+            "grok ACP {case}: expected scrubbed wake failure warning, got {warnings:?}"
+        );
+        return;
+    }
+    let expected = match case {
+        "b400_json" => {
+            "grok turn failed: session/prompt failed: Internal error: API error (status 400 Bad Request): Bad field, see [redacted] now"
+        }
+        "b400_html" => {
+            "grok turn failed: session/prompt failed: Internal error: API error (status 400 Bad Request)"
+        }
+        "b401_plain" => {
+            "grok turn failed: session/prompt failed: Internal error: Unauthorized (401) from https://[redacted]@api.x.ai/v1/responses"
+        }
+        "b429_json" => {
+            "grok turn failed: session/prompt failed: Rate limited: API error (status 429 Too Many Requests): slow down, see [redacted] now"
+        }
+        "b503_plain" => {
+            "grok turn failed: session/prompt failed: Internal error: API error (status 503 Service Unavailable)"
+        }
+        "b_unknown_frame" => {
+            "grok turn failed: session/prompt failed: Internal error: API error (status 500 Internal Server Error)"
+        }
+        other => panic!("no text for grok ACP {other}"),
+    };
+    assert_eq!(logs(events, "error"), [expected], "grok ACP {case}");
+}
+
 fn claude_engine(scripts: &[String]) -> Arc<ScriptEngine> {
     ScriptEngine::claude_parsed(200_000, scripts)
 }
@@ -344,7 +421,7 @@ const DRIVES: &[Drive] = &[
         name: "codex exec",
         faults: "codex/provider-faults/exec.jsonl",
         bodies: "codex/provider-faults/exec-bodies.jsonl",
-        lookups: "codex/lookups/exec.jsonl",
+        lookups: Some("codex/lookups/exec.jsonl"),
         opened: |rest| {
             format!(
                 r#"{{"type":"thread.started","thread_id":"{THREAD}"}}
@@ -377,7 +454,7 @@ const DRIVES: &[Drive] = &[
         name: "codex app-server",
         faults: "codex/provider-faults/app-server.jsonl",
         bodies: "codex/provider-faults/app-server-bodies.jsonl",
-        lookups: "codex/lookups/app-server.jsonl",
+        lookups: Some("codex/lookups/app-server.jsonl"),
         opened: |rest| {
             format!(
                 r#"{{"id":2,"result":{{"thread":{{"id":"{THREAD}"}}}}}}
@@ -407,7 +484,7 @@ const DRIVES: &[Drive] = &[
         name: "claude",
         faults: "claude/provider-faults/exec.jsonl",
         bodies: "claude/provider-faults/exec-bodies.jsonl",
-        lookups: "claude/lookups/exec.jsonl",
+        lookups: Some("claude/lookups/exec.jsonl"),
         opened: |rest| {
             format!(
                 r#"{{"type":"system","subtype":"init","model":"claude-haiku-4-5-20251001","claude_code_version":"2.1.358","session_id":"{THREAD}"}}
@@ -436,7 +513,7 @@ const DRIVES: &[Drive] = &[
         name: "grok exec",
         faults: "grok/provider-faults/exec.jsonl",
         bodies: "grok/provider-faults/exec-bodies.jsonl",
-        lookups: "grok/lookups/exec.jsonl",
+        lookups: Some("grok/lookups/exec.jsonl"),
         opened: |rest| {
             format!(
                 r#"{{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}}
@@ -458,6 +535,38 @@ const DRIVES: &[Drive] = &[
             (End::Completed, &["err503_once", "reset_midstream"]),
             (End::Overloaded, GROK_OVERLOADS),
             (End::Died, GROK_DEATHS),
+        ],
+    },
+    Drive {
+        name: "grok ACP",
+        faults: "grok/provider-faults/acp.jsonl",
+        bodies: "grok/provider-faults/acp-bodies.jsonl",
+        lookups: None,
+        opened: |rest| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}
+{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{THREAD}"}}}}
+{rest}
+"#
+            )
+        },
+        answered: r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"costUsdTicks":100}}}}"#,
+        odd_failure: "",
+        stalled_limit: Some("r429_stall"),
+        stalled_overload: Some("r503_retrying"),
+        check_completed: check_grok_completed,
+        check_proxy: check_grok_acp_proxy,
+        check_body: check_grok_acp_body,
+        engine: ScriptEngine::grok_acp,
+        expected: &[
+            (
+                End::Completed,
+                &["r429_once", "rreset", "rstall", "rheaders"],
+            ),
+            (End::Limited, GROK_ACP_LIMITS),
+            (End::Overloaded, GROK_ACP_OVERLOADS),
+            (End::Died, GROK_ACP_DEATHS),
         ],
     },
 ];
@@ -537,7 +646,9 @@ fn ends(events: &[Event]) -> Vec<End> {
         Event::RateLimited(_) => Some(End::Limited),
         Event::EngineRetrying(retry) if retry.retry_at.is_some() => Some(End::Overloaded),
         Event::EngineDied(_) => Some(End::Died),
-        Event::AgentFinished(f) if f.status == AgentStatus::Completed => Some(End::Completed),
+        Event::AgentFinished(f) if f.agent_id == "a1" && f.status == AgentStatus::Completed => {
+            Some(End::Completed)
+        }
         _ => None,
     });
     ends.collect()
@@ -806,8 +917,11 @@ async fn resumed(
 async fn lost_session_per_drive() {
     let thread = Some(THREAD.to_owned());
     for drive in DRIVES {
+        let Some(lookups_path) = drive.lookups else {
+            continue;
+        };
         let answered = (drive.opened)(drive.answered);
-        let lookups = faults(drive.lookups);
+        let lookups = faults(lookups_path);
         for (case, fault) in &lookups {
             let gone = matches!(case.as_str(), "unknown" | "deleted");
             let rest = [fault.script(), answered.clone()];

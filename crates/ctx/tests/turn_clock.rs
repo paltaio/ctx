@@ -238,6 +238,139 @@ async fn background_wait_holds_only_the_stall_timer() {
     assert_eq!(app_ceiling.death, None);
 
     Box::pin(claude_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(grok_acp_background_wait_holds_only_the_stall_timer()).await;
+}
+
+fn grok_acp_bg_wait_scripts() -> [String; 4] {
+    let sid = "01a2ab20-0000-7000-8000-000000000001";
+    let hs = vec![
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        "#await session/new 2".to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
+        "#await session/prompt 4".to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{sid}","entries":[],"runningPromptId":"p-1","runningText":"go","runningKind":"prompt"}}}}"#
+        ),
+    ];
+    let prompt_done = |text: &str| {
+        vec![
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn","usage":{{"inputTokens":100,"outputTokens":20,"cachedReadTokens":10,"costUsdTicks":10000000}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","_meta":{{"sessionId":"{sid}","promptId":"p-1","inputTokens":100,"usage":{{"inputTokens":100,"outputTokens":20,"cachedReadTokens":10,"costUsdTicks":10000000}}}}}}}}"#
+            ),
+        ]
+    };
+
+    let mut survives = hs.clone();
+    survives.push(format!(
+        r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#
+    ));
+    survives.extend(prompt_done("waiting"));
+    survives.extend([
+        sleep_line(ms(STALL * 3)),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":100,"tokens_used":50,"output":"kid done","will_wake":true}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{sid}","entries":[],"runningPromptId":"subagent-completed-kid-1"}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"after child"}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"turn_completed","prompt_id":"subagent-completed-kid-1","stop_reason":"end_turn","usage":{{"inputTokens":100,"outputTokens":20,"cachedReadTokens":10,"costUsdTicks":10000000}}}}}}}}"#
+        ),
+        "#drain".to_owned(),
+    ]);
+
+    let mut silent = hs.clone();
+    silent.push(sleep_line(30_000));
+
+    let mut killed_cmd_with_child = hs.clone();
+    killed_cmd_with_child.extend([
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"task_backgrounded","tool_call_id":"call-1","task_id":"sh-1","command":"sleep 60","cwd":"/workspace","background_reason":"requested"}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"background_tasks","tasks":[{{"task_id":"sh-1","command":"sleep 60","status":"running"}}]}}}}"#
+        ),
+    ]);
+    killed_cmd_with_child.extend(prompt_done("both running"));
+    killed_cmd_with_child.extend([
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"task_completed","task_snapshot":{{"task_id":"sh-1","exit_code":null,"signal":"SIGKILL","completed":true}},"will_wake":false}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"background_tasks","tasks":[{{"task_id":"sh-1","command":"sleep 60","status":"killed"}}]}}}}"#
+        ),
+        sleep_line(ms(STALL * 3)),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":100,"tokens_used":50,"output":"kid done","will_wake":true}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{sid}","entries":[],"runningPromptId":"subagent-completed-kid-1"}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"survived signal"}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"turn_completed","prompt_id":"subagent-completed-kid-1","stop_reason":"end_turn","usage":{{"inputTokens":100,"outputTokens":20,"cachedReadTokens":10,"costUsdTicks":10000000}}}}}}}}"#
+        ),
+        "#drain".to_owned(),
+    ]);
+
+    let mut ceiling = hs;
+    ceiling.push(format!(
+        r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#
+    ));
+    ceiling.extend(prompt_done("initial answer"));
+    ceiling.push(sleep_line(30_000));
+
+    [
+        lines(&survives),
+        lines(&silent),
+        lines(&killed_cmd_with_child),
+        lines(&ceiling),
+    ]
+}
+
+async fn grok_acp_background_wait_holds_only_the_stall_timer() {
+    let [survives, silent, killed_cmd_with_child, ceiling] = grok_acp_bg_wait_scripts();
+    let run_grok = |script: String, turn_max_s: u64| async move {
+        let rig = rig_of(ScriptEngine::grok_acp(&[script]), STALL);
+        let sid = start(&rig, turn_max_s).await;
+        end(&rig, &sid).await
+    };
+    let (survives, silent, killed_cmd, ceiling) = tokio::join!(
+        run_grok(survives, 60),
+        run_grok(silent, 60),
+        run_grok(killed_cmd_with_child, 60),
+        run_grok(ceiling, 2),
+    );
+    assert_eq!(survives.status, AgentStatus::Completed);
+    assert_eq!(survives.result.as_deref(), Some("after child"));
+    assert_eq!(survives.death, None);
+    assert!(
+        silent
+            .death
+            .as_deref()
+            .is_some_and(|d| d.contains("no output for")),
+        "{silent:?}"
+    );
+    assert_eq!(killed_cmd.status, AgentStatus::Completed);
+    assert_eq!(killed_cmd.result.as_deref(), Some("survived signal"));
+    assert_eq!(killed_cmd.death, None);
+    assert_eq!(ceiling.status, AgentStatus::Completed);
+    assert_eq!(ceiling.result.as_deref(), Some("initial answer"));
+    assert_eq!(ceiling.death, None);
 }
 
 fn claude_bg_wait_scripts() -> [String; 5] {

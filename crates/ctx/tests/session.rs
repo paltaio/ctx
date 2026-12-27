@@ -528,6 +528,15 @@ fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
         .map(|i| argv[i + 1].as_str())
 }
 
+const GROK_WATCHED_HEAD: [&str; 6] = [
+    "--deny",
+    "scheduler_create",
+    "--deny",
+    "update_goal",
+    "agent",
+    "--always-approve",
+];
+
 #[tokio::test]
 async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_exec_path() {
     // No grok binary exists in the test bin dir, so each spawn fails
@@ -556,7 +565,7 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
     let specs = rig.runner.specs();
     assert_eq!(specs.len(), 1);
     let (argv, _, interactive) = sandbox_parts(&specs[0]).unwrap();
-    assert_eq!(argv[1..3], ["agent", "--always-approve"]);
+    assert_eq!(argv[1..7], GROK_WATCHED_HEAD);
     assert!(interactive);
     assert_eq!(argv.last().map(String::as_str), Some("stdio"));
 

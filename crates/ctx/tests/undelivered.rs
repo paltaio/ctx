@@ -607,6 +607,102 @@ async fn run_grok_undelivered_arms() {
     }
 }
 
+fn grok_acp_done(reply: &str) -> String {
+    lines(&[
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"01a2ab20-0000-7000-8000-000000000001"}}"#
+            .to_owned(),
+        "#await session/prompt 4".to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{reply}"}}}}}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"costUsdTicks":100}}}}"#
+            .to_owned(),
+        "#drain".to_owned(),
+    ])
+}
+
+async fn run_grok_acp_undelivered_arms() {
+    let cases = [
+        (
+            "grok acp spawn failure",
+            None,
+            grok_acp_done("unused"),
+            true,
+            true,
+        ),
+        (
+            "grok acp initialize failure",
+            None,
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"init failed"}}"#,
+                "#drain",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "grok acp session/new failure",
+            None,
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+                "#await session/new 2",
+                r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"new session failed"}}"#,
+                "#drain",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "grok acp eof during handshake",
+            None,
+            lines(&[r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#]),
+            false,
+            true,
+        ),
+        (
+            "grok acp failure after session/prompt sends nudge",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+                "#await session/new 2",
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"01a2ab20-0000-7000-8000-000000000001"}}"#,
+                "#await session/prompt 4",
+                r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"Internal error","data":{"message":"API error (status 500 Internal Server Error): boom","http_status":500}}}"#,
+                "#drain",
+            ]),
+            false,
+            false,
+        ),
+    ];
+    for (name, expected_session, fail_script, fail_spawn, expect_original) in cases {
+        let world = World::new();
+        let scripts = vec![fail_script, grok_acp_done("worked")];
+        let engine = ScriptEngine::grok_acp(&scripts);
+        let daemon = world.daemon(&[&engine]);
+        if fail_spawn {
+            daemon.runner.fail_spawn(1);
+        }
+        let sid = daemon.create(create_spec(WORK)).await;
+        world.completed(&sid, 1).await;
+
+        let retry_prompt = &daemon.prompts()[1];
+        if expect_original {
+            assert!(
+                retry_prompt.ends_with(WORK),
+                "{name}: expected original text, got {retry_prompt:?}"
+            );
+        } else {
+            assert_eq!(retry_prompt, NUDGE, "{name}");
+        }
+        assert_eq!(
+            daemon.engine.specs()[1].engine_session.as_deref(),
+            expected_session,
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn undelivered_input_is_sent_again() {
     for cause in CAUSES {
@@ -636,6 +732,7 @@ async fn undelivered_input_is_sent_again() {
     run_codex_undelivered_arms().await;
     run_claude_undelivered_arms().await;
     run_grok_undelivered_arms().await;
+    run_grok_acp_undelivered_arms().await;
 }
 
 #[tokio::test]

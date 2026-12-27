@@ -13,7 +13,7 @@ use ctx::session::ManagerConfig;
 use ctx::store::Store;
 use ctx::wire::{
     AgentStatus, ContextBudget, ContextBudgetPolicy, Delivery, EngineDeathPolicy, Event, Policies,
-    SessionState,
+    SessionState, TaskPhase,
 };
 
 #[path = "common/fake.rs"]
@@ -76,6 +76,45 @@ fn claude_engine(scripts: &[String]) -> Arc<ScriptEngine> {
         main: Some(SteerClass::Queued),
         native: None,
     })
+}
+
+fn grok_acp_engine(scripts: &[String]) -> Arc<ScriptEngine> {
+    ScriptEngine::grok_acp(scripts).with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    })
+}
+
+const GROK_SID: &str = "01a2ab20-0000-7000-8000-000000000001";
+
+fn grok_handshake() -> Vec<String> {
+    vec![
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        "#await session/new 2".to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{GROK_SID}"}}}}"#),
+        "#await session/prompt 4".to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"p-1","runningText":"work","runningKind":"prompt"}}}}"#
+        ),
+    ]
+}
+
+fn grok_text(text: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+    )
+}
+
+fn grok_turn_completed(prompt_id: &str, input: u64, cached: u64, output: u64) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"turn_completed","prompt_id":"{prompt_id}","stop_reason":"end_turn","usage":{{"inputTokens":{input},"outputTokens":{output},"cachedReadTokens":{cached},"costUsdTicks":10000000}}}}}}}}"#
+    )
+}
+
+fn grok_prompt_result(input: u64, cached: u64, output: u64) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn","_meta":{{"sessionId":"{GROK_SID}","promptId":"p-1","inputTokens":{input},"usage":{{"inputTokens":{input},"outputTokens":{output},"cachedReadTokens":{cached},"costUsdTicks":10000000}}}}}}}}"#
+    )
 }
 
 const CLAUDE_SESSION: &str = "01a2ab20-0000-7000-8000-000000000001";
@@ -176,6 +215,63 @@ async fn acp_eof_mid_prompt_is_a_death() {
 
     for (name, script) in cases {
         let rig = rig_for(app_engine(&[script]));
+        let mut spec = create_spec("work");
+        spec.policies = Some(no_retry_policies(60));
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+        assert!(
+            events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+            "{name}: expected engine death, got {events:#?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a1" && f.status == AgentStatus::Completed)),
+            "{name}: EOF mid-prompt must never complete"
+        );
+    }
+
+    grok_acp_eof_mid_prompt_is_a_death().await;
+}
+
+async fn grok_acp_eof_mid_prompt_is_a_death() {
+    let grok_cases = [
+        (
+            "grok acp eof during handshake",
+            lines(&[r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#]),
+        ),
+        ("grok acp eof mid-turn after answer text", {
+            let mut s = grok_handshake();
+            s.push(grok_text("partial"));
+            lines(&s)
+        }),
+        ("grok acp eof while waiting for a live child", {
+            let mut s = grok_handshake();
+            s.extend([
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#),
+                grok_text("waiting"),
+                grok_turn_completed("p-1", 1000, 250, 20),
+                grok_prompt_result(1000, 250, 20),
+            ]);
+            lines(&s)
+        }),
+        ("grok acp eof mid-wake after child completed", {
+            let mut s = grok_handshake();
+            s.extend([
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#),
+                grok_text("waiting"),
+                grok_turn_completed("p-1", 1000, 250, 20),
+                grok_prompt_result(1000, 250, 20),
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":50,"tokens_used":50,"output":"kid done","will_wake":true}}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"subagent-completed-kid-1"}}}}"#),
+                grok_text("partial wake"),
+            ]);
+            lines(&s)
+        }),
+    ];
+
+    for (name, script) in grok_cases {
+        let rig = rig_for(grok_acp_engine(&[script]));
         let mut spec = create_spec("work");
         spec.policies = Some(no_retry_policies(60));
         let sid = rig.manager.create_session(spec).await.unwrap();
@@ -549,6 +645,115 @@ async fn grok_exec_background_commands_end_with_log_and_tree_cleanup() {
     );
 }
 
+async fn grok_acp_background_child_waits_and_wakes() {
+    let mut s = grok_handshake();
+    s.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#),
+        grok_text("initial"),
+        grok_turn_completed("p-1", 2000, 500, 40),
+        grok_prompt_result(2000, 500, 40),
+        sleep_line(150),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":150,"tokens_used":100,"output":"kid done","will_wake":true}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"subagent-completed-kid-1"}}}}"#),
+        grok_text("final with kid"),
+        grok_turn_completed("subagent-completed-kid-1", 1000, 250, 20),
+        "#drain".to_owned(),
+    ]);
+    let rig = rig_for(grok_acp_engine(&[lines(&s)]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 1, "all inside one ctx turn");
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("final with kid"));
+    assert_eq!(root_usage(&events), vec![(3000, Some(750), 60)]);
+}
+
+async fn grok_acp_requested_command_settles_at_five_seconds_and_cleans_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let mut s = grok_handshake();
+    s.extend([
+        format!("#child {} ignore-term hold", pids.display()),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"task_backgrounded","tool_call_id":"call-1","task_id":"sh-1","command":"sleep 300","cwd":"/workspace","background_reason":"requested"}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"background_tasks","tasks":[{{"task_id":"sh-1","command":"sleep 300","status":"running"}}]}}}}"#),
+        grok_text("server running"),
+        grok_turn_completed("p-1", 1000, 250, 20),
+        grok_prompt_result(1000, 250, 20),
+        "#drain".to_owned(),
+    ]);
+    let rig = rig_for(grok_acp_engine(&[lines(&s)]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(60));
+    let started = tokio::time::Instant::now();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let procs = listed(&pids, 1).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(12),
+        "5s requested shell deadline should settle around 5s (elapsed {elapsed:?})"
+    );
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("server running"));
+    assert_eq!(root_usage(&events), vec![(1000, Some(250), 20)]);
+    let info_logs = infos(&events);
+    assert!(
+        info_logs
+            .iter()
+            .any(|m| m.contains("commands stopped with it: 1")),
+        "grok acp requested: expected stopped_commands info log, got {info_logs:?}"
+    );
+    assert_gone(&procs).await;
+}
+
+async fn grok_acp_timeout_and_mixed_commands_and_ceiling() {
+    // Mixed requested + timeout command uses 600s, so a 1s ceiling cuts the
+    // wait, completes with usage + stopped_commands = 2, and cleans the tree.
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let mut s = grok_handshake();
+    s.extend([
+        format!("#child {} ignore-term hold", pids.display()),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"task_backgrounded","tool_call_id":"call-1","task_id":"sh-req","command":"sleep 300","cwd":"/workspace","background_reason":"requested"}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"task_backgrounded","tool_call_id":"call-2","task_id":"sh-to","command":"sleep 300","cwd":"/workspace","background_reason":"timeout"}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"background_tasks","tasks":[{{"task_id":"sh-req","command":"sleep 300","status":"running"}},{{"task_id":"sh-to","command":"sleep 300","status":"running"}}]}}}}"#),
+        grok_text("builds running"),
+        grok_turn_completed("p-1", 1000, 250, 20),
+        grok_prompt_result(1000, 250, 20),
+        sleep_line(30_000),
+    ]);
+    let rig = rig_for(grok_acp_engine(&[lines(&s)]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(1));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let procs = listed(&pids, 1).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("builds running"));
+    assert_eq!(root_usage(&events), vec![(1000, Some(250), 20)]);
+    let info_logs = infos(&events);
+    assert!(
+        info_logs
+            .iter()
+            .any(|m| m.contains("commands stopped with it: 2")),
+        "grok acp mixed ceiling: expected stopped_commands = 2, got {info_logs:?}"
+    );
+    assert_gone(&procs).await;
+}
+
 #[tokio::test]
 async fn background_work_follows_the_table() {
     tokio::join!(
@@ -557,6 +762,8 @@ async fn background_work_follows_the_table() {
             background_ceiling_completes_with_usage_and_cleans_tree().await;
             open_commands_end_with_log_and_tree_cleanup().await;
             grok_exec_background_commands_end_with_log_and_tree_cleanup().await;
+            grok_acp_background_child_waits_and_wakes().await;
+            grok_acp_timeout_and_mixed_commands_and_ceiling().await;
         },
         async {
             claude_background_agent_waits_and_wakes().await;
@@ -564,6 +771,7 @@ async fn background_work_follows_the_table() {
         },
         claude_background_shell_settles_at_five_seconds_and_cleans_tree(),
         claude_background_shell_kills_before_delayed_wake_turn(),
+        grok_acp_requested_command_settles_at_five_seconds_and_cleans_tree(),
     );
 }
 
@@ -910,12 +1118,134 @@ async fn interrupt_grok_exec_scenarios() {
     );
 }
 
+fn grok_acp_interrupt_script(name: &str, pids: &std::path::Path) -> Vec<String> {
+    let mut s = grok_handshake();
+    s.push(format!("#pid {}", pids.display()));
+    match name {
+        "during tool" => {
+            s.push(format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"run_terminal_command","rawInput":{{"command":"sleep 60"}},"_meta":{{"x.ai/tool":{{"name":"run_terminal_command"}}}}}}}}}}"#));
+            s.push(grok_text("running tool"));
+            s.push(format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}}}}}"#));
+        }
+        "during answer" => {
+            s.push(grok_text("answering"));
+            s.push(format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}}}}}"#));
+        }
+        "during wait" => {
+            s.extend([
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#),
+                grok_text("waiting for kid"),
+                grok_turn_completed("p-1", 1000, 250, 20),
+                grok_prompt_result(1000, 250, 20),
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_progress","subagent_id":"kid-1","tokens_used":10,"tool_call_count":1,"duration_ms":10}}}}}}"#),
+            ]);
+        }
+        "during wake" => {
+            s.extend([
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#),
+                grok_text("waiting for kid"),
+                grok_turn_completed("p-1", 1000, 250, 20),
+                grok_prompt_result(1000, 250, 20),
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":50,"tokens_used":50,"output":"kid done","will_wake":true}}}}}}"#),
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"subagent-completed-kid-1"}}}}"#),
+                grok_text("waking after kid"),
+                format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}}}}}"#),
+            ]);
+        }
+        "steer race" => {
+            s.push(grok_text("ready for steer"));
+            s.push(format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}}}}}"#));
+        }
+        _ => unreachable!(),
+    }
+    s.push("#drain".to_owned());
+    s
+}
+
+async fn interrupt_grok_acp_scenarios() {
+    let scenarios: [(&str, &str, bool); 5] = [
+        ("during tool", "running tool", false),
+        ("during answer", "answering", false),
+        ("during wait", "waiting for kid", false),
+        ("during wake", "waking after kid", false),
+        ("steer race", "ready for steer", true),
+    ];
+    for (name, marker, send_steer) in scenarios {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        let s = grok_acp_interrupt_script(name, &pids);
+        let scripts = if send_steer {
+            let mut t2 = grok_handshake();
+            t2.extend([
+                grok_text("handled racing steer"),
+                grok_turn_completed("p-1", 100, 0, 20),
+                grok_prompt_result(100, 0, 20),
+                "#drain".to_owned(),
+            ]);
+            vec![lines(&s), lines(&t2)]
+        } else {
+            vec![lines(&s)]
+        };
+
+        let rig = rig_for(grok_acp_engine(&scripts));
+        let sid = rig
+            .manager
+            .create_session(create_spec("work"))
+            .await
+            .unwrap();
+        let procs = listed(&pids, 1).await;
+        wait_text(&rig.store, &sid, marker).await;
+        if name == "during wait" {
+            wait_until(&rig.store, &sid, |events| {
+                events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::TaskUpdate(u) if u.agent_id == "a2" && u.phase == TaskPhase::Updated
+                    )
+                })
+            })
+            .await;
+        }
+        if send_steer {
+            let ok = rig
+                .manager
+                .steer(&sid, None, "racing steer", false)
+                .await
+                .unwrap();
+            assert_eq!(ok.delivery, Delivery::Injected);
+        }
+        rig.manager.interrupt(&sid, None).await.unwrap();
+        let expected = if send_steer {
+            SessionState::Completed
+        } else {
+            SessionState::WaitingInput
+        };
+        let events = wait_state(&rig.store, &sid, expected).await;
+        let interrupted_count = events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnInterrupted(i) if i.agent_id == "a1"))
+            .count();
+        assert_eq!(interrupted_count, 1, "grok acp {name}: {events:#?}");
+        if send_steer {
+            let specs = rig.engine.specs();
+            assert_eq!(
+                specs.len(),
+                2,
+                "grok acp {name}: racing steer must requeue for one follow-up turn"
+            );
+            assert_eq!(specs[1].prompt, "racing steer");
+        }
+        assert_gone(&procs).await;
+    }
+}
+
 #[tokio::test]
 async fn interrupt_settles_once_per_drive() {
     interrupt_app_server_scenarios().await;
     interrupt_exec_during_tool().await;
     interrupt_claude_scenarios().await;
     interrupt_grok_exec_scenarios().await;
+    interrupt_grok_acp_scenarios().await;
 }
 
 async fn steer_into_background_wait_uses_turn_start() {
@@ -1140,12 +1470,237 @@ async fn claude_steer_during_wait_and_turn_end_delivers_once() {
     assert_eq!(prompts, ["work", "late claude steer"]);
 }
 
+async fn grok_acp_steer_into_wait_and_race_delivers_once() {
+    // Steer into idle background wait rides `_x.ai/interject` ->
+    // `interject-fallback-*` turn inside the same ctx turn.
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = dir.path().join("stdin.jsonl");
+    let mut s = vec![format!("#record {}", recorded.display())];
+    s.extend(grok_handshake());
+    s.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#),
+        grok_text("waiting now"),
+        grok_turn_completed("p-1", 1000, 250, 20),
+        grok_prompt_result(1000, 250, 20),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_progress","subagent_id":"kid-1","tokens_used":10,"tool_call_count":1,"duration_ms":10}}}}}}"#),
+        "#await _x.ai/interject 1000001".to_owned(),
+        r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#.to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{{"sessionId":"{GROK_SID}","text":"also check kid"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"interject-fallback-1","runningText":"also check kid"}}}}"#),
+        grok_text("checked during wait"),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":750,"output_tokens":20,"cache_read_input_tokens":250}}}}}}}}"#),
+        grok_turn_completed("interject-fallback-1", 1000, 250, 20),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":50,"tokens_used":50,"output":"kid done","will_wake":true}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"subagent-completed-kid-1"}}}}"#),
+        grok_text("all done"),
+        grok_turn_completed("subagent-completed-kid-1", 1000, 250, 20),
+        "#drain".to_owned(),
+    ]);
+    let rig = rig_for(grok_acp_engine(&[lines(&s)]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "waiting now").await;
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::TaskUpdate(u) if u.agent_id == "a2" && u.phase == TaskPhase::Updated
+            )
+        })
+    })
+    .await;
+    let ok = rig
+        .manager
+        .steer(&sid, None, "also check kid", false)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Injected);
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 1, "delivered inside one turn");
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("all done"));
+    assert_eq!(root_usage(&events), vec![(3000, Some(750), 60)]);
+    let stdin = fs::read_to_string(&recorded).unwrap();
+    assert_eq!(
+        stdin.matches("also check kid").count(),
+        1,
+        "steer text sent exactly once: {stdin}"
+    );
+
+    // Rejected interject racing turn end requeues once for the next turn.
+    let mut r1 = grok_handshake();
+    r1.extend([
+        grok_text("almost done"),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}}}}}"#),
+        "#await _x.ai/interject 1000001".to_owned(),
+        r#"{"jsonrpc":"2.0","id":1000001,"error":{"code":-32600,"message":"turn already ended"}}"#
+            .to_owned(),
+        grok_turn_completed("p-1", 100, 0, 20),
+        grok_prompt_result(100, 0, 20),
+        "#drain".to_owned(),
+    ]);
+    let mut r2 = grok_handshake();
+    r2.extend([
+        grok_text("got late steer"),
+        grok_turn_completed("p-1", 100, 0, 20),
+        grok_prompt_result(100, 0, 20),
+        "#drain".to_owned(),
+    ]);
+    let rig = rig_for(grok_acp_engine(&[lines(&r1), lines(&r2)]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "almost done").await;
+    let ok = rig
+        .manager
+        .steer(&sid, None, "late grok steer", false)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Injected);
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2, "rejected late steer requeues for turn 2");
+    assert_eq!(specs[1].prompt, "late grok steer");
+}
+
+async fn grok_acp_second_steer_during_fallback_delivers_once() {
+    // Steer #2 sent after response_completed of interject-fallback-1 runs as
+    // interject-fallback-2 inside the same turn without being dropped.
+    let mut f2 = grok_handshake();
+    f2.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_spawned","subagent_id":"kid-1","subagent_type":"general-purpose","description":"kid","model":"grok-4.5"}}}}}}"#),
+        grok_text("waiting for steers"),
+        grok_turn_completed("p-1", 1000, 250, 20),
+        grok_prompt_result(1000, 250, 20),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_progress","subagent_id":"kid-1","tokens_used":10,"tool_call_count":1,"duration_ms":10}}}}}}"#),
+        "#await _x.ai/interject 1000001".to_owned(),
+        r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#.to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{{"sessionId":"{GROK_SID}","text":"steer one"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"interject-fallback-1","runningText":"steer one"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":50,"tokens_used":50,"output":"kid done","will_wake":false}}}}}}"#),
+        grok_text("handled steer one"),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":750,"output_tokens":20,"cache_read_input_tokens":250}}}}}}}}"#),
+        "#await _x.ai/interject 1000002".to_owned(),
+        r#"{"jsonrpc":"2.0","id":1000002,"result":{"result":{"status":"queued"}}}"#.to_owned(),
+        grok_turn_completed("interject-fallback-1", 1000, 250, 20),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session/interjection","params":{{"sessionId":"{GROK_SID}","text":"steer two"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"interject-fallback-2","runningText":"steer two"}}}}"#),
+        grok_text("handled steer two"),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":750,"output_tokens":20,"cache_read_input_tokens":250}}}}}}}}"#),
+        grok_turn_completed("interject-fallback-2", 1000, 250, 20),
+        "#drain".to_owned(),
+    ]);
+    let rig = rig_for(grok_acp_engine(&[lines(&f2)]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "waiting for steers").await;
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::TaskUpdate(u) if u.agent_id == "a2" && u.phase == TaskPhase::Updated
+            )
+        })
+    })
+    .await;
+    let ok1 = rig
+        .manager
+        .steer(&sid, None, "steer one", false)
+        .await
+        .unwrap();
+    assert_eq!(ok1.delivery, Delivery::Injected);
+    wait_text(&rig.store, &sid, "handled steer one").await;
+    let ok2 = rig
+        .manager
+        .steer(&sid, None, "steer two", false)
+        .await
+        .unwrap();
+    assert_eq!(ok2.delivery, Delivery::Injected);
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(
+        rig.engine.specs().len(),
+        1,
+        "both fallback steers run inside one turn"
+    );
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("handled steer two"));
+}
+
+async fn grok_acp_uninjected_inflight_steer_before_crash_requeues_once() {
+    // Steer acknowledged during an in-flight model call whose response_completed
+    // arrives without `_x.ai/session/interjection` before a crash requeues once.
+    let mut c1 = grok_handshake();
+    c1.extend([
+        grok_text("inflight work"),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"read_file","rawInput":{{"path":"a.rs"}},"_meta":{{"x.ai/tool":{{"name":"read_file"}}}}}}}}}}"#),
+        grok_text("streaming second call"),
+        "#await _x.ai/interject 1000001".to_owned(),
+        r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#.to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}}}}}"#),
+        "#exit 1".to_owned(),
+    ]);
+    let mut c2 = grok_handshake();
+    c2.extend([
+        grok_text("resumed after crash"),
+        grok_turn_completed("p-1", 100, 0, 20),
+        grok_prompt_result(100, 0, 20),
+        "#drain".to_owned(),
+    ]);
+    let mut c3 = grok_handshake();
+    c3.extend([
+        grok_text("handled requeued steer"),
+        grok_turn_completed("p-1", 100, 0, 20),
+        grok_prompt_result(100, 0, 20),
+        "#drain".to_owned(),
+    ]);
+    let rig = rig_for(grok_acp_engine(&[lines(&c1), lines(&c2), lines(&c3)]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "inflight work").await;
+    let ok = rig
+        .manager
+        .steer(&sid, None, "must requeue after crash", false)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Injected);
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let prompts: Vec<String> = rig.engine.specs().into_iter().map(|s| s.prompt).collect();
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|p| p.contains("must requeue after crash"))
+            .count(),
+        1,
+        "uninjected steer before crash must requeue once: {prompts:?}"
+    );
+}
+
 #[tokio::test]
 async fn late_steer_is_delivered_once() {
     steer_into_background_wait_uses_turn_start().await;
     steer_rejected_at_turn_end_requeues_once().await;
     steer_unconfirmed_before_crash_requeues_once().await;
     claude_steer_during_wait_and_turn_end_delivers_once().await;
+    grok_acp_steer_into_wait_and_race_delivers_once().await;
+    grok_acp_second_steer_during_fallback_delivers_once().await;
+    grok_acp_uninjected_inflight_steer_before_crash_requeues_once().await;
 }
 
 async fn steer_unconfirmed_before_backstop_cancel_requeues_once() {

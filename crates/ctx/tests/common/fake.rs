@@ -74,6 +74,9 @@ pub(crate) struct ScriptEngine {
     /// [`CodexAppServerParser`], and the exec keeps stdin open for the
     /// drive's frames.
     app_server: bool,
+    /// Whether watched turns run the grok ACP drive: watched turns parse
+    /// through [`GrokAcpParser`] and the exec keeps stdin open for frames.
+    grok_acp: bool,
     /// Whether the engine reports its context window at runtime through
     /// the parser, so a static-windowed ladder rescales when the parsed
     /// stream reports one. Independent of the app-server drive.
@@ -144,6 +147,7 @@ impl ScriptEngine {
             question_resolutions: Arc::new(Mutex::new(Vec::new())),
             parser: None,
             app_server: false,
+            grok_acp: false,
             runtime_window: false,
             surface: None,
             input_cap: None,
@@ -444,6 +448,16 @@ impl ScriptEngine {
         })
     }
 
+    /// An engine mirroring the grok ACP drive: watched turns parse
+    /// through [`GrokAcpParser`] over ACP-shaped scripts with stdin open.
+    pub(crate) fn grok_acp(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            grok_acp: true,
+            window: Some(500_000),
+            ..Self::base(scripts)
+        })
+    }
+
     pub(crate) fn specs(&self) -> Vec<TurnSpec> {
         self.specs.lock().unwrap().clone()
     }
@@ -479,7 +493,7 @@ impl Engine for ScriptEngine {
             stdin: None,
             // The drive's frames need a writable stdin; the fake CLI
             // never reads it.
-            interactive: self.app_server,
+            interactive: self.app_server || self.grok_acp,
             tty: false,
         }
     }
@@ -516,7 +530,7 @@ impl Engine for ScriptEngine {
     fn turn_steer(&self, t: &TurnSpec) -> SteerAdvert {
         // Mirrors the codex shape: the drive's steer channel exists
         // only on watched turns, so unwatched turns advertise nothing.
-        if self.app_server && !t.watched {
+        if (self.app_server || self.grok_acp) && !t.watched {
             return SteerAdvert::default();
         }
         self.steer_advert
@@ -525,6 +539,8 @@ impl Engine for ScriptEngine {
     fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
         if self.app_server && t.watched {
             Box::new(ctx::engine::codex::CodexAppServerParser::new(t))
+        } else if self.grok_acp && t.watched {
+            Box::new(ctx::engine::grok::GrokAcpParser::new(t))
         } else {
             self.parser()
         }
