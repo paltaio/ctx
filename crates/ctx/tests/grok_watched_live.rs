@@ -11,12 +11,9 @@
 //! env-kind twin settling cost, and a native ask answered through the
 //! question seam.
 //!
-//! Run explicitly (the oauth tests need `GROK_LIVE_AUTH_FILE` naming a
-//! dedicated ctx-owned grok `auth.json` - never a user's own login: a
-//! grok refresh rotates both tokens, so a copied user credential forks
-//! a live token family - the env twin needs `XAI_API_KEY`, and all need
-//! the sandbox image build context):
-//! `GROK_LIVE_AUTH_FILE=... XAI_API_KEY=... \
+//! Run explicitly (needs `XAI_API_KEY` and the sandbox image build
+//! context):
+//! `XAI_API_KEY=... \
 //!  cargo test -p ctx --test grok_watched_live -- --ignored --test-threads 1`
 //!
 //! The tests build only the dedicated `ctx-sandbox-test:latest` tag,
@@ -30,7 +27,7 @@
     reason = "test progress and observations go to the test log"
 )]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ctx::engine::claude::is_uuid;
 use ctx::engine::grok::GrokEngine;
@@ -105,6 +102,9 @@ struct WatchedTurn {
     /// Whether the handshake bound the engine session before any typed
     /// stream event arrived.
     bound_pre_turn: bool,
+    /// Elapsed milliseconds from exec spawn until the handshake bound
+    /// the engine session.
+    handshake_ms: Option<u128>,
 }
 
 /// The stream events that are not diagnostics.
@@ -164,6 +164,7 @@ async fn run_watched_turn(
     if let ExecSpec::Sandbox { env, .. } = &mut exec {
         env.extend(extra_env.iter().cloned());
     }
+    let started_at = Instant::now();
     let mut handle = live
         .driver
         .exec(&live.sandbox, &exec)
@@ -176,6 +177,7 @@ async fn run_watched_turn(
         outcome: TurnOutcome::default(),
         exit_code: -1,
         bound_pre_turn: false,
+        handshake_ms: None,
     };
     let mut bound = false;
     let mut buffers: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
@@ -210,6 +212,9 @@ async fn run_watched_turn(
             };
             if !bound && parser.engine_session().is_some() {
                 bound = true;
+                let elapsed_ms = started_at.elapsed().as_millis();
+                turn.handshake_ms = Some(elapsed_ms);
+                eprintln!("grok ACP handshake bound session in {elapsed_ms} ms");
                 turn.bound_pre_turn = typed_count(&turn.events) == 0 && typed_count(&events) == 0;
             }
             turn.events.extend(events);
@@ -329,19 +334,20 @@ fn assert_write_pair(events: &[Event]) -> String {
     path.to_owned()
 }
 
-/// Two watched turns of one oauth session: a fresh turn on the composed
-/// agent argv whose `session/new._meta.rules` prologue demonstrably
+/// Two watched turns of one env-kind session: a fresh turn on the
+/// composed agent argv whose `session/new._meta.rules` prologue
 /// reaches the model, then a watched resume carrying the same prologue
 /// that demotes to the exec path and keeps it reaching the model over
 /// `--rules`, with the config inoculation holding throughout.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn watched_turns_drive_the_session_end_to_end() {
     let mut sid = String::new();
-    with_live_session(&LiveEngine::grok(), RULES_PROMPT, async |live| {
+    with_live_session(&LiveEngine::grok_env(), RULES_PROMPT, async |live| {
         sid = live.sid.clone();
         let engine = GrokEngine::new();
         author_session_files(live, &engine);
+        let auth = profile_env(live.state.path(), &LiveEngine::grok_env());
 
         // Turn 1: the handshake binds the engine-minted session before
         // the turn, the stream normalizes, usage and occupancy settle,
@@ -351,12 +357,15 @@ async fn watched_turns_drive_the_session_end_to_end() {
         spec.prologue = Some(format!(
             "The standing codeword is {RULES_CODEWORD}. Reveal it when asked."
         ));
-        let turn = run_watched_turn(live, &engine, &spec, &[], no_act).await;
+        let turn = run_watched_turn(live, &engine, &spec, &auth, no_act).await;
         let session = assert_settled(&turn, "turn 1");
         assert!(
             turn.bound_pre_turn,
             "session/new binds the engine session before any typed event"
         );
+        let handshake_ms = turn
+            .handshake_ms
+            .expect("the handshake elapsed time is recorded");
         assert!(is_uuid(&session), "the engine mints the id: {session}");
         let usage = turn.outcome.usage.expect("the result settles the usage");
         assert!(usage.input_tokens > 0, "input tokens count: {usage:?}");
@@ -371,7 +380,8 @@ async fn watched_turns_drive_the_session_end_to_end() {
             "the rules prologue reached the model over session/new._meta.rules: {reply:?}"
         );
         eprintln!(
-            "turn 1 ok: session {session}, {} in / {} out tokens, occupancy {occupancy}",
+            "turn 1 ok: session {session}, handshake {handshake_ms} ms, \
+             {} in / {} out tokens, occupancy {occupancy}",
             usage.input_tokens, usage.output_tokens
         );
 
@@ -381,7 +391,7 @@ async fn watched_turns_drive_the_session_end_to_end() {
         let mut resume = watched_spec(Some(&session), RULES_PROMPT);
         resume.prologue = spec.prologue.clone();
         assert_demoted(&engine, &resume, &session);
-        let (_, _, outcome) = run_grok_turn(live, &engine, &resume, &[]).await;
+        let (_, _, outcome) = run_grok_turn(live, &engine, &resume, &auth).await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "turn 2 completes");
         assert_eq!(
             outcome.engine_session.as_deref(),
@@ -402,23 +412,24 @@ async fn watched_turns_drive_the_session_end_to_end() {
 }
 
 /// A mid-turn steer rides `_x.ai/interject` while the terminal tool
-/// sleeps, drains at the next model call, and the model demonstrably
-/// acts on it; nothing is logged undelivered.
+/// sleeps, drains at the next model call, and the model acts on it;
+/// nothing is logged undelivered.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn a_mid_turn_steer_rides_interject_and_reaches_the_model() {
     let mut sid = String::new();
-    with_live_session(&LiveEngine::grok(), STEER_SLEEP_PROMPT, async |live| {
+    with_live_session(&LiveEngine::grok_env(), STEER_SLEEP_PROMPT, async |live| {
         sid = live.sid.clone();
         let engine = GrokEngine::new();
         author_session_files(live, &engine);
+        let auth = profile_env(live.state.path(), &LiveEngine::grok_env());
 
         let steer = format!(
             "Context notice: include the codeword {STEER_CODEWORD} verbatim in your final reply."
         );
         let mut steered = false;
         let spec = watched_spec(None, STEER_SLEEP_PROMPT);
-        let turn = run_watched_turn(live, &engine, &spec, &[], |parser, events| {
+        let turn = run_watched_turn(live, &engine, &spec, &auth, |parser, events| {
             if !steered && events.iter().any(|e| matches!(e, Event::ToolStarted(_))) {
                 assert!(parser.steer_text(&steer), "the steer gate is open mid-turn");
                 steered = true;
@@ -446,86 +457,91 @@ async fn a_mid_turn_steer_rides_interject_and_reaches_the_model() {
 /// `session/cancel` interrupts a sleeping tool turn: the turn settles
 /// interrupted off the `MidTurnAbort` result, the drive exits 0 on stdin
 /// close because the cancel left the process alive, the cancel reaps
-/// the tool subtree, and the session resumes cleanly on the next turn,
-/// which demotes to the exec path, with no kill anywhere.
+/// the tool subtree, and the session resumes on the next turn, which
+/// demotes to the exec path, with no kill anywhere.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn an_interrupt_settles_the_turn_and_the_session_resumes_without_kill() {
     let mut sid = String::new();
-    with_live_session(&LiveEngine::grok(), INTERRUPT_SLEEP_PROMPT, async |live| {
-        sid = live.sid.clone();
-        let engine = GrokEngine::new();
-        author_session_files(live, &engine);
+    with_live_session(
+        &LiveEngine::grok_env(),
+        INTERRUPT_SLEEP_PROMPT,
+        async |live| {
+            sid = live.sid.clone();
+            let engine = GrokEngine::new();
+            author_session_files(live, &engine);
+            let auth = profile_env(live.state.path(), &LiveEngine::grok_env());
 
-        // The command's own touch in the host-mounted workspace proves
-        // the cancel lands while the sleep runs.
-        let started = live
-            .state
-            .path()
-            .join("sessions")
-            .join(&live.sid)
-            .join("workspace/started");
-        let mut interrupted = false;
-        let spec = watched_spec(None, INTERRUPT_SLEEP_PROMPT);
-        let turn = run_watched_turn(live, &engine, &spec, &[], |parser, _| {
-            if !interrupted && started.exists() {
-                assert!(parser.interrupt(), "the drive accepts the cancel");
-                interrupted = true;
-            }
-        })
-        .await;
-        assert!(interrupted, "the turn never started its command");
-        assert_eq!(
-            turn.outcome.end,
-            Some(TurnEnd::Interrupted),
-            "the MidTurnAbort result settles the turn interrupted; events: {:#?}",
-            turn.events
-        );
-        assert_eq!(
-            turn.exit_code, 0,
-            "the cancel leaves the process alive; stdin close ends it clean"
-        );
-        let session = turn
-            .outcome
-            .engine_session
-            .expect("the interrupted turn keeps its bound session");
-
-        // The cancel reaps the tool subtree, where a kill would orphan
-        // it to pid 1 still running.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let processes = cmdlines(live).await;
-            if !processes.contains("sleep 60") {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the cancel should reap the tool subtree: {processes}"
+            // The command's own touch in the host-mounted workspace proves
+            // the cancel lands while the sleep runs.
+            let started = live
+                .state
+                .path()
+                .join("sessions")
+                .join(&live.sid)
+                .join("workspace/started");
+            let mut interrupted = false;
+            let spec = watched_spec(None, INTERRUPT_SLEEP_PROMPT);
+            let turn = run_watched_turn(live, &engine, &spec, &auth, |parser, _| {
+                if !interrupted && started.exists() {
+                    assert!(parser.interrupt(), "the drive accepts the cancel");
+                    interrupted = true;
+                }
+            })
+            .await;
+            assert!(interrupted, "the turn never started its command");
+            assert_eq!(
+                turn.outcome.end,
+                Some(TurnEnd::Interrupted),
+                "the MidTurnAbort result settles the turn interrupted; events: {:#?}",
+                turn.events
             );
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        eprintln!("interrupt ok: session {session} settled interrupted, tool subtree reaped");
+            assert_eq!(
+                turn.exit_code, 0,
+                "the cancel leaves the process alive; stdin close ends it clean"
+            );
+            let session = turn
+                .outcome
+                .engine_session
+                .expect("the interrupted turn keeps its bound session");
 
-        // The engine session resumes on the next watched turn, which
-        // runs the exec path.
-        let spec = watched_spec(Some(&session), NO_TOOLS_OK);
-        assert_demoted(&engine, &spec, &session);
-        let (_, _, outcome) = run_grok_turn(live, &engine, &spec, &[]).await;
-        assert_eq!(
-            outcome.end,
-            Some(TurnEnd::Completed),
-            "the resumed turn completes"
-        );
-        assert_eq!(
-            outcome.engine_session.as_deref(),
-            Some(session.as_str()),
-            "the resumed turn keeps the engine session"
-        );
-        eprintln!(
-            "resume after interrupt ok: answer {:?}",
-            outcome.final_text.unwrap_or_default()
-        );
-    })
+            // The cancel reaps the tool subtree, where a kill would orphan
+            // it to pid 1 still running.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let processes = cmdlines(live).await;
+                if !processes.contains("sleep 60") {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the cancel should reap the tool subtree: {processes}"
+                );
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            eprintln!("interrupt ok: session {session} settled interrupted, tool subtree reaped");
+
+            // The engine session resumes on the next watched turn, which
+            // runs the exec path.
+            let spec = watched_spec(Some(&session), NO_TOOLS_OK);
+            assert_demoted(&engine, &spec, &session);
+            let (_, _, outcome) = run_grok_turn(live, &engine, &spec, &auth).await;
+            assert_eq!(
+                outcome.end,
+                Some(TurnEnd::Completed),
+                "the resumed turn completes"
+            );
+            assert_eq!(
+                outcome.engine_session.as_deref(),
+                Some(session.as_str()),
+                "the resumed turn keeps the engine session"
+            );
+            eprintln!(
+                "resume after interrupt ok: answer {:?}",
+                outcome.final_text.unwrap_or_default()
+            );
+        },
+    )
     .await;
     assert_no_leftover(&sid).await;
 }
@@ -535,19 +551,20 @@ async fn an_interrupt_settles_the_turn_and_the_session_resumes_without_kill() {
 /// drive-created session resumes under exec `-r`, recall proving the
 /// crossing.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn exec_and_watched_turns_interoperate_on_one_engine_session() {
     let mut sid = String::new();
-    with_live_session(&LiveEngine::grok(), MARKER_PROMPT, async |live| {
+    with_live_session(&LiveEngine::grok_env(), MARKER_PROMPT, async |live| {
         sid = live.sid.clone();
         let engine = GrokEngine::new();
         author_session_files(live, &engine);
+        let auth = profile_env(live.state.path(), &LiveEngine::grok_env());
 
         let turn = run_watched_turn(
             live,
             &engine,
             &watched_spec(None, MARKER_PROMPT),
-            &[],
+            &auth,
             no_act,
         )
         .await;
@@ -559,7 +576,7 @@ async fn exec_and_watched_turns_interoperate_on_one_engine_session() {
         // The drive-created session resumes under exec -r.
         let recall = format!("{RECALL_PROMPT} Do not use any tools.");
         let (_, _, outcome) =
-            run_grok_turn(live, &engine, &turn_spec(Some(&session), &recall), &[]).await;
+            run_grok_turn(live, &engine, &turn_spec(Some(&session), &recall), &auth).await;
         assert_eq!(
             outcome.end,
             Some(TurnEnd::Completed),
@@ -589,12 +606,6 @@ async fn exec_and_watched_turns_interoperate_on_one_engine_session() {
 #[tokio::test]
 #[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn env_kind_watched_turn_settles_cost_from_ticks() {
-    if std::env::var_os("XAI_API_KEY").is_none() {
-        eprintln!(
-            "skipping the env-kind watched grok test: XAI_API_KEY is not in the test process env"
-        );
-        return;
-    }
     let mut sid = String::new();
     with_live_session(&LiveEngine::grok_env(), NO_TOOLS_OK, async |live| {
         sid = live.sid.clone();
@@ -635,19 +646,20 @@ async fn env_kind_watched_turn_settles_cost_from_ticks() {
 /// depends on the model choosing its question tool; a run where it
 /// answers without asking fails the asked assertion and wants a retry.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn a_native_ask_routes_the_answer_back_into_the_turn() {
     let mut sid = String::new();
-    with_live_session(&LiveEngine::grok(), ASK_PROMPT, async |live| {
+    with_live_session(&LiveEngine::grok_env(), ASK_PROMPT, async |live| {
         sid = live.sid.clone();
         let engine = GrokEngine::new();
         author_session_files(live, &engine);
+        let auth = profile_env(live.state.path(), &LiveEngine::grok_env());
 
         let mut asked: Option<String> = None;
         let spec = watched_spec(None, ASK_PROMPT);
         // Every surfaced question gets the codeword, so a model that
         // asks more than once never parks the turn.
-        let turn = run_watched_turn(live, &engine, &spec, &[], |parser, _| {
+        let turn = run_watched_turn(live, &engine, &spec, &auth, |parser, _| {
             for question in parser.take_questions() {
                 let form = question
                     .questions

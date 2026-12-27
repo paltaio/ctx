@@ -6,9 +6,8 @@
 //! unchanged model beside the new effort.
 //!
 //! Run explicitly (needs claude auth, a logged-in host codex -
-//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
-//! `auth.json` for the grok arm, and the sandbox image build context):
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and `XAI_API_KEY`
+//! in the test process env, and the sandbox image build context):
 //! `cargo test -p ctx --test effort_change_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -439,10 +438,10 @@ fn grok_session_effort(state: &Path, sid: &str, native_id: &str) -> String {
 /// own `summary.json` records `reasoning_effort` at the initial value
 /// before the rebind and at the new one after it, the model unchanged.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn an_effort_only_send_resumes_the_grok_session_at_the_new_effort() {
     build_test_image().await;
-    let engine = LiveEngine::grok();
+    let engine = LiveEngine::grok_env();
     let (state, _profile_dir) = seed_state(&engine).await;
     let ctx = Ctx::builder()
         .config(test_config(state.path()))

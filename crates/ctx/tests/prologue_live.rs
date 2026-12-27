@@ -12,9 +12,8 @@
 //! names still come from the file alone.
 //!
 //! Run explicitly (needs claude auth, a logged-in host codex -
-//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
-//! `auth.json` for the grok arm, and the sandbox image build context):
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and `XAI_API_KEY`
+//! in the test process env, and the sandbox image build context):
 //! `cargo test -p ctx --test prologue_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -320,7 +319,7 @@ async fn the_opencode_prologue_alone_drives_ask_and_result_through_the_sandbox()
 /// turn exec, and the model runs the helper syntax only that flag
 /// carries.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn the_grok_prologue_alone_drives_ask_and_result_through_the_sandbox() {
-    prologue_drives_ask_and_result(LiveEngine::grok()).await;
+    prologue_drives_ask_and_result(LiveEngine::grok_env()).await;
 }

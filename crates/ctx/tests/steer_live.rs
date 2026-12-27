@@ -10,11 +10,8 @@
 //! and runs as the next turn.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
-//! honored - claude auth, `GROK_LIVE_AUTH_FILE` naming a
-//! dedicated ctx-owned grok `auth.json` for the grok arm - never a
-//! user's own login: a grok refresh rotates both tokens, so a copied
-//! user credential forks a live token family - and the sandbox image
-//! build context):
+//! honored - claude auth, `XAI_API_KEY` in the test process env for the
+//! grok arm, and the sandbox image build context):
 //! `cargo test -p ctx --test steer_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -71,8 +68,7 @@ mod common_shim;
 use common_events::{completions, nth_turn_start};
 use common_image::TEST_TAG;
 use common_live::{
-    CODEX_MODEL, LiveEngine, build_test_image, claude_model, preserve_rotated_credentials,
-    seed_state, wait_until,
+    CODEX_MODEL, LiveEngine, build_test_image, claude_model, seed_state, wait_until,
 };
 
 /// How long one stage may take; every stage is at most two cheap-model
@@ -658,11 +654,11 @@ const GROK_INJECT_PROMPT: &str = "Use your terminal tool to run exactly this sin
 /// the steered codeword - the interject drains at the model call after
 /// the sleeping tool finishes.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
     build_test_image().await;
-    let engine = LiveEngine::grok();
-    let (state, profile_dir) = seed_state(&engine).await;
+    let engine = LiveEngine::grok_env();
+    let (state, _profile_dir) = seed_state(&engine).await;
     let ctx = Ctx::builder()
         .config(test_config(state.path()))
         .build()
@@ -717,7 +713,6 @@ async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
     .await;
 
     let killed = sess.kill().await;
-    preserve_rotated_credentials(&engine, state, &profile_dir);
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }

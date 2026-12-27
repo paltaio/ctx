@@ -12,9 +12,8 @@
 //! with one trivial turn before the orphanable sleep.
 //!
 //! Run explicitly (needs claude auth, a logged-in host codex -
-//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test process
-//! env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
-//! `auth.json` for the grok arm, and the sandbox image build context):
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and `XAI_API_KEY`
+//! in the test process env, and the sandbox image build context):
 //! `cargo test -p ctx --test orphan_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -420,7 +419,7 @@ fn a_dead_managers_opencode_session_is_orphaned_quiesced_and_resumed() {
 }
 
 #[test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 fn a_dead_managers_grok_session_is_orphaned_quiesced_and_resumed() {
-    orphan_recovery(&LiveEngine::grok());
+    orphan_recovery(&LiveEngine::grok_env());
 }

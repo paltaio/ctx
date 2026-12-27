@@ -22,9 +22,8 @@
 //! and a `codex exec resume` of that thread recall it.
 //!
 //! Run explicitly (needs claude auth, a logged-in host codex -
-//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
-//! `auth.json` for the grok arm, and the sandbox image build context):
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and `XAI_API_KEY`
+//! in the test process env, and the sandbox image build context):
 //! `cargo test -p ctx --test engine_switch_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -1274,7 +1273,7 @@ const GROK_WINDOW: u64 = 500_000;
 /// the codeword from its own resumed context. An engine rebind resets
 /// effort by design, so every send pins the model alone.
 #[tokio::test]
-#[ignore = "requires the local docker daemon, claude credentials, and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon, claude credentials, and an XAI_API_KEY"]
 #[expect(
     clippy::too_many_lines,
     reason = "one choreography drives the replay, bridge, and resume assertions"
@@ -1282,7 +1281,7 @@ const GROK_WINDOW: u64 = 500_000;
 async fn a_claude_root_switches_into_grok_and_back_at_the_catalog_window() {
     build_test_image().await;
     let (state, _claude_profile) = seed_state(&LiveEngine::claude()).await;
-    seed_engine(state.path(), &LiveEngine::grok()).await;
+    seed_engine(state.path(), &LiveEngine::grok_env()).await;
     let state_dir = state.path().to_owned();
     let reads = FsStore::open(&state_dir).unwrap();
 

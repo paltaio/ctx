@@ -9,9 +9,9 @@
 //! created container off the same mounts.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
-//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
-//! `auth.json` for the grok arm, and the sandbox image build context):
+//! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and
+//! `XAI_API_KEY` in the test process env, and the sandbox image build
+//! context):
 //! `cargo test -p ctx --test shadow_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
@@ -945,7 +945,7 @@ fn grok_turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         engine_session: engine_session.map(str::to_owned),
         agent: "a1".to_owned(),
         prompt: prompt.to_owned(),
-        model: LiveEngine::grok().model.to_owned(),
+        model: LiveEngine::grok_env().model.to_owned(),
         effort: Some("low".to_owned()),
         max_turns: None,
         max_budget_usd: None,
@@ -965,12 +965,13 @@ fn grok_turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
 /// Authors the grok adapter's session-owned files and the turn's
 /// prompt file into the session's engine-state dir, as the session
 /// manager does before every exec, then runs the turn in the given
-/// sandbox.
+/// sandbox with `extra_env` layered onto the exec.
 async fn run_grok_turn(
     live: &common_live::LiveSession,
     sandbox: &SandboxId,
     engine: &GrokEngine,
     spec: &TurnSpec,
+    extra_env: &[(String, String)],
 ) -> ctx::engine::TurnOutcome {
     let dir = live
         .state
@@ -984,7 +985,7 @@ async fn run_grok_turn(
     for file in engine.turn_files(spec) {
         fs::write(dir.join(&file.name), file.content).unwrap();
     }
-    let (_, outcome) = run_turn(&live.driver, sandbox, engine, spec).await;
+    let (_, outcome) = run_turn_env(&live.driver, sandbox, engine, spec, extra_env).await;
     outcome
 }
 
@@ -1005,16 +1006,18 @@ const GROK_RECALL_PROMPT: &str = "What is the codeword from earlier in this sess
 /// freshly created container off the same mounts resumes the session
 /// locally - the shadow scheme, not the container, carries the state.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn a_grok_turn_writes_its_state_through_the_shadow_home_and_survives_recreation() {
-    let live_engine = LiveEngine::grok();
+    let live_engine = LiveEngine::grok_env();
     with_live_session(&live_engine, GROK_FACT_PROMPT, async |live| {
         let engine = GrokEngine::new();
+        let auth = profile_env(live.state.path(), &live_engine);
         let outcome = run_grok_turn(
             live,
             &live.sandbox,
             &engine,
             &grok_turn_spec(None, GROK_FACT_PROMPT),
+            &auth,
         )
         .await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "turn 1 succeeds");
@@ -1044,7 +1047,16 @@ async fn a_grok_turn_writes_its_state_through_the_shadow_home_and_survives_recre
             leaked.is_empty(),
             "the profile mount should carry no session state: {leaked:?}"
         );
-        eprintln!("turn 1 ok: session {session} landed session-side");
+        for artifact in ["auth.json", "auth.json.lock"] {
+            assert!(
+                !live.profile_dir.join(artifact).exists(),
+                "env-kind auth persists no {artifact} in the profile"
+            );
+        }
+        eprintln!(
+            "turn 1 ok: session {session} landed session-side; profile entries: {:?}",
+            profile_entries(&live.profile_dir)
+        );
 
         // Container recreation: a second sandbox over the same mounts
         // resumes the stored session locally.
@@ -1065,6 +1077,7 @@ async fn a_grok_turn_writes_its_state_through_the_shadow_home_and_survives_recre
                 &second,
                 &engine,
                 &grok_turn_spec(Some(&session), GROK_RECALL_PROMPT),
+                &auth,
             )
             .await
         };
@@ -1095,4 +1108,188 @@ async fn a_grok_turn_writes_its_state_through_the_shadow_home_and_survives_recre
         eprintln!("recreation ok: session {session} resumed, answer {answer:?}");
     })
     .await;
+}
+
+/// Verifies two concurrent grok sessions (exec and watched ACP) wrote
+/// isolated session trees under their own session dirs, kept every
+/// shadow symlink intact, and leaked no session state into the shared
+/// profile dir.
+fn assert_isolated_grok_sessions(
+    state_dir: &Path,
+    profile_dir: &Path,
+    reads: &FsStore,
+    exec_sid: &str,
+    acp_sid: &str,
+) {
+    let engine = GrokEngine::new();
+    assert_shadow_resolves(&engine, state_dir, exec_sid, profile_dir);
+    assert_shadow_resolves(&engine, state_dir, acp_sid, profile_dir);
+
+    let exec_session = reads.read_meta(exec_sid).unwrap().agents["a1"]
+        .engine_sessions
+        .get("grok")
+        .cloned()
+        .expect("exec session records a grok session id");
+    let acp_session = reads.read_meta(acp_sid).unwrap().agents["a1"]
+        .engine_sessions
+        .get("grok")
+        .cloned()
+        .expect("watched ACP session records a grok session id");
+    assert_ne!(
+        exec_session, acp_session,
+        "grok session ids must be distinct"
+    );
+
+    let exec_sessions_dir = state_dir
+        .join("sessions")
+        .join(exec_sid)
+        .join("engine/grok/sessions/%2Fworkspace");
+    let acp_sessions_dir = state_dir
+        .join("sessions")
+        .join(acp_sid)
+        .join("engine/grok/sessions/%2Fworkspace");
+
+    assert!(
+        exec_sessions_dir
+            .join(&exec_session)
+            .join("summary.json")
+            .is_file(),
+        "exec session record should land under {}",
+        exec_sessions_dir.display()
+    );
+    assert!(
+        !exec_sessions_dir.join(&acp_session).exists(),
+        "exec session dir must not hold the ACP session id {acp_session}"
+    );
+    assert!(
+        acp_sessions_dir
+            .join(&acp_session)
+            .join("summary.json")
+            .is_file(),
+        "ACP session record should land under {}",
+        acp_sessions_dir.display()
+    );
+    assert!(
+        !acp_sessions_dir.join(&exec_session).exists(),
+        "ACP session dir must not hold the exec session id {exec_session}"
+    );
+
+    let leaked = real_session_state(profile_dir, &is_grok_state);
+    assert!(
+        leaked.is_empty(),
+        "shared profile dir carries no session state: {leaked:?}"
+    );
+    for artifact in ["auth.json", "auth.json.lock"] {
+        assert!(
+            !profile_dir.join(artifact).exists(),
+            "env-kind auth persists no {artifact} in the shared profile"
+        );
+    }
+    eprintln!(
+        "shared grok profile entries: {:?}",
+        profile_entries(profile_dir)
+    );
+}
+
+/// Two concurrent grok sessions sharing one env-kind profile across
+/// both drives (unwatched exec and watched ACP): both complete, each
+/// writes its session tree under its own session engine dir with no
+/// crossed session ids, every shadow symlink stays intact, and no
+/// session state leaks into the shared profile dir.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
+async fn two_grok_sessions_share_one_profile_across_both_drives() {
+    build_test_image().await;
+    let live_engine = LiveEngine::grok_env();
+    let (state, profile_dir) = seed_state(&live_engine).await;
+    let state_dir = state.path().to_owned();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let exec_spec = SessionSpec {
+        engine: "grok".to_owned(),
+        model: Some(live_engine.model.to_owned()),
+        effort: Some("low".to_owned()),
+        prompt: "Do not use any tools. Reply with exactly: exec-ok".to_owned(),
+        profiles: BTreeMap::from([("grok".to_owned(), "default".to_owned())]),
+        policies: Some(Policies {
+            context_budget: Some(ContextBudgetPolicy::Off),
+            ..Policies::default()
+        }),
+        ..SessionSpec::default()
+    };
+    let acp_spec = SessionSpec {
+        engine: "grok".to_owned(),
+        model: Some(live_engine.model.to_owned()),
+        effort: Some("low".to_owned()),
+        prompt: "Do not use any tools. Reply with exactly: acp-ok".to_owned(),
+        profiles: BTreeMap::from([("grok".to_owned(), "default".to_owned())]),
+        policies: Some(Policies {
+            context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+                ceiling: 1.0,
+                steps: Vec::new(),
+                kill_at: 40.0,
+            })),
+            ..Policies::default()
+        }),
+        ..SessionSpec::default()
+    };
+
+    let reads = FsStore::open(&state_dir).unwrap();
+    let (exec_sess, acp_sess) = create_session_pair(&ctx, exec_spec, acp_spec)
+        .await
+        .expect("both concurrent grok sessions should start");
+    let exec_sid = exec_sess.id().to_owned();
+    let acp_sid = acp_sess.id().to_owned();
+    eprintln!("concurrent grok sessions created: exec={exec_sid}, acp={acp_sid}");
+
+    let wait = Duration::from_mins(5);
+    let done = |events: &[Event]| {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                Event::SessionState(s)
+                    if s.state == SessionState::Completed || s.state == SessionState::Failed
+            )
+        })
+    };
+
+    let outcome = AssertUnwindSafe(async {
+        let (exec_events, acp_events) = tokio::join!(
+            wait_until(&reads, &exec_sid, wait, done),
+            wait_until(&reads, &acp_sid, wait, done),
+        );
+        assert!(
+            exec_events
+                .iter()
+                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
+            "exec session should complete: {exec_events:#?}"
+        );
+        assert!(
+            acp_events
+                .iter()
+                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
+            "ACP session should complete: {acp_events:#?}"
+        );
+        assert_isolated_grok_sessions(&state_dir, &profile_dir, &reads, &exec_sid, &acp_sid);
+    })
+    .catch_unwind()
+    .await;
+
+    let (killed_exec, killed_acp) = tokio::join!(exec_sess.kill(), acp_sess.kill());
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed_exec.expect("exec sandbox should be destroyed");
+    killed_acp.expect("ACP sandbox should be destroyed");
 }

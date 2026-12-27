@@ -8,9 +8,8 @@
 //! session-dir `summary.json` tracks `current_model_id`.
 //!
 //! Run explicitly (needs claude auth, a logged-in host codex -
-//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
-//! `auth.json` for the grok arm, and the sandbox image build context):
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and `XAI_API_KEY`
+//! in the test process env, and the sandbox image build context):
 //! `cargo test -p ctx --test model_change_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -541,10 +540,10 @@ fn grok_current_model(state: &Path, sid: &str, native_id: &str) -> String {
 /// conversation continued. No stream event carries the served model,
 /// so the summary is the engine-side record.
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn a_send_with_a_model_resumes_the_grok_session_on_the_new_model() {
     build_test_image().await;
-    let engine = LiveEngine::grok();
+    let engine = LiveEngine::grok_env();
     let (state, _profile_dir) = seed_state(&engine).await;
     let config = Config {
         state_dir: state.path().to_owned(),

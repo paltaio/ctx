@@ -12,9 +12,8 @@
 //! file each wrote into the shared workspace.
 //!
 //! Run explicitly (needs claude auth, a logged-in host codex -
-//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` in the test
-//! process env, `GROK_LIVE_AUTH_FILE` naming a dedicated ctx-owned grok
-//! `auth.json` for the grok arms, and the sandbox image build context):
+//! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and `XAI_API_KEY`
+//! in the test process env, and the sandbox image build context):
 //! `cargo test -p ctx --test milestone_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -173,7 +172,7 @@ impl Demo {
         match self.engine {
             "claude" => LiveEngine::claude(),
             "codex" => LiveEngine::codex(),
-            "grok" => LiveEngine::grok(),
+            "grok" => LiveEngine::grok_env(),
             _ => LiveEngine::opencode(),
         }
     }
@@ -637,7 +636,7 @@ async fn milestone_opencode_via_crate() {
 }
 
 #[tokio::test]
-#[ignore = "requires the local docker daemon and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn milestone_grok_via_crate() {
     milestone_crate(&Demo::grok()).await;
 }
@@ -948,7 +947,7 @@ async fn cross_engine_spawn_opencode_via_crate() {
 }
 
 #[tokio::test]
-#[ignore = "requires the local docker daemon, claude credentials, and a GROK_LIVE_AUTH_FILE credential"]
+#[ignore = "requires the local docker daemon, claude credentials, and an XAI_API_KEY"]
 async fn cross_engine_spawn_grok_via_crate() {
     cross_engine_crate(&Demo::grok()).await;
 }

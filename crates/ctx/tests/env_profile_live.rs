@@ -368,7 +368,7 @@ async fn an_env_profile_opencode_turn_authenticates_from_the_key_alone() {
 #[tokio::test]
 #[ignore = "requires the local docker daemon and an XAI_API_KEY"]
 async fn an_env_profile_grok_turn_authenticates_from_the_key_alone() {
-    let engine = LiveEngine::grok();
+    let engine = LiveEngine::grok_env();
     let env = BTreeMap::from([("XAI_API_KEY".to_owned(), xai_key())]);
     let (state, sid) = env_profile_turn(&engine, Some("low"), env).await;
 
