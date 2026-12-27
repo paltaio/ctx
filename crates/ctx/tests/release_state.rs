@@ -30,7 +30,7 @@ use ctx::engine::{
     ShadowEntry, TurnParser, TurnSpec, TurnUsage, UsageInfo,
 };
 use ctx::history::{self, PageQuery};
-use ctx::image::cache::{BinaryCache, CODEX_PIN};
+use ctx::image::cache::{BinaryCache, CLAUDE_PIN, CODEX_PIN};
 use ctx::kits::ResolvedKit;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::server::{ServeError, Server};
@@ -455,7 +455,11 @@ async fn the_start_sweep_adopts_the_stored_retry_and_leaves_it_pending() {
     materialize(&state_dir);
     let due_ms = hold_retry(&state_dir);
 
-    let daemon = start(&state_dir, dir.path().join("ctx.sock")).await;
+    let setup = Setup {
+        engines: vec![Pinned::new("claude", None, "2.1.286")],
+        ..Setup::default()
+    };
+    let daemon = start_with(&state_dir, dir.path().join("ctx.sock"), setup).await;
     assert_eq!(daemon.adopted, [KEYED]);
     let store = FsStore::open(&state_dir).unwrap();
     let turns = store
@@ -581,9 +585,9 @@ const SESSIONS: [(&str, &str, &str); 6] = [
 const ALL: [&str; 6] = ["s1", "s2", "s3", "s4", FORK, KEYED];
 
 /// Per engine, a minimum above what the fixture ran and the version pinned
-/// for new sessions. The codex adapter ships with that minimum.
+/// for new sessions. The claude and codex adapters ship with those minimums.
 const RAISED: [(&str, &str, &str); 4] = [
-    ("claude", "3.0.0", "3.1.0"),
+    ("claude", CLAUDE_PIN, CLAUDE_PIN),
     ("codex", CODEX_PIN, CODEX_PIN),
     ("opencode", "1.18.35", "1.19.0"),
     ("grok", "1.0.100", "1.0.116"),
@@ -938,6 +942,44 @@ async fn the_shipped_codex_adapter_refuses_a_session_of_its_previous_pin_and_for
         fs::read_link(&metadata).unwrap(),
         Path::new("/ctx/engine/codex/turn_metadata_1.sqlite")
     );
+}
+
+#[tokio::test]
+async fn the_shipped_claude_adapter_refuses_a_session_of_its_previous_pin_and_forks_it() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    materialize(&state_dir);
+    hold_retry(&state_dir);
+    cache_binary(&state_dir, "claude", CLAUDE_PIN);
+    let daemon = start(&state_dir, dir.path().join("ctx.sock")).await;
+    assert!(
+        daemon.adopted.is_empty(),
+        "the shipped claude adapter skips pending retries of older pins: {:?}",
+        daemon.adopted
+    );
+    let mut host = client(&daemon, None).await;
+    let (sid, engine, previous) = ENGINE_SESSIONS[0];
+    let profile = state_dir.join("profiles/claude/default");
+    let added = ["debug", "plans", "plugins", "rm-guard"];
+    for entry in added {
+        assert!(fs::symlink_metadata(profile.join(entry)).is_err());
+    }
+
+    assert_refused(
+        request(&mut host, &send(sid, false)).await,
+        &refusal_naming(sid, engine, previous, CLAUDE_PIN),
+    );
+    let forked: SessionForkOk = payload(request(&mut host, &fork(sid)).await);
+    assert_eq!(forked.mechanism, ForkMechanism::Carry);
+    let store = FsStore::open(&state_dir).unwrap();
+    let meta = store.read_meta(&forked.session).unwrap();
+    assert_eq!(meta.pins[engine], CLAUDE_PIN);
+    for entry in added {
+        assert_eq!(
+            fs::read_link(profile.join(entry)).unwrap(),
+            Path::new("/ctx/engine/claude").join(entry)
+        );
+    }
 }
 
 #[tokio::test]

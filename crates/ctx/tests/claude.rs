@@ -130,6 +130,7 @@ fn a_first_turn_builds_the_headless_exec() {
         "summarized",
         "--system-prompt-snapshot",
         "off",
+        "--allow-account-switch",
         "--model",
         "haiku",
     ];
@@ -147,6 +148,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
         ("CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT", "1"),
         ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+        ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0"),
         // Both variables at the spec's tool_timeout_s: the pair makes a
         // hard per-call ceiling, one alone does not.
         ("BASH_DEFAULT_TIMEOUT_MS", "120000"),
@@ -176,6 +178,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
         "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
         "BASH_DEFAULT_TIMEOUT_MS",
         "BASH_MAX_TIMEOUT_MS",
     ]
@@ -205,6 +208,10 @@ fn a_resume_turn_resumes_the_stored_session() {
         flag_value(&argv, "--system-prompt-snapshot"),
         Some("off"),
         "a resume rebuilds the system prompt from this exec's flags"
+    );
+    assert!(
+        argv.iter().any(|a| a == "--allow-account-switch"),
+        "a resume permits switching accounts after failover"
     );
 }
 
@@ -437,7 +444,7 @@ fn a_kit_turn_carries_mcp_config_allowlist_and_plugin_dir() {
     );
     assert_eq!(
         flag_value(&argv, "--plugin-dir"),
-        Some("/ctx/engine/claude/plugins/tools")
+        Some("/ctx/engine/claude/kit-plugins/tools")
     );
     assert_eq!(
         flag_value(&argv, "--setting-sources"),
@@ -539,7 +546,7 @@ fn kit_claude_skills_author_the_plugin_manifest() {
     let [plugin] = files.as_slice() else {
         panic!("expected only the plugin manifest, got {files:?}");
     };
-    assert_eq!(plugin.name, "plugins/tools/.claude-plugin/plugin.json");
+    assert_eq!(plugin.name, "kit-plugins/tools/.claude-plugin/plugin.json");
     assert_eq!(plugin.content, "{\"name\":\"tools\"}\n");
 }
 
@@ -553,7 +560,7 @@ fn a_kitless_session_authors_no_files() {
 fn kit_skills_target_the_kit_plugin_dir() {
     assert_eq!(
         ClaudeEngine::new().kit_skills_dir("tools").as_deref(),
-        Some("plugins/tools/skills")
+        Some("kit-plugins/tools/skills")
     );
 }
 
@@ -629,7 +636,7 @@ fn steer_files_register_the_hook_with_container_paths_in_argv() {
 }
 
 /// The shipped default `permissions.deny` names.
-const DEFAULT_DENY: [&str; 12] = [
+const DEFAULT_DENY: [&str; 13] = [
     "EnterPlanMode",
     "ExitPlanMode",
     "AskUserQuestion",
@@ -642,6 +649,7 @@ const DEFAULT_DENY: [&str; 12] = [
     "CronCreate",
     "CronDelete",
     "CronList",
+    "Monitor",
 ];
 
 /// A surface built from `[engines.claude.settings]` values.
@@ -768,9 +776,11 @@ fn deny_duplicates_collapse_and_unknown_names_stay_legal() {
 #[test]
 fn the_merged_settings_file_carries_the_surface_and_the_hook() {
     // Ladder active + surface non-empty: one JSON object, the surface
-    // owning `permissions`, the ladder owning `hooks`.
+    // owning `autoCompactWindow`, `permissions`, and switches, the ladder
+    // owning `hooks`.
     let files = ClaudeEngine::new().steer_files("a1", None).unwrap();
     let merged: serde_json::Value = serde_json::from_str(&files.settings).unwrap();
+    assert_eq!(merged["autoCompactWindow"], 1_000_000);
     assert_eq!(
         merged["permissions"]["deny"],
         serde_json::json!(DEFAULT_DENY)
@@ -779,11 +789,11 @@ fn the_merged_settings_file_carries_the_surface_and_the_hook() {
     assert_eq!(merged["disableRemoteControl"], true);
     assert_eq!(
         merged.as_object().unwrap().len(),
-        3,
-        "the remote-control block is the only default switch key: {merged}"
+        4,
+        "only autoCompactWindow, permissions, hooks, and disableRemoteControl: {merged}"
     );
 
-    // Ladder active + surface empty: the hook-only file.
+    // Ladder active + minimal surface: autoCompactWindow and hooks only.
     let empty = ClaudeEngine::new()
         .with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap())
         .steer_files("a1", None)
@@ -791,13 +801,14 @@ fn the_merged_settings_file_carries_the_surface_and_the_hook() {
     let hook_only: serde_json::Value = serde_json::from_str(&empty.settings).unwrap();
     assert_eq!(
         hook_only.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["hooks"]
+        ["autoCompactWindow", "hooks"]
     );
+    assert_eq!(hook_only["autoCompactWindow"], 1_000_000);
 }
 
 #[test]
-fn the_settings_file_carries_the_surface_alone_or_nothing() {
-    // No ladder + surface non-empty: the file carries the surface alone.
+fn the_settings_file_carries_the_surface_alone() {
+    // No ladder + default surface: the file carries the surface alone.
     let file = ClaudeEngine::new()
         .settings_file("a3", None)
         .expect("the default surface is non-empty");
@@ -807,16 +818,18 @@ fn the_settings_file_carries_the_surface_alone_or_nothing() {
     assert_eq!(
         content,
         serde_json::json!({
+            "autoCompactWindow": 1_000_000,
             "permissions": {"deny": DEFAULT_DENY},
             "disableRemoteControl": true,
         })
     );
 
-    // No ladder + surface empty: no file, so the exec carries no
-    // `--settings` at all.
+    // No ladder + minimal surface: autoCompactWindow still rides the file.
     let empty =
         ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap());
-    assert_eq!(empty.settings_file("a3", None), None);
+    let file = empty.settings_file("a3", None).unwrap();
+    let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
+    assert_eq!(content, serde_json::json!({"autoCompactWindow": 1_000_000}));
 }
 
 const ASK_HOOK: PermissionHook = PermissionHook { timeout_s: 150 };
@@ -868,20 +881,24 @@ fn the_ask_mode_adds_the_permission_hook_to_the_settings_file() {
     assert_eq!(
         content,
         serde_json::json!({
+            "autoCompactWindow": 1_000_000,
             "permissions": {"deny": DEFAULT_DENY},
             "disableRemoteControl": true,
             "hooks": {"PermissionRequest": permission_entry()},
         })
     );
 
-    // The hook alone keeps the file: an empty surface still needs it.
+    // The hook rides beside autoCompactWindow on a minimal surface.
     let empty =
         ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap());
     let file = empty.settings_file("a1", Some(ASK_HOOK)).unwrap();
     let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
     assert_eq!(
         content,
-        serde_json::json!({"hooks": {"PermissionRequest": permission_entry()}})
+        serde_json::json!({
+            "autoCompactWindow": 1_000_000,
+            "hooks": {"PermissionRequest": permission_entry()},
+        })
     );
 }
 
@@ -930,6 +947,7 @@ fn switches_render_camel_case_keys_only_when_set() {
     assert_eq!(
         content,
         serde_json::json!({
+            "autoCompactWindow": 1_000_000,
             "permissions": {"deny": ["DesignSync"]},
             "disableBundledSkills": true,
             "disableWorkflows": true,
@@ -939,7 +957,7 @@ fn switches_render_camel_case_keys_only_when_set() {
         })
     );
 
-    // A switch alone keeps the surface non-empty with no permissions key.
+    // A single switch renders beside autoCompactWindow with no permissions key.
     let one = EngineSettingsConfig {
         disable_workflows: true,
         ..empty_surface()
@@ -947,7 +965,13 @@ fn switches_render_camel_case_keys_only_when_set() {
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&one).unwrap());
     let content: serde_json::Value =
         serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
-    assert_eq!(content, serde_json::json!({"disableWorkflows": true}));
+    assert_eq!(
+        content,
+        serde_json::json!({
+            "autoCompactWindow": 1_000_000,
+            "disableWorkflows": true,
+        })
+    );
 }
 
 #[test]
@@ -957,12 +981,18 @@ fn an_absent_remote_control_key_writes_the_block_alone() {
         .with_settings(ClaudeSettings::from_config(&surface(Some(&[]))).unwrap());
     let content: serde_json::Value =
         serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
-    assert_eq!(content, serde_json::json!({"disableRemoteControl": true}));
+    assert_eq!(
+        content,
+        serde_json::json!({
+            "autoCompactWindow": 1_000_000,
+            "disableRemoteControl": true,
+        })
+    );
 }
 
 #[test]
 fn output_style_renders_only_when_set() {
-    // Alone on an otherwise empty surface it still produces a file.
+    // Alone on a minimal surface it renders beside autoCompactWindow.
     let config = EngineSettingsConfig {
         output_style: Some("Concise".to_owned()),
         ..empty_surface()
@@ -970,7 +1000,13 @@ fn output_style_renders_only_when_set() {
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&config).unwrap());
     let content: serde_json::Value =
         serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
-    assert_eq!(content, serde_json::json!({"outputStyle": "Concise"}));
+    assert_eq!(
+        content,
+        serde_json::json!({
+            "autoCompactWindow": 1_000_000,
+            "outputStyle": "Concise",
+        })
+    );
 
     // Beside the hook in the merged file.
     let merged: serde_json::Value =
@@ -1588,23 +1624,6 @@ fn a_resume_without_a_baseline_takes_the_report_whole_and_warns_once() {
     );
 }
 
-#[test]
-fn a_per_process_cli_reports_its_result_as_the_turn_usage() {
-    let report = TurnUsage {
-        cached_input_tokens: Some(22_980),
-        ..totals(8 + 22_980 + 131, 97, 0.003_053)
-    };
-    for baseline in [Some(totals(1000, 10, 0.001)), None] {
-        let (events, outcome) = feed_fixture(
-            baseline_parser(Some("5dee42c4-1ea8-4927-b3f2-13edbb2bceb9"), baseline),
-            "resume-turn-2.jsonl",
-        );
-        assert_usage(outcome.usage.as_ref(), &report);
-        assert_eq!(outcome.reported_totals, None);
-        assert!(warnings(&events).is_empty(), "{events:?}");
-    }
-}
-
 /// A claude init line reporting `version` on the cumulative-report session.
 fn init_at(version: &str) -> String {
     format!(
@@ -1613,20 +1632,13 @@ fn init_at(version: &str) -> String {
 }
 
 #[test]
-fn results_are_diffed_from_cli_2_1_277_on() {
+fn results_are_always_diffed_against_the_baseline() {
     let baseline = totals(5000, 25, 0.005_125);
     let report = totals(6000, 30, 0.006_15);
     let result = cumulative_result(6000, 30, 0.006_15, "");
 
-    let (_, per_process) = feed(
-        baseline_parser(Some(CUMULATIVE_SESSION), Some(baseline.clone())),
-        &[&init_at("2.1.276"), &result],
-    );
-    assert_usage(per_process.usage.as_ref(), &report);
-    assert_eq!(per_process.reported_totals, None);
-
-    // An init-less result reads as cumulative.
-    for lines in [vec![init_at("2.1.277"), result.clone()], vec![result]] {
+    // Both an init-bearing stream and an init-less result diff against the baseline.
+    for lines in [vec![init_at("2.1.358"), result.clone()], vec![result]] {
         let (_, cumulative) = feed(
             baseline_parser(Some(CUMULATIVE_SESSION), Some(baseline.clone())),
             &lines.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -2838,6 +2850,69 @@ fn an_exhausted_overload_result_flags_the_overload_and_clears_the_rate_limit() {
     // A recovered overload retry does not label an unrelated failure.
     let outcome = exhausted_overload_with_status("400");
     assert_eq!(outcome.overload, None);
+}
+
+#[test]
+fn a_synthetic_assistant_model_never_triggers_divergence_or_overwrites_served_model() {
+    let (events, _) = parse_fixture("exhausted-overload-synthetic.jsonl");
+    assert!(
+        diverged(&events).is_empty(),
+        "synthetic error assistant frames must not emit agent.model_diverged: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Log(log) if log.message.contains("<synthetic>"))),
+        "synthetic model id must not leak into runtime-window logs: {events:?}"
+    );
+
+    // After a real served model, a later synthetic error frame keeps the
+    // real served model intact and emits no false divergence.
+    let mut parser = ClaudeParser::default();
+    let mut events = Vec::new();
+    for line in [
+        r#"{"type":"system","subtype":"init","model":"claude-opus-5-6","claude_code_version":"2.1.358","session_id":"11111111-2222-3333-4444-555555555555"}"#,
+        r#"{"type":"assistant","message":{"id":"m1","model":"claude-opus-5-6","role":"assistant","content":[{"type":"text","text":"working"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m2","model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"API Error: 529"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"num_turns":1,"result":"API Error: 529","session_id":"11111111-2222-3333-4444-555555555555","total_cost_usd":0.01,"modelUsage":{"claude-opus-5-6":{"inputTokens":10,"outputTokens":5,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"contextWindow":1000000}}}"#,
+    ] {
+        events.extend(parser.feed_line(line));
+    }
+    assert!(diverged(&events).is_empty(), "{events:?}");
+    assert_eq!(parser.context_window(), Some(1_000_000));
+}
+
+#[test]
+fn informational_warning_logs_and_other_system_subtypes_stay_silent() {
+    let mut parser = ClaudeParser::default();
+    let silent_lines = [
+        r#"{"type":"system","subtype":"informational","content":"Raised this conversation's auto-compact window from 400k to 431.9k tokens","level":"notice","tag":"auto_compact_window"}"#,
+        r#"{"type":"system","subtype":"model_fallback","trigger":"model_not_found","original_model":"claude-opus-5-6","fallback_model":"claude-opus-5-5","content":"Switched to Opus 5.5 because Opus 5.6 is not available"}"#,
+        r#"{"type":"system","subtype":"model_refusal_no_fallback","original_model":"claude-fable-5-1","content":""}"#,
+    ];
+    for line in silent_lines {
+        let events = parser.feed_line(line);
+        assert!(
+            events.is_empty(),
+            "expected silent for {line}, got {events:?}"
+        );
+    }
+
+    let warning_line = r#"{"type":"system","subtype":"informational","content":"Context window nearly full","level":"warning"}"#;
+    let events = parser.feed_line(warning_line);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one warn log, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert_eq!(log.message, "Context window nearly full");
+
+    let empty_warning = r#"{"type":"system","subtype":"informational","level":"warning"}"#;
+    let events = parser.feed_line(empty_warning);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("expected one warn log for empty warning, got {events:?}");
+    };
+    assert_eq!(log.level, "warn");
+    assert!(!log.message.contains("unrecognized engine output"));
 }
 
 #[test]

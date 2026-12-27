@@ -26,6 +26,10 @@ const CLAUDE_DIRS: &[&str] = &[
     "telemetry",
     "logs",
     "file-history",
+    "debug",
+    "plans",
+    "plugins",
+    "rm-guard",
 ];
 const CLAUDE_FILES: &[&str] = &["history.jsonl", ".last-cleanup"];
 
@@ -128,6 +132,8 @@ fn ensure_plants_the_claude_shadow_home() {
     for entry in CLAUDE_DIRS.iter().chain(CLAUDE_FILES) {
         assert_shadow_link(&profile.dir, "claude", entry);
     }
+    let planted = fs::read_dir(&profile.dir).unwrap().count();
+    assert_eq!(planted, CLAUDE_DIRS.len() + CLAUDE_FILES.len());
 }
 
 #[test]
@@ -253,6 +259,8 @@ fn ensure_is_idempotent_and_retargets_a_stray_symlink() {
     for entry in CLAUDE_DIRS.iter().chain(CLAUDE_FILES) {
         assert_shadow_link(&profile.dir, "claude", entry);
     }
+    let planted = fs::read_dir(&profile.dir).unwrap().count();
+    assert_eq!(planted, CLAUDE_DIRS.len() + CLAUDE_FILES.len());
 }
 
 #[test]

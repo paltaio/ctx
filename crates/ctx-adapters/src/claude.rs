@@ -41,6 +41,7 @@ use ctx_engine::{
     nonempty, now_unix_ms, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
     rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
+use ctx_image::cache::CLAUDE_PIN;
 use ctx_image::config::EngineSettingsConfig;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
@@ -59,7 +60,8 @@ const BIN: &str = "/ctx/engine-bin/claude/claude";
 
 /// Everything claude writes under `CLAUDE_CONFIG_DIR` besides the
 /// profile-owned credential artifacts (`.credentials.json`,
-/// `.claude.json`, `backups/`).
+/// `.claude.json`, `backups/`). Shadowing `rm-guard` also keeps the CLI
+/// from installing its own `rm` wrapper ahead of ctx's guard on `PATH`.
 const SHADOW: &[ShadowEntry] = &[
     ShadowEntry::dir("projects"),
     ShadowEntry::dir("sessions"),
@@ -69,6 +71,10 @@ const SHADOW: &[ShadowEntry] = &[
     ShadowEntry::dir("telemetry"),
     ShadowEntry::dir("logs"),
     ShadowEntry::dir("file-history"),
+    ShadowEntry::dir("debug"),
+    ShadowEntry::dir("plans"),
+    ShadowEntry::dir("plugins"),
+    ShadowEntry::dir("rm-guard"),
     ShadowEntry::file("history.jsonl"),
     ShadowEntry::file(".last-cleanup"),
 ];
@@ -82,7 +88,7 @@ const DISALLOWED_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 /// depend on a persistent or connected engine process the per-turn
 /// exec model never provides. A configured `deny` replaces it
 /// wholesale.
-const DEFAULT_DENY: [&str; 12] = [
+const DEFAULT_DENY: [&str; 13] = [
     "EnterPlanMode",
     "ExitPlanMode",
     "AskUserQuestion",
@@ -95,7 +101,14 @@ const DEFAULT_DENY: [&str; 12] = [
     "CronCreate",
     "CronDelete",
     "CronList",
+    "Monitor",
 ];
+
+/// Authored `autoCompactWindow` setting: keeps the CLI from auto-compacting
+/// 1M-window models near 400K before the context ladder fires. The CLI
+/// clamps the value to the served model's window, and profile env
+/// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` overrides it.
+const AUTO_COMPACT_WINDOW: u64 = 1_000_000;
 
 /// The built-in `outputStyle` names at the pinned CLI, matched
 /// case-sensitively. The CLI takes an unknown name without error and
@@ -135,10 +148,10 @@ const ENGINE_STATE_MOUNT: &str = "/ctx/engine/claude";
 /// passed via `--mcp-config`.
 const MCP_CONFIG_FILE: &str = "mcp.json";
 
-/// The engine-state subdirectory kit plugins are authored under; the
-/// nesting keeps a kit's plugin directory clear of the shadow-home
-/// entries at the engine-state root.
-const PLUGINS_DIR: &str = "plugins";
+/// The engine-state subdirectory kit plugins are authored under; keeping
+/// it distinct from the shadowed `plugins/` directory prevents a kit
+/// plugin from colliding with CLI plugin store entries.
+const PLUGINS_DIR: &str = "kit-plugins";
 
 /// The shim binary baked into the sandbox image; the steer hook command
 /// executes it directly.
@@ -167,8 +180,9 @@ const AUTH_DOMAINS: [&str; 5] = [
 
 /// The output line carrying a login URL, printed on startup and again
 /// after each rejected code, so every occurrence re-prompts the
-/// operator.
-const URL_MARKER: &str = "If the browser didn't open, visit: ";
+/// operator. The link either follows on the same line or lands on the
+/// next non-empty line.
+const URL_MARKER: &str = "If the browser didn't open, visit:";
 
 /// What the operator is told alongside each login URL.
 const LOGIN_INSTRUCTIONS: &str = "Open the link, authorize, then paste the code below.";
@@ -197,12 +211,7 @@ const MODELS_MAX_PAGES: usize = 16;
 /// rate-limited bucket that returns persistent 429s. The version is read
 /// from a turn's init line ([`ClaudeEngine::cli_version`]); this bootstrap
 /// value stands in only until the first turn reports the real one.
-const FALLBACK_CLI_VERSION: &str = "2.1.286";
-
-/// The first claude CLI version whose `result` totals span the whole
-/// engine session; results from earlier versions cover their own process
-/// only.
-const CUMULATIVE_TOTALS_SINCE: (u64, u64, u64) = (2, 1, 277);
+const FALLBACK_CLI_VERSION: &str = "2.1.358";
 
 /// Connect and total bounds on a usage request.
 const USAGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -363,12 +372,12 @@ impl ClaudeSettings {
     }
 
     /// The surface's tenants of the per-agent settings file:
-    /// `permissions.deny` when the list is non-empty, each switch set
-    /// true under its engine key, and `outputStyle` when an output style
-    /// is set. Empty means the surface contributes nothing and a
-    /// hook-less exec carries no `--settings`.
+    /// `autoCompactWindow`, `permissions.deny` when the list is non-empty,
+    /// each switch set true under its engine key, and `outputStyle` when an
+    /// output style is set.
     fn tenants(&self) -> Map<String, Value> {
         let mut tenants = Map::new();
+        tenants.insert("autoCompactWindow".to_owned(), json!(AUTO_COMPACT_WINDOW));
         if !self.deny.is_empty() {
             tenants.insert("permissions".to_owned(), json!({ "deny": self.deny }));
         }
@@ -799,6 +808,12 @@ impl Engine for ClaudeEngine {
         EngineId::new(ENGINE_ID)
     }
 
+    /// The built-in pin itself: the argv, the authored settings, and the
+    /// shadow entries fit that version and no older one.
+    fn min_version(&self) -> Option<&'static str> {
+        Some(CLAUDE_PIN)
+    }
+
     fn steer_advert(&self) -> SteerAdvert {
         // One process per turn: a steered text joins the send queue and
         // runs as the next turn's stdin prompt. No channel addresses a
@@ -863,6 +878,9 @@ impl Engine for ClaudeEngine {
                 // timeout would stop reaching the model.
                 "--system-prompt-snapshot",
                 "off",
+                // Permit resuming an engine session under another account
+                // or API key after a failover or profile switch.
+                "--allow-account-switch",
                 "--model",
                 &t.model,
             ]
@@ -1021,9 +1039,6 @@ impl Engine for ClaudeEngine {
                 "hooks".to_owned(),
                 json!({ "PermissionRequest": permission_hook(hook) }),
             );
-        }
-        if tenants.is_empty() {
-            return None;
         }
         let name = settings_name(agent);
         Some(SettingsFile {
@@ -1274,9 +1289,11 @@ async fn read_access_token(path: &Path) -> Result<String, EngineError> {
 }
 
 /// The env every claude exec gets: the profile as home, the loopback
-/// proxy bridge, the CLI's disable switches, and the subagent depth
-/// pin: `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1` keeps native subagents
-/// one level under the turn's agent (a subagent cannot spawn its own).
+/// proxy bridge, the CLI's disable switches, the subagent depth pin, and
+/// `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` so background subagents and
+/// workflows are not dropped 10 minutes after the last turn.
+/// `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1` keeps native subagents one
+/// level under the turn's agent (a subagent cannot spawn its own).
 /// `CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT=1` lets a recursive `rm`
 /// on command-substitution output run: the CLI would otherwise ask for
 /// approval, which `dontAsk` turns into a denial.
@@ -1293,6 +1310,7 @@ fn claude_env() -> Vec<(String, String)> {
             ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1"),
             ("CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT", "1"),
             ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "1"),
+            ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
@@ -1459,6 +1477,36 @@ enum LoginIoEnd {
     },
 }
 
+/// Extracts a login URL from one trimmed output line, supporting both
+/// the same-line layout (`<marker> https://...`) and the next-line layout
+/// (`<marker>` followed by a non-empty `https://...` line).
+fn extract_login_url(line: &str, awaiting_url: &mut bool) -> Option<String> {
+    if *awaiting_url && !line.is_empty() {
+        *awaiting_url = false;
+        if line.starts_with("https://") {
+            return Some(line.to_owned());
+        }
+    }
+    if let Some(rest) = line
+        .find(URL_MARKER)
+        .map(|at| line[at + URL_MARKER.len()..].trim())
+    {
+        if rest.is_empty() {
+            *awaiting_url = true;
+        } else {
+            return Some(rest.to_owned());
+        }
+    }
+    None
+}
+
+/// Records `line` as the latest code-free output line when non-empty.
+fn record_login_line(line: &str, submitted: &[String], last_line: &mut Option<String>) {
+    if !line.is_empty() && !submitted.iter().any(|code| line_echoes_value(line, code)) {
+        *last_line = Some(line.to_owned());
+    }
+}
+
 /// Drives the login byte streams: scrapes each URL marker line into an
 /// operator prompt, writes each pasted value to the process, and ends
 /// at process EOF, cancellation, the exit grace, or the silence
@@ -1484,6 +1532,7 @@ async fn drive_login_io(
     let mut last_line = None;
     let mut submitted: Vec<String> = Vec::new();
     let mut awaiting = false;
+    let mut awaiting_url = false;
     let mut grace: Option<tokio::time::Instant> = None;
     let mut poll = tokio::time::interval(LOGIN_CREDENTIAL_POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1531,6 +1580,10 @@ async fn drive_login_io(
                 deadline.reset();
             }
             IoStep::Chunk(None) => {
+                if !buf.is_empty() {
+                    let trailing = String::from_utf8_lossy(&buf);
+                    record_login_line(trailing.trim(), &submitted, &mut last_line);
+                }
                 let exit = handle.wait().await?;
                 return Ok(LoginIoEnd::Process {
                     outcome: LoginIoOutcome {
@@ -1547,24 +1600,17 @@ async fn drive_login_io(
                     let line: Vec<u8> = buf.drain(..=pos).collect();
                     let line = String::from_utf8_lossy(&line);
                     let line = line.trim();
-                    if let Some(url) = line
-                        .find(URL_MARKER)
-                        .map(|at| &line[at + URL_MARKER.len()..])
-                    {
+                    if let Some(url) = extract_login_url(line, &mut awaiting_url) {
                         events
                             .prompt(LoginPromptDetail {
-                                url: Some(url.trim().to_owned()),
+                                url: Some(url),
                                 user_code: None,
                                 instructions: LOGIN_INSTRUCTIONS.to_owned(),
                             })
                             .await;
                         awaiting = true;
                     }
-                    if !line.is_empty()
-                        && !submitted.iter().any(|code| line_echoes_value(line, code))
-                    {
-                        last_line = Some(line.to_owned());
-                    }
+                    record_login_line(line, &submitted, &mut last_line);
                 }
             }
         }
@@ -1706,11 +1752,6 @@ pub struct ClaudeParser {
     /// Set on a resumed turn with no stored baseline, until the first
     /// `result` logs that its report is taken whole.
     note_missing_baseline: bool,
-    /// The CLI version from the latest init line. Before
-    /// [`CUMULATIVE_TOTALS_SINCE`] its `result` totals cover that process
-    /// only, so they are the turn's usage and are never stored as a
-    /// baseline; an unknown version reads as cumulative.
-    cli_version: Option<(u64, u64, u64)>,
     /// Whether a `system/init` line arrived this turn; a resume of a
     /// missing conversation fails before the CLI emits one.
     saw_init: bool,
@@ -1884,9 +1925,6 @@ impl ClaudeParser {
             .get("claude_code_version")
             .and_then(Value::as_str)
             .unwrap_or("?");
-        if let Some(parsed) = parse_cli_version(version) {
-            self.cli_version = Some(parsed);
-        }
         if version != "?"
             && let Some(sink) = &self.version_sink
             && let Ok(mut slot) = sink.lock()
@@ -1970,21 +2008,37 @@ impl ClaudeParser {
                 Some(denied) => vec![denied],
                 None => vec![degraded(line)],
             },
-            // Request-cycle and thinking-budget telemetry and
-            // background-task bookkeeping; the raw log keeps the
-            // payloads. `model_refusal_fallback` joins them but for a
-            // stronger reason: it is deliberately suppressed from the
-            // normalized wire so its claude-shaped refusal category,
-            // explanation, and request id never leak onto an
-            // engine-agnostic core. The served id it carries is already
-            // surfaced as `agent.model_diverged` from the assistant
-            // stream, and the raw log keeps the record verbatim.
+            // Request-cycle and thinking-budget telemetry, model fallback
+            // notices, and background-task bookkeeping; the raw log keeps
+            // the payloads. `model_refusal_fallback` and
+            // `model_refusal_no_fallback` join them so claude-shaped
+            // refusal metadata never leaks onto an engine-agnostic core.
+            // Any served model swap surfaces as `agent.model_diverged`
+            // from the assistant stream.
             Some(
                 "status"
                 | "thinking_tokens"
                 | "background_tasks_changed"
-                | "model_refusal_fallback",
+                | "model_fallback"
+                | "model_refusal_fallback"
+                | "model_refusal_no_fallback",
             ) => Vec::new(),
+            Some("informational") => {
+                if record.get("level").and_then(Value::as_str) == Some("warning") {
+                    let message = record
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .unwrap_or("claude informational warning")
+                        .to_owned();
+                    vec![Event::Log(Log {
+                        level: "warn".to_owned(),
+                        message,
+                    })]
+                } else {
+                    Vec::new()
+                }
+            }
             // The engine compacted its conversation in place; the marker
             // can precede `system/init` (a manual `/compact` runs before
             // init is emitted, the turn ending `num_turns: 0` with an
@@ -2110,7 +2164,14 @@ impl ClaudeParser {
             self.occupancy = Some(tokens);
         }
         // The serving model rides every assistant snapshot's message.model.
-        if let Some(model) = message.and_then(|m| m.get("model")).and_then(Value::as_str) {
+        // API-error turns emit `<synthetic>` as a placeholder id; ignore it
+        // so it neither overwrites the served model nor triggers a false
+        // `agent.model_diverged`.
+        if let Some(model) = message
+            .and_then(|m| m.get("model"))
+            .and_then(Value::as_str)
+            .filter(|model| *model != "<synthetic>")
+        {
             self.served_model = Some(model.to_owned());
         }
         let content = message
@@ -2190,29 +2251,21 @@ impl ClaudeParser {
         }
         let reported = result_usage(record);
         let mut events = Vec::new();
-        if self
-            .cli_version
-            .is_some_and(|version| version < CUMULATIVE_TOTALS_SINCE)
-        {
-            self.outcome.usage = reported;
-            self.outcome.reported_totals = None;
-        } else {
-            self.outcome.usage = reported
-                .clone()
-                .map(|reported| turn_usage(reported, self.usage_baseline.as_ref()));
-            if reported.is_some() && self.note_missing_baseline {
-                self.note_missing_baseline = false;
-                let session = self.outcome.engine_session.as_deref().unwrap_or("?");
-                events.push(Event::Log(Log {
-                    level: "warn".to_owned(),
-                    message: format!(
-                        "claude engine session {session} has no stored usage baseline; \
-                         the reported session totals are taken as this turn's usage"
-                    ),
-                }));
-            }
-            self.outcome.reported_totals = reported;
+        self.outcome.usage = reported
+            .clone()
+            .map(|reported| turn_usage(reported, self.usage_baseline.as_ref()));
+        if reported.is_some() && self.note_missing_baseline {
+            self.note_missing_baseline = false;
+            let session = self.outcome.engine_session.as_deref().unwrap_or("?");
+            events.push(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!(
+                    "claude engine session {session} has no stored usage baseline; \
+                     the reported session totals are taken as this turn's usage"
+                ),
+            }));
         }
+        self.outcome.reported_totals = reported;
         events.extend(self.harvest_runtime_window(record));
         self.outcome.end = Some(classify_result(record));
         if is_overloaded_result(record, self.retry_overloaded) {
@@ -2951,18 +3004,6 @@ fn result_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
     }
 }
 
-/// A `major.minor.patch` CLI version as numbers; `None` when any part is
-/// missing or not a number.
-fn parse_cli_version(version: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = version.split('.').map(str::parse::<u64>);
-    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    Some((major, minor, patch))
-}
-
 /// A tool result's text, for error reporting: strings pass through,
 /// content arrays concatenate their text blocks, anything else
 /// serializes.
@@ -3013,6 +3054,11 @@ mod tests {
 
     use super::*;
     use crate::login_rig::{OneExecDriver, ScriptedLoginExec, login_channels, test_login_env};
+
+    #[test]
+    fn fallback_cli_version_matches_the_claude_pin() {
+        assert_eq!(FALLBACK_CLI_VERSION, CLAUDE_PIN);
+    }
 
     #[test]
     fn init_line_publishes_the_cli_version() {
@@ -3087,7 +3133,7 @@ mod tests {
         let engine = ClaudeEngine::default();
         let mut parser = engine.parser();
         let events = parser.feed_line(
-            r#"{"type":"system","subtype":"init","model":"haiku","plugin_errors":[{"plugin":"tools","type":"manifest","message":"invalid plugin manifest","path":"/ctx/engine/claude/plugins/tools/.claude-plugin/plugin.json"}]}"#,
+            r#"{"type":"system","subtype":"init","model":"haiku","plugin_errors":[{"plugin":"tools","type":"manifest","message":"invalid plugin manifest","path":"/ctx/engine/claude/kit-plugins/tools/.claude-plugin/plugin.json"}]}"#,
         );
         let warnings: Vec<_> = events
             .iter()
@@ -3100,7 +3146,7 @@ mod tests {
             warnings,
             [
                 "claude plugin tools failed to load: invalid plugin manifest \
-                 (/ctx/engine/claude/plugins/tools/.claude-plugin/plugin.json)"
+                 (/ctx/engine/claude/kit-plugins/tools/.claude-plugin/plugin.json)"
             ]
         );
     }
@@ -3141,6 +3187,157 @@ mod tests {
     }
 
     const TEST_URL_LINE: &str = "If the browser didn't open, visit: https://claude.com/oauth/1\n";
+
+    async fn assert_login_link_prompt(
+        mut chunks: Vec<(Duration, &'static str)>,
+        expected_url: &str,
+    ) {
+        // Keep the script alive past the prompt so the operator submits
+        // the code before the process exits.
+        chunks.push((Duration::from_secs(1), "Login successful\n"));
+        let mut handle = ScriptedLoginExec {
+            chunks: VecDeque::from(chunks),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::new(AtomicBool::new(false)),
+            due: None,
+        };
+        let mut ch = login_channels();
+        let flow = drive_login_io(
+            &mut handle,
+            Path::new("/nonexistent"),
+            None,
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = tokio::time::timeout(Duration::from_secs(5), ch.prompts.recv())
+                .await
+                .expect("prompt in time")
+                .expect("a prompt");
+            assert_eq!(prompt.url.as_deref(), Some(expected_url));
+            ch.input_tx
+                .send("pasted-code".to_owned())
+                .await
+                .expect("code sent");
+        };
+        let (end, ()) = tokio::join!(flow, feeder);
+        assert!(matches!(
+            end.expect("clean io"),
+            LoginIoEnd::Process {
+                outcome: LoginIoOutcome { exit: Some(0), .. },
+                code_submitted: true,
+            }
+        ));
+        assert!(
+            ch.prompts.try_recv().is_err(),
+            "exactly one prompt per login link"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn claude_login_link_both_layouts() {
+        const SAME_LINE: &str = "Opening browser to sign in...\n\
+            If the browser didn't open, visit: https://claude.com/oauth/same-line\n\
+            Paste code here if prompted > ";
+        const NEXT_LINE: &str = "Opening browser to sign in...\n\
+            If the browser didn't open, visit:\n\
+            https://claude.ai/oauth/authorize?z-next-line\n\
+            Paste code here if prompted > ";
+        const NEXT_LINE_BLANK: &str = "If the browser didn't open, visit:   \r\n\
+            \r\n\
+            https://claude.ai/oauth/authorize?z-after-blank\r\n";
+
+        let byte_by_byte = |text: &'static str| -> Vec<(Duration, &'static str)> {
+            (0..text.len())
+                .map(|i| (Duration::ZERO, &text[i..=i]))
+                .collect()
+        };
+
+        // Both layouts fed one byte at a time.
+        assert_login_link_prompt(
+            byte_by_byte(SAME_LINE),
+            "https://claude.com/oauth/same-line",
+        )
+        .await;
+        assert_login_link_prompt(
+            byte_by_byte(NEXT_LINE),
+            "https://claude.ai/oauth/authorize?z-next-line",
+        )
+        .await;
+        assert_login_link_prompt(
+            byte_by_byte(NEXT_LINE_BLANK),
+            "https://claude.ai/oauth/authorize?z-after-blank",
+        )
+        .await;
+
+        // Split directly before and directly after the newline between marker and URL.
+        let nl = NEXT_LINE.find(":\n").expect("marker newline") + 1;
+        assert_login_link_prompt(
+            vec![
+                (Duration::ZERO, &NEXT_LINE[..nl]),
+                (Duration::ZERO, &NEXT_LINE[nl..]),
+            ],
+            "https://claude.ai/oauth/authorize?z-next-line",
+        )
+        .await;
+        assert_login_link_prompt(
+            vec![
+                (Duration::ZERO, &NEXT_LINE[..=nl]),
+                (Duration::ZERO, &NEXT_LINE[nl + 1..]),
+            ],
+            "https://claude.ai/oauth/authorize?z-next-line",
+        )
+        .await;
+
+        // A rejected code with the new failure prefix surfaces in the detail.
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([
+                (Duration::ZERO, NEXT_LINE),
+                (
+                    Duration::from_secs(1),
+                    "Couldn't log in: proxy refused the connection\n",
+                ),
+            ]),
+            eof_after_script: true,
+            exit_code: 1,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+        let flow = login_exec(
+            &env,
+            &sandbox,
+            profile.path(),
+            &ch.sink,
+            &mut ch.inputs,
+            &ch.cancel,
+        );
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert_eq!(
+                prompt.url.as_deref(),
+                Some("https://claude.ai/oauth/authorize?z-next-line")
+            );
+            ch.input_tx
+                .send("rejected-code".to_owned())
+                .await
+                .expect("code sent");
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+        let message = error_message(&result.expect_err("the rejected login should fail"));
+        assert!(
+            message.contains("Couldn't log in: proxy refused the connection"),
+            "{message}"
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_stalled_login_exchange_times_out_and_kills_the_process() {

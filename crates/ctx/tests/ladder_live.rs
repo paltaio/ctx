@@ -193,12 +193,13 @@ async fn a_threshold_message_reaches_the_live_agent_mid_turn() {
 
 /// Default-denied tools the CLI registers headless, so their absence
 /// from `system/init` tools proves the deny list applied.
-const HEADLESS_DENIED: [&str; 5] = [
+const HEADLESS_DENIED: [&str; 6] = [
     "SendMessage",
     "ListAgents",
     "CronCreate",
     "CronDelete",
     "CronList",
+    "Monitor",
 ];
 
 /// The engine-settings surface live, with the shipped default deny list

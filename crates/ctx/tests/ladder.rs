@@ -1328,7 +1328,7 @@ async fn a_watched_turn_reclobbers_the_tampered_mcp_config_and_plugin() {
         .join("sessions")
         .join(&sid)
         .join("engine/fake");
-    let plugin = engine_dir.join("plugins/tools");
+    let plugin = engine_dir.join("kit-plugins/tools");
     assert_eq!(
         std::fs::read_to_string(engine_dir.join("mcp.json")).unwrap(),
         expected_config

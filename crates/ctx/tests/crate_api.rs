@@ -1749,7 +1749,7 @@ headers = { Authorization = "Bearer mcp-token" }
          \"search\":{\"headers\":{\"Authorization\":\"Bearer mcp-token\"},\
          \"type\":\"http\",\"url\":\"https://mcp.example.com/mcp\"}}}\n"
     );
-    let plugin = engine_dir.join("plugins/tools");
+    let plugin = engine_dir.join("kit-plugins/tools");
     assert_eq!(
         std::fs::read_to_string(plugin.join(".claude-plugin/plugin.json")).unwrap(),
         "{\"name\":\"tools\"}\n"
@@ -1855,8 +1855,17 @@ fn tree(root: &Path, path: &Path, into: &mut BTreeMap<PathBuf, Node>) {
     into.insert(path.strip_prefix(root).unwrap().to_owned(), node);
 }
 
-/// The files an engine shadows beyond those of the release state.
-const SHADOWED_SINCE: [(&str, &str); 1] = [("codex", "turn_metadata_1.sqlite")];
+/// The entries an engine shadows beyond those of the release state.
+const SHADOWED_SINCE: [(&str, ctx::engine::ShadowEntry); 5] = [
+    ("claude", ctx::engine::ShadowEntry::dir("debug")),
+    ("claude", ctx::engine::ShadowEntry::dir("plans")),
+    ("claude", ctx::engine::ShadowEntry::dir("plugins")),
+    ("claude", ctx::engine::ShadowEntry::dir("rm-guard")),
+    (
+        "codex",
+        ctx::engine::ShadowEntry::file("turn_metadata_1.sqlite"),
+    ),
+];
 
 #[tokio::test]
 async fn new_profiles_and_sessions_have_the_release_layout() {
@@ -1907,21 +1916,30 @@ async fn new_profiles_and_sessions_have_the_release_layout() {
         let added = SHADOWED_SINCE
             .iter()
             .filter(|(owner, _)| *owner == engine)
-            .map(|(_, name)| {
-                let target = Path::new("/ctx/engine").join(engine).join(name);
-                (profile.join(name), target)
+            .map(|(_, entry)| {
+                let target = Path::new("/ctx/engine").join(engine).join(entry.name);
+                (profile.join(entry.name), target, Some(entry.kind))
             });
-        for (link, target) in release.links.clone().into_iter().chain(added) {
+        for (link, target, added_kind) in release
+            .links
+            .clone()
+            .into_iter()
+            .map(|(link, target)| (link, target, None))
+            .chain(added)
+        {
             let Ok(name) = link.strip_prefix(&profile) else {
                 continue;
             };
             planted.insert(name.to_owned(), Node::Link(target));
             // The release state leaves out the empty file targets, and two
             // engines tightened their `sessions` directory as they ran.
-            let node = match release.dirs.get(&stored.join(name)) {
-                Some(_) if name == Path::new("sessions") => Node::Dir("0755".to_owned()),
-                Some(mode) => Node::Dir(mode.clone()),
-                None => Node::File("0644".to_owned()),
+            let node = match (added_kind, release.dirs.get(&stored.join(name))) {
+                (Some(ctx::engine::ShadowKind::Dir), _) => Node::Dir("0755".to_owned()),
+                (Some(ctx::engine::ShadowKind::File), _) | (None, None) => {
+                    Node::File("0644".to_owned())
+                }
+                (None, Some(_)) if name == Path::new("sessions") => Node::Dir("0755".to_owned()),
+                (None, Some(mode)) => Node::Dir(mode.clone()),
             };
             targets.insert(name.to_owned(), node);
             for parent in name.ancestors().skip(1) {
