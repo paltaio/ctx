@@ -1,1 +1,1 @@
-{"type":"error","timestamp":1785348910807,"sessionID":"ses_050e99357ffeafVDxG7BjzdEWt","error":{"name":"UnknownError","data":{"message":"Unexpected server error. Check server logs for details.","ref":"err_2bf729cf"}}}
+{"type":"error","timestamp":1798167651449,"sessionID":"ses_050e99357ffeafVDxG7BjzdEWt","error":{"type":"provider.no-route","message":"Variant unavailable for openrouter/openai/gpt-4.1-nano: nope"}}

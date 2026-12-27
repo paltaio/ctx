@@ -462,15 +462,18 @@ async fn the_authored_opencode_prologue_file_carries_the_static_prologue() {
         .join("sessions")
         .join(&sid)
         .join("engine/fake");
-    let authored: Vec<String> = std::fs::read_dir(&engine_dir)
+    let mut authored: Vec<String> = std::fs::read_dir(&engine_dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
+    authored.sort();
     assert_eq!(
         authored,
-        ["prologue.md"],
-        "the prologue file is the whole authored set"
+        ["ctx-turn", "prologue.md"],
+        "the prologue file and turn plugin are the authored set"
     );
+    assert!(engine_dir.join("ctx-turn/package.json").is_file());
+    assert!(engine_dir.join("ctx-turn/index.js").is_file());
 }
 
 /// The grok channel is per-exec argv: the prologue rides `--rules` on

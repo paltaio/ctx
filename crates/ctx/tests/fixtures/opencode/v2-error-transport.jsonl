@@ -1,0 +1,3 @@
+{"type":"step_start","timestamp":1798167440679,"sessionID":"ses_d54de5832ffe11Hys6kVsU0q3r","part":{"id":"prt_2ab21ad27001KvhZgHoY8NzGQ9","sessionID":"ses_d54de5832ffe11Hys6kVsU0q3r","messageID":"msg_2ab21acfd001WUwulPZqMD26o3","type":"step-start"}}
+{"type":"retry","timestamp":1798167440685,"sessionID":"ses_d54de5832ffe11Hys6kVsU0q3r","messageID":"msg_2ab21acfd001WUwulPZqMD26o3","attempt":2,"nextRetryAt":1798167442445,"error":{"type":"provider.transport","message":"ECONNREFUSED: Unable to connect. Is the computer able to access the url?"}}
+{"type":"error","timestamp":1798167524064,"sessionID":"ses_d54de5832ffe11Hys6kVsU0q3r","error":{"type":"provider.transport","message":"ECONNREFUSED: Unable to connect. Is the computer able to access the url?"}}

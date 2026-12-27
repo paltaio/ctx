@@ -64,6 +64,11 @@ const OPENCODE_DIRS: &[&str] = &[
     ".local/share/opencode/worktree",
     ".local/share/opencode/plans",
     ".local/share/opencode/tool-output",
+    ".local/share/opencode/shell",
+    ".local/share/opencode/blobs",
+    ".local/share/opencode/artifacts",
+    ".local/share/opencode/scratch",
+    ".local/share/opencode/files",
     ".local/state/opencode",
 ];
 const OPENCODE_FILES: &[&str] = &[".local/share/opencode/opencode.db"];
@@ -217,7 +222,7 @@ fn assert_opencode_home(dir: &Path) {
     let planted = fs::read_dir(dir.join(".local/share/opencode"))
         .unwrap()
         .count();
-    assert_eq!(planted, 8);
+    assert_eq!(planted, 13);
 }
 
 #[test]

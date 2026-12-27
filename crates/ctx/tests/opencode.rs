@@ -58,6 +58,44 @@ fn config_of(env: &[(String, String)]) -> Value {
     serde_json::from_str(content).expect("the inline config is json")
 }
 
+/// The default `tools` deny map rendered on `opencode run`.
+fn default_run_tools() -> Value {
+    serde_json::json!({
+        "execute": false,
+        "websearch": false,
+        "automation*": false,
+        "opencode*": false,
+        "generate*": false,
+        "classify": false,
+        "machine*": false,
+        "question": false,
+    })
+}
+
+/// The default `plugins` array rendered on `opencode run`.
+fn default_run_plugins() -> Value {
+    serde_json::json!([
+        {
+            "package": "/ctx/engine/opencode/ctx-turn",
+            "options": {
+                "hold": false,
+                "backgroundTimeoutMs": 600_000,
+            }
+        }
+    ])
+}
+
+/// The base inline config rendered on `opencode run` with empty settings.
+fn default_run_config() -> Value {
+    serde_json::json!({
+        "share": "disabled",
+        "autoupdate": false,
+        "small_model": MODEL,
+        "plugins": default_run_plugins(),
+        "tools": default_run_tools(),
+    })
+}
+
 /// The full `[engines.opencode.settings]` surface, every key set.
 fn full_settings() -> EngineSettingsConfig {
     EngineSettingsConfig {
@@ -65,8 +103,6 @@ fn full_settings() -> EngineSettingsConfig {
         disable_bundled_skills: true,
         disable_workflows: true,
         compaction_auto: Some(false),
-        compaction_prune: Some(true),
-        compaction_tail_turns: Some(3),
         compaction_preserve_recent_tokens: Some(1000),
         compaction_reserved: Some(2000),
         subagent_depth: Some(2),
@@ -152,6 +188,22 @@ fn the_full_settings_surface_is_accepted() {
 }
 
 #[test]
+fn removed_compaction_keys_are_rejected_as_unknown() {
+    for line in ["compaction_prune = true", "compaction_tail_turns = 3"] {
+        let err = toml::from_str::<EngineSettingsConfig>(line).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "{line} must be rejected: {err}"
+        );
+    }
+}
+
+#[test]
+fn min_version_matches_the_pin() {
+    assert_eq!(OpencodeEngine::new().min_version(), Some("2.6.7"));
+}
+
+#[test]
 fn a_first_turn_builds_the_headless_exec() {
     let TurnExec {
         argv,
@@ -163,6 +215,7 @@ fn a_first_turn_builds_the_headless_exec() {
     let expected = [
         "/ctx/engine-bin/opencode/opencode",
         "run",
+        "--standalone",
         "--format",
         "json",
         "--auto",
@@ -175,41 +228,58 @@ fn a_first_turn_builds_the_headless_exec() {
     assert_eq!(cwd.as_deref(), Some("/workspace"));
     assert_eq!(stdin.as_deref(), Some("do the thing"));
 
-    let config = serde_json::json!({
-        "share": "disabled",
-        "autoupdate": false,
-        "small_model": MODEL,
-    })
-    .to_string();
-    let expected_env = [
-        ("HOME", "/ctx/profile/opencode"),
-        ("OPENCODE_CONFIG_CONTENT", config.as_str()),
-        ("OPENCODE_DISABLE_MODELS_FETCH", "1"),
-        ("OPENCODE_DISABLE_SHARE", "1"),
-        ("OPENCODE_DISABLE_AUTOUPDATE", "1"),
-        ("OPENCODE_DISABLE_CLAUDE_CODE", "1"),
-        ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "1"),
-        ("TERM", "dumb"),
-        ("HTTP_PROXY", "http://127.0.0.1:18080"),
-        ("HTTPS_PROXY", "http://127.0.0.1:18080"),
-        ("NO_PROXY", "127.0.0.1,localhost"),
-    ];
+    let config = default_run_config();
+    assert_eq!(config_of(&env), config);
+    assert!(
+        config.get("permission").is_none(),
+        "permission must never be rendered"
+    );
+    let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(
-        env,
-        expected_env
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .to_vec()
+        keys,
+        [
+            "HOME",
+            "OPENCODE_CONFIG_CONTENT",
+            "OPENCODE_DISABLE_MODELS_FETCH",
+            "OPENCODE_DISABLE_SHARE",
+            "OPENCODE_DISABLE_AUTOUPDATE",
+            "OPENCODE_DISABLE_CLAUDE_CODE",
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS",
+            "TERM",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+        ]
     );
 }
 
 #[test]
-fn a_resume_turn_appends_the_stored_session() {
+fn a_resume_turn_wraps_lookup_and_passes_ids_positionally() {
     let stored = "ses_8f2c1b8e6d0f4a4e";
     let argv = sandbox_exec(OpencodeEngine::new().turn_command(&spec(Some(stored)))).argv;
 
-    let expected = [
+    assert_eq!(argv[0], "sh");
+    assert_eq!(argv[1], "-c");
+    assert!(
+        argv[2].contains("api session.get")
+            && argv[2].contains("SessionNotFoundError")
+            && argv[2].contains("CTX_OPENCODE_SESSION_NOT_FOUND")
+            && argv[2].contains("CTX_OPENCODE_LOOKUP_FAILED")
+            && argv[2].contains("exec \"$bin\" \"$@\""),
+        "unexpected lookup wrapper script: {}",
+        argv[2]
+    );
+    assert!(
+        !argv[2].contains(stored) && !argv[2].contains(MODEL),
+        "ids and model slugs must never be interpolated into script text: {}",
+        argv[2]
+    );
+    let expected_tail = [
+        "_",
         "/ctx/engine-bin/opencode/opencode",
+        stored,
         "run",
+        "--standalone",
         "--format",
         "json",
         "--auto",
@@ -219,38 +289,63 @@ fn a_resume_turn_appends_the_stored_session() {
         "--session",
         stored,
     ];
-    assert_eq!(argv, expected.map(str::to_owned).to_vec());
+    assert_eq!(&argv[3..], &expected_tail.map(str::to_owned));
 }
 
 #[test]
-fn effort_maps_to_variant_only_when_set() {
+fn effort_appends_to_model_slug_without_variant_flag() {
     let engine = OpencodeEngine::new();
     let argv = sandbox_exec(engine.turn_command(&spec(None))).argv;
-    assert!(
-        !argv.iter().any(|a| a == "--variant"),
-        "no --variant rides the argv when effort is unset"
-    );
+    assert!(!argv.iter().any(|a| a == "--variant"));
 
-    let turn = TurnSpec {
+    let fresh = TurnSpec {
         effort: Some("high".to_owned()),
-        ..spec(Some("ses_1"))
+        ..spec(None)
     };
-    let argv = sandbox_exec(engine.turn_command(&turn)).argv;
+    let TurnExec { argv, env, .. } = sandbox_exec(engine.turn_command(&fresh));
     let expected = [
         "/ctx/engine-bin/opencode/opencode",
         "run",
+        "--standalone",
         "--format",
         "json",
         "--auto",
         "-m",
-        MODEL,
+        "openrouter/openai/gpt-4.1-nano#high",
         "--thinking",
-        "--variant",
-        "high",
-        "--session",
-        "ses_1",
     ];
     assert_eq!(argv, expected.map(str::to_owned).to_vec());
+    assert_eq!(
+        config_of(&env)["small_model"],
+        MODEL,
+        "small_model keeps the bare model slug without #effort"
+    );
+
+    let resumed = TurnSpec {
+        effort: Some("high".to_owned()),
+        ..spec(Some("ses_1"))
+    };
+    let argv = sandbox_exec(engine.turn_command(&resumed)).argv;
+    assert!(!argv.iter().any(|a| a == "--variant"));
+    assert_eq!(
+        &argv[3..],
+        &[
+            "_",
+            "/ctx/engine-bin/opencode/opencode",
+            "ses_1",
+            "run",
+            "--standalone",
+            "--format",
+            "json",
+            "--auto",
+            "-m",
+            "openrouter/openai/gpt-4.1-nano#high",
+            "--thinking",
+            "--session",
+            "ses_1",
+        ]
+        .map(str::to_owned)
+    );
 }
 
 #[test]
@@ -280,6 +375,7 @@ fn thinking_rides_every_exec_unless_settings_turn_it_off() {
     let expected = [
         "/ctx/engine-bin/opencode/opencode",
         "run",
+        "--standalone",
         "--format",
         "json",
         "--auto",
@@ -289,11 +385,7 @@ fn thinking_rides_every_exec_unless_settings_turn_it_off() {
     assert_eq!(argv, expected.map(str::to_owned).to_vec());
     assert_eq!(
         config_of(&env),
-        serde_json::json!({
-            "share": "disabled",
-            "autoupdate": false,
-            "small_model": MODEL,
-        }),
+        default_run_config(),
         "thinking is an argv switch, never a config key"
     );
 }
@@ -353,10 +445,12 @@ fn the_inline_config_names_the_prologue_file_when_one_exists() {
     let config = config_of(&env);
 
     let object = config.as_object().unwrap();
-    assert_eq!(object.len(), 4, "exactly the four contract keys: {config}");
+    assert_eq!(object.len(), 6, "six contract keys with prologue: {config}");
     assert_eq!(config["share"], "disabled");
     assert_eq!(config["autoupdate"], false);
     assert_eq!(config["small_model"], MODEL);
+    assert_eq!(config["plugins"], default_run_plugins());
+    assert_eq!(config["tools"], default_run_tools());
     assert_eq!(
         config["instructions"],
         serde_json::json!(["/ctx/engine/opencode/prologue.md"])
@@ -369,7 +463,7 @@ fn a_prologue_less_turn_omits_the_instructions_key() {
     let config = config_of(&env);
 
     let object = config.as_object().unwrap();
-    assert_eq!(object.len(), 3, "no instructions key: {config}");
+    assert_eq!(object.len(), 5, "no instructions key: {config}");
     assert!(object.get("instructions").is_none());
 }
 
@@ -378,21 +472,35 @@ fn the_settings_surface_renders_into_the_inline_config() {
     let engine = OpencodeEngine::new()
         .with_settings(OpencodeSettings::from_config(&full_settings()).unwrap());
     let config = config_of(&sandbox_exec(engine.turn_command(&spec(None))).env);
+    assert!(config.get("permission").is_none());
+    assert!(config.get("subagent_depth").is_none());
     assert_eq!(
         config,
         serde_json::json!({
             "share": "disabled",
             "autoupdate": false,
             "small_model": MODEL,
-            "tools": {"skill": false, "task": false, "todowrite": false, "webfetch": false},
+            "plugins": default_run_plugins(),
+            "tools": {
+                "execute": false,
+                "websearch": false,
+                "automation*": false,
+                "opencode*": false,
+                "generate*": false,
+                "classify": false,
+                "machine*": false,
+                "question": false,
+                "skill": false,
+                "task": false,
+                "todowrite": false,
+                "webfetch": false,
+            },
             "compaction": {
                 "auto": false,
                 "preserve_recent_tokens": 1000,
-                "prune": true,
                 "reserved": 2000,
-                "tail_turns": 3
             },
-            "subagent_depth": 2,
+            "experimental": {"subagent_depth": 2},
             "tool_output": {"max_bytes": 65536, "max_lines": 200},
             "shell": "/bin/dash",
             "snapshot": false,
@@ -401,17 +509,10 @@ fn the_settings_surface_renders_into_the_inline_config() {
 }
 
 #[test]
-fn an_empty_settings_table_leaves_the_inline_config_unchanged() {
+fn an_empty_settings_table_leaves_the_inline_config_at_defaults() {
     let engine = OpencodeEngine::new().with_settings(OpencodeSettings::default());
     let config = config_of(&sandbox_exec(engine.turn_command(&spec(None))).env);
-    assert_eq!(
-        config,
-        serde_json::json!({
-            "share": "disabled",
-            "autoupdate": false,
-            "small_model": MODEL,
-        })
-    );
+    assert_eq!(config, default_run_config());
 }
 
 #[test]
@@ -428,15 +529,17 @@ fn deny_and_the_switches_merge_into_one_tools_map() {
     let engine =
         OpencodeEngine::new().with_settings(OpencodeSettings::from_config(&config).unwrap());
     let rendered = config_of(&sandbox_exec(engine.turn_command(&spec(None))).env);
+    let mut expected_tools = default_run_tools();
+    expected_tools["grep"] = serde_json::json!(false);
+    expected_tools["task"] = serde_json::json!(false);
     assert_eq!(
-        rendered["tools"],
-        serde_json::json!({"grep": false, "task": false}),
-        "deny naming task plus disable_workflows is one entry, and duplicates collapse"
+        rendered["tools"], expected_tools,
+        "operator denies merge into the always-denied tools map"
     );
     assert_eq!(
         rendered.as_object().unwrap().len(),
-        4,
-        "the three contract keys plus tools: {rendered}"
+        5,
+        "five base keys with merged tools: {rendered}"
     );
 }
 
@@ -457,7 +560,7 @@ fn partial_compaction_and_tool_output_objects_carry_only_set_fields() {
     );
     assert_eq!(
         rendered.as_object().unwrap().len(),
-        5,
+        7,
         "no unset nested field is rendered: {rendered}"
     );
 }
@@ -489,6 +592,13 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "OPENCODE_CONFIG_DIR",
         "OPENCODE_DB",
         "OPENCODE_PERMISSION",
+        "OPENCODE_PASSWORD",
+        "OPENCODE_SERVER_PASSWORD",
+        "OPENCODE_FLAGS",
+        "OPENCODE_MODELS_URL",
+        "OPENCODE_MODELS_PATH",
+        "OPENCODE_CLI_CONFIG_CONTENT",
+        "OPENCODE_TEST_HOME",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -513,27 +623,32 @@ fn profiles_are_env_kind_by_declaration() {
 }
 
 #[test]
-fn session_files_carry_the_prologue_alone() {
+fn session_files_materialize_the_turn_plugin_and_optional_prologue() {
     let engine = OpencodeEngine::new();
     let files = engine.session_files(
         Some("harness instructions\nwith lines"),
         None,
         &ProfileAuth::default(),
     );
-    let [prologue] = files.as_slice() else {
-        panic!("expected only the prologue file, got {files:?}");
+    let [pkg, index, prologue] = files.as_slice() else {
+        panic!("expected plugin files plus prologue, got {files:?}");
     };
+    assert_eq!(pkg.name, "ctx-turn/package.json");
+    assert_eq!(
+        serde_json::from_str::<Value>(&pkg.content).unwrap(),
+        serde_json::json!({"private": true, "type": "module"})
+    );
+    assert_eq!(index.name, "ctx-turn/index.js");
+    assert!(index.content.contains("opencode_worktree_remove"));
+    assert!(index.content.contains("backgroundTimeoutMs"));
+    assert!(index.content.contains("dropped: state.dropped.size"));
     assert_eq!(prologue.name, "prologue.md");
     assert_eq!(prologue.content, "harness instructions\nwith lines");
 
-    assert!(
-        engine
-            .session_files(None, None, &ProfileAuth::default())
-            .is_empty(),
-        "no prologue means no session files"
-    );
+    let without_prologue = engine.session_files(None, None, &ProfileAuth::default());
+    let names: Vec<&str> = without_prologue.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["ctx-turn/package.json", "ctx-turn/index.js"]);
 
-    // Neither a kit nor env-kind auth adds authored files at the pin.
     let kit = ResolvedKit {
         name: "tools".to_owned(),
         manifest: KitManifest::default(),
@@ -543,8 +658,8 @@ fn session_files_carry_the_prologue_alone() {
         env: BTreeMap::from([("OPENROUTER_API_KEY".to_owned(), "sk-or-value".to_owned())]),
     };
     let files = engine.session_files(Some("p"), Some(&kit), &auth);
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].name, "prologue.md");
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[2].name, "prologue.md");
 }
 
 #[test]
@@ -801,7 +916,7 @@ fn resume_turns_reharvest_the_same_session_id() {
 }
 
 #[test]
-fn a_bad_model_fails_the_turn_with_the_opaque_ref() {
+fn a_bad_model_or_variant_fails_the_turn() {
     let (events, outcome) = parse_fixture("error-bad-model.jsonl");
 
     let [Event::Log(log)] = events.as_slice() else {
@@ -810,8 +925,7 @@ fn a_bad_model_fails_the_turn_with_the_opaque_ref() {
     assert_eq!(log.level, "error");
     assert_eq!(
         log.message,
-        "opencode turn failed: UnknownError: Unexpected server error. \
-         Check server logs for details. (ref err_2bf729cf)"
+        "opencode turn failed: provider.no-route: Variant unavailable for openrouter/openai/gpt-4.1-nano: nope"
     );
 
     assert_eq!(outcome.end, Some(TurnEnd::Failed));
@@ -825,18 +939,16 @@ fn a_bad_model_fails_the_turn_with_the_opaque_ref() {
 }
 
 #[test]
-fn a_bad_key_fails_the_turn_without_the_provider_header_blob() {
+fn a_bad_key_fails_the_turn_without_the_response_body() {
     let (events, outcome) = parse_fixture("error-bad-key.jsonl");
 
     let [Event::Log(log)] = events.as_slice() else {
         panic!("unexpected event shape: {events:?}");
     };
     assert_eq!(log.level, "error");
-    // Exact equality proves responseHeaders/responseBody never reach
-    // the typed event.
     assert_eq!(
         log.message,
-        "opencode turn failed: APIError: User not found. (status 401, retryable false)"
+        "opencode turn failed: provider.auth: User not found. (status 401)"
     );
     assert_eq!(outcome.end, Some(TurnEnd::Failed));
     assert_eq!(outcome.usage, None);
@@ -844,9 +956,7 @@ fn a_bad_key_fails_the_turn_without_the_provider_header_blob() {
 }
 
 #[test]
-fn a_429_error_flags_the_rate_limit_and_still_fails_the_turn() {
-    // Synthetic stream: no live 429 was ever elicited, so the line is
-    // the captured 401 envelope with rate-limit field values.
+fn a_429_error_flags_the_rate_limit_with_reset_and_still_fails_the_turn() {
     let (events, outcome) = parse_fixture("error-rate-limit-synthetic.jsonl");
 
     let [Event::Log(log)] = events.as_slice() else {
@@ -855,7 +965,7 @@ fn a_429_error_flags_the_rate_limit_and_still_fails_the_turn() {
     assert_eq!(log.level, "error");
     assert_eq!(
         log.message,
-        "opencode turn failed: APIError: Rate limit exceeded (status 429, retryable true)"
+        "opencode turn failed: provider.rate-limit: Rate limit exceeded (status 429)"
     );
 
     assert_eq!(
@@ -864,9 +974,9 @@ fn a_429_error_flags_the_rate_limit_and_still_fails_the_turn() {
         "the signal never reclassifies the turn"
     );
     let signal = outcome.rate_limit.expect("status 429 is the signal");
-    assert_eq!(
-        signal.reset_unix, None,
-        "the typed event carries no reset time"
+    assert!(
+        signal.reset_unix.is_some(),
+        "retryAfterMs sets reset_unix on the rate-limit signal"
     );
     assert!(signal.detail.contains("status 429"), "{}", signal.detail);
     assert_eq!(outcome.overload, None, "a 429 is never an overload");
@@ -875,58 +985,72 @@ fn a_429_error_flags_the_rate_limit_and_still_fails_the_turn() {
 
 #[test]
 fn an_overloaded_or_at_capacity_error_flags_the_overload() {
-    // Synthetic streams: the captured 401 envelope of error-bad-key.jsonl
-    // with a 529 "Overloaded" payload, and with the statusless retryable
-    // payload of a provider stream error whose message carries the
-    // engine's at-capacity retry wording.
     for (name, detail) in [
         (
             "error-overloaded-synthetic.jsonl",
-            "opencode turn failed: APIError: Overloaded (status 529, retryable true)",
+            "opencode turn failed: provider.internal: Overloaded (status 529)",
+        ),
+        (
+            "v2-error-503.jsonl",
+            "opencode turn failed: provider.internal: Service unavailable (status 503)",
         ),
         (
             "error-at-capacity-synthetic.jsonl",
-            "opencode turn failed: APIError: Provider is currently at capacity. \
-             Please try again later. (retryable true)",
+            "opencode turn failed: provider.internal: Provider is currently at capacity. \
+             Please try again later.",
         ),
     ] {
         let (_, outcome) = parse_fixture(name);
-        assert_eq!(outcome.end, Some(TurnEnd::Failed));
-        assert_eq!(outcome.rate_limit, None);
+        assert_eq!(outcome.end, Some(TurnEnd::Failed), "{name}");
+        assert_eq!(outcome.rate_limit, None, "{name}");
         let signal = outcome
             .overload
             .expect("the capacity failure is the signal");
-        assert_eq!(signal.detail, detail);
+        assert_eq!(signal.detail, detail, "{name}");
     }
 }
 
 #[test]
-fn a_retryable_network_error_without_a_status_is_not_an_overload() {
-    // The network-unreachable shape opencode 1.18.18 reports once its
-    // provider retries run out.
+fn a_transport_or_quota_error_is_neither_rate_limit_nor_overload() {
+    for (name, expected) in [
+        (
+            "v2-error-402.jsonl",
+            "opencode turn failed: provider.quota: Insufficient credits (status 402)",
+        ),
+        (
+            "v2-error-transport.jsonl",
+            "opencode turn failed: provider.transport: ECONNREFUSED: Unable to connect. \
+             Is the computer able to access the url?",
+        ),
+    ] {
+        let (events, outcome) = parse_fixture(name);
+        assert_eq!(outcome.end, Some(TurnEnd::Failed), "{name}");
+        assert_eq!(outcome.rate_limit, None, "{name}");
+        assert_eq!(outcome.overload, None, "{name}");
+        let errors: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Log(l) if l.level == "error" => Some(l.message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(errors, [expected], "{name}");
+    }
+}
+
+#[test]
+fn a_500_error_is_not_a_rate_limit_or_overload() {
     let mut parser = OpencodeParser::default();
-    let line = r#"{"type":"error","timestamp":1,"sessionID":"ses_1","error":{"name":"APIError","data":{"message":"Cannot connect to API: Unable to connect. Is the computer able to access the url?","isRetryable":true,"metadata":{"url":"https://openrouter.ai/api/v1/chat/completions"}}}}"#;
+    let line = r#"{"type":"error","timestamp":1,"sessionID":"ses_1","error":{"type":"provider.internal","message":"Internal server error","status":500}}"#;
     let _ = parser.feed_line(line);
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.rate_limit, None);
     assert_eq!(outcome.overload, None);
 }
 
 #[test]
-fn a_retryable_5xx_error_is_not_a_rate_limit() {
-    let mut parser = OpencodeParser::default();
-    let line = r#"{"type":"error","timestamp":1,"sessionID":"ses_1","error":{"name":"APIError","data":{"message":"Internal server error","statusCode":500,"isRetryable":true}}}"#;
-    let _ = parser.feed_line(line);
-    let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Failed));
-    assert_eq!(
-        outcome.rate_limit, None,
-        "neither 5xx nor isRetryable alone classifies"
-    );
-}
-
-#[test]
-fn a_failed_resume_flags_lost_session_from_stderr_alone() {
+fn a_failed_resume_flags_lost_session_from_the_lookup_marker_alone() {
     let stderr =
         std::fs::read_to_string(common_turn::fixture_path("opencode", "lost-session.stderr"))
             .unwrap();
@@ -939,32 +1063,259 @@ fn a_failed_resume_flags_lost_session_from_stderr_alone() {
         panic!("unexpected event shape: {events:?}");
     };
     assert_eq!(log.level, "warn");
-    assert_eq!(log.message, "opencode stderr: Error: Session not found");
+    assert_eq!(log.message, "opencode stderr: session not found");
 
     let outcome = Box::new(parser).finish();
     assert!(outcome.lost_session);
-    assert_eq!(
-        outcome.engine_session, None,
-        "a failed resume writes no stdout event"
-    );
-    assert_eq!(outcome.end, None, "the exit code carries the failure");
+    assert!(outcome.input_undelivered);
+    assert_eq!(outcome.engine_session, None);
+    assert_eq!(outcome.end, None);
+
+    // Any other lookup failure sets input_undelivered without lost_session.
+    let mut parser = OpencodeParser::default();
+    let _ = parser.feed_stderr_line("CTX_OPENCODE_LOOKUP_FAILED");
+    let _ = parser.feed_stderr_line("Error: database disk image is malformed");
+    let outcome = Box::new(parser).finish();
+    assert!(!outcome.lost_session);
+    assert!(outcome.input_undelivered);
 }
 
 #[test]
-fn the_not_found_text_never_counts_once_owned_output_exists() {
+fn the_not_found_marker_never_counts_once_owned_output_exists() {
     let owned = r#"{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{"type":"step-start","sessionID":"ses_1"}}"#;
-    let stderr = "\u{1b}[91m\u{1b}[1mError: \u{1b}[0mSession not found";
+    let stderr = "CTX_OPENCODE_SESSION_NOT_FOUND";
 
-    // Either ordering of the streams leaves the flag unset.
     let mut parser = OpencodeParser::default();
     let _ = parser.feed_line(owned);
     let _ = parser.feed_stderr_line(stderr);
-    assert!(!Box::new(parser).finish().lost_session);
+    let outcome = Box::new(parser).finish();
+    assert!(!outcome.lost_session);
+    assert!(!outcome.input_undelivered);
 
     let mut parser = OpencodeParser::default();
     let _ = parser.feed_stderr_line(stderr);
     let _ = parser.feed_line(owned);
-    assert!(!Box::new(parser).finish().lost_session);
+    let outcome = Box::new(parser).finish();
+    assert!(!outcome.lost_session);
+    assert!(!outcome.input_undelivered);
+}
+
+#[test]
+fn v2_shell_file_and_subagent_parts_normalize_with_summed_occupancy() {
+    let (events, outcome) = parse_fixture("v2-shell-turn.jsonl");
+    let [
+        Event::AgentText(_),
+        Event::ToolStarted(started),
+        Event::ToolFinished(finished),
+        Event::AgentText(final_text),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "bash");
+    assert_eq!(started.call_id, "call_1");
+    assert!(finished.ok);
+    assert_eq!(finished.result.as_ref().unwrap()["exit_code"], 0);
+    assert_eq!(final_text.text, "done after tool");
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    // Latest step without tokens.total: 3435 + 5 + 0 + 10 + 0 = 3450.
+    assert_eq!(fixture_occupancy("v2-shell-turn.jsonl"), Some(3450));
+
+    let (events, _) = parse_fixture("v2-shell-exit3.jsonl");
+    let [Event::ToolStarted(started), Event::ToolFinished(finished)] = events.as_slice() else {
+        panic!("unexpected event shape: {events:?}");
+    };
+    assert_eq!(started.tool, "bash");
+    assert!(!finished.ok);
+    assert_eq!(finished.result.as_ref().unwrap()["exit_code"], 3);
+
+    let (events, _) = parse_fixture("v2-file-tools-turn.jsonl");
+    let started_tools: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(s) => {
+                Some((s.tool.as_str(), s.args["file_path"].as_str().unwrap_or("")))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started_tools,
+        [
+            ("read", "/workspace/a.txt"),
+            ("write", "/workspace/b.txt"),
+            ("edit", "/workspace/b.txt"),
+        ]
+    );
+
+    let (events, outcome) = parse_fixture("v2-subagent-turn.jsonl");
+    assert!(events.iter().any(
+        |e| matches!(e, Event::ToolStarted(s) if s.tool == "task" && s.call_id == "call_sub1")
+    ));
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::Log(l) if l.level == "info" && l.message.contains("1 job"))
+        )
+    );
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("child finished"));
+}
+
+#[test]
+fn v2_retry_recovered_and_pre_session_error_parse_cleanly() {
+    let (events, outcome) = parse_fixture("v2-retry-recovered.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.final_text.as_deref(), Some("recovered"));
+    assert_eq!(outcome.rate_limit, None);
+    assert_eq!(outcome.overload, None);
+    let warnings: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Log(l) if l.level == "warn" => Some(l.message.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        warnings,
+        ["opencode retry: provider.rate-limit (attempt 2, next 1798167446549, status 429)"]
+    );
+    assert!(
+        !warnings[0].contains("secret body"),
+        "retry log must never expose response body"
+    );
+    assert_eq!(
+        fixture_occupancy("v2-retry-recovered.jsonl"),
+        Some(3448),
+        "late error step_finish must not overwrite the stop step occupancy"
+    );
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (6885, 10));
+    assert_eq!(usage.cached_input_tokens, Some(20));
+    assert!((usage.cost_usd.unwrap() - 0.000_2).abs() < 1e-9);
+
+    let (events, outcome) = parse_fixture("v2-retry-exhausted-429.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(outcome.rate_limit.is_some());
+    assert!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Log(l) if l.level == "warn"))
+            .count()
+            == 2
+    );
+
+    let (events, outcome) = parse_fixture("v2-error-pre-session.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.engine_session, None);
+    assert!(outcome.input_undelivered);
+    let [Event::Log(log)] = events.as_slice() else {
+        panic!("unexpected pre-session error events: {events:?}");
+    };
+    assert_eq!(log.level, "error");
+    assert!(log.message.contains("Expected a string starting with"));
+}
+
+#[test]
+fn late_error_step_finish_preserves_occupancy_and_background_wait() {
+    let mut parser = OpencodeParser::default();
+    for line in [
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{"type":"step-start"}}"#,
+        r#"{"type":"text","timestamp":2,"sessionID":"ses_1","part":{"type":"text","text":"done"}}"#,
+        r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_1","part":{"type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":3433,"output":5,"reasoning":0,"cache":{"read":10,"write":0}}}}"#,
+        r#"{"type":"step_finish","timestamp":0,"sessionID":"ses_1","part":{"type":"step-finish","reason":"error","cost":0.0001,"tokens":{"total":0,"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}}"#,
+    ] {
+        let _ = parser.feed_line(line);
+    }
+    assert_eq!(
+        parser.occupancy(),
+        Some(3448),
+        "a zero-token error step_finish must not overwrite the stop step occupancy"
+    );
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    let usage = outcome.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (3443, 5));
+    assert!((usage.cost_usd.unwrap() - 0.000_2).abs() < 1e-9);
+
+    // An error step_finish before any non-error step leaves occupancy unset
+    // while still recording cumulative usage.
+    let mut err_only = OpencodeParser::default();
+    let _ = err_only.feed_line(
+        r#"{"type":"step_finish","timestamp":1,"sessionID":"ses_2","part":{"type":"step-finish","reason":"error","cost":0.05,"tokens":{"input":100,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}"#,
+    );
+    assert_eq!(err_only.occupancy(), None);
+    assert!(!err_only.background_wait());
+    let err_outcome = Box::new(err_only).finish();
+    assert_eq!(err_outcome.end, None);
+    let err_usage = err_outcome.usage.unwrap();
+    assert_eq!((err_usage.input_tokens, err_usage.output_tokens), (100, 10));
+    assert!((err_usage.cost_usd.unwrap() - 0.05).abs() < 1e-9);
+
+    // A sessionless error arriving after an owned record clears background
+    // wait and preserves the session without marking input_undelivered.
+    let mut post_owned = OpencodeParser::default();
+    for line in [
+        r#"{"type":"text","timestamp":1,"sessionID":"ses_3","part":{"type":"text","text":"hi"}}"#,
+        r#"{"type":"step_finish","timestamp":2,"sessionID":"ses_3","part":{"type":"step-finish","reason":"stop","tokens":{"total":50,"input":40,"output":10}}}"#,
+    ] {
+        let _ = post_owned.feed_line(line);
+    }
+    assert!(post_owned.background_wait());
+    let _ = post_owned.feed_line(
+        r#"{"type":"error","timestamp":3,"sessionID":"","error":{"type":"provider.internal","message":"boom"}}"#,
+    );
+    assert!(!post_owned.background_wait());
+    assert!(!post_owned.answer_waiting());
+    assert_eq!(post_owned.engine_session().as_deref(), Some("ses_3"));
+    let post_outcome = Box::new(post_owned).finish();
+    assert_eq!(post_outcome.end, Some(TurnEnd::Failed));
+    assert!(!post_outcome.input_undelivered);
+    assert_eq!(post_outcome.engine_session.as_deref(), Some("ses_3"));
+}
+
+#[test]
+fn background_wait_and_answer_waiting_track_final_step_finish() {
+    let mut parser = OpencodeParser::default();
+    assert!(!parser.background_wait());
+    assert!(!parser.answer_waiting());
+
+    let _ = parser.feed_line(
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{"type":"step-start"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"type":"step_finish","timestamp":2,"sessionID":"ses_1","part":{"type":"step-finish","reason":"tool-calls","tokens":{"input":10,"output":2,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.01}}"#,
+    );
+    assert!(
+        !parser.background_wait(),
+        "tool-calls step_finish is not a final stop"
+    );
+    assert!(!parser.answer_waiting());
+
+    let _ = parser.feed_line(
+        r#"{"type":"step_start","timestamp":3,"sessionID":"ses_1","part":{"type":"step-start"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"type":"text","timestamp":4,"sessionID":"ses_1","part":{"type":"text","text":"waiting"}}"#,
+    );
+    let _ = parser.feed_line(
+        r#"{"type":"step_finish","timestamp":5,"sessionID":"ses_1","part":{"type":"step-finish","reason":"stop","tokens":{"input":10,"output":2,"reasoning":0,"cache":{"read":0,"write":0}},"cost":0.01}}"#,
+    );
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+
+    let _ = parser.feed_line(
+        r#"{"type":"background_wait","timestamp":6,"sessionID":"ses_1","jobs":[{"id":"sh_1","kind":"shell"}]}"#,
+    );
+    assert!(parser.background_wait());
+    assert!(parser.answer_waiting());
+
+    let _ = parser.feed_line(
+        r#"{"type":"step_start","timestamp":7,"sessionID":"ses_1","part":{"type":"step-start"}}"#,
+    );
+    assert!(!parser.background_wait());
+    assert!(!parser.answer_waiting());
 }
 
 #[test]

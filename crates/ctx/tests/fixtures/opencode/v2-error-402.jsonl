@@ -1,0 +1,2 @@
+{"type":"step_start","timestamp":1798167459743,"sessionID":"ses_d54de0a72ffeYLV1zq6Jq5EbVl","part":{"id":"prt_2ab21f79f001skm5VcOMDthQnd","sessionID":"ses_d54de0a72ffeYLV1zq6Jq5EbVl","messageID":"msg_2ab21f782001iiuIwuu8j6nHgO","type":"step-start"}}
+{"type":"error","timestamp":1798167459770,"sessionID":"ses_d54de0a72ffeYLV1zq6Jq5EbVl","error":{"type":"provider.quota","message":"Insufficient credits","status":402,"response":{"body":"{\"error\":{\"message\":\"Insufficient credits\",\"code\":402}}"}}}

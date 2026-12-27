@@ -771,8 +771,6 @@ fn a_foreign_engine_settings_key_is_refused() {
         "default_subagent_reasoning_effort = \"low\"",
         "max_concurrent_threads_per_session = 4",
         "compaction_auto = false",
-        "compaction_prune = true",
-        "compaction_tail_turns = 3",
         "compaction_preserve_recent_tokens = 1000",
         "compaction_reserved = 2000",
         "subagent_depth = 2",

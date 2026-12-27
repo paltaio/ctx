@@ -239,6 +239,54 @@ async fn background_wait_holds_only_the_stall_timer() {
 
     Box::pin(claude_background_wait_holds_only_the_stall_timer()).await;
     Box::pin(grok_acp_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(opencode_run_background_wait_holds_only_the_stall_timer()).await;
+}
+
+async fn opencode_run_background_wait_holds_only_the_stall_timer() {
+    let survives = lines(&[
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc_bg","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"tool_use","timestamp":2,"sessionID":"ses_oc_bg","part":{"id":"call_1","type":"tool","tool":"subagent","state":{"status":"completed","input":{"agent":"general","description":"kid","prompt":"hi"},"output":"launched","metadata":{"metadata":{"status":"running"}}}}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_oc_bg","part":{"id":"prt_2","type":"step-finish","reason":"tool-calls","cost":0.0001,"tokens":{"input":100,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+        r#"{"type":"step_start","timestamp":4,"sessionID":"ses_oc_bg","part":{"id":"prt_3","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"text","timestamp":5,"sessionID":"ses_oc_bg","part":{"id":"prt_4","type":"text","text":"waiting"}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":6,"sessionID":"ses_oc_bg","part":{"id":"prt_5","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":120,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+        r#"{"type":"background_wait","timestamp":7,"sessionID":"ses_oc_bg","jobs":[{"id":"ses_kid","kind":"subagent","title":"kid"}]}"#.to_owned(),
+        sleep_line(ms(STALL * 3)),
+        r#"{"type":"step_start","timestamp":8,"sessionID":"ses_oc_bg","part":{"id":"prt_6","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"text","timestamp":9,"sessionID":"ses_oc_bg","part":{"id":"prt_7","type":"text","text":"after child"}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":10,"sessionID":"ses_oc_bg","part":{"id":"prt_8","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":140,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+    ]);
+    let silent = lines(&[
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc_bg","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+    let ceiling = lines(&[
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc_bg","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"text","timestamp":2,"sessionID":"ses_oc_bg","part":{"id":"prt_2","type":"text","text":"initial answer"}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_oc_bg","part":{"id":"prt_3","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":120,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+        r#"{"type":"background_wait","timestamp":4,"sessionID":"ses_oc_bg","jobs":[{"id":"sh_1","kind":"shell","title":"sleep 300"}]}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+    let run_oc = |script: String, turn_max_s: u64| async move {
+        let rig = rig_of(ScriptEngine::opencode_parsed(&[script]), STALL);
+        let sid = start(&rig, turn_max_s).await;
+        end(&rig, &sid).await
+    };
+    let (survives, silent, ceiling) =
+        tokio::join!(run_oc(survives, 60), run_oc(silent, 60), run_oc(ceiling, 2));
+    assert_eq!(survives.status, AgentStatus::Completed);
+    assert_eq!(survives.result.as_deref(), Some("after child"));
+    assert_eq!(survives.death, None);
+    assert!(
+        silent
+            .death
+            .as_deref()
+            .is_some_and(|d| d.contains("no output for")),
+        "{silent:?}"
+    );
+    assert_eq!(ceiling.status, AgentStatus::Completed);
+    assert_eq!(ceiling.result.as_deref(), Some("initial answer"));
+    assert_eq!(ceiling.death, None);
 }
 
 fn grok_acp_bg_wait_scripts() -> [String; 4] {

@@ -1856,7 +1856,7 @@ fn tree(root: &Path, path: &Path, into: &mut BTreeMap<PathBuf, Node>) {
 }
 
 /// The entries an engine shadows beyond those of the release state.
-const SHADOWED_SINCE: [(&str, ctx::engine::ShadowEntry); 5] = [
+const SHADOWED_SINCE: [(&str, ctx::engine::ShadowEntry); 10] = [
     ("claude", ctx::engine::ShadowEntry::dir("debug")),
     ("claude", ctx::engine::ShadowEntry::dir("plans")),
     ("claude", ctx::engine::ShadowEntry::dir("plugins")),
@@ -1864,6 +1864,26 @@ const SHADOWED_SINCE: [(&str, ctx::engine::ShadowEntry); 5] = [
     (
         "codex",
         ctx::engine::ShadowEntry::file("turn_metadata_1.sqlite"),
+    ),
+    (
+        "opencode",
+        ctx::engine::ShadowEntry::dir(".local/share/opencode/shell"),
+    ),
+    (
+        "opencode",
+        ctx::engine::ShadowEntry::dir(".local/share/opencode/blobs"),
+    ),
+    (
+        "opencode",
+        ctx::engine::ShadowEntry::dir(".local/share/opencode/artifacts"),
+    ),
+    (
+        "opencode",
+        ctx::engine::ShadowEntry::dir(".local/share/opencode/scratch"),
+    ),
+    (
+        "opencode",
+        ctx::engine::ShadowEntry::dir(".local/share/opencode/files"),
     ),
 ];
 

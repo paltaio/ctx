@@ -210,6 +210,23 @@ const GROK_ACP_DEATHS: &[&str] = &[
     "silent",
 ];
 
+const OPENCODE_RUN_LIMITS: &[&str] = &["e429", "e429_ra", "r429_stall", "r429_ra_long"];
+
+const OPENCODE_RUN_OVERLOADS: &[&str] = &["e503", "e529", "r503_stall", "r529_stall"];
+
+const OPENCODE_RUN_DEATHS: &[&str] = &[
+    "e400",
+    "e401",
+    "e402",
+    "e403",
+    "e500",
+    "r429_then_500",
+    "r429_then_progress_stall",
+    "proxy403",
+    "refused",
+    "silent",
+];
+
 fn check_codex_completed(case: &str, events: &[Event]) {
     assert_eq!(logs(events, "error"), [""; 0], "codex {case}");
     let retries = logs(events, "warn");
@@ -229,6 +246,15 @@ fn check_claude_completed(case: &str, events: &[Event]) {
 
 fn check_grok_completed(case: &str, events: &[Event]) {
     assert_eq!(logs(events, "error"), [""; 0], "grok {case}");
+}
+
+fn check_opencode_run_completed(case: &str, events: &[Event]) {
+    assert_eq!(logs(events, "error"), [""; 0], "opencode run {case}");
+    let warnings = logs(events, "warn");
+    assert!(
+        warnings.iter().any(|w| w.starts_with("opencode retry:")),
+        "opencode run {case}: expected retry warning, got {warnings:?}"
+    );
 }
 
 fn check_codex_proxy(case: &str, events: &[Event]) {
@@ -280,6 +306,21 @@ fn check_grok_acp_proxy(case: &str, events: &[Event]) {
     assert!(
         errors[0].contains(expected),
         "grok ACP {case}: expected {expected} in {:?}",
+        errors[0]
+    );
+}
+
+fn check_opencode_run_proxy(case: &str, events: &[Event]) {
+    let expected = match case {
+        "proxy403" => "Proxy tunnel failed with status 403",
+        "refused" => "ECONNREFUSED",
+        other => panic!("unexpected opencode run proxy case {other}"),
+    };
+    let errors = logs(events, "error");
+    assert_eq!(errors.len(), 1, "opencode run {case}: {errors:?}");
+    assert!(
+        errors[0].contains(expected),
+        "opencode run {case}: expected {expected} in {:?}",
         errors[0]
     );
 }
@@ -410,6 +451,50 @@ fn check_grok_acp_body(case: &str, events: &[Event]) {
         other => panic!("no text for grok ACP {other}"),
     };
     assert_eq!(logs(events, "error"), [expected], "grok ACP {case}");
+}
+
+fn check_opencode_run_body(case: &str, events: &[Event]) {
+    let expected = match case {
+        "b400_json" => {
+            "opencode turn failed: provider.invalid-request: Bad field, see [redacted] now (status 400)"
+        }
+        "b400_html" => {
+            "opencode turn failed: provider.invalid-request: the provider's answer holds no error message (status 400)"
+        }
+        "b401_userinfo" => {
+            "opencode turn failed: provider.auth: GET https://[redacted]@openrouter.ai/api/v1 failed: 401 Unauthorized (status 401)"
+        }
+        "b429_retry_and_error" => {
+            "opencode turn failed: provider.rate-limit: Rate limited, see [redacted] now (status 429)"
+        }
+        "b_stderr_and_unknown" => {
+            "opencode turn failed: provider.internal: HTTP 500 Internal Server Error (status 500)"
+        }
+        other => panic!("no text for opencode run {other}"),
+    };
+    assert_eq!(logs(events, "error"), [expected], "opencode run {case}");
+    if case == "b401_userinfo" {
+        let warnings = logs(events, "warn");
+        assert!(
+            warnings.contains(&"opencode stderr: Authorization: Bearer [redacted]"),
+            "opencode run {case}: expected scrubbed stderr, got {warnings:?}"
+        );
+    }
+    if case == "b429_retry_and_error" {
+        let warnings = logs(events, "warn");
+        assert_eq!(
+            warnings,
+            ["opencode retry: provider.rate-limit (attempt 2, next 1798167446549, status 429)"],
+            "opencode run {case}"
+        );
+    }
+    if case == "b_stderr_and_unknown" {
+        let warnings = logs(events, "warn");
+        assert!(
+            warnings.contains(&"opencode stderr: unexpected status 500 Internal Server Error"),
+            "opencode run {case}: expected scrubbed stderr, got {warnings:?}"
+        );
+    }
 }
 
 fn claude_engine(scripts: &[String]) -> Arc<ScriptEngine> {
@@ -567,6 +652,34 @@ const DRIVES: &[Drive] = &[
             (End::Limited, GROK_ACP_LIMITS),
             (End::Overloaded, GROK_ACP_OVERLOADS),
             (End::Died, GROK_ACP_DEATHS),
+        ],
+    },
+    Drive {
+        name: "opencode run",
+        faults: "opencode/provider-faults/run.jsonl",
+        bodies: "opencode/provider-faults/run-bodies.jsonl",
+        lookups: Some("opencode/lookups/run.jsonl"),
+        opened: |rest| {
+            format!(
+                r#"{{"type":"step_start","timestamp":1,"sessionID":"{THREAD}","part":{{"id":"prt_1","type":"step-start"}}}}
+{rest}
+"#
+            )
+        },
+        answered: r#"{"type":"text","timestamp":2,"sessionID":"01a2ab20-0000-7000-8000-000000000001","part":{"id":"prt_2","type":"text","text":"done"}}
+{"type":"step_finish","timestamp":3,"sessionID":"01a2ab20-0000-7000-8000-000000000001","part":{"id":"prt_3","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":10,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}}"#,
+        odd_failure: "#stderr CTX_OPENCODE_SESSION_NOT_FOUND\n#exit 66",
+        stalled_limit: Some("r429_stall"),
+        stalled_overload: Some("r503_stall"),
+        check_completed: check_opencode_run_completed,
+        check_proxy: check_opencode_run_proxy,
+        check_body: check_opencode_run_body,
+        engine: ScriptEngine::opencode_parsed,
+        expected: &[
+            (End::Completed, &["r429_then_ok", "r503_then_ok"]),
+            (End::Limited, OPENCODE_RUN_LIMITS),
+            (End::Overloaded, OPENCODE_RUN_OVERLOADS),
+            (End::Died, OPENCODE_RUN_DEATHS),
         ],
     },
 ];

@@ -754,6 +754,64 @@ async fn grok_acp_timeout_and_mixed_commands_and_ceiling() {
     assert_gone(&procs).await;
 }
 
+async fn opencode_run_background_work_and_ceiling() {
+    // Subagent wake inside one opencode run turn completes with the wake
+    // answer and summed usage.
+    let wake_script = lines(&[
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc1","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"tool_use","timestamp":2,"sessionID":"ses_oc1","part":{"id":"call_1","type":"tool","tool":"subagent","state":{"status":"completed","input":{"agent":"general","description":"kid","prompt":"echo hi"},"output":"launched","metadata":{"metadata":{"status":"running"}}}}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_oc1","part":{"id":"prt_2","type":"step-finish","reason":"tool-calls","cost":0.0001,"tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":200,"write":0}}}}"#.to_owned(),
+        r#"{"type":"step_start","timestamp":4,"sessionID":"ses_oc1","part":{"id":"prt_3","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"text","timestamp":5,"sessionID":"ses_oc1","part":{"id":"prt_4","type":"text","text":"initial"}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":6,"sessionID":"ses_oc1","part":{"id":"prt_5","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":200,"write":0}}}}"#.to_owned(),
+        r#"{"type":"background_wait","timestamp":7,"sessionID":"ses_oc1","jobs":[{"id":"ses_kid","kind":"subagent","title":"kid"}]}"#.to_owned(),
+        sleep_line(150),
+        r#"{"type":"step_start","timestamp":8,"sessionID":"ses_oc1","part":{"id":"prt_6","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"text","timestamp":9,"sessionID":"ses_oc1","part":{"id":"prt_7","type":"text","text":"final with kid"}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":10,"sessionID":"ses_oc1","part":{"id":"prt_8","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":1000,"output":20,"reasoning":0,"cache":{"read":200,"write":0}}}}"#.to_owned(),
+    ]);
+    let rig = rig_for(ScriptEngine::opencode_parsed(&[wake_script]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 1, "all inside one ctx turn");
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("final with kid"));
+    assert_eq!(root_usage(&events), vec![(3600, Some(600), 60)]);
+
+    // Turn ceiling during background_wait completes with the root answer,
+    // reports usage, and tears down stubborn descendants holding pipes open.
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let ceiling_script = lines(&[
+        format!("#child {} ignore-term hold", pids.display()),
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc2","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"text","timestamp":2,"sessionID":"ses_oc2","part":{"id":"prt_2","type":"text","text":"parent answer"}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_oc2","part":{"id":"prt_3","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":800,"output":50,"reasoning":0,"cache":{"read":200,"write":0}}}}"#.to_owned(),
+        r#"{"type":"background_wait","timestamp":4,"sessionID":"ses_oc2","jobs":[{"id":"sh_1","kind":"shell","title":"sleep 300"}]}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+    let rig = rig_for(ScriptEngine::opencode_parsed(&[ceiling_script]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(1));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let procs = listed(&pids, 1).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(20)).await;
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("parent answer"));
+    assert_eq!(root_usage(&events), vec![(1000, Some(200), 50)]);
+    assert_gone(&procs).await;
+}
+
 #[tokio::test]
 async fn background_work_follows_the_table() {
     tokio::join!(
@@ -764,6 +822,7 @@ async fn background_work_follows_the_table() {
             grok_exec_background_commands_end_with_log_and_tree_cleanup().await;
             grok_acp_background_child_waits_and_wakes().await;
             grok_acp_timeout_and_mixed_commands_and_ceiling().await;
+            opencode_run_background_work_and_ceiling().await;
         },
         async {
             claude_background_agent_waits_and_wakes().await;
@@ -1239,6 +1298,60 @@ async fn interrupt_grok_acp_scenarios() {
     }
 }
 
+async fn interrupt_opencode_run_scenarios() {
+    let scenarios = [
+        (
+            "during tool",
+            vec![
+                r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc_int","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+                r#"{"type":"tool_use","timestamp":2,"sessionID":"ses_oc_int","part":{"id":"call_1","type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"sleep 60"},"output":"","metadata":{"metadata":{"exit":0}}}}}"#.to_owned(),
+                r#"{"type":"text","timestamp":3,"sessionID":"ses_oc_int","part":{"id":"prt_2","type":"text","text":"opencode running tool"}}"#.to_owned(),
+            ],
+            "opencode running tool",
+        ),
+        (
+            "during answer",
+            vec![
+                r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc_int","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+                r#"{"type":"text","timestamp":2,"sessionID":"ses_oc_int","part":{"id":"prt_2","type":"text","text":"opencode answering"}}"#.to_owned(),
+            ],
+            "opencode answering",
+        ),
+        (
+            "during wait",
+            vec![
+                r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc_int","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+                r#"{"type":"text","timestamp":2,"sessionID":"ses_oc_int","part":{"id":"prt_2","type":"text","text":"opencode waiting"}}"#.to_owned(),
+                r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_oc_int","part":{"id":"prt_3","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":100,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+                r#"{"type":"background_wait","timestamp":4,"sessionID":"ses_oc_int","jobs":[{"id":"sh_1","kind":"shell","title":"sleep 60"}]}"#.to_owned(),
+            ],
+            "opencode waiting",
+        ),
+    ];
+    for (name, mut lines_vec, marker) in scenarios {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        lines_vec.insert(0, format!("#pid {}", pids.display()));
+        lines_vec.push(sleep_line(30_000));
+        let rig = rig_for(ScriptEngine::opencode_parsed(&[lines(&lines_vec)]));
+        let sid = rig
+            .manager
+            .create_session(create_spec("work"))
+            .await
+            .unwrap();
+        let procs = listed(&pids, 1).await;
+        wait_text(&rig.store, &sid, marker).await;
+        rig.manager.interrupt(&sid, None).await.unwrap();
+        let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+        let interrupted_count = events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnInterrupted(i) if i.agent_id == "a1"))
+            .count();
+        assert_eq!(interrupted_count, 1, "opencode run {name}: {events:#?}");
+        assert_gone(&procs).await;
+    }
+}
+
 #[tokio::test]
 async fn interrupt_settles_once_per_drive() {
     interrupt_app_server_scenarios().await;
@@ -1246,6 +1359,7 @@ async fn interrupt_settles_once_per_drive() {
     interrupt_claude_scenarios().await;
     interrupt_grok_exec_scenarios().await;
     interrupt_grok_acp_scenarios().await;
+    interrupt_opencode_run_scenarios().await;
 }
 
 async fn steer_into_background_wait_uses_turn_start() {

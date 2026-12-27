@@ -1,0 +1,4 @@
+{"case":"unknown","exit":66,"stream":[],"stderr":["CTX_OPENCODE_SESSION_NOT_FOUND"]}
+{"case":"deleted","exit":66,"stream":[],"stderr":["CTX_OPENCODE_SESSION_NOT_FOUND"]}
+{"case":"db_corrupt","exit":1,"stream":[],"stderr":["CTX_OPENCODE_LOOKUP_FAILED","Error: database disk image is malformed"]}
+{"case":"server_failed","exit":1,"stream":[],"stderr":["CTX_OPENCODE_LOOKUP_FAILED","Error: failed to start standalone server"]}

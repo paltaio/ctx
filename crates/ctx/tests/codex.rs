@@ -572,8 +572,6 @@ fn foreign_and_invalid_settings_keys_are_refused() {
     for line in [
         "output_style = \"Concise\"",
         "compaction_auto = false",
-        "compaction_prune = true",
-        "compaction_tail_turns = 3",
         "compaction_preserve_recent_tokens = 1000",
         "compaction_reserved = 2000",
         "subagent_depth = 2",

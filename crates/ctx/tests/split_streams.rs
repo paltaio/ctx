@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
+use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnOutcome, TurnSpec};
 use ctx::sandbox::{
     ExecChunk, ExecHandle, ExecStream, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
@@ -88,6 +89,14 @@ const DRIVES: &[Drive] = &[
         fixtures: "codex/app-server",
         prepare: |text| text,
         writes_stdin: true,
+    },
+    Drive {
+        name: "opencode run",
+        engine: || Box::new(OpencodeEngine::new()),
+        spec: || common_turn::spec("openrouter/openai/gpt-4.1-nano", None),
+        fixtures: "opencode",
+        prepare: |text| text,
+        writes_stdin: false,
     },
 ];
 

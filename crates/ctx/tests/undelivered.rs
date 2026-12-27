@@ -703,6 +703,100 @@ async fn run_grok_acp_undelivered_arms() {
     }
 }
 
+fn opencode_run_done(reply: &str) -> String {
+    lines(&[
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_01a2ab20000070008000000000000001","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+        format!(
+            r#"{{"type":"text","timestamp":2,"sessionID":"ses_01a2ab20000070008000000000000001","part":{{"id":"prt_2","type":"text","text":"{reply}"}}}}"#
+        ),
+        r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_01a2ab20000070008000000000000001","part":{"id":"prt_3","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":10,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+    ])
+}
+
+async fn run_opencode_run_undelivered_arms() {
+    let sid_oc = "ses_01a2ab20000070008000000000000001";
+    let cases = [
+        (
+            "opencode run spawn failure",
+            Some(sid_oc),
+            opencode_run_done("unused"),
+            true,
+            true,
+        ),
+        (
+            "opencode run lost session on resume",
+            None,
+            lines(&["#stderr CTX_OPENCODE_SESSION_NOT_FOUND", "#exit 66"]),
+            false,
+            true,
+        ),
+        (
+            "opencode run lookup failure keeps session",
+            Some(sid_oc),
+            lines(&[
+                "#stderr CTX_OPENCODE_LOOKUP_FAILED",
+                "#stderr Error: database disk image is malformed",
+                "#exit 1",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "opencode run pre-session error keeps session",
+            Some(sid_oc),
+            lines(&[
+                r#"{"type":"error","timestamp":1,"sessionID":"","error":{"type":"unknown","message":"Expected a string starting with \"ses\""}}"#,
+                "#exit 1",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "opencode run failure after step_start sends nudge",
+            Some(sid_oc),
+            lines(&[
+                r#"{"type":"step_start","timestamp":1,"sessionID":"ses_01a2ab20000070008000000000000001","part":{"id":"prt_1","type":"step-start"}}"#,
+                r#"{"type":"error","timestamp":2,"sessionID":"ses_01a2ab20000070008000000000000001","error":{"type":"provider.internal","message":"boom","status":500}}"#,
+                "#exit 1",
+            ]),
+            false,
+            false,
+        ),
+    ];
+    for (name, expected_session, fail_script, fail_spawn, expect_original) in cases {
+        let world = World::new();
+        let scripts = vec![
+            opencode_run_done("ready"),
+            fail_script,
+            opencode_run_done("worked"),
+        ];
+        let engine = ScriptEngine::opencode_parsed(&scripts);
+        let daemon = world.daemon(&[&engine]);
+        if fail_spawn {
+            daemon.runner.fail_spawn(2);
+        }
+        let sid = daemon.create(create_spec("set up")).await;
+        world.completed(&sid, 1).await;
+        daemon.send(&sid, WORK).await;
+        world.completed(&sid, 2).await;
+
+        let retry_prompt = &daemon.prompts()[2];
+        if expect_original {
+            assert!(
+                retry_prompt.ends_with(WORK),
+                "{name}: expected original text, got {retry_prompt:?}"
+            );
+        } else {
+            assert_eq!(retry_prompt, NUDGE, "{name}");
+        }
+        assert_eq!(
+            daemon.engine.specs()[2].engine_session.as_deref(),
+            expected_session,
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn undelivered_input_is_sent_again() {
     for cause in CAUSES {
@@ -733,6 +827,7 @@ async fn undelivered_input_is_sent_again() {
     run_claude_undelivered_arms().await;
     run_grok_undelivered_arms().await;
     run_grok_acp_undelivered_arms().await;
+    run_opencode_run_undelivered_arms().await;
 }
 
 #[tokio::test]

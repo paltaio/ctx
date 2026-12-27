@@ -30,7 +30,7 @@ use ctx::engine::{
     ShadowEntry, TurnParser, TurnSpec, TurnUsage, UsageInfo,
 };
 use ctx::history::{self, PageQuery};
-use ctx::image::cache::{BinaryCache, CLAUDE_PIN, CODEX_PIN, GROK_PIN};
+use ctx::image::cache::{BinaryCache, CLAUDE_PIN, CODEX_PIN, GROK_PIN, OPENCODE_PIN};
 use ctx::kits::ResolvedKit;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::server::{ServeError, Server};
@@ -585,11 +585,11 @@ const SESSIONS: [(&str, &str, &str); 6] = [
 const ALL: [&str; 6] = ["s1", "s2", "s3", "s4", FORK, KEYED];
 
 /// Per engine, a minimum above what the fixture ran and the version pinned
-/// for new sessions. The claude, codex, and grok adapters ship with those minimums.
+/// for new sessions. Every shipped adapter sets this minimum.
 const RAISED: [(&str, &str, &str); 4] = [
     ("claude", CLAUDE_PIN, CLAUDE_PIN),
     ("codex", CODEX_PIN, CODEX_PIN),
-    ("opencode", "1.18.35", "1.19.0"),
+    ("opencode", OPENCODE_PIN, OPENCODE_PIN),
     ("grok", GROK_PIN, GROK_PIN),
 ];
 
@@ -1003,6 +1003,42 @@ async fn the_shipped_grok_adapter_refuses_a_session_of_its_previous_pin_and_fork
     let meta = store.read_meta(&forked.session).unwrap();
     assert_eq!(meta.pins[engine], GROK_PIN);
     assert_eq!(meta.pins[engine], "1.0.116");
+}
+
+#[tokio::test]
+async fn the_shipped_opencode_adapter_refuses_a_session_of_its_previous_pin_and_forks_it() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    materialize(&state_dir);
+    hold_retry(&state_dir);
+    cache_binary(&state_dir, "opencode", OPENCODE_PIN);
+    let daemon = start(&state_dir, dir.path().join("ctx.sock")).await;
+    let mut host = client(&daemon, None).await;
+    let (sid, engine, previous) = ENGINE_SESSIONS[2];
+    let profile = state_dir.join("profiles/opencode/default");
+    let added = ["shell", "blobs", "artifacts", "scratch", "files"];
+    for entry in added {
+        let rel = Path::new(".local/share/opencode").join(entry);
+        assert!(fs::symlink_metadata(profile.join(&rel)).is_err());
+    }
+
+    assert_refused(
+        request(&mut host, &send(sid, false)).await,
+        &refusal_naming(sid, engine, previous, OPENCODE_PIN),
+    );
+    let forked: SessionForkOk = payload(request(&mut host, &fork(sid)).await);
+    assert_eq!(forked.mechanism, ForkMechanism::Carry);
+    let store = FsStore::open(&state_dir).unwrap();
+    let meta = store.read_meta(&forked.session).unwrap();
+    assert_eq!(meta.pins[engine], OPENCODE_PIN);
+    assert_eq!(meta.pins[engine], "2.6.7");
+    for entry in added {
+        let rel = Path::new(".local/share/opencode").join(entry);
+        assert_eq!(
+            fs::read_link(profile.join(&rel)).unwrap(),
+            Path::new("/ctx/engine/opencode").join(&rel)
+        );
+    }
 }
 
 #[tokio::test]

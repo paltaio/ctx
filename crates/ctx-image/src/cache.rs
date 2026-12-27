@@ -41,7 +41,7 @@ pub const CODEX_PIN: &str = "0.180.0";
 
 /// The built-in opencode binary pin, bumped with ctx releases;
 /// `[engines.opencode] version` overrides it.
-pub const OPENCODE_PIN: &str = "1.18.34";
+pub const OPENCODE_PIN: &str = "2.6.7";
 
 /// The built-in grok binary pin, bumped with ctx releases;
 /// `[engines.grok] version` overrides it, though an overridden version

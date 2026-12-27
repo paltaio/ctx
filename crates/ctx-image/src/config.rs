@@ -238,15 +238,11 @@ pub struct EngineSettingsConfig {
     pub max_concurrent_threads_per_session: Option<u64>,
     /// The opencode `compaction.auto` switch.
     pub compaction_auto: Option<bool>,
-    /// The opencode `compaction.prune` switch.
-    pub compaction_prune: Option<bool>,
-    /// The opencode `compaction.tail_turns` count.
-    pub compaction_tail_turns: Option<u64>,
     /// The opencode `compaction.preserve_recent_tokens` count.
     pub compaction_preserve_recent_tokens: Option<u64>,
     /// The opencode `compaction.reserved` token count.
     pub compaction_reserved: Option<u64>,
-    /// The opencode `subagent_depth` nesting cap; `0` is legal.
+    /// The opencode `experimental.subagent_depth` nesting cap; `0` is legal.
     pub subagent_depth: Option<u64>,
     /// The opencode `tool_output.max_lines` truncation threshold;
     /// must be greater than zero.
@@ -289,8 +285,6 @@ impl EngineSettingsConfig {
             default_subagent_reasoning_effort,
             max_concurrent_threads_per_session,
             compaction_auto,
-            compaction_prune,
-            compaction_tail_turns,
             compaction_preserve_recent_tokens,
             compaction_reserved,
             subagent_depth,
@@ -329,8 +323,6 @@ impl EngineSettingsConfig {
                 max_concurrent_threads_per_session.is_some(),
             ),
             ("compaction_auto", compaction_auto.is_some()),
-            ("compaction_prune", compaction_prune.is_some()),
-            ("compaction_tail_turns", compaction_tail_turns.is_some()),
             (
                 "compaction_preserve_recent_tokens",
                 compaction_preserve_recent_tokens.is_some(),
@@ -669,8 +661,6 @@ mod tests {
             r#"
             [engines.opencode.settings]
             compaction_auto = false
-            compaction_prune = true
-            compaction_tail_turns = 3
             compaction_preserve_recent_tokens = 1000
             compaction_reserved = 2000
             subagent_depth = 0
@@ -684,8 +674,6 @@ mod tests {
         .unwrap();
         let settings = &config.engines["opencode"].settings;
         assert_eq!(settings.compaction_auto, Some(false));
-        assert_eq!(settings.compaction_prune, Some(true));
-        assert_eq!(settings.compaction_tail_turns, Some(3));
         assert_eq!(settings.compaction_preserve_recent_tokens, Some(1000));
         assert_eq!(settings.compaction_reserved, Some(2000));
         assert_eq!(settings.subagent_depth, Some(0));
@@ -698,8 +686,6 @@ mod tests {
             settings.set_keys(),
             [
                 "compaction_auto",
-                "compaction_prune",
-                "compaction_tail_turns",
                 "compaction_preserve_recent_tokens",
                 "compaction_reserved",
                 "subagent_depth",
@@ -710,6 +696,13 @@ mod tests {
                 "thinking",
             ]
         );
+        for removed in ["compaction_prune = true", "compaction_tail_turns = 3"] {
+            let err = toml::from_str::<EngineSettingsConfig>(removed).unwrap_err();
+            assert!(
+                err.to_string().contains("unknown field"),
+                "{removed}: {err}"
+            );
+        }
     }
 
     #[test]
