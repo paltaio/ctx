@@ -19,26 +19,32 @@
 //! `OPENROUTER_API_KEY` on the exec env alone authenticates, and no
 //! credential artifact ever exists in the profile.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use ctx_engine::{
-    AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, LoginCtx,
-    LoginFlow, ModelInfo, OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox,
-    SessionFile, ShadowEntry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
-    UNRECOGNIZED_OUTPUT, UsageInfo, degraded, proxy_env, unsupported,
+    AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, HealthReport,
+    LoginCtx, LoginFlow, ModelInfo, NativeEnd, NativeOp, NativeQuestion, OverloadSignal, Profile,
+    ProfileAuth, RateLimitSignal, Sandbox, SessionFile, ShadowEntry, SteerAdvert, SteerClass,
+    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT, UsageInfo,
+    degraded, proxy_env, unsupported,
 };
 use ctx_image::cache::OPENCODE_PIN;
 use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
-use ctx_wire::wire::{AgentReasoning, AgentText, Event, Log, ToolFinished, ToolStarted};
+use ctx_wire::wire::{
+    AgentReasoning, AgentText, Event, Log, QuestionOption, QuestionSpec, ToolFinished, ToolStarted,
+};
 
+use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::codex_text;
-use crate::helpers::{now_unix_secs, strip_ansi};
+use crate::helpers::{frame, now_unix_secs, strip_ansi};
 
 pub const ENGINE_ID: &str = "opencode";
 
@@ -73,6 +79,60 @@ const ALWAYS_DENIED: [&str; 7] = [
 /// Timeout cap (ms) applied by the turn plugin to `background: true`
 /// shell calls on `opencode run`.
 const RUN_BACKGROUND_TIMEOUT_MS: u64 = 600_000;
+
+/// Grace (ms) the turn plugin waits on `opencode acp` for a shell the
+/// model started with `background: true`.
+const ACP_BACKGROUND_GRACE_MS: u64 = 5_000;
+
+/// Grace (ms) the turn plugin waits on `opencode acp` for a shell the
+/// engine moved to the background at its timeout.
+const ACP_SHELL_GRACE_MS: u64 = 600_000;
+
+/// Maximum prompt size (4 MiB) sent over `opencode acp`; larger prompts
+/// demote to `opencode run`.
+const ACP_PROMPT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// How long `opencode acp` waits after session configuration for the
+/// turn plugin's `ctx-turn-hold` command marker.
+const ACP_MARKER_WAIT: Duration = Duration::from_secs(5);
+
+/// Delay between `_session/steering` busy probes during settle.
+const ACP_BUSY_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Maximum wall time for one busy-probe wait during settle.
+const ACP_BUSY_PROBE_BUDGET: Duration = Duration::from_secs(10);
+
+/// Shortest wait for the settle hold query, when less than this is left
+/// of [`ACP_BUSY_PROBE_BUDGET`].
+const ACP_HOLD_QUERY_MIN_WAIT: Duration = Duration::from_secs(2);
+
+/// Maximum number of `_session/steering` busy probes per busy wait.
+const ACP_MAX_BUSY_PROBES: u16 = 100;
+
+/// Maximum number of empty flush prompts per settle.
+const ACP_MAX_SETTLE_FLUSHES: u8 = 5;
+
+/// Grace window after writing `session/cancel` on interrupt or ceiling.
+const ACP_CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// Maximum time `background_wait()` stays held for a root shell moved
+/// to the background: `shellGraceMs` plus 30 s from the last root frame.
+const ACP_SHELL_HOLD_MAX: Duration = Duration::from_secs(ACP_SHELL_GRACE_MS / 1000 + 30);
+
+/// Deterministic client JSON-RPC request ids for the `opencode acp`
+/// handshake and main prompt; dynamic requests (steers, probes, queries,
+/// flush prompts) allocate monotonically from `ACP_DYNAMIC_ID_BASE`.
+const ACP_INIT_ID: u64 = 1;
+const ACP_SESSION_ID: u64 = 2;
+const ACP_MODEL_ID: u64 = 3;
+const ACP_EFFORT_ID: u64 = 4;
+const ACP_PRE_HOLD_ID: u64 = 5;
+const ACP_PROMPT_ID: u64 = 6;
+const ACP_DYNAMIC_ID_BASE: u64 = 100;
+
+/// Plugin command name proving the embedded turn plugin loaded and
+/// serving as the read-only hold query.
+const PLUGIN_HOLD_COMMAND: &str = "ctx-turn-hold";
 
 /// The embedded turn plugin's `package.json`, materialized into the
 /// session's engine-state dir.
@@ -442,11 +502,42 @@ impl Engine for OpencodeEngine {
         Some(OPENCODE_PIN)
     }
 
+    fn steer_advert(&self) -> SteerAdvert {
+        SteerAdvert {
+            main: Some(SteerClass::Injected),
+            native: None,
+        }
+    }
+
+    fn turn_steer(&self, t: &TurnSpec) -> SteerAdvert {
+        if use_acp(t) {
+            self.steer_advert()
+        } else {
+            SteerAdvert::default()
+        }
+    }
+
     fn provider_domains(&self) -> Vec<String> {
         vec!["openrouter.ai".to_owned()]
     }
 
     fn turn_command(&self, t: &TurnSpec) -> ExecSpec {
+        if use_acp(t) {
+            return ExecSpec::Sandbox {
+                argv: vec![BIN.to_owned(), "acp".to_owned()],
+                env: opencode_env(
+                    &t.model,
+                    t.prologue.is_some(),
+                    &self.settings,
+                    false,
+                    &acp_plugin_options(),
+                ),
+                cwd: Some("/workspace".to_owned()),
+                stdin: Some(format!("{}\n", acp_initialize_frame())),
+                interactive: true,
+                tty: false,
+            };
+        }
         let model_arg = match &t.effort {
             Some(effort) => format!("{}#{effort}", t.model),
             None => t.model.clone(),
@@ -494,6 +585,19 @@ impl Engine for OpencodeEngine {
 
     fn parser(&self) -> Box<dyn TurnParser> {
         Box::new(OpencodeParser::default())
+    }
+
+    fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        if use_acp(t) {
+            return Box::new(OpencodeAcpParser::new(t));
+        }
+        Box::new(OpencodeParser::with_baseline(
+            t.usage_baseline.as_ref().and_then(|u| u.cost_usd),
+        ))
+    }
+
+    fn runtime_window(&self) -> bool {
+        true
     }
 
     fn shadow_entries(&self) -> &'static [ShadowEntry] {
@@ -607,6 +711,49 @@ fn run_plugin_options() -> Value {
         "hold": false,
         "backgroundTimeoutMs": RUN_BACKGROUND_TIMEOUT_MS,
     })
+}
+
+/// Plugin options passed on `opencode acp`: hold enabled with 5 s grace
+/// for `background: true` shells and 600 s grace for moved shells.
+fn acp_plugin_options() -> Value {
+    json!({
+        "backgroundGraceMs": ACP_BACKGROUND_GRACE_MS,
+        "shellGraceMs": ACP_SHELL_GRACE_MS,
+    })
+}
+
+/// The one predicate deciding whether a turn runs `opencode acp` or
+/// demotes to `opencode run`, shared by argv, config, parser, and steer
+/// advertisement. A watched turn runs ACP unless the trimmed prompt
+/// starts with `/` (which ACP interprets as a slash command) or the
+/// composed prompt exceeds 4 MiB.
+fn use_acp(t: &TurnSpec) -> bool {
+    if !t.watched {
+        return false;
+    }
+    if t.prompt.trim_start().starts_with('/') {
+        return false;
+    }
+    let composed = effective_prompt(t);
+    !composed.trim_start().starts_with('/') && composed.len() <= ACP_PROMPT_MAX_BYTES
+}
+
+/// The initial `initialize` JSON-RPC frame written on `opencode acp`
+/// stdin at spawn.
+fn acp_initialize_frame() -> String {
+    frame(
+        Some(ACP_INIT_ID),
+        "initialize",
+        Some(json!({
+            "protocolVersion": 1,
+            "clientInfo": {"name": "ctx", "version": "1"},
+            "clientCapabilities": {
+                "elicitation": {"form": {}},
+                "session": {"compaction": {}},
+                "_meta": {"opencode/child-session-updates": true},
+            },
+        })),
+    )
 }
 
 /// The env every opencode exec gets: the profile as `HOME`, the inline
@@ -767,6 +914,10 @@ impl StreamPhase {
 pub struct OpencodeParser {
     outcome: TurnOutcome,
     usage: UsageSum,
+    /// Stored session-cumulative cost prior to this `run` turn, so
+    /// `reported_totals` carries the updated running total for any
+    /// later ACP turn on the same engine session.
+    baseline_cost: Option<f64>,
     /// The occupancy snapshot `settle` harvests.
     occupancy: Option<u64>,
     /// Turn-stream lifecycle phase and bound session ID.
@@ -779,6 +930,17 @@ pub struct OpencodeParser {
     lookup_marker: Option<LookupMarker>,
     /// Tracks multiline provider bodies across stderr lines.
     stderr_lines: codex_text::Lines,
+}
+
+impl OpencodeParser {
+    /// Builds a `run` stream parser carrying the stored running cost
+    /// total of the resumed engine session, if any.
+    pub fn with_baseline(baseline_cost: Option<f64>) -> Self {
+        Self {
+            baseline_cost,
+            ..Self::default()
+        }
+    }
 }
 
 /// Element-wise sums over the turn's owned `step_finish` events, the
@@ -896,14 +1058,16 @@ impl TurnParser for OpencodeParser {
             return Vec::new();
         }
         if line == LOST_SESSION_MARKER {
-            self.lookup_marker = Some(LookupMarker::NotFound);
+            if self.lookup_marker.is_none() {
+                self.lookup_marker = Some(LookupMarker::NotFound);
+            }
             return vec![Event::Log(Log {
                 level: "warn".to_owned(),
                 message: "opencode stderr: session not found".to_owned(),
             })];
         }
         if line == LOOKUP_FAILED_MARKER {
-            if self.lookup_marker != Some(LookupMarker::NotFound) {
+            if self.lookup_marker.is_none() {
                 self.lookup_marker = Some(LookupMarker::Failed);
             }
             return vec![Event::Log(Log {
@@ -961,6 +1125,14 @@ impl TurnParser for OpencodeParser {
         // stdout classify a missing session or pre-exec lookup failure.
         if let Some(session) = self.phase.into_session() {
             self.outcome.engine_session = Some(session);
+            if let Some(cost) = self.outcome.usage.as_ref().and_then(|u| u.cost_usd) {
+                self.outcome.reported_totals = Some(TurnUsage {
+                    input_tokens: 0,
+                    cached_input_tokens: None,
+                    output_tokens: 0,
+                    cost_usd: Some(self.baseline_cost.unwrap_or(0.0) + cost),
+                });
+            }
         } else {
             match self.lookup_marker {
                 Some(LookupMarker::NotFound) => {
@@ -1060,6 +1232,8 @@ impl OpencodeParser {
     /// and next retry time (never a response body) and records a
     /// pending rate-limit or overload signal for the stall/death path.
     fn on_retry(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        self.outcome.end = None;
+        self.phase.set_active();
         let error = record.get("error");
         let parsed = parse_v2_error(error);
         let mut message = format!("opencode retry: {}", parsed.err_type);
@@ -1281,20 +1455,22 @@ fn tool_pair(part: &Map<String, Value>) -> Option<Vec<Event>> {
                 error: None,
             }
         }
-        Some("error") => ToolFinished {
-            call_id: call_id.to_owned(),
-            ok: false,
-            result: state
-                .get("metadata")
-                .map(|metadata| json!({"metadata": metadata})),
-            error: Some(
-                state
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool call failed")
-                    .to_owned(),
-            ),
-        },
+        Some("error") => {
+            let error = state
+                .get("error")
+                .and_then(Value::as_str)
+                .map(scrub_opencode_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "tool call failed".to_owned());
+            ToolFinished {
+                call_id: call_id.to_owned(),
+                ok: false,
+                result: state
+                    .get("metadata")
+                    .map(|metadata| json!({"metadata": metadata})),
+                error: Some(error),
+            }
+        }
         _ => return None,
     };
     Some(vec![
@@ -1342,5 +1518,2408 @@ fn normalize_tool(name: &str) -> String {
         "webfetch" => "web_fetch".to_owned(),
         "todowrite" => "todo_write".to_owned(),
         other => other.to_lowercase(),
+    }
+}
+
+/// Delivery state of one accepted `steer_text` call on `opencode acp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InjectState {
+    /// Sent on stdin; awaiting `_session/steering` response.
+    InFlight,
+    /// Accepted by opencode into its persistent inbox; never requeued.
+    Injected,
+    /// Refused (`promptRequired` or RPC error); requeued via `unconfirmed_steers`.
+    Rejected,
+}
+
+#[derive(Debug)]
+struct PendingInject {
+    index: usize,
+    id: u64,
+    state: InjectState,
+}
+
+#[derive(Debug)]
+struct PendingLadder {
+    id: u64,
+    step: u64,
+}
+
+/// An open tool call remembered between `tool_call` (which carries
+/// `name`) and subsequent `tool_call_update` frames (which omit `name`).
+#[derive(Debug)]
+struct PendingTool {
+    tool: String,
+    started: bool,
+}
+
+/// Per-child stream state kept while a child session is active.
+#[derive(Debug, Default)]
+struct ChildState {
+    runs: DeltaRuns,
+    current_message_id: Option<String>,
+    final_text: Option<String>,
+    open_tools: BTreeMap<String, PendingTool>,
+}
+
+/// One selectable option parsed from an `elicitation/create` property.
+#[derive(Debug)]
+struct ElicitationOption {
+    const_val: String,
+    label: String,
+}
+
+/// One question entry parsed from an `elicitation/create` form schema.
+#[derive(Debug)]
+struct ElicitationEntry {
+    key: String,
+    has_custom: bool,
+    options: Vec<ElicitationOption>,
+    multi: bool,
+}
+
+/// One outstanding `elicitation/create` form request awaiting an answer
+/// or expiry.
+#[derive(Debug)]
+struct OutstandingElicitation {
+    request_id: Value,
+    form_id: String,
+    entries: Vec<ElicitationEntry>,
+}
+
+/// Parsed response from the plugin's `/ctx-turn-hold` query command.
+#[derive(Debug)]
+struct HoldQuery {
+    queued: u64,
+    owed: u64,
+    dropped: u64,
+    dead: Option<String>,
+}
+
+/// What settle does once all in-flight `_session/steering` requests
+/// resolve (or the settle budget expires).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterSteerDrain {
+    /// Query `/ctx-turn-hold` for queued wakes or dropped shells.
+    QueryHold,
+    /// Mark the turn settled while the engine still runs a wake.
+    CompleteBusy,
+    /// Mark the turn settled without further settle requests.
+    Complete,
+}
+
+/// Bounded settle step executed after a successful `session/prompt`
+/// response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettleStep {
+    /// Waiting for in-flight `_session/steering` responses before
+    /// querying `/ctx-turn-hold` or completing settle.
+    DrainingSteers {
+        budget_deadline: Instant,
+        after: AfterSteerDrain,
+    },
+    /// `_session/steering` busy probe in flight.
+    Probing {
+        probe_id: u64,
+        probes_sent: u16,
+        budget_deadline: Instant,
+    },
+    /// Busy probe reported `-32602` (running); waiting 100 ms before
+    /// the next probe.
+    ProbeWait {
+        probes_sent: u16,
+        next_at: Instant,
+        budget_deadline: Instant,
+    },
+    /// `/ctx-turn-hold` query in flight.
+    Querying {
+        query_id: u64,
+        budget_deadline: Instant,
+    },
+    /// Empty flush prompt (`prompt: []`) delivering queued input.
+    Flushing { prompt_id: u64 },
+}
+
+/// Delivery progress of the main `session/prompt` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptDelivery {
+    NotQueued,
+    Queued,
+    Drained,
+}
+
+/// Whether an accepted steer is still waiting for the model to reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SteerReply {
+    Clear,
+    /// `accepted_message_id` is the root message the engine had begun when
+    /// it accepted the steer; more of that message does not answer it.
+    Unanswered {
+        accepted_message_id: Option<String>,
+    },
+}
+
+/// Explicit lifecycle phase of one `opencode acp` turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpPhase {
+    /// Awaiting `initialize` response.
+    Init,
+    /// Awaiting `session/new` or `session/resume` response.
+    Session,
+    /// Awaiting `session/set_config_option` (`model`) response.
+    ConfiguringModel,
+    /// Awaiting `session/set_config_option` (`effort`) response.
+    ConfiguringEffort,
+    /// Awaiting `available_commands_update` listing `ctx-turn-hold`.
+    WaitingMarker { deadline: Instant },
+    /// Awaiting pre-prompt `/ctx-turn-hold` check before prompting.
+    PrePromptCheck,
+    /// Main `session/prompt` in flight.
+    Prompting { prompt_id: u64 },
+    /// Turn ceiling fired while `answer_waiting()` was true; waiting up
+    /// to 2 s after `session/cancel` for usage while keeping Completed.
+    CeilingCancelling { prompt_id: u64 },
+    /// Operator interrupt sent `session/cancel`; waiting up to 2 s.
+    Cancelling { prompt_id: u64, deadline: Instant },
+    /// Bounded settle loop after a successful prompt response.
+    Settling { flushes_done: u8, step: SettleStep },
+    /// Terminal state (`turn_over() == true`).
+    Over,
+}
+
+/// Token totals accumulated across the main prompt and any settle flush
+/// prompts in one `opencode acp` turn.
+#[derive(Debug, Default)]
+struct AcpUsageAcc {
+    input: u64,
+    cached: Option<u64>,
+    output: u64,
+}
+
+/// The `opencode acp` drive parser for one watched turn.
+///
+/// The exec writes `initialize` on stdin; this parser drives
+/// `session/new` or `session/resume`, sets `model` and `effort`, waits
+/// up to 5 s for `available_commands_update` containing
+/// `ctx-turn-hold`, runs a pre-prompt `/ctx-turn-hold` check for a dead
+/// plugin event stream, and then writes `session/prompt` and opens the
+/// steer gate. After the prompt answers, it closes the steer gate and
+/// runs a bounded settle loop (busy probe every 100 ms up to 10 s / 100
+/// probes, `/ctx-turn-hold` query, up to 5 empty flush prompts) before
+/// declaring the turn over so the caller closes stdin.
+#[derive(Debug)]
+pub struct OpencodeAcpParser {
+    outcome: TurnOutcome,
+    prompt: String,
+    model: String,
+    effort: Option<String>,
+    resume_session: Option<String>,
+    baseline_cost: Option<f64>,
+    phase: AcpPhase,
+    prompt_delivery: PromptDelivery,
+    next_id: u64,
+    plugin_marker_seen: bool,
+    pending_stdin: Vec<String>,
+    runs: DeltaRuns,
+    current_message_id: Option<String>,
+    /// The last root message that sent text or reasoning. Unlike
+    /// `current_message_id`, it outlives a flush.
+    last_message_id: Option<String>,
+    open_root_tools: BTreeMap<String, PendingTool>,
+    last_root_frame_is_text: bool,
+    root_shell_hold_until: Option<Instant>,
+    live_children: BTreeSet<String>,
+    opened_children: BTreeSet<String>,
+    child_states: BTreeMap<String, ChildState>,
+    occupancy: Option<u64>,
+    context_window: Option<u64>,
+    latest_running_cost: Option<f64>,
+    usage_acc: Option<AcpUsageAcc>,
+    compacting_before: Option<u64>,
+    compactions: Vec<Compaction>,
+    pending_retry: Option<PendingRetry>,
+    gate_open: bool,
+    steer_reply: SteerReply,
+    inject_calls: usize,
+    pending_injects: Vec<PendingInject>,
+    pending_ladders: Vec<PendingLadder>,
+    steered: u64,
+    pending_questions: Vec<NativeQuestion>,
+    elicitations: Vec<OutstandingElicitation>,
+    elicitation_seq: u64,
+    native_ops: Vec<NativeOp>,
+    stderr_lines: codex_text::Lines,
+}
+
+impl OpencodeAcpParser {
+    /// Builds the ACP drive parser for one watched turn.
+    pub fn new(t: &TurnSpec) -> Self {
+        Self {
+            outcome: TurnOutcome::default(),
+            prompt: effective_prompt(t),
+            model: t.model.clone(),
+            effort: t.effort.clone(),
+            resume_session: t.engine_session.clone(),
+            baseline_cost: t.usage_baseline.as_ref().and_then(|u| u.cost_usd),
+            phase: AcpPhase::Init,
+            prompt_delivery: PromptDelivery::NotQueued,
+            next_id: ACP_DYNAMIC_ID_BASE,
+            plugin_marker_seen: false,
+            pending_stdin: Vec::new(),
+            runs: DeltaRuns::default(),
+            current_message_id: None,
+            last_message_id: None,
+            open_root_tools: BTreeMap::new(),
+            last_root_frame_is_text: false,
+            root_shell_hold_until: None,
+            live_children: BTreeSet::new(),
+            opened_children: BTreeSet::new(),
+            child_states: BTreeMap::new(),
+            occupancy: None,
+            context_window: None,
+            latest_running_cost: None,
+            usage_acc: None,
+            compacting_before: None,
+            compactions: Vec::new(),
+            pending_retry: None,
+            gate_open: false,
+            steer_reply: SteerReply::Clear,
+            inject_calls: 0,
+            pending_injects: Vec::new(),
+            pending_ladders: Vec::new(),
+            steered: 0,
+            pending_questions: Vec::new(),
+            elicitations: Vec::new(),
+            elicitation_seq: 0,
+            native_ops: Vec::new(),
+            stderr_lines: codex_text::Lines::default(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn is_over(&self) -> bool {
+        self.phase == AcpPhase::Over
+    }
+
+    fn flush_root(&mut self) -> Vec<Event> {
+        self.current_message_id = None;
+        self.runs.flush(&mut self.outcome.final_text)
+    }
+
+    fn refresh_shell_hold(&mut self) {
+        if self.root_shell_hold_until.is_some() {
+            self.root_shell_hold_until = Some(Instant::now() + ACP_SHELL_HOLD_MAX);
+        }
+    }
+
+    fn fail_undelivered(&mut self, message: &str) -> Vec<Event> {
+        self.outcome.input_undelivered = true;
+        self.fail_over(&scrub_opencode_text(message))
+    }
+
+    fn fail_over(&mut self, scrubbed_message: &str) -> Vec<Event> {
+        self.phase = AcpPhase::Over;
+        self.gate_open = false;
+        self.root_shell_hold_until = None;
+        self.elicitations.clear();
+        self.pending_retry = None;
+        self.outcome.end = Some(TurnEnd::Failed);
+        vec![Event::Log(Log {
+            level: "error".to_owned(),
+            message: format!("opencode turn failed: {scrubbed_message}"),
+        })]
+    }
+
+    /// Ends the turn as completed and returns the text still buffered, so
+    /// the log ends with the text the outcome carries.
+    fn settle_completed(&mut self) -> Vec<Event> {
+        self.phase = AcpPhase::Over;
+        self.gate_open = false;
+        self.root_shell_hold_until = None;
+        self.elicitations.clear();
+        self.pending_retry = None;
+        self.outcome.end = Some(TurnEnd::Completed);
+        self.flush_root()
+    }
+
+    /// Ends the turn as completed while a wake still runs. A message the
+    /// wake has only begun does not replace the answer the turn has.
+    fn settle_completed_busy(&mut self) -> Vec<Event> {
+        if self.outcome.final_text.is_some() {
+            self.runs = DeltaRuns::default();
+        }
+        self.settle_completed()
+    }
+
+    fn after_configured(&mut self) {
+        if self.plugin_marker_seen {
+            self.start_pre_prompt_check();
+        } else {
+            self.phase = AcpPhase::WaitingMarker {
+                deadline: Instant::now() + ACP_MARKER_WAIT,
+            };
+        }
+    }
+
+    fn start_pre_prompt_check(&mut self) {
+        let Some(session) = self.outcome.engine_session.clone() else {
+            return;
+        };
+        self.pending_stdin
+            .push(hold_query_frame(ACP_PRE_HOLD_ID, &session));
+        self.phase = AcpPhase::PrePromptCheck;
+    }
+
+    fn start_main_prompt(&mut self) {
+        let Some(session) = self.outcome.engine_session.clone() else {
+            return;
+        };
+        self.pending_stdin.push(frame(
+            Some(ACP_PROMPT_ID),
+            "session/prompt",
+            Some(json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": self.prompt}],
+            })),
+        ));
+        self.prompt_delivery = PromptDelivery::Queued;
+        self.gate_open = true;
+        self.phase = AcpPhase::Prompting {
+            prompt_id: ACP_PROMPT_ID,
+        };
+    }
+
+    fn has_in_flight_steers(&self) -> bool {
+        self.pending_injects
+            .iter()
+            .any(|p| p.state == InjectState::InFlight)
+    }
+
+    fn send_hold_query_or_complete(
+        &mut self,
+        flushes_done: u8,
+        budget_deadline: Instant,
+    ) -> Vec<Event> {
+        let Some(session) = self.outcome.engine_session.clone() else {
+            return self.settle_completed();
+        };
+        let query_id = self.alloc_id();
+        self.pending_stdin
+            .push(hold_query_frame(query_id, &session));
+        self.phase = AcpPhase::Settling {
+            flushes_done,
+            step: SettleStep::Querying {
+                query_id,
+                budget_deadline: budget_deadline.max(Instant::now() + ACP_HOLD_QUERY_MIN_WAIT),
+            },
+        };
+        Vec::new()
+    }
+
+    fn after_steer_drain(
+        &mut self,
+        flushes_done: u8,
+        budget_deadline: Instant,
+        after: AfterSteerDrain,
+    ) -> Vec<Event> {
+        match after {
+            AfterSteerDrain::QueryHold => {
+                self.send_hold_query_or_complete(flushes_done, budget_deadline)
+            }
+            AfterSteerDrain::CompleteBusy => self.settle_completed_busy(),
+            AfterSteerDrain::Complete => self.settle_completed(),
+        }
+    }
+
+    fn finish_or_drain_steers(
+        &mut self,
+        flushes_done: u8,
+        budget_deadline: Instant,
+        after: AfterSteerDrain,
+    ) -> Vec<Event> {
+        if self.has_in_flight_steers() && Instant::now() < budget_deadline {
+            self.phase = AcpPhase::Settling {
+                flushes_done,
+                step: SettleStep::DrainingSteers {
+                    budget_deadline,
+                    after,
+                },
+            };
+            return Vec::new();
+        }
+        self.after_steer_drain(flushes_done, budget_deadline, after)
+    }
+
+    fn start_busy_probe(&mut self, flushes_done: u8) -> Vec<Event> {
+        let budget_deadline = Instant::now() + ACP_BUSY_PROBE_BUDGET;
+        if flushes_done >= ACP_MAX_SETTLE_FLUSHES {
+            return self.finish_or_drain_steers(
+                flushes_done,
+                budget_deadline,
+                AfterSteerDrain::Complete,
+            );
+        }
+        let Some(session) = self.outcome.engine_session.clone() else {
+            return self.settle_completed();
+        };
+        let probe_id = self.alloc_id();
+        self.pending_stdin
+            .push(busy_probe_frame(probe_id, &session));
+        self.phase = AcpPhase::Settling {
+            flushes_done,
+            step: SettleStep::Probing {
+                probe_id,
+                probes_sent: 1,
+                budget_deadline,
+            },
+        };
+        Vec::new()
+    }
+
+    fn fold_prompt_usage(&mut self, result: Option<&Value>) {
+        let usage = result
+            .and_then(|r| r.get("usage"))
+            .and_then(Value::as_object);
+        if let Some(usage) = usage {
+            let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let cached_read = usage.get("cachedReadTokens").and_then(Value::as_u64);
+            let cached_write = count("cachedWriteTokens");
+            let acc = self.usage_acc.get_or_insert_with(AcpUsageAcc::default);
+            acc.input = acc
+                .input
+                .saturating_add(count("inputTokens"))
+                .saturating_add(cached_read.unwrap_or(0))
+                .saturating_add(cached_write);
+            if let Some(read) = cached_read {
+                let cached = acc.cached.get_or_insert(0);
+                *cached = cached.saturating_add(read);
+            }
+            acc.output = acc
+                .output
+                .saturating_add(count("outputTokens"))
+                .saturating_add(count("thoughtTokens"));
+        }
+        if self.usage_acc.is_some() || self.latest_running_cost.is_some() {
+            let cost_usd = self
+                .latest_running_cost
+                .map(|total| (total - self.baseline_cost.unwrap_or(0.0)).max(0.0));
+            let (input_tokens, cached_input_tokens, output_tokens) = match &self.usage_acc {
+                Some(acc) => (acc.input, acc.cached, acc.output),
+                None => (0, None, 0),
+            };
+            self.outcome.usage = Some(TurnUsage {
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                cost_usd,
+            });
+            if let Some(total) = self.latest_running_cost {
+                self.outcome.reported_totals = Some(TurnUsage {
+                    input_tokens: 0,
+                    cached_input_tokens: None,
+                    output_tokens: 0,
+                    cost_usd: Some(total),
+                });
+            }
+        }
+    }
+
+    fn read_line(&mut self, line: &str) -> Vec<Event> {
+        let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
+            return vec![degraded(line)];
+        };
+        if self.is_over() {
+            return Vec::new();
+        }
+        match acp::inbound(&record) {
+            Some(Inbound::Request { id, method, params }) => {
+                self.on_request(id, method, params, line)
+            }
+            Some(Inbound::Notification { method, params }) => {
+                self.on_notification(method, params, line)
+            }
+            Some(Inbound::Response { id }) => self.on_response(id, &record, line),
+            None => vec![degraded(line)],
+        }
+    }
+
+    fn on_request(
+        &mut self,
+        id: &Value,
+        method: &str,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+    ) -> Vec<Event> {
+        if matches!(self.phase, AcpPhase::CeilingCancelling { .. }) {
+            return Vec::new();
+        }
+        match method {
+            "session/request_permission" => {
+                let answer =
+                    acp::select_permission(id, params, "allow_once").unwrap_or_else(|| {
+                        acp::reply(
+                            id,
+                            json!({"outcome": {"outcome": "selected", "optionId": "once"}}),
+                        )
+                    });
+                self.pending_stdin.push(answer);
+                Vec::new()
+            }
+            "elicitation/create" => self.on_elicitation(id, params, line),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn on_elicitation(
+        &mut self,
+        id: &Value,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+    ) -> Vec<Event> {
+        let Some(params) = params else {
+            return vec![degraded(line)];
+        };
+        let Some(props) = params
+            .get("requestedSchema")
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+        else {
+            return vec![degraded(line)];
+        };
+        let (specs, entries) = parse_elicitation_properties(props);
+        if specs.is_empty() {
+            // Accept empty form rather than declining, which would cancel the turn.
+            self.pending_stdin
+                .push(acp::reply(id, json!({"action": "accept", "content": {}})));
+            return Vec::new();
+        }
+        self.elicitation_seq += 1;
+        let tool_call_id = params
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("elicitation");
+        let form_id = format!("{tool_call_id}.{}", self.elicitation_seq);
+        let node = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|sid| {
+                self.outcome
+                    .engine_session
+                    .as_deref()
+                    .is_some_and(|own| own != *sid)
+            })
+            .map(str::to_owned);
+        self.pending_questions.push(NativeQuestion {
+            id: form_id.clone(),
+            node,
+            questions: specs,
+            is_async: false,
+        });
+        self.elicitations.push(OutstandingElicitation {
+            request_id: id.clone(),
+            form_id,
+            entries,
+        });
+        Vec::new()
+    }
+
+    fn on_notification(
+        &mut self,
+        method: &str,
+        params: Option<&Map<String, Value>>,
+        line: &str,
+    ) -> Vec<Event> {
+        match method {
+            "session/update" => self.on_session_update(params, line),
+            "opencode/session/child_update" => self.on_child_update(params, line),
+            "$/cancel_request" => {
+                if let Some(req_id) = params.and_then(|p| p.get("requestId")) {
+                    self.elicitations.retain(|e| &e.request_id != req_id);
+                }
+                Vec::new()
+            }
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn on_session_update(&mut self, params: Option<&Map<String, Value>>, line: &str) -> Vec<Event> {
+        let Some(params) = params else {
+            return vec![degraded(line)];
+        };
+        if let Some(sid) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && let Some(own) = self.outcome.engine_session.as_deref()
+            && sid != own
+        {
+            return vec![Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("{FOREIGN_SESSION_PREFIX}{line}"),
+            })];
+        }
+        let Some(update) = params.get("update").and_then(Value::as_object) else {
+            return vec![degraded(line)];
+        };
+        if matches!(self.phase, AcpPhase::CeilingCancelling { .. }) {
+            if update.get("sessionUpdate").and_then(Value::as_str) == Some("usage_update") {
+                self.on_usage_update(update);
+            }
+            return Vec::new();
+        }
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("available_commands_update") => {
+                if commands_contain_marker(update) {
+                    self.plugin_marker_seen = true;
+                    if matches!(self.phase, AcpPhase::WaitingMarker { .. }) {
+                        self.start_pre_prompt_check();
+                    }
+                }
+                Vec::new()
+            }
+            Some(
+                "config_option_update"
+                | "current_mode_update"
+                | "plan"
+                | "compaction_summary_chunk"
+                | "user_message_chunk",
+            ) => Vec::new(),
+            Some("agent_message_chunk") => self.on_root_text_chunk(update, line),
+            Some("agent_thought_chunk") => {
+                let Some(text) = acp::chunk_text(update) else {
+                    return vec![degraded(line)];
+                };
+                self.pending_retry = None;
+                self.refresh_shell_hold();
+                self.last_root_frame_is_text = false;
+                self.current_message_id = None;
+                if let Some(msg_id) = root_message_id(update) {
+                    self.last_message_id = Some(msg_id.to_owned());
+                }
+                self.runs.push_thought(text, &mut self.outcome.final_text)
+            }
+            Some("tool_call") => {
+                self.pending_retry = None;
+                self.refresh_shell_hold();
+                self.last_root_frame_is_text = false;
+                let mut events = self.flush_root();
+                events.extend(handle_tool_call(&mut self.open_root_tools, update, line));
+                events
+            }
+            Some("tool_call_update") => self.on_root_tool_call_update(update, line),
+            Some("usage_update") => {
+                self.on_usage_update(update);
+                Vec::new()
+            }
+            Some("session_info_update") => self.on_session_info_update(update),
+            Some("compaction_update") => self.on_compaction_update(update),
+            _ => {
+                let mut events = self.flush_root();
+                events.push(degraded(line));
+                events
+            }
+        }
+    }
+
+    fn on_root_text_chunk(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
+        let Some(text) = acp::chunk_text(update) else {
+            return vec![degraded(line)];
+        };
+        self.pending_retry = None;
+        self.refresh_shell_hold();
+        self.last_root_frame_is_text = true;
+        let message_id = root_message_id(update);
+        let begun_before_steer = matches!(
+            &self.steer_reply,
+            SteerReply::Unanswered { accepted_message_id: Some(accepted) }
+                if message_id == Some(accepted.as_str())
+        );
+        if !begun_before_steer {
+            self.steer_reply = SteerReply::Clear;
+        }
+        let mut events = Vec::new();
+        if let Some(msg_id) = message_id
+            && self.current_message_id.as_deref() != Some(msg_id)
+        {
+            events.extend(self.flush_root());
+            self.current_message_id = Some(msg_id.to_owned());
+            self.last_message_id = Some(msg_id.to_owned());
+        }
+        events.extend(self.runs.push_text(text));
+        events
+    }
+
+    fn on_root_tool_call_update(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
+        self.pending_retry = None;
+        self.refresh_shell_hold();
+        self.last_root_frame_is_text = false;
+        let mut events = self.flush_root();
+        let (tool_events, shell_bg) =
+            handle_tool_call_update(&mut self.open_root_tools, update, line);
+        if shell_bg
+            && matches!(
+                self.phase,
+                AcpPhase::Prompting { .. }
+                    | AcpPhase::Settling {
+                        step: SettleStep::Flushing { .. },
+                        ..
+                    }
+            )
+        {
+            self.root_shell_hold_until = Some(Instant::now() + ACP_SHELL_HOLD_MAX);
+        }
+        events.extend(tool_events);
+        events
+    }
+
+    fn on_usage_update(&mut self, update: &Map<String, Value>) {
+        if let Some(used) = update.get("used").and_then(Value::as_u64) {
+            self.occupancy = Some(used);
+        }
+        if let Some(size) = update.get("size").and_then(Value::as_u64)
+            && size > 0
+        {
+            self.context_window = Some(size);
+        }
+        if let Some(amount) = update
+            .get("cost")
+            .and_then(|c| c.get("amount"))
+            .and_then(Value::as_f64)
+        {
+            self.latest_running_cost = Some(amount);
+        }
+    }
+
+    fn on_session_info_update(&mut self, update: &Map<String, Value>) -> Vec<Event> {
+        let Some(meta) = update.get("_meta").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let Some(retry) = meta.get("opencode/retry") else {
+            return Vec::new();
+        };
+        if retry.is_null() {
+            return Vec::new();
+        }
+        // A root model call is running, so the text before it is no answer.
+        self.last_root_frame_is_text = false;
+        let Some(retry_obj) = retry.as_object() else {
+            return Vec::new();
+        };
+        let parsed = parse_v2_error(retry_obj.get("error"));
+        let mut message = format!("opencode retry: {}", parsed.err_type);
+        let mut detail = Vec::new();
+        if let Some(attempt) = retry_obj.get("attempt").and_then(Value::as_u64) {
+            detail.push(format!("attempt {attempt}"));
+        }
+        if let Some(next_at) = retry_obj.get("nextRetryAt") {
+            if let Some(s) = next_at.as_str() {
+                detail.push(format!("next {}", scrub_opencode_text(s)));
+            } else if let Some(n) = next_at.as_i64() {
+                detail.push(format!("next {n}"));
+            }
+        }
+        if let Some(status) = parsed.status {
+            detail.push(format!("status {status}"));
+        }
+        if !detail.is_empty() {
+            let _ = write!(message, " ({})", detail.join(", "));
+        }
+        self.pending_retry = parsed.classify_retry(&message);
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message,
+        })]
+    }
+
+    fn on_compaction_update(&mut self, update: &Map<String, Value>) -> Vec<Event> {
+        match update.get("status").and_then(Value::as_str) {
+            Some("in_progress") => {
+                self.compacting_before = self.occupancy;
+                Vec::new()
+            }
+            Some("completed") => {
+                let tokens_before = self.compacting_before.take().unwrap_or(0);
+                let tokens_after = self.occupancy.unwrap_or(0);
+                self.compactions.push(Compaction {
+                    tokens_before,
+                    tokens_after,
+                    trigger: None,
+                });
+                Vec::new()
+            }
+            Some(status @ ("failed" | "cancelled")) => {
+                self.compacting_before = None;
+                let detail = update
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(scrub_opencode_text)
+                    .filter(|s| !s.is_empty());
+                let message = match detail {
+                    Some(text) => format!("opencode compaction {status}: {text}"),
+                    None => format!("opencode compaction {status}"),
+                };
+                vec![Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message,
+                })]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn on_child_update(&mut self, params: Option<&Map<String, Value>>, line: &str) -> Vec<Event> {
+        let Some(params) = params else {
+            return vec![degraded(line)];
+        };
+        if let Some(root) = params
+            .get("rootSessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            && let Some(own) = self.outcome.engine_session.as_deref()
+            && root != own
+        {
+            return vec![Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("{FOREIGN_SESSION_PREFIX}{line}"),
+            })];
+        }
+        let Some(child_id) = params
+            .get("childSessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return vec![degraded(line)];
+        };
+        let parent = params
+            .get("parentSessionId")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty() && self.outcome.engine_session.as_deref() != Some(*p))
+            .map(str::to_owned);
+        let name = params
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        match params.get("type").and_then(Value::as_str) {
+            Some("status") => self.on_child_status(child_id, parent, name, params, line),
+            Some("update") => self.on_child_stream_update(child_id, parent, name, params, line),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn on_child_status(
+        &mut self,
+        child_id: &str,
+        parent: Option<String>,
+        name: Option<String>,
+        params: &Map<String, Value>,
+        line: &str,
+    ) -> Vec<Event> {
+        match params.get("status").and_then(Value::as_str) {
+            Some("created") => {
+                self.live_children.insert(child_id.to_owned());
+                if self.opened_children.insert(child_id.to_owned()) {
+                    self.native_ops.push(NativeOp::Open {
+                        key: child_id.to_owned(),
+                        parent,
+                        name,
+                        model: None,
+                        phase_index: None,
+                        phase_title: None,
+                        transcript: None,
+                        turn_live: false,
+                        steerable: false,
+                    });
+                }
+                Vec::new()
+            }
+            Some("running") => {
+                self.live_children.insert(child_id.to_owned());
+                if self.opened_children.insert(child_id.to_owned()) {
+                    self.native_ops.push(NativeOp::Open {
+                        key: child_id.to_owned(),
+                        parent,
+                        name,
+                        model: None,
+                        phase_index: None,
+                        phase_title: None,
+                        transcript: None,
+                        turn_live: true,
+                        steerable: false,
+                    });
+                } else {
+                    self.native_ops.push(NativeOp::TurnStarted {
+                        key: child_id.to_owned(),
+                    });
+                }
+                Vec::new()
+            }
+            Some("completed") => {
+                self.live_children.remove(child_id);
+                let final_text = self.flush_and_remove_child(child_id);
+                self.native_ops.push(NativeOp::Close {
+                    key: child_id.to_owned(),
+                    end: NativeEnd::Completed {
+                        message: final_text,
+                    },
+                });
+                Vec::new()
+            }
+            Some("failed") => {
+                self.live_children.remove(child_id);
+                let _ = self.flush_and_remove_child(child_id);
+                let parsed = parse_v2_error(params.get("error"));
+                let mut message = parsed.err_type;
+                if let Some(text) = parsed.scrubbed_message {
+                    let _ = write!(message, ": {text}");
+                }
+                if let Some(status) = parsed.status {
+                    let _ = write!(message, " (status {status})");
+                }
+                self.native_ops.push(NativeOp::Close {
+                    key: child_id.to_owned(),
+                    end: NativeEnd::Failed { message },
+                });
+                Vec::new()
+            }
+            Some("interrupted") => {
+                self.live_children.remove(child_id);
+                let _ = self.flush_and_remove_child(child_id);
+                self.native_ops.push(NativeOp::Close {
+                    key: child_id.to_owned(),
+                    end: NativeEnd::Failed {
+                        message: "interrupted".to_owned(),
+                    },
+                });
+                Vec::new()
+            }
+            _ => vec![degraded(line)],
+        }
+    }
+
+    fn on_child_stream_update(
+        &mut self,
+        child_id: &str,
+        parent: Option<String>,
+        name: Option<String>,
+        params: &Map<String, Value>,
+        line: &str,
+    ) -> Vec<Event> {
+        if self.opened_children.insert(child_id.to_owned()) {
+            self.live_children.insert(child_id.to_owned());
+            self.native_ops.push(NativeOp::Open {
+                key: child_id.to_owned(),
+                parent,
+                name,
+                model: None,
+                phase_index: None,
+                phase_title: None,
+                transcript: None,
+                turn_live: true,
+                steerable: false,
+            });
+        }
+        let Some(update) = params.get("update").and_then(Value::as_object) else {
+            return vec![degraded(line)];
+        };
+        let state = self.child_states.entry(child_id.to_owned()).or_default();
+        let events = match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("agent_message_chunk") => {
+                if let Some(text) = acp::chunk_text(update) {
+                    let mut ev = Vec::new();
+                    if let Some(msg_id) = update
+                        .get("messageId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        && state.current_message_id.as_deref() != Some(msg_id)
+                    {
+                        ev.extend(state.runs.flush(&mut state.final_text));
+                        state.current_message_id = Some(msg_id.to_owned());
+                    }
+                    ev.extend(state.runs.push_text(text));
+                    ev
+                } else {
+                    Vec::new()
+                }
+            }
+            Some("agent_thought_chunk") => {
+                state.current_message_id = None;
+                acp::chunk_text(update).map_or_else(Vec::new, |text| {
+                    state.runs.push_thought(text, &mut state.final_text)
+                })
+            }
+            Some("tool_call") => {
+                state.current_message_id = None;
+                let mut ev = state.runs.flush(&mut state.final_text);
+                ev.extend(handle_tool_call(&mut state.open_tools, update, line));
+                ev
+            }
+            Some("tool_call_update") => {
+                state.current_message_id = None;
+                let mut ev = state.runs.flush(&mut state.final_text);
+                let (tool_ev, _) = handle_tool_call_update(&mut state.open_tools, update, line);
+                ev.extend(tool_ev);
+                ev
+            }
+            _ => Vec::new(),
+        };
+        if !events.is_empty() {
+            let fitted = events.into_iter().map(fit_opencode_event).collect();
+            self.native_ops.push(NativeOp::Events {
+                key: child_id.to_owned(),
+                events: fitted,
+            });
+        }
+        Vec::new()
+    }
+
+    fn flush_and_remove_child(&mut self, child_id: &str) -> Option<String> {
+        let mut state = self.child_states.remove(child_id)?;
+        let events = state.runs.flush(&mut state.final_text);
+        if !events.is_empty() {
+            let fitted = events.into_iter().map(fit_opencode_event).collect();
+            self.native_ops.push(NativeOp::Events {
+                key: child_id.to_owned(),
+                events: fitted,
+            });
+        }
+        state.final_text
+    }
+
+    fn on_response(&mut self, id: u64, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        if let Some(events) = self.on_steer_response(id, record) {
+            return events;
+        }
+        match self.phase {
+            AcpPhase::Init if id == ACP_INIT_ID => self.on_init_response(record),
+            AcpPhase::Session if id == ACP_SESSION_ID => self.on_session_response(record),
+            AcpPhase::ConfiguringModel if id == ACP_MODEL_ID => self.on_model_response(record),
+            AcpPhase::ConfiguringEffort if id == ACP_EFFORT_ID => self.on_effort_response(record),
+            AcpPhase::PrePromptCheck if id == ACP_PRE_HOLD_ID => self.on_pre_hold_response(record),
+            AcpPhase::Prompting { prompt_id } if id == prompt_id => {
+                self.on_prompt_response(record, 0)
+            }
+            AcpPhase::CeilingCancelling { prompt_id } if id == prompt_id => {
+                if record.get("error").is_none() {
+                    self.fold_prompt_usage(record.get("result"));
+                }
+                self.settle_completed()
+            }
+            AcpPhase::Cancelling { prompt_id, .. } if id == prompt_id => {
+                if record.get("error").is_none() && record.get("result").is_some() {
+                    self.fold_prompt_usage(record.get("result"));
+                }
+                let events = self.flush_root();
+                self.outcome.end = Some(TurnEnd::Interrupted);
+                self.phase = AcpPhase::Over;
+                events
+            }
+            AcpPhase::CeilingCancelling { .. } | AcpPhase::Cancelling { .. } => Vec::new(),
+            AcpPhase::Settling {
+                flushes_done,
+                step:
+                    SettleStep::Probing {
+                        probe_id,
+                        probes_sent,
+                        budget_deadline,
+                    },
+            } if id == probe_id => {
+                self.on_busy_probe_response(record, flushes_done, probes_sent, budget_deadline)
+            }
+            AcpPhase::Settling {
+                flushes_done,
+                step: SettleStep::Querying { query_id, .. },
+            } if id == query_id => self.on_settle_query_response(record, flushes_done),
+            AcpPhase::Settling {
+                flushes_done,
+                step: SettleStep::Flushing { prompt_id },
+            } if id == prompt_id => self.on_prompt_response(record, flushes_done),
+            _ => vec![degraded(line)],
+        }
+    }
+
+    /// Settles the steer or ladder notice that `id` answers; `None` when it
+    /// answers neither.
+    fn on_steer_response(&mut self, id: u64, record: &Map<String, Value>) -> Option<Vec<Event>> {
+        if let Some(inject) = self.pending_injects.iter_mut().find(|p| p.id == id) {
+            let outcome = record
+                .get("result")
+                .and_then(|r| r.get("outcome"))
+                .and_then(Value::as_str);
+            inject.state = if record.get("error").is_none() && outcome == Some("injected") {
+                self.steer_reply = SteerReply::Unanswered {
+                    accepted_message_id: self.last_message_id.clone(),
+                };
+                self.last_root_frame_is_text = false;
+                InjectState::Injected
+            } else {
+                InjectState::Rejected
+            };
+            if !self.has_in_flight_steers()
+                && let AcpPhase::Settling {
+                    flushes_done,
+                    step:
+                        SettleStep::DrainingSteers {
+                            budget_deadline,
+                            after,
+                        },
+                } = self.phase
+            {
+                return Some(self.after_steer_drain(flushes_done, budget_deadline, after));
+            }
+            return Some(Vec::new());
+        }
+        if let Some(pos) = self.pending_ladders.iter().position(|p| p.id == id) {
+            let ladder = self.pending_ladders.remove(pos);
+            let outcome = record
+                .get("result")
+                .and_then(|r| r.get("outcome"))
+                .and_then(Value::as_str);
+            if record.get("error").is_none() && outcome == Some("injected") {
+                self.steered = self.steered.max(ladder.step);
+            }
+            return Some(Vec::new());
+        }
+        None
+    }
+
+    fn on_init_response(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        if let Some(error) = record.get("error") {
+            let parsed = parse_acp_rpc_error(error);
+            return self.fail_undelivered(&format!("initialize failed: {}", parsed.summary));
+        }
+        let req = match &self.resume_session {
+            Some(sid) => frame(
+                Some(ACP_SESSION_ID),
+                "session/resume",
+                Some(json!({
+                    "sessionId": sid,
+                    "cwd": "/workspace",
+                    "mcpServers": [],
+                })),
+            ),
+            None => frame(
+                Some(ACP_SESSION_ID),
+                "session/new",
+                Some(json!({
+                    "cwd": "/workspace",
+                    "mcpServers": [],
+                })),
+            ),
+        };
+        self.pending_stdin.push(req);
+        self.phase = AcpPhase::Session;
+        Vec::new()
+    }
+
+    fn on_session_response(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        if let Some(error) = record.get("error") {
+            let parsed = parse_acp_rpc_error(error);
+            if self.resume_session.is_some()
+                && parsed.code == Some(-32602)
+                && is_acp_lost_session(&parsed.raw_message)
+            {
+                self.outcome.lost_session = true;
+            }
+            let op = if self.resume_session.is_some() {
+                "session/resume"
+            } else {
+                "session/new"
+            };
+            return self.fail_undelivered(&format!("{op} failed: {}", parsed.summary));
+        }
+        let returned = record
+            .get("result")
+            .and_then(|r| r.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let Some(sid) = returned.or_else(|| self.resume_session.clone()) else {
+            return self.fail_undelivered("session/new response carried no session id");
+        };
+        self.outcome.engine_session = Some(sid.clone());
+        self.pending_stdin.push(frame(
+            Some(ACP_MODEL_ID),
+            "session/set_config_option",
+            Some(json!({
+                "sessionId": sid,
+                "configId": "model",
+                "value": self.model,
+            })),
+        ));
+        self.phase = AcpPhase::ConfiguringModel;
+        Vec::new()
+    }
+
+    fn on_model_response(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        if let Some(error) = record.get("error") {
+            let parsed = parse_acp_rpc_error(error);
+            return self.fail_undelivered(&format!(
+                "session/set_config_option(model) failed: {}",
+                parsed.summary
+            ));
+        }
+        if let Some(effort) = self.effort.clone()
+            && let Some(sid) = self.outcome.engine_session.clone()
+        {
+            self.pending_stdin.push(frame(
+                Some(ACP_EFFORT_ID),
+                "session/set_config_option",
+                Some(json!({
+                    "sessionId": sid,
+                    "configId": "effort",
+                    "value": effort,
+                })),
+            ));
+            self.phase = AcpPhase::ConfiguringEffort;
+            return Vec::new();
+        }
+        self.after_configured();
+        Vec::new()
+    }
+
+    fn on_effort_response(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        if let Some(error) = record.get("error") {
+            let parsed = parse_acp_rpc_error(error);
+            return self.fail_undelivered(&format!(
+                "session/set_config_option(effort) failed: {}",
+                parsed.summary
+            ));
+        }
+        self.after_configured();
+        Vec::new()
+    }
+
+    fn on_pre_hold_response(&mut self, record: &Map<String, Value>) -> Vec<Event> {
+        let Some(query) = record.get("error").and_then(parse_hold_query) else {
+            return self.fail_undelivered(
+                "opencode turn plugin ctx-turn-hold did not answer the pre-prompt check",
+            );
+        };
+        if let Some(dead) = query.dead {
+            return self.fail_undelivered(&format!(
+                "opencode turn plugin ctx-turn-hold event stream dead before prompt: {dead}"
+            ));
+        }
+        self.start_main_prompt();
+        Vec::new()
+    }
+
+    fn on_prompt_response(&mut self, record: &Map<String, Value>, flushes_done: u8) -> Vec<Event> {
+        self.gate_open = false;
+        self.elicitations.clear();
+        self.root_shell_hold_until = None;
+        let mut events = self.flush_root();
+        if let Some(error) = record.get("error") {
+            let parsed = parse_acp_rpc_error(error);
+            match parsed.classify() {
+                Some(PendingRetry::RateLimit(signal)) => {
+                    self.outcome.overload = None;
+                    self.outcome.rate_limit = Some(signal);
+                }
+                Some(PendingRetry::Overload(signal)) => {
+                    self.outcome.rate_limit = None;
+                    self.outcome.overload = Some(signal);
+                }
+                None => {
+                    self.outcome.rate_limit = None;
+                    self.outcome.overload = None;
+                }
+            }
+            events.extend(self.fail_over(&parsed.summary));
+            return events;
+        }
+        let result = record.get("result");
+        self.fold_prompt_usage(result);
+        let stop_reason = result
+            .and_then(|r| r.get("stopReason"))
+            .and_then(Value::as_str);
+        if stop_reason == Some("cancelled") {
+            self.pending_retry = None;
+            self.outcome.end = Some(TurnEnd::Interrupted);
+            self.phase = AcpPhase::Over;
+            return events;
+        }
+        if flushes_done > 0 {
+            self.steer_reply = SteerReply::Clear;
+        }
+        events.extend(self.start_busy_probe(flushes_done));
+        events
+    }
+
+    fn on_busy_probe_response(
+        &mut self,
+        record: &Map<String, Value>,
+        flushes_done: u8,
+        probes_sent: u16,
+        budget_deadline: Instant,
+    ) -> Vec<Event> {
+        if let Some(error) = record.get("error") {
+            let code = error.get("code").and_then(Value::as_i64);
+            let now = Instant::now();
+            let busy = code == Some(-32602);
+            if busy && probes_sent < ACP_MAX_BUSY_PROBES && now < budget_deadline {
+                let next_at = (now + ACP_BUSY_PROBE_INTERVAL).min(budget_deadline);
+                self.phase = AcpPhase::Settling {
+                    flushes_done,
+                    step: SettleStep::ProbeWait {
+                        probes_sent,
+                        next_at,
+                        budget_deadline,
+                    },
+                };
+                return Vec::new();
+            }
+            let after = if busy {
+                AfterSteerDrain::CompleteBusy
+            } else {
+                AfterSteerDrain::Complete
+            };
+            return self.finish_or_drain_steers(flushes_done, budget_deadline, after);
+        }
+        let outcome = record
+            .get("result")
+            .and_then(|r| r.get("outcome"))
+            .and_then(Value::as_str);
+        let after = if outcome == Some("promptRequired") {
+            AfterSteerDrain::QueryHold
+        } else {
+            AfterSteerDrain::Complete
+        };
+        self.finish_or_drain_steers(flushes_done, budget_deadline, after)
+    }
+
+    fn on_settle_query_response(
+        &mut self,
+        record: &Map<String, Value>,
+        flushes_done: u8,
+    ) -> Vec<Event> {
+        let Some(query) = record.get("error").and_then(parse_hold_query) else {
+            return self.settle_completed();
+        };
+        if query.dropped > 0 {
+            let dropped = u32::try_from(query.dropped).unwrap_or(u32::MAX);
+            self.outcome.stopped_commands = Some(
+                self.outcome
+                    .stopped_commands
+                    .map_or(dropped, |prev| prev.max(dropped)),
+            );
+        }
+        if let Some(dead) = query.dead
+            && query.owed > 0
+        {
+            let mut events = self.settle_completed();
+            events.push(Event::Log(Log {
+                level: "error".to_owned(),
+                message: format!(
+                    "opencode turn plugin event stream dead at settle ({}); {} background result lost",
+                    scrub_opencode_text(&dead),
+                    query.owed
+                ),
+            }));
+            return events;
+        }
+        if query.queued > 0
+            && flushes_done < ACP_MAX_SETTLE_FLUSHES
+            && let Some(session) = self.outcome.engine_session.clone()
+        {
+            let prompt_id = self.alloc_id();
+            self.pending_stdin.push(frame(
+                Some(prompt_id),
+                "session/prompt",
+                Some(json!({
+                    "sessionId": session,
+                    "prompt": [],
+                })),
+            ));
+            self.phase = AcpPhase::Settling {
+                flushes_done: flushes_done + 1,
+                step: SettleStep::Flushing { prompt_id },
+            };
+            return Vec::new();
+        }
+        self.settle_completed()
+    }
+}
+
+impl TurnParser for OpencodeAcpParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        self.read_line(line)
+            .into_iter()
+            .map(fit_opencode_event)
+            .collect()
+    }
+
+    fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
+        let stripped = strip_ansi(line);
+        let line = stripped.trim();
+        if line.is_empty() {
+            return Vec::new();
+        }
+        let Some(shown) = self.stderr_lines.show(line) else {
+            return Vec::new();
+        };
+        let scrubbed = scrub_opencode_text(&shown);
+        if scrubbed.is_empty() {
+            return Vec::new();
+        }
+        vec![Event::Log(Log {
+            level: "warn".to_owned(),
+            message: format!("opencode stderr: {scrubbed}"),
+        })]
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        self.outcome.engine_session.clone()
+    }
+
+    fn occupancy(&self) -> Option<u64> {
+        self.occupancy
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.context_window
+    }
+
+    fn steer(&mut self, step: u64, message: &str) -> bool {
+        if !self.gate_open || self.is_over() {
+            return false;
+        }
+        let Some(session) = self.outcome.engine_session.clone() else {
+            return false;
+        };
+        let id = self.alloc_id();
+        self.pending_ladders.push(PendingLadder { id, step });
+        self.pending_stdin.push(frame(
+            Some(id),
+            "_session/steering",
+            Some(json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": message}],
+            })),
+        ));
+        true
+    }
+
+    fn steered(&self) -> u64 {
+        self.steered
+    }
+
+    fn steer_text(&mut self, text: &str) -> bool {
+        if !self.gate_open || self.is_over() {
+            return false;
+        }
+        let Some(session) = self.outcome.engine_session.clone() else {
+            return false;
+        };
+        let id = self.alloc_id();
+        let index = self.inject_calls;
+        self.inject_calls += 1;
+        self.pending_injects.push(PendingInject {
+            index,
+            id,
+            state: InjectState::InFlight,
+        });
+        self.pending_stdin.push(frame(
+            Some(id),
+            "_session/steering",
+            Some(json!({
+                "sessionId": session,
+                "prompt": [{"type": "text", "text": text}],
+            })),
+        ));
+        true
+    }
+
+    fn unconfirmed_steers(&self) -> Vec<usize> {
+        self.pending_injects
+            .iter()
+            .filter(|p| p.state != InjectState::Injected)
+            .map(|p| p.index)
+            .collect()
+    }
+
+    fn interrupt(&mut self) -> bool {
+        if self.is_over() {
+            return false;
+        }
+        self.gate_open = false;
+        self.elicitations.clear();
+        self.root_shell_hold_until = None;
+        match self.phase {
+            AcpPhase::Init
+            | AcpPhase::Session
+            | AcpPhase::ConfiguringModel
+            | AcpPhase::ConfiguringEffort
+            | AcpPhase::WaitingMarker { .. }
+            | AcpPhase::PrePromptCheck => {
+                self.outcome.end = Some(TurnEnd::Interrupted);
+                self.phase = AcpPhase::Over;
+                true
+            }
+            AcpPhase::Prompting { prompt_id }
+            | AcpPhase::Settling {
+                step: SettleStep::Flushing { prompt_id },
+                ..
+            } => {
+                if let Some(session) = &self.outcome.engine_session {
+                    self.pending_stdin.push(acp::cancel(session));
+                    self.phase = AcpPhase::Cancelling {
+                        prompt_id,
+                        deadline: Instant::now() + ACP_CANCEL_GRACE,
+                    };
+                } else {
+                    self.outcome.end = Some(TurnEnd::Interrupted);
+                    self.phase = AcpPhase::Over;
+                }
+                true
+            }
+            AcpPhase::Settling { .. } => {
+                if let Some(session) = &self.outcome.engine_session {
+                    self.pending_stdin.push(acp::cancel(session));
+                }
+                self.outcome.end = Some(TurnEnd::Interrupted);
+                self.phase = AcpPhase::Over;
+                true
+            }
+            AcpPhase::Cancelling { .. } | AcpPhase::CeilingCancelling { .. } | AcpPhase::Over => {
+                true
+            }
+        }
+    }
+
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        std::mem::take(&mut self.native_ops)
+    }
+
+    fn take_compactions(&mut self) -> Vec<Compaction> {
+        std::mem::take(&mut self.compactions)
+    }
+
+    fn take_questions(&mut self) -> Vec<NativeQuestion> {
+        std::mem::take(&mut self.pending_questions)
+    }
+
+    fn answer_question(&mut self, id: &str, answers: &Value) -> bool {
+        let Some(pos) = self.elicitations.iter().position(|e| e.form_id == id) else {
+            return false;
+        };
+        let req = self.elicitations.remove(pos);
+        let mut content = Map::new();
+        for entry in &req.entries {
+            if !populate_elicitation_answer(&mut content, entry, answers.get(&entry.key)) {
+                insert_elicitation_note(&mut content, entry, "No answer was provided.");
+            }
+        }
+        self.pending_stdin.push(acp::reply(
+            &req.request_id,
+            json!({"action": "accept", "content": content}),
+        ));
+        true
+    }
+
+    fn expire_question(&mut self, id: &str) -> bool {
+        let Some(pos) = self.elicitations.iter().position(|e| e.form_id == id) else {
+            return false;
+        };
+        let req = self.elicitations.remove(pos);
+        let mut content = Map::new();
+        for entry in &req.entries {
+            insert_elicitation_note(
+                &mut content,
+                entry,
+                "No answer came before the question expired.",
+            );
+        }
+        self.pending_stdin.push(acp::reply(
+            &req.request_id,
+            json!({"action": "accept", "content": content}),
+        ));
+        true
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self.phase {
+            AcpPhase::WaitingMarker { deadline } | AcpPhase::Cancelling { deadline, .. } => {
+                Some(deadline)
+            }
+            AcpPhase::Settling {
+                step: SettleStep::ProbeWait { next_at, .. },
+                ..
+            } => Some(next_at),
+            AcpPhase::Settling {
+                step:
+                    SettleStep::Probing {
+                        budget_deadline, ..
+                    }
+                    | SettleStep::DrainingSteers {
+                        budget_deadline, ..
+                    }
+                    | SettleStep::Querying {
+                        budget_deadline, ..
+                    },
+                ..
+            } => Some(budget_deadline),
+            AcpPhase::Prompting { .. }
+            | AcpPhase::Settling {
+                step: SettleStep::Flushing { .. },
+                ..
+            } => self.root_shell_hold_until,
+            AcpPhase::Init
+            | AcpPhase::Session
+            | AcpPhase::ConfiguringModel
+            | AcpPhase::ConfiguringEffort
+            | AcpPhase::PrePromptCheck
+            | AcpPhase::CeilingCancelling { .. }
+            | AcpPhase::Over => None,
+        }
+    }
+
+    fn on_deadline(&mut self) -> Vec<Event> {
+        match self.phase {
+            AcpPhase::WaitingMarker { .. } => self.fail_undelivered(
+                "opencode turn plugin marker ctx-turn-hold did not arrive within 5s",
+            ),
+            AcpPhase::Cancelling { .. } => {
+                let events = self.flush_root();
+                self.outcome.end = Some(TurnEnd::Interrupted);
+                self.phase = AcpPhase::Over;
+                events
+            }
+            AcpPhase::Settling {
+                flushes_done,
+                step:
+                    SettleStep::DrainingSteers {
+                        budget_deadline,
+                        after,
+                    },
+            } => self.after_steer_drain(flushes_done, budget_deadline, after),
+            AcpPhase::Settling {
+                flushes_done,
+                step:
+                    SettleStep::ProbeWait {
+                        probes_sent,
+                        budget_deadline,
+                        ..
+                    },
+            } => {
+                if probes_sent >= ACP_MAX_BUSY_PROBES || Instant::now() >= budget_deadline {
+                    return self.finish_or_drain_steers(
+                        flushes_done,
+                        budget_deadline,
+                        AfterSteerDrain::CompleteBusy,
+                    );
+                }
+                let Some(session) = self.outcome.engine_session.clone() else {
+                    return self.settle_completed();
+                };
+                let probe_id = self.alloc_id();
+                self.pending_stdin
+                    .push(busy_probe_frame(probe_id, &session));
+                self.phase = AcpPhase::Settling {
+                    flushes_done,
+                    step: SettleStep::Probing {
+                        probe_id,
+                        probes_sent: probes_sent + 1,
+                        budget_deadline,
+                    },
+                };
+                Vec::new()
+            }
+            AcpPhase::Settling {
+                step: SettleStep::Probing { .. },
+                ..
+            } => self.settle_completed_busy(),
+            AcpPhase::Settling {
+                step: SettleStep::Querying { .. },
+                ..
+            } => {
+                let mut events = self.settle_completed();
+                events.push(Event::Log(Log {
+                    level: "warn".to_owned(),
+                    message: format!(
+                        "opencode turn plugin {PLUGIN_HOLD_COMMAND} did not answer the hold query; queued background results may be missing"
+                    ),
+                }));
+                events
+            }
+            AcpPhase::Prompting { .. }
+            | AcpPhase::Settling {
+                step: SettleStep::Flushing { .. },
+                ..
+            } => {
+                self.root_shell_hold_until = None;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn background_wait(&self) -> bool {
+        matches!(
+            self.phase,
+            AcpPhase::Prompting { .. }
+                | AcpPhase::Settling {
+                    step: SettleStep::Flushing { .. },
+                    ..
+                }
+        ) && (!self.live_children.is_empty() || self.root_shell_hold_until.is_some())
+    }
+
+    fn answer_waiting(&self) -> bool {
+        if self.steer_reply != SteerReply::Clear || self.has_in_flight_steers() {
+            return false;
+        }
+        match self.phase {
+            AcpPhase::Prompting { .. }
+            | AcpPhase::Settling {
+                step: SettleStep::Flushing { .. },
+                ..
+            } => {
+                self.background_wait()
+                    && self.last_root_frame_is_text
+                    && self.open_root_tools.is_empty()
+                    && (self.outcome.final_text.is_some() || self.runs.has_text())
+            }
+            AcpPhase::Settling {
+                step:
+                    SettleStep::Probing { .. }
+                    | SettleStep::ProbeWait { .. }
+                    | SettleStep::Querying { .. },
+                ..
+            } => self.outcome.final_text.is_some(),
+            AcpPhase::Init
+            | AcpPhase::Session
+            | AcpPhase::ConfiguringModel
+            | AcpPhase::ConfiguringEffort
+            | AcpPhase::WaitingMarker { .. }
+            | AcpPhase::PrePromptCheck
+            | AcpPhase::CeilingCancelling { .. }
+            | AcpPhase::Cancelling { .. }
+            | AcpPhase::Settling {
+                step: SettleStep::DrainingSteers { .. },
+                ..
+            }
+            | AcpPhase::Over => false,
+        }
+    }
+
+    fn on_ceiling(&mut self) -> Option<(Duration, Vec<Event>)> {
+        if !self.answer_waiting() {
+            return None;
+        }
+        let prompt_id = match self.phase {
+            AcpPhase::Prompting { prompt_id }
+            | AcpPhase::Settling {
+                step: SettleStep::Flushing { prompt_id },
+                ..
+            } => prompt_id,
+            // The prompt has answered, so nothing is left to cancel.
+            AcpPhase::Settling { .. } => {
+                return Some((Duration::ZERO, self.settle_completed()));
+            }
+            _ => return None,
+        };
+        self.gate_open = false;
+        self.elicitations.clear();
+        self.root_shell_hold_until = None;
+        let events = self
+            .flush_root()
+            .into_iter()
+            .map(fit_opencode_event)
+            .collect();
+        if let Some(session) = &self.outcome.engine_session {
+            self.pending_stdin.push(acp::cancel(session));
+        }
+        self.phase = AcpPhase::CeilingCancelling { prompt_id };
+        Some((ACP_CANCEL_GRACE, events))
+    }
+
+    fn take_stdin(&mut self) -> Vec<String> {
+        if self.prompt_delivery == PromptDelivery::Queued {
+            self.prompt_delivery = PromptDelivery::Drained;
+        }
+        std::mem::take(&mut self.pending_stdin)
+    }
+
+    fn turn_over(&self) -> bool {
+        self.is_over()
+    }
+
+    fn finish(mut self: Box<Self>) -> TurnOutcome {
+        if self.prompt_delivery != PromptDelivery::Drained
+            && self.outcome.end != Some(TurnEnd::Completed)
+        {
+            self.outcome.input_undelivered = true;
+        }
+        if matches!(self.phase, AcpPhase::CeilingCancelling { .. })
+            || self.answer_waiting()
+            || self.outcome.end == Some(TurnEnd::Completed)
+        {
+            let _ = self.runs.flush(&mut self.outcome.final_text);
+        }
+        if self.outcome.end.is_none()
+            && let Some(pending) = self.pending_retry.take()
+        {
+            match pending {
+                PendingRetry::RateLimit(signal) => {
+                    self.outcome.overload = None;
+                    self.outcome.rate_limit = Some(signal);
+                }
+                PendingRetry::Overload(signal) => {
+                    self.outcome.rate_limit = None;
+                    self.outcome.overload = Some(signal);
+                }
+            }
+        }
+        fit_opencode_outcome(self.outcome)
+    }
+}
+
+/// Maps one delivered ctx answer object (`{"text", "source"}` or
+/// `{"selected", "other", "source"}`) into an opencode `elicitation/create`
+/// reply content map. Returns `true` when at least one field was written.
+fn populate_elicitation_answer(
+    content: &mut Map<String, Value>,
+    entry: &ElicitationEntry,
+    answer: Option<&Value>,
+) -> bool {
+    let Some(obj) = answer.and_then(Value::as_object) else {
+        return false;
+    };
+    if let Some(text) = obj.get("text").and_then(Value::as_str) {
+        if text.is_empty() {
+            return false;
+        }
+        if entry.options.is_empty() {
+            let value = if entry.multi {
+                Value::Array(vec![Value::String(text.to_owned())])
+            } else {
+                Value::String(text.to_owned())
+            };
+            content.insert(entry.key.clone(), value);
+        } else if let Some(opt) = entry
+            .options
+            .iter()
+            .find(|o| o.const_val == text || o.label == text)
+        {
+            let value = if entry.multi {
+                Value::Array(vec![Value::String(opt.const_val.clone())])
+            } else {
+                Value::String(opt.const_val.clone())
+            };
+            content.insert(entry.key.clone(), value);
+        } else if entry.has_custom {
+            content.insert(
+                format!("{}_custom", entry.key),
+                Value::String(text.to_owned()),
+            );
+        } else {
+            content.insert(entry.key.clone(), Value::String(text.to_owned()));
+        }
+        return true;
+    }
+
+    let mut picked = Vec::new();
+    let mut custom = Vec::new();
+    if let Some(selected) = obj.get("selected").and_then(Value::as_array) {
+        for item in selected {
+            let Some(label) = item.as_str() else {
+                continue;
+            };
+            if let Some(opt) = entry
+                .options
+                .iter()
+                .find(|o| o.const_val == label || o.label == label)
+            {
+                picked.push(Value::String(opt.const_val.clone()));
+            } else if entry.has_custom {
+                custom.push(label.to_owned());
+            } else {
+                picked.push(Value::String(label.to_owned()));
+            }
+        }
+    }
+    if let Some(other) = obj
+        .get("other")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if entry.has_custom {
+            custom.push(other.to_owned());
+        } else {
+            picked.push(Value::String(other.to_owned()));
+        }
+    }
+
+    let mut wrote = false;
+    if !picked.is_empty() {
+        if entry.multi {
+            content.insert(entry.key.clone(), Value::Array(picked));
+            wrote = true;
+        } else if let Some(first) = picked.into_iter().next() {
+            content.insert(entry.key.clone(), first);
+            wrote = true;
+        }
+    }
+    if !custom.is_empty() {
+        content.insert(
+            format!("{}_custom", entry.key),
+            Value::String(custom.join(", ")),
+        );
+        wrote = true;
+    }
+    wrote
+}
+
+/// Writes a fallback no-answer note into the schema field that accepts
+/// freeform text for `entry` so opencode accepts the reply and continues.
+fn insert_elicitation_note(content: &mut Map<String, Value>, entry: &ElicitationEntry, note: &str) {
+    if entry.has_custom {
+        content.insert(
+            format!("{}_custom", entry.key),
+            Value::String(note.to_owned()),
+        );
+    } else if entry.options.is_empty() {
+        let value = if entry.multi {
+            Value::Array(vec![Value::String(note.to_owned())])
+        } else {
+            Value::String(note.to_owned())
+        };
+        content.insert(entry.key.clone(), value);
+    }
+}
+
+/// Parses sequential `q0`, `q1`, ... properties from an
+/// `elicitation/create` form schema into ctx question specs and reply
+/// metadata.
+fn parse_elicitation_properties(
+    props: &Map<String, Value>,
+) -> (Vec<QuestionSpec>, Vec<ElicitationEntry>) {
+    let mut specs = Vec::new();
+    let mut entries = Vec::new();
+    let mut index = 0usize;
+    while let Some(prop) = props.get(&format!("q{index}")).and_then(Value::as_object) {
+        let key = format!("q{index}");
+        let has_custom = props.contains_key(&format!("{key}_custom"));
+        let prompt = prop
+            .get("description")
+            .or_else(|| prop.get("title"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&key)
+            .to_owned();
+        let multi = prop.get("type").and_then(Value::as_str) == Some("array");
+        let raw_choices = prop
+            .get("oneOf")
+            .or_else(|| prop.get("anyOf"))
+            .or_else(|| prop.get("items").and_then(|i| i.get("oneOf")))
+            .or_else(|| prop.get("items").and_then(|i| i.get("anyOf")))
+            .and_then(Value::as_array);
+        let mut q_options = Vec::new();
+        let mut e_options = Vec::new();
+        for choice in raw_choices.into_iter().flatten() {
+            let Some(const_val) = choice
+                .get("const")
+                .or_else(|| choice.get("title"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let label = choice
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(const_val);
+            let detail = choice
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            q_options.push(QuestionOption {
+                label: label.to_owned(),
+                detail,
+            });
+            e_options.push(ElicitationOption {
+                const_val: const_val.to_owned(),
+                label: label.to_owned(),
+            });
+        }
+        let spec = if q_options.is_empty() {
+            QuestionSpec {
+                id: key.clone(),
+                prompt,
+                options: None,
+                freeform: Some(true),
+                multi: multi.then_some(true),
+                allow_other: None,
+                notes: None,
+            }
+        } else {
+            QuestionSpec {
+                id: key.clone(),
+                prompt,
+                options: Some(q_options),
+                freeform: None,
+                multi: multi.then_some(true),
+                allow_other: has_custom.then_some(true),
+                notes: None,
+            }
+        };
+        specs.push(spec);
+        entries.push(ElicitationEntry {
+            key,
+            has_custom,
+            options: e_options,
+            multi,
+        });
+        index += 1;
+    }
+    (specs, entries)
+}
+
+/// Builds the `_session/steering` busy-probe frame (an empty image
+/// prompt that returns `promptRequired` when idle and `-32602` when
+/// running without queuing anything).
+fn busy_probe_frame(id: u64, session: &str) -> String {
+    frame(
+        Some(id),
+        "_session/steering",
+        Some(json!({
+            "sessionId": session,
+            "prompt": [{"type": "image", "mimeType": "image/png", "data": ""}],
+        })),
+    )
+}
+
+/// Builds the `/ctx-turn-hold` read-only query prompt frame.
+fn hold_query_frame(id: u64, session: &str) -> String {
+    frame(
+        Some(id),
+        "session/prompt",
+        Some(json!({
+            "sessionId": session,
+            "prompt": [{"type": "text", "text": format!("/{PLUGIN_HOLD_COMMAND}")}],
+        })),
+    )
+}
+
+/// The id of the message a root chunk belongs to. Reasoning chunks carry it
+/// with a `:reasoning:<n>` suffix.
+fn root_message_id(update: &Map<String, Value>) -> Option<&str> {
+    let id = update.get("messageId").and_then(Value::as_str)?;
+    let id = id
+        .split_once(":reasoning:")
+        .map_or(id, |(message, _)| message);
+    (!id.is_empty()).then_some(id)
+}
+
+/// Whether an `available_commands_update` lists `ctx-turn-hold`.
+fn commands_contain_marker(update: &Map<String, Value>) -> bool {
+    update
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|cmd| cmd.get("name").and_then(Value::as_str) == Some(PLUGIN_HOLD_COMMAND))
+}
+
+/// Parses the JSON status object out of a `/ctx-turn-hold` RPC error.
+fn parse_hold_query(error: &Value) -> Option<HoldQuery> {
+    let message = error.get("message").and_then(Value::as_str)?;
+    let trimmed = message
+        .strip_prefix("Internal error:")
+        .map_or(message, str::trim);
+    let start = trimmed.find('{')?;
+    let value: Value = serde_json::from_str(&trimmed[start..]).ok()?;
+    let obj = value.as_object()?;
+    Some(HoldQuery {
+        queued: obj.get("queued")?.as_u64()?,
+        owed: obj.get("owed")?.as_u64()?,
+        dropped: obj.get("dropped").and_then(Value::as_u64).unwrap_or(0),
+        dead: obj
+            .get("dead")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    })
+}
+
+/// Whether a `-32602` `session/resume` error message reports a missing
+/// session. A session that belongs to another cwd still exists.
+fn is_acp_lost_session(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("session not found")
+}
+
+/// Scrubbed fields extracted from an ACP JSON-RPC error object; response
+/// bodies are never read.
+struct ParsedRpcError {
+    code: Option<i64>,
+    raw_message: String,
+    error_name: Option<String>,
+    status: Option<u64>,
+    retry_after_ms: Option<u64>,
+    summary: String,
+}
+
+impl ParsedRpcError {
+    fn classify(&self) -> Option<PendingRetry> {
+        if self.error_name.as_deref() == Some("provider.rate-limit") || self.status == Some(429) {
+            let reset_unix = self.retry_after_ms.map(|ms| {
+                let secs = i64::try_from(ms.div_ceil(1000)).unwrap_or(i64::MAX);
+                now_unix_secs().saturating_add(secs)
+            });
+            return Some(PendingRetry::RateLimit(RateLimitSignal {
+                reset_unix,
+                detail: self.summary.clone(),
+            }));
+        }
+        if matches!(self.status, Some(503 | 529))
+            || (self.status.is_none() && is_capacity_text(&self.raw_message))
+        {
+            return Some(PendingRetry::Overload(OverloadSignal {
+                detail: self.summary.clone(),
+            }));
+        }
+        None
+    }
+}
+
+fn parse_acp_rpc_error(error: &Value) -> ParsedRpcError {
+    let code = error.get("code").and_then(Value::as_i64);
+    let raw_message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let data = error.get("data");
+    let error_name = data
+        .and_then(|d| d.get("errorName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(scrub_opencode_text);
+    let status = data.and_then(|d| d.get("status")).and_then(Value::as_u64);
+    let retry_after_ms = data
+        .and_then(|d| d.get("retryAfterMs"))
+        .and_then(Value::as_u64);
+    let scrubbed_msg = scrub_opencode_text(&raw_message);
+    let mut summary = match (&error_name, scrubbed_msg.is_empty()) {
+        (Some(name), false) => format!("{name}: {scrubbed_msg}"),
+        (Some(name), true) => name.clone(),
+        (None, false) => scrubbed_msg,
+        (None, true) => "unnamed engine error".to_owned(),
+    };
+    if let Some(status) = status {
+        let _ = write!(summary, " (status {status})");
+    }
+    ParsedRpcError {
+        code,
+        raw_message,
+        error_name,
+        status,
+        retry_after_ms,
+        summary,
+    }
+}
+
+/// Normalizes an ACP `tool_call` or `tool_call_update` input payload for
+/// `ToolStarted`, mapping `path` / `filePath` (or `locations[0].path`)
+/// onto `file_path` for file tools so the lock observer sees every path.
+fn acp_tool_args(tool: &str, update: &Map<String, Value>) -> Value {
+    let mut args = update.get("rawInput").cloned().unwrap_or(Value::Null);
+    if matches!(tool, "read" | "write" | "edit") {
+        let loc_path = update
+            .get("locations")
+            .and_then(Value::as_array)
+            .and_then(|locs| locs.first())
+            .and_then(|loc| loc.get("path"))
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
+        if !args.is_object() {
+            args = Value::Object(Map::new());
+        }
+        if let Some(obj) = args.as_object_mut() {
+            if let Some(path) = obj.remove("path").or_else(|| obj.remove("filePath")) {
+                obj.insert("file_path".to_owned(), path);
+            } else if !obj.contains_key("file_path")
+                && let Some(path) = loc_path
+            {
+                obj.insert("file_path".to_owned(), Value::String(path));
+            }
+        }
+    }
+    args
+}
+
+/// Records an ACP `tool_call`, deferring `ToolStarted` while `status` is
+/// `pending` so the first `in_progress` update can supply `rawInput`.
+fn handle_tool_call(
+    open_tools: &mut BTreeMap<String, PendingTool>,
+    update: &Map<String, Value>,
+    line: &str,
+) -> Vec<Event> {
+    let Some(call_id) = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return vec![degraded(line)];
+    };
+    let Some(raw_name) = update
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|n| !n.is_empty())
+    else {
+        return vec![degraded(line)];
+    };
+    let tool = normalize_tool(raw_name);
+    let pending = update.get("status").and_then(Value::as_str) == Some("pending");
+    open_tools.insert(
+        call_id.to_owned(),
+        PendingTool {
+            tool: tool.clone(),
+            started: !pending,
+        },
+    );
+    if pending {
+        return Vec::new();
+    }
+    vec![Event::ToolStarted(ToolStarted {
+        agent_id: String::new(),
+        call_id: call_id.to_owned(),
+        args: acp_tool_args(&tool, update),
+        tool,
+        display_name: None,
+    })]
+}
+
+/// Processes an ACP `tool_call_update`: emits deferred `ToolStarted` on
+/// first `in_progress`, closes the pair on `completed`/`failed`, and
+/// reports whether a `shell` call completed with `status: "running"`.
+fn handle_tool_call_update(
+    open_tools: &mut BTreeMap<String, PendingTool>,
+    update: &Map<String, Value>,
+    line: &str,
+) -> (Vec<Event>, bool) {
+    let Some(call_id) = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return (vec![degraded(line)], false);
+    };
+    let status = update.get("status").and_then(Value::as_str);
+    match status {
+        Some("in_progress") => {
+            if let Some(pending) = open_tools.get_mut(call_id)
+                && !pending.started
+            {
+                pending.started = true;
+                let tool = pending.tool.clone();
+                let args = acp_tool_args(&tool, update);
+                return (
+                    vec![Event::ToolStarted(ToolStarted {
+                        agent_id: String::new(),
+                        call_id: call_id.to_owned(),
+                        tool,
+                        args,
+                        display_name: None,
+                    })],
+                    false,
+                );
+            }
+            (Vec::new(), false)
+        }
+        Some("completed" | "failed") => {
+            let mut events = Vec::new();
+            let pending = open_tools.remove(call_id);
+            let tool = pending
+                .as_ref()
+                .map(|p| p.tool.clone())
+                .or_else(|| {
+                    update
+                        .get("name")
+                        .or_else(|| update.get("title"))
+                        .and_then(Value::as_str)
+                        .map(normalize_tool)
+                })
+                .unwrap_or_default();
+            if let Some(p) = pending
+                && !p.started
+            {
+                let args = acp_tool_args(&tool, update);
+                events.push(Event::ToolStarted(ToolStarted {
+                    agent_id: String::new(),
+                    call_id: call_id.to_owned(),
+                    tool: tool.clone(),
+                    args,
+                    display_name: None,
+                }));
+            }
+            let shell_bg = tool == "bash"
+                && status == Some("completed")
+                && update
+                    .get("rawOutput")
+                    .and_then(|o| o.get("metadata"))
+                    .and_then(|m| m.get("status"))
+                    .and_then(Value::as_str)
+                    == Some("running");
+            match acp::tool_update(update, |raw_output| {
+                (tool == "bash").then(|| CommandEnd {
+                    exit_code: raw_output
+                        .get("metadata")
+                        .and_then(shell_exit)
+                        .and_then(Value::as_i64),
+                })
+            }) {
+                ToolUpdate::Finished(mut event) => {
+                    scrub_tool_failure_error(event.as_mut(), update);
+                    events.push(*event);
+                }
+                ToolUpdate::Silent => {}
+                ToolUpdate::Outside => events.push(degraded(line)),
+            }
+            (events, shell_bg)
+        }
+        None => (Vec::new(), false),
+        Some(_) => (vec![degraded(line)], false),
+    }
+}
+
+/// Replaces generic ACP tool failure strings with `rawOutput.error`
+/// when present and scrubs every non-ok tool error string.
+fn scrub_tool_failure_error(event: &mut Event, update: &Map<String, Value>) {
+    let Event::ToolFinished(finished) = event else {
+        return;
+    };
+    if finished.ok {
+        return;
+    }
+    let raw_err = if finished.error.as_deref() == Some("tool call failed") {
+        update
+            .get("rawOutput")
+            .and_then(|o| o.get("error"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    if let Some(err) = raw_err.or_else(|| finished.error.take()) {
+        let scrubbed = scrub_opencode_text(&err);
+        finished.error = Some(if scrubbed.is_empty() {
+            "tool call failed".to_owned()
+        } else {
+            scrubbed
+        });
     }
 }

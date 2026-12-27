@@ -1406,7 +1406,7 @@ async fn an_opencode_turn_reports_context_usage_from_the_configured_window() {
     let ctx = build_engine_ctx(config, &driver).await;
 
     let sess = ctx
-        .create_session(opencode_spec("fill the window", None))
+        .create_session(opencode_spec("/fill the window", None))
         .await
         .unwrap();
     let mut events = sess.events();
@@ -1420,6 +1420,53 @@ async fn an_opencode_turn_reports_context_usage_from_the_configured_window() {
         (usage.tokens, usage.window, usage.ceiling),
         (300, 1000, 500),
         "the configured window arms the ladder at the default 0.5 ceiling"
+    );
+}
+
+#[tokio::test]
+async fn an_opencode_acp_turn_reports_context_usage_from_the_runtime_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = Arc::new(FakeDriver::new());
+    driver.set_login_script(concat!(
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_w_acp"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_w_acp","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_w_acp","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"done"}}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_w_acp","update":{"sessionUpdate":"usage_update","used":300,"size":1000,"cost":{"amount":0.01,"currency":"USD"}}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":280,"outputTokens":20,"totalTokens":300}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+        "\n",
+    ));
+    let config = opencode_config(dir.path(), Some("openrouter/openai/gpt-6"));
+    let ctx = build_engine_ctx(config, &driver).await;
+
+    let sess = ctx
+        .create_session(opencode_spec("fill the window", None))
+        .await
+        .unwrap();
+    let mut events = sess.events();
+    let usage = wait_event(&mut events, |e| match e {
+        Event::ContextUsage(u) => Some(u),
+        _ => None,
+    })
+    .await;
+    assert_eq!(usage.agent_id, "a1");
+    assert_eq!(
+        (usage.tokens, usage.window, usage.ceiling),
+        (300, 1000, 500),
+        "the runtime usage_update window scales the ladder at the default 0.5 ceiling"
     );
 }
 

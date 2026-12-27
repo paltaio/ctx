@@ -98,6 +98,17 @@ const DRIVES: &[Drive] = &[
         prepare: |text| text,
         writes_stdin: false,
     },
+    Drive {
+        name: "opencode acp",
+        engine: || Box::new(OpencodeEngine::new()),
+        spec: || TurnSpec {
+            watched: true,
+            ..common_turn::spec("openrouter/openai/gpt-4.1-nano", None)
+        },
+        fixtures: "opencode-acp",
+        prepare: |text| text,
+        writes_stdin: true,
+    },
 ];
 
 /// Gives the first response whose result starts with `key` the id the
@@ -192,13 +203,33 @@ impl ExecHandle for ChunkExec {
 }
 
 /// What a stream comes to.
-#[derive(PartialEq)]
 struct Parsed {
     lines: usize,
     events: Vec<Event>,
     /// The frames for the engine's stdin, in the order they are written.
     stdin: Vec<String>,
     outcome: TurnOutcome,
+}
+
+impl Parsed {
+    /// Compares two parses of the same stream, tolerating a 1-second
+    /// wall-clock rollover on relative `retryAfterMs`-derived
+    /// `rate_limit.reset_unix` timestamps.
+    fn matches(&self, other: &Self) -> bool {
+        if self.lines != other.lines || self.events != other.events || self.stdin != other.stdin {
+            return false;
+        }
+        let mut a = self.outcome.clone();
+        let mut b = other.outcome.clone();
+        if let (Some(ra), Some(rb)) = (&mut a.rate_limit, &mut b.rate_limit)
+            && let (Some(ta), Some(tb)) = (ra.reset_unix, rb.reset_unix)
+            && ta.abs_diff(tb) <= 2
+        {
+            ra.reset_unix = None;
+            rb.reset_unix = None;
+        }
+        a == b
+    }
 }
 
 /// Reads the chunks as the stdout of a turn. The turn loop stops at the
@@ -263,7 +294,7 @@ async fn split_streams_parse_identically() {
                     let parsed = parse(drive, chunks).await;
                     let mut events = parsed.events.iter().zip(&whole.events);
                     assert!(
-                        parsed == whole,
+                        parsed.matches(&whole),
                         "{}, {path:?} {end} its last newline, cut {place}: \
                          {} lines against {}; first event that differs: {:?}",
                         drive.name,

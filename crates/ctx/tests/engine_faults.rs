@@ -214,6 +214,23 @@ const OPENCODE_RUN_LIMITS: &[&str] = &["e429", "e429_ra", "r429_stall", "r429_ra
 
 const OPENCODE_RUN_OVERLOADS: &[&str] = &["e503", "e529", "r503_stall", "r529_stall"];
 
+const OPENCODE_ACP_LIMITS: &[&str] = &[
+    "e429",
+    "e429_ra",
+    "r429_stall",
+    "r429_null_stall",
+    "r429_ra_long",
+];
+
+const OPENCODE_ACP_OVERLOADS: &[&str] = &[
+    "e503",
+    "e529",
+    "r503_stall",
+    "r503_null_stall",
+    "r529_stall",
+    "r529_null_stall",
+];
+
 const OPENCODE_RUN_DEATHS: &[&str] = &[
     "e400",
     "e401",
@@ -321,6 +338,30 @@ fn check_opencode_run_proxy(case: &str, events: &[Event]) {
     assert!(
         errors[0].contains(expected),
         "opencode run {case}: expected {expected} in {:?}",
+        errors[0]
+    );
+}
+
+fn check_opencode_acp_completed(case: &str, events: &[Event]) {
+    assert_eq!(logs(events, "error"), [""; 0], "opencode acp {case}");
+    let warnings = logs(events, "warn");
+    assert!(
+        warnings.iter().any(|w| w.starts_with("opencode retry:")),
+        "opencode acp {case}: expected retry warning, got {warnings:?}"
+    );
+}
+
+fn check_opencode_acp_proxy(case: &str, events: &[Event]) {
+    let expected = match case {
+        "proxy403" => "Proxy tunnel failed with status 403",
+        "refused" => "ECONNREFUSED",
+        other => panic!("unexpected opencode acp proxy case {other}"),
+    };
+    let errors = logs(events, "error");
+    assert_eq!(errors.len(), 1, "opencode acp {case}: {errors:?}");
+    assert!(
+        errors[0].contains(expected),
+        "opencode acp {case}: expected {expected} in {:?}",
         errors[0]
     );
 }
@@ -493,6 +534,48 @@ fn check_opencode_run_body(case: &str, events: &[Event]) {
         assert!(
             warnings.contains(&"opencode stderr: unexpected status 500 Internal Server Error"),
             "opencode run {case}: expected scrubbed stderr, got {warnings:?}"
+        );
+    }
+}
+
+fn check_opencode_acp_body(case: &str, events: &[Event]) {
+    if case == "b_stderr_500" {
+        let warnings = logs(events, "warn");
+        assert!(
+            warnings.contains(&"opencode stderr: unexpected status 500 Internal Server Error"),
+            "opencode acp {case}: expected scrubbed stderr, got {warnings:?}"
+        );
+        return;
+    }
+    if case == "b_stderr_auth" {
+        let warnings = logs(events, "warn");
+        assert!(
+            warnings.contains(&"opencode stderr: Authorization: Bearer [redacted]"),
+            "opencode acp {case}: expected scrubbed auth header, got {warnings:?}"
+        );
+        return;
+    }
+    let expected = match case {
+        "b400_rpc_and_child" => {
+            "opencode turn failed: provider.invalid-request: Bad field, see [redacted] now (status 400)"
+        }
+        "b429_retry_and_error" => {
+            "opencode turn failed: provider.rate-limit: Rate limited, see [redacted] now (status 429)"
+        }
+        "b_unknown_frame" => {
+            "opencode turn failed: provider.internal: HTTP 500 Internal Server Error (status 500)"
+        }
+        other => panic!("no text for opencode acp {other}"),
+    };
+    assert_eq!(logs(events, "error"), [expected], "opencode acp {case}");
+    if case == "b429_retry_and_error" {
+        let warnings = logs(events, "warn");
+        assert_eq!(
+            warnings,
+            [
+                "opencode retry: provider.rate-limit (attempt 2, next 2026-12-25T03:39:04.864Z, status 429)"
+            ],
+            "opencode acp {case}"
         );
     }
 }
@@ -679,6 +762,41 @@ const DRIVES: &[Drive] = &[
             (End::Completed, &["r429_then_ok", "r503_then_ok"]),
             (End::Limited, OPENCODE_RUN_LIMITS),
             (End::Overloaded, OPENCODE_RUN_OVERLOADS),
+            (End::Died, OPENCODE_RUN_DEATHS),
+        ],
+    },
+    Drive {
+        name: "opencode acp",
+        faults: "opencode/provider-faults/acp.jsonl",
+        bodies: "opencode/provider-faults/acp-bodies.jsonl",
+        lookups: Some("opencode/lookups/acp.jsonl"),
+        opened: |rest| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}
+{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{THREAD}"}}}}
+{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{THREAD}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}
+{{"jsonrpc":"2.0","id":3,"result":{{"configOptions":[]}}}}
+{{"jsonrpc":"2.0","id":5,"error":{{"code":-32603,"message":"Internal error: {{\"queued\":0,\"owed\":0,\"dropped\":0}}","data":{{"service":"command","errorName":"CommandExecutionError"}}}}}}
+{rest}
+"#
+            )
+        },
+        answered: r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"done"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{"sessionUpdate":"usage_update","used":12,"size":1047576,"cost":{"amount":0.0001,"currency":"USD"}}}}
+{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}
+{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}
+{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+        odd_failure: r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32602,"message":"Invalid params: session not found: 01a2ab20-0000-7000-8000-000000000001","data":{}}}"#,
+        stalled_limit: Some("r429_stall"),
+        stalled_overload: Some("r503_stall"),
+        check_completed: check_opencode_acp_completed,
+        check_proxy: check_opencode_acp_proxy,
+        check_body: check_opencode_acp_body,
+        engine: ScriptEngine::opencode_acp,
+        expected: &[
+            (End::Completed, &["r429_then_ok", "r503_then_ok"]),
+            (End::Limited, OPENCODE_ACP_LIMITS),
+            (End::Overloaded, OPENCODE_ACP_OVERLOADS),
             (End::Died, OPENCODE_RUN_DEATHS),
         ],
     },

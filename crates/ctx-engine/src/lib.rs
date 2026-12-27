@@ -1062,6 +1062,18 @@ pub trait TurnParser: Send {
         false
     }
 
+    /// Called when the turn reaches its wall-clock ceiling while
+    /// [`TurnParser::answer_waiting`] is true. Returning
+    /// `Some((grace, events))` forwards `events` immediately, writes any
+    /// frames queued via [`TurnParser::take_stdin`], and reads output lines
+    /// for at most `grace` (stopping early on EOF,
+    /// [`TurnParser::turn_over`], cancellation, or a stream/raw-log fault)
+    /// so final usage can be collected before the process is terminated.
+    /// The default returns `None` and terminates at once.
+    fn on_ceiling(&mut self) -> Option<(Duration, Vec<Event>)> {
+        None
+    }
+
     /// Frames the engine process must receive on stdin, each written
     /// with a trailing newline; drained after every fed line, control
     /// message and deadline. Empty for engines whose turns take no

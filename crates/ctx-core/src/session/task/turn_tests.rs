@@ -123,8 +123,21 @@ impl Turn {
         Self::prepare(parser, |_| {})
     }
 
+    fn start_with(parser: impl TurnParser + 'static, leaves: Leaves) -> Self {
+        Self::prepare_with(parser, leaves, |_| {})
+    }
+
     /// Starts a turn once its engine-state dir was filled.
     fn prepare(parser: Script, fill: impl FnOnce(&Path)) -> Self {
+        let leaves = parser.leaves;
+        Self::prepare_with(parser, leaves, fill)
+    }
+
+    fn prepare_with(
+        parser: impl TurnParser + 'static,
+        leaves: Leaves,
+        fill: impl FnOnce(&Path),
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fill(dir.path());
         let store = FsStore::open(dir.path()).unwrap();
@@ -148,7 +161,7 @@ impl Turn {
             lines: lines_rx,
             stdin: stdin_tx,
             polls: Arc::clone(&polls),
-            leaves: parser.leaves,
+            leaves,
         };
         let (tx, messages) = mpsc::channel(64);
         let (ctl, ctl_rx) = mpsc::channel(8);
@@ -864,4 +877,119 @@ async fn the_own_transcript_is_read_once_more_at_the_end_of_a_turn() {
             _ => assert_matches!(ended.end, TurnEnded::Overran { .. }),
         }
     }
+}
+
+/// Runs a turn that reaches its ceiling with `answer_waiting()` true
+/// and returns a grace window from `on_ceiling()`.
+struct CeilingGraceParser {
+    grace: Duration,
+    sent_cancel: bool,
+    over: bool,
+    usage: Option<ctx_engine::TurnUsage>,
+    frames: Vec<String>,
+}
+
+impl TurnParser for CeilingGraceParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        if line == "usage" {
+            self.usage = Some(ctx_engine::TurnUsage {
+                input_tokens: 42,
+                cached_input_tokens: Some(10),
+                output_tokens: 7,
+                cost_usd: Some(0.03),
+            });
+            self.over = true;
+        }
+        Vec::new()
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        Some("s1".to_owned())
+    }
+
+    fn background_wait(&self) -> bool {
+        true
+    }
+
+    fn answer_waiting(&self) -> bool {
+        true
+    }
+
+    fn on_ceiling(&mut self) -> Option<(Duration, Vec<Event>)> {
+        self.sent_cancel = true;
+        self.frames.push("cancel".to_owned());
+        Some((
+            self.grace,
+            vec![Event::Log(Log {
+                level: "info".to_owned(),
+                message: "flushed".to_owned(),
+            })],
+        ))
+    }
+
+    fn take_stdin(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.frames)
+    }
+
+    fn turn_over(&self) -> bool {
+        self.over
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        TurnOutcome {
+            engine_session: Some("s1".to_owned()),
+            usage: self.usage,
+            final_text: Some("answer".to_owned()),
+            end: self.over.then_some(TurnEnd::Completed),
+            ..TurnOutcome::default()
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ceiling_grace_writes_frames_and_collects_usage_or_completes_without_it() {
+    // Result arrives within the 2 s grace window.
+    let mut turn = Turn::start_with(
+        CeilingGraceParser {
+            grace: SEC * 2,
+            sent_cancel: false,
+            over: false,
+            usage: None,
+            frames: Vec::new(),
+        },
+        Leaves::Stays,
+    );
+    tokio::time::sleep(TURN_MAX + Duration::from_millis(200)).await;
+    assert_eq!(turn.stdin.try_recv().unwrap(), b"cancel\n");
+    turn.line("usage");
+    let ended = turn.ended().await;
+    assert!(ended.after < TURN_MAX + SEC);
+    assert_eq!(ended.said, ["flushed"]);
+    assert_matches!(
+        ended.end,
+        TurnEnded::Finished { ref outcome, .. }
+            if outcome.end == Some(TurnEnd::Completed)
+                && outcome.usage.as_ref().is_some_and(|u| u.input_tokens == 42)
+    );
+
+    // Grace expires without a result: still completes with flushed event, usage absent.
+    let mut turn = Turn::start_with(
+        CeilingGraceParser {
+            grace: SEC * 2,
+            sent_cancel: false,
+            over: false,
+            usage: None,
+            frames: Vec::new(),
+        },
+        Leaves::Stays,
+    );
+    let ended = turn.ended().await;
+    assert_eq!(turn.stdin.try_recv().unwrap(), b"cancel\n");
+    assert_eq!(ended.after, TURN_MAX + SEC * 2);
+    assert_eq!(ended.said, ["flushed"]);
+    assert_matches!(
+        ended.end,
+        TurnEnded::Finished { ref outcome, .. }
+            if outcome.end == Some(TurnEnd::Completed) && outcome.usage.is_none()
+    );
 }

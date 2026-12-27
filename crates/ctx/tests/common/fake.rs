@@ -77,6 +77,10 @@ pub(crate) struct ScriptEngine {
     /// Whether watched turns run the grok ACP drive: watched turns parse
     /// through [`GrokAcpParser`] and the exec keeps stdin open for frames.
     grok_acp: bool,
+    /// Whether watched turns run the opencode ACP drive: watched turns
+    /// parse through [`OpencodeAcpParser`] and the exec keeps stdin open
+    /// for frames.
+    opencode_acp: bool,
     /// Whether the engine reports its context window at runtime through
     /// the parser, so a static-windowed ladder rescales when the parsed
     /// stream reports one. Independent of the app-server drive.
@@ -148,6 +152,7 @@ impl ScriptEngine {
             parser: None,
             app_server: false,
             grok_acp: false,
+            opencode_acp: false,
             runtime_window: false,
             surface: None,
             input_cap: None,
@@ -458,6 +463,16 @@ impl ScriptEngine {
         })
     }
 
+    /// An engine mirroring the opencode ACP drive: watched turns parse
+    /// through [`OpencodeAcpParser`] over ACP-shaped scripts with stdin
+    /// open and runtime-reported window.
+    pub(crate) fn opencode_acp(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            opencode_acp: true,
+            ..Self::base(scripts)
+        })
+    }
+
     pub(crate) fn specs(&self) -> Vec<TurnSpec> {
         self.specs.lock().unwrap().clone()
     }
@@ -493,7 +508,7 @@ impl Engine for ScriptEngine {
             stdin: None,
             // The drive's frames need a writable stdin; the fake CLI
             // never reads it.
-            interactive: self.app_server || self.grok_acp,
+            interactive: self.app_server || self.grok_acp || self.opencode_acp,
             tty: false,
         }
     }
@@ -530,7 +545,7 @@ impl Engine for ScriptEngine {
     fn turn_steer(&self, t: &TurnSpec) -> SteerAdvert {
         // Mirrors the codex shape: the drive's steer channel exists
         // only on watched turns, so unwatched turns advertise nothing.
-        if (self.app_server || self.grok_acp) && !t.watched {
+        if (self.app_server || self.grok_acp || self.opencode_acp) && !t.watched {
             return SteerAdvert::default();
         }
         self.steer_advert
@@ -541,13 +556,19 @@ impl Engine for ScriptEngine {
             Box::new(ctx::engine::codex::CodexAppServerParser::new(t))
         } else if self.grok_acp && t.watched {
             Box::new(ctx::engine::grok::GrokAcpParser::new(t))
+        } else if self.opencode_acp && t.watched && !t.prompt.trim_start().starts_with('/') {
+            Box::new(ctx::engine::opencode::OpencodeAcpParser::new(t))
+        } else if self.opencode_acp {
+            Box::new(ctx::engine::opencode::OpencodeParser::with_baseline(
+                t.usage_baseline.as_ref().and_then(|u| u.cost_usd),
+            ))
         } else {
             self.parser()
         }
     }
 
     fn runtime_window(&self) -> bool {
-        self.app_server || self.runtime_window
+        self.app_server || self.opencode_acp || self.runtime_window
     }
 
     fn tool_surface(&self) -> Option<ToolSurface> {
@@ -1937,7 +1958,17 @@ pub(crate) async fn wait_until(
     sid: &str,
     pred: impl Fn(&[Event]) -> bool,
 ) -> Vec<Event> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    wait_until_within(store, sid, Duration::from_secs(10), pred).await
+}
+
+/// [`wait_until`] with a limit of its own.
+pub(crate) async fn wait_until_within(
+    store: &FsStore,
+    sid: &str,
+    limit: Duration,
+    pred: impl Fn(&[Event]) -> bool,
+) -> Vec<Event> {
+    let deadline = tokio::time::Instant::now() + limit;
     loop {
         let events = decode(&store.events_after(sid, 0).unwrap());
         if pred(&events) {

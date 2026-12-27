@@ -61,22 +61,52 @@ pub(crate) fn cancel(session: &str) -> String {
     frame(None, "session/cancel", Some(json!({"sessionId": session})))
 }
 
-/// The reply answering a `session/request_permission` with its own
-/// `reject_once` option; `None` when the request offers no such option
-/// or the first one carries no `optionId`.
-pub(crate) fn reject_permission(id: &Value, params: Option<&Map<String, Value>>) -> Option<String> {
+/// The reply answering a `session/request_permission` with the first
+/// option matching `kind`; `None` when the request offers no such
+/// option or the first one carries no `optionId`.
+pub(crate) fn select_permission(
+    id: &Value,
+    params: Option<&Map<String, Value>>,
+    kind: &str,
+) -> Option<String> {
     let option_id = params
         .and_then(|p| p.get("options"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find(|option| option.get("kind").and_then(Value::as_str) == Some("reject_once"))
+        .find(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
         .and_then(|option| option.get("optionId"))
         .cloned()?;
     Some(reply(
         id,
         json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
     ))
+}
+
+/// The reply answering a `session/request_permission` with its own
+/// `reject_once` option; `None` when the request offers no such option
+/// or the first one carries no `optionId`.
+pub(crate) fn reject_permission(id: &Value, params: Option<&Map<String, Value>>) -> Option<String> {
+    select_permission(id, params, "reject_once")
+}
+
+/// Per-run cap (1 MiB) on buffered delta text and reasoning chunks so a
+/// multi-million-line flood keeps parser memory bounded while still
+/// streaming every non-final text delta.
+const DELTA_RUN_MAX_BYTES: usize = 1024 * 1024;
+
+/// Appends `data` to `buf` up to [`DELTA_RUN_MAX_BYTES`] on a UTF-8
+/// character boundary.
+fn push_capped(buf: &mut String, data: &str) {
+    let remaining = DELTA_RUN_MAX_BYTES.saturating_sub(buf.len());
+    if remaining == 0 {
+        return;
+    }
+    if data.len() <= remaining {
+        buf.push_str(data);
+    } else {
+        buf.push_str(&data[..data.floor_char_boundary(remaining)]);
+    }
 }
 
 /// The streamed delta runs of one turn: text chunks and thought
@@ -102,7 +132,7 @@ impl DeltaRuns {
         final_text: &mut Option<String>,
     ) -> Vec<Event> {
         let events = self.flush_text(final_text);
-        self.thought.push_str(data);
+        push_capped(&mut self.thought, data);
         events
     }
 
@@ -110,7 +140,7 @@ impl DeltaRuns {
     /// thought run it ends.
     pub(crate) fn push_text(&mut self, data: &str) -> Vec<Event> {
         let mut events = self.flush_thought();
-        self.text.push_str(data);
+        push_capped(&mut self.text, data);
         if !data.is_empty() {
             events.push(Event::AgentText(AgentText {
                 agent_id: String::new(),
@@ -146,6 +176,11 @@ impl DeltaRuns {
             text,
             r#final: Some(true),
         })]
+    }
+
+    /// Whether an unflushed text run is buffered.
+    pub(crate) fn has_text(&self) -> bool {
+        !self.text.is_empty()
     }
 
     /// Flushes both delta runs.

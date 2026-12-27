@@ -44,8 +44,8 @@ use common_events::completions;
 use common_fake::{
     EXIT_FAILED, EXIT_OK, FaultStore, RecordingRunner, ScriptEngine, create_spec, final_line,
     gate_line, input_seq, lines, listing, overload_line, rate_limit_line, root_turns, seq_log,
-    session_line, spawn_spec, text_line, two_engine_spec, usage_line, wait_root_row, wait_state,
-    wait_text, wait_until,
+    session_line, sleep_line, spawn_spec, text_line, two_engine_spec, usage_line, wait_root_row,
+    wait_state, wait_text, wait_until,
 };
 use common_release_state::{KEYED, materialize};
 
@@ -828,6 +828,232 @@ async fn undelivered_input_is_sent_again() {
     run_grok_undelivered_arms().await;
     run_grok_acp_undelivered_arms().await;
     run_opencode_run_undelivered_arms().await;
+    run_opencode_acp_undelivered_arms().await;
+}
+
+fn opencode_acp_done(sid: &str, text: &str) -> String {
+    lines(&[
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":20,"size":1047576,"cost":{{"amount":0.01,"currency":"USD"}}}}}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":15,"outputTokens":5,"totalTokens":20}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ])
+}
+
+fn opencode_acp_eof_undelivered_cases(
+    sid_oc: &'static str,
+) -> Vec<(&'static str, Option<&'static str>, String, bool, bool)> {
+    vec![
+        (
+            "opencode acp eof during init",
+            Some(sid_oc),
+            String::new(),
+            false,
+            true,
+        ),
+        (
+            "opencode acp eof during session/resume",
+            Some(sid_oc),
+            lines(&[r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned()]),
+            false,
+            true,
+        ),
+        (
+            "opencode acp eof during model config",
+            Some(sid_oc),
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+            ]),
+            false,
+            true,
+        ),
+        (
+            "opencode acp eof waiting for marker",
+            Some(sid_oc),
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+            ]),
+            false,
+            true,
+        ),
+        (
+            "opencode acp eof during pre-prompt check",
+            Some(sid_oc),
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+                format!(
+                    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+                ),
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+            ]),
+            false,
+            true,
+        ),
+    ]
+}
+
+fn opencode_acp_undelivered_cases(
+    sid_oc: &'static str,
+) -> Vec<(&'static str, Option<&'static str>, String, bool, bool)> {
+    let mut cases = vec![
+        (
+            "opencode acp spawn failure",
+            Some(sid_oc),
+            opencode_acp_done(sid_oc, "unused"),
+            true,
+            true,
+        ),
+        (
+            "opencode acp dead pre-prompt plugin",
+            Some(sid_oc),
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+                format!(
+                    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+                ),
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+                r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0,\"dead\":\"ended\"}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+                "#drain".to_owned(),
+            ]),
+            false,
+            true,
+        ),
+        (
+            "opencode acp unknown model -32602",
+            Some(sid_oc),
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+                r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params: unknown model","data":{}}}"#.to_owned(),
+                "#drain".to_owned(),
+            ]),
+            false,
+            true,
+        ),
+        (
+            "opencode acp lost session on resume",
+            None,
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid params: session not found: ses_oc_acp_u1","data":{}}}"#.to_owned(),
+                "#drain".to_owned(),
+            ]),
+            false,
+            true,
+        ),
+        (
+            "opencode acp missing plugin marker after 5s",
+            Some(sid_oc),
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+                "#drain".to_owned(),
+            ]),
+            false,
+            true,
+        ),
+        (
+            "opencode acp failure after prompt sends nudge",
+            Some(sid_oc),
+            lines(&[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+                format!(
+                    r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+                ),
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+                r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+                r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32603,"message":"Internal error: boom","data":{"service":"session","errorName":"provider.internal","status":500}}}"#.to_owned(),
+                "#drain".to_owned(),
+            ]),
+            false,
+            false,
+        ),
+    ];
+    cases.extend(opencode_acp_eof_undelivered_cases(sid_oc));
+    cases
+}
+
+async fn run_opencode_acp_undelivered_arms() {
+    let sid_oc = "ses_oc_acp_u1";
+    for (name, expected_session, fail_script, fail_spawn, expect_original) in
+        opencode_acp_undelivered_cases(sid_oc)
+    {
+        let world = World::new();
+        let scripts = vec![
+            opencode_acp_done(sid_oc, "ready"),
+            fail_script,
+            opencode_acp_done(sid_oc, "worked"),
+        ];
+        let engine = ScriptEngine::opencode_acp(&scripts);
+        let daemon = world.daemon(&[&engine]);
+        if fail_spawn {
+            daemon.runner.fail_spawn(2);
+        }
+        let sid = daemon.create(create_spec("set up")).await;
+        world.completed(&sid, 1).await;
+
+        daemon.send(&sid, WORK).await;
+        world.completed(&sid, 2).await;
+
+        let expected_third = if expect_original { WORK } else { NUDGE };
+        assert_eq!(daemon.prompts(), ["set up", WORK, expected_third], "{name}");
+        assert_eq!(
+            daemon.engine.specs()[2].engine_session.as_deref(),
+            expected_session,
+            "{name}"
+        );
+    }
+
+    // Stall during handshake before session/prompt is drained must also resend WORK.
+    let mut world = World::new();
+    world.stall = Duration::from_millis(200);
+    let scripts = vec![
+        opencode_acp_done(sid_oc, "ready"),
+        lines(&[
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+            sleep_line(5_000),
+        ]),
+        opencode_acp_done(sid_oc, "worked"),
+    ];
+    let engine = ScriptEngine::opencode_acp(&scripts);
+    let daemon = world.daemon(&[&engine]);
+    let sid = daemon.create(create_spec("set up")).await;
+    world.completed(&sid, 1).await;
+
+    daemon.send(&sid, WORK).await;
+    world.completed(&sid, 2).await;
+
+    assert_eq!(
+        daemon.prompts(),
+        ["set up", WORK, WORK],
+        "opencode acp stall during handshake"
+    );
+    assert_eq!(
+        daemon.engine.specs()[2].engine_session.as_deref(),
+        Some(sid_oc),
+        "opencode acp stall during handshake"
+    );
 }
 
 #[tokio::test]
@@ -2186,6 +2412,86 @@ async fn restart_after_settle_resumes_each_drive() {
         assert_eq!(
             daemon.engine.specs()[0].engine_session.as_deref(),
             Some("es-1"),
+            "{at}"
+        );
+        let log = seq_log(&world.store, &sid);
+        let mut listed: Vec<u64> = root_turns(&log)
+            .into_iter()
+            .flat_map(|(_, inputs)| inputs.unwrap())
+            .collect();
+        listed.sort_unstable();
+        let inputs: Vec<u64> = log
+            .iter()
+            .filter(|(_, e)| matches!(e, Event::AgentInput(_)))
+            .map(|(seq, _)| *seq)
+            .collect();
+        assert_eq!(listed, inputs, "each input ran in one turn, {at}");
+    }
+    restart_after_settle_opencode_acp().await;
+}
+
+async fn restart_after_settle_opencode_acp() {
+    let usage: fn(&Event) -> bool = |e| matches!(e, Event::Usage(_));
+    let finished: fn(&Event) -> bool = |e| matches!(e, Event::AgentFinished(_));
+    for (at, pick, stored, queued) in [
+        ("opencode acp before the usage", usage, false, true),
+        ("opencode acp after the usage", usage, true, true),
+        ("opencode acp after the finish", finished, true, false),
+    ] {
+        let sid_oc = "ses_oc_restart_1";
+        let world = World::new();
+        let engine = ScriptEngine::opencode_acp(&[lines(&[
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"ready"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{{"type":"text","text":""}}}}}}}}"#
+            ),
+            gate_line("settle"),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"usage_update","used":20,"size":1047576,"cost":{{"amount":0.5,"currency":"USD"}}}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":15,"outputTokens":5,"totalTokens":20}}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+            "#drain".to_owned(),
+        ])]);
+        let daemon = world.daemon(&[&engine]);
+        if stored {
+            world.fault.crash_after(pick);
+        } else {
+            world.fault.crash_before(pick);
+        }
+        let sid = daemon.create(create_spec(WORK)).await;
+        wait_text(&world.store, &sid, "ready").await;
+        if queued {
+            daemon.send(&sid, "then that").await;
+        }
+        daemon.runner.open_gate("settle");
+        world.crashed_under(&daemon, &sid).await;
+        assert_eq!(daemon.spawned(), [WORK], "{at}");
+
+        let engine = ScriptEngine::opencode_acp(&[opencode_acp_done(sid_oc, "resumed")]);
+        let daemon = world.next_daemon(daemon, &[&engine]);
+        assert!(daemon.manager.adopt_session(&sid).await.unwrap());
+        daemon.send(&sid, "and this").await;
+        world.completed(&sid, 1).await;
+        let expected = if queued {
+            "then that\n\nand this"
+        } else {
+            "and this"
+        };
+        assert_eq!(daemon.spawned(), [expected], "{at}");
+        assert_eq!(
+            daemon.engine.specs()[0].engine_session.as_deref(),
+            Some(sid_oc),
             "{at}"
         );
         let log = seq_log(&world.store, &sid);

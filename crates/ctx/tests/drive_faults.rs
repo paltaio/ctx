@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use ctx::engine::{SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
-use ctx::session::ManagerConfig;
+use ctx::session::{ManagerConfig, PendingResolution};
 use ctx::store::Store;
 use ctx::wire::{
     AgentStatus, ContextBudget, ContextBudgetPolicy, Delivery, EngineDeathPolicy, Event, Policies,
     SessionState, TaskPhase,
 };
+use serde_json::{Value, json};
 
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
@@ -83,6 +84,84 @@ fn grok_acp_engine(scripts: &[String]) -> Arc<ScriptEngine> {
         main: Some(SteerClass::Injected),
         native: None,
     })
+}
+
+fn opencode_acp_engine(scripts: &[String]) -> Arc<ScriptEngine> {
+    ScriptEngine::opencode_acp(scripts).with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    })
+}
+
+fn opencode_acp_handshake(sid: &str) -> Vec<String> {
+    vec![
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        "#await session/new 2".to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+        ),
+        "#await session/set_config_option 3".to_owned(),
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+        "#await session/prompt 5".to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        "#await session/prompt 6".to_owned(),
+    ]
+}
+
+fn opencode_acp_resume_handshake(sid: &str) -> Vec<String> {
+    vec![
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        "#await session/resume 2".to_owned(),
+        r#"{"jsonrpc":"2.0","id":2,"result":{"configOptions":[]}}"#.to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+        ),
+        "#await session/set_config_option 3".to_owned(),
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+        "#await session/prompt 5".to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        "#await session/prompt 6".to_owned(),
+    ]
+}
+
+fn opencode_acp_text(sid: &str, text: &str) -> String {
+    opencode_acp_msg(sid, "m1", text)
+}
+
+fn opencode_acp_msg(sid: &str, msg_id: &str, text: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"{msg_id}","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+    )
+}
+
+/// Emits one message chunk and starts the next message id so the first
+/// message flushes as a persisted final `AgentText` for `wait_text`.
+fn opencode_acp_visible(sid: &str, text: &str) -> [String; 2] {
+    [
+        opencode_acp_msg(sid, "m1", text),
+        opencode_acp_msg(sid, "m2", ""),
+    ]
+}
+
+fn opencode_acp_usage(sid: &str, used: u64, cost: f64) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":{used},"size":1047576,"cost":{{"amount":{cost},"currency":"USD"}}}}}}}}"#
+    )
+}
+
+fn opencode_acp_settle_tail(probe_id: u64, query_id: u64, dropped: u64) -> Vec<String> {
+    vec![
+        format!("#await _session/steering {probe_id}"),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{probe_id},"result":{{"outcome":"promptRequired","reason":"noRunningTurn"}}}}"#
+        ),
+        format!("#await session/prompt {query_id}"),
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{query_id},"error":{{"code":-32603,"message":"Internal error: {{\"queued\":0,\"owed\":0,\"dropped\":{dropped}}}","data":{{"service":"command","errorName":"CommandExecutionError"}}}}}}"#
+        ),
+        "#drain".to_owned(),
+    ]
 }
 
 const GROK_SID: &str = "01a2ab20-0000-7000-8000-000000000001";
@@ -232,6 +311,60 @@ async fn acp_eof_mid_prompt_is_a_death() {
     }
 
     grok_acp_eof_mid_prompt_is_a_death().await;
+    opencode_acp_eof_mid_prompt_is_a_death().await;
+}
+
+async fn opencode_acp_eof_mid_prompt_is_a_death() {
+    let sid = "ses_oc_eof_1";
+    let cases = [
+        (
+            "eof mid handshake",
+            vec![
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+                "#exit 0".to_owned(),
+            ],
+        ),
+        ("eof mid prompt", {
+            let mut s = opencode_acp_handshake(sid);
+            s.push(opencode_acp_text(sid, "partial answer"));
+            s.push("#exit 0".to_owned());
+            s
+        }),
+        ("eof mid background wait", {
+            let mut s = opencode_acp_handshake(sid);
+            s.push(format!(
+                    r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid_eof","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#
+                ));
+            s.push(opencode_acp_text(sid, "waiting on kid"));
+            s.push("#exit 0".to_owned());
+            s
+        }),
+        ("eof mid settle", {
+            let mut s = opencode_acp_handshake(sid);
+            s.push(opencode_acp_text(sid, "answered before settle eof"));
+            s.push(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#.to_owned());
+            s.push("#await _session/steering 100".to_owned());
+            s.push("#exit 0".to_owned());
+            s
+        }),
+    ];
+    for (name, script) in cases {
+        let rig = rig_for(opencode_acp_engine(&[lines(&script)]));
+        let mut spec = create_spec("work");
+        spec.policies = Some(no_retry_policies(60));
+        let session_id = rig.manager.create_session(spec).await.unwrap();
+        let events = wait_state(&rig.store, &session_id, SessionState::Failed).await;
+        assert!(
+            events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+            "opencode acp {name}: expected EngineDied, got {events:#?}"
+        );
+        assert!(
+            !events.iter().any(
+                |e| matches!(e, Event::AgentFinished(f) if f.status == AgentStatus::Completed)
+            ),
+            "opencode acp {name}: EOF mid-turn must never complete: {events:#?}"
+        );
+    }
 }
 
 async fn grok_acp_eof_mid_prompt_is_a_death() {
@@ -812,6 +945,105 @@ async fn opencode_run_background_work_and_ceiling() {
     assert_gone(&procs).await;
 }
 
+async fn opencode_acp_background_work_and_ceiling() {
+    let sid = "ses_oc_bg_1";
+
+    // 1. Background child waits and wakes in the same prompt, settling once.
+    let mut child_wake = opencode_acp_handshake(sid);
+    child_wake.extend([
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid_bg","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"created"}}}}"#
+        ),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid_bg","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#
+        ),
+        opencode_acp_msg(sid, "m1", "waiting"),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid_bg","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"completed"}}}}"#
+        ),
+        opencode_acp_msg(sid, "m2", "child finished"),
+        opencode_acp_usage(sid, 1200, 0.03),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":900,"outputTokens":50,"cachedReadTokens":100,"totalTokens":1050}}}"#.to_owned(),
+    ]);
+    child_wake.extend(opencode_acp_settle_tail(100, 101, 0));
+    let rig = rig_for(opencode_acp_engine(&[lines(&child_wake)]));
+    let session_id = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let events = wait_completed_within(&rig, &session_id, Duration::from_secs(20)).await;
+    assert_eq!(
+        events.iter().find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.as_str()),
+            _ => None,
+        }),
+        Some("child finished")
+    );
+    assert_eq!(root_usage(&events), vec![(1000, Some(100), 50)]);
+
+    // 2. Endless shell dropped by plugin (dropped: 1) stops stubborn tree and logs count.
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let mut dropped = opencode_acp_handshake(sid);
+    dropped.extend([
+        format!("#child {} ignore-term hold", pids.display()),
+        sleep_line(500),
+        opencode_acp_text(sid, "server started"),
+        opencode_acp_usage(sid, 500, 0.01),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":400,"outputTokens":20,"totalTokens":420}}}"#.to_owned(),
+    ]);
+    dropped.extend(opencode_acp_settle_tail(100, 101, 1));
+    let rig = rig_for(opencode_acp_engine(&[lines(&dropped)]));
+    let session_id = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let procs = listed(&pids, 1).await;
+    let events = wait_completed_within(&rig, &session_id, Duration::from_secs(20)).await;
+    assert!(
+        infos(&events)
+            .iter()
+            .any(|msg| msg.contains("commands stopped with it: 1")),
+        "expected dropped command info log: {:?}",
+        infos(&events)
+    );
+    assert_gone(&procs).await;
+
+    // 3. Turn ceiling while answer_waiting() writes session/cancel, captures usage in 2 s grace,
+    //    keeps completed outcome, and tears down the stubborn process tree.
+    let dir2 = tempfile::tempdir().unwrap();
+    let pids2 = dir2.path().join("pids");
+    let mut ceiling = opencode_acp_handshake(sid);
+    ceiling.extend([
+        format!("#child {} ignore-term hold", pids2.display()),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid_ceil","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#
+        ),
+        opencode_acp_text(sid, "parent answer"),
+        "#await session/cancel".to_owned(),
+        opencode_acp_usage(sid, 1100, 0.04),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"cancelled","usage":{"inputTokens":800,"outputTokens":50,"cachedReadTokens":200,"totalTokens":1050}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]);
+    let rig = rig_for(opencode_acp_engine(&[lines(&ceiling)]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(1));
+    let session_id = rig.manager.create_session(spec).await.unwrap();
+    let procs2 = listed(&pids2, 1).await;
+    let events = wait_completed_within(&rig, &session_id, Duration::from_secs(20)).await;
+    assert_eq!(
+        events.iter().find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.as_str()),
+            _ => None,
+        }),
+        Some("parent answer")
+    );
+    assert_eq!(root_usage(&events), vec![(1000, Some(200), 50)]);
+    assert_gone(&procs2).await;
+}
+
 #[tokio::test]
 async fn background_work_follows_the_table() {
     tokio::join!(
@@ -823,6 +1055,7 @@ async fn background_work_follows_the_table() {
             grok_acp_background_child_waits_and_wakes().await;
             grok_acp_timeout_and_mixed_commands_and_ceiling().await;
             opencode_run_background_work_and_ceiling().await;
+            opencode_acp_background_work_and_ceiling().await;
         },
         async {
             claude_background_agent_waits_and_wakes().await;
@@ -1360,6 +1593,111 @@ async fn interrupt_settles_once_per_drive() {
     interrupt_grok_exec_scenarios().await;
     interrupt_grok_acp_scenarios().await;
     interrupt_opencode_run_scenarios().await;
+    interrupt_opencode_acp_scenarios().await;
+}
+
+fn opencode_acp_interrupt_script(sid: &str, name: &str, pids: &std::path::Path) -> Vec<String> {
+    let mut s = opencode_acp_handshake(sid);
+    s.push(format!("#pid {}", pids.display()));
+    match name {
+        "during tool" => {
+            s.push(format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","name":"shell","status":"pending","rawInput":{{}}}}}}}}"#
+            ));
+            s.push(format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress","rawInput":{{"command":"sleep 60"}}}}}}}}"#
+            ));
+            s.extend(opencode_acp_visible(sid, "running tool"));
+        }
+        "during answer" => s.extend(opencode_acp_visible(sid, "answering")),
+        "during wait" => {
+            s.push(format!(
+                r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid_i","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#
+            ));
+            s.extend(opencode_acp_visible(sid, "waiting for kid"));
+        }
+        "during wake" => {
+            s.push(format!(
+                r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid_i","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"completed"}}}}"#
+            ));
+            s.extend(opencode_acp_visible(sid, "waking after kid"));
+        }
+        "during settle" => {
+            s.push(opencode_acp_text(sid, "settling now"));
+            s.push(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#.to_owned());
+            s.push("#await _session/steering 100".to_owned());
+            s.push(r#"{"jsonrpc":"2.0","id":100,"error":{"code":-32602,"message":"Invalid params: busy"}}"#.to_owned());
+        }
+        "steer race" => {
+            s.extend(opencode_acp_visible(sid, "ready for steer"));
+            s.push("#await _session/steering 100".to_owned());
+            s.push(r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned());
+        }
+        _ => unreachable!(),
+    }
+    s.push("#drain".to_owned());
+    s
+}
+
+async fn interrupt_opencode_acp_scenarios() {
+    let sid = "ses_oc_int_1";
+    let scenarios: [(&str, &str, bool); 6] = [
+        ("during tool", "running tool", false),
+        ("during answer", "answering", false),
+        ("during wait", "waiting for kid", false),
+        ("during wake", "waking after kid", false),
+        ("during settle", "settling now", false),
+        ("steer race", "ready for steer", true),
+    ];
+    for (name, marker, send_steer) in scenarios {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        let s = opencode_acp_interrupt_script(sid, name, &pids);
+        let scripts = if send_steer {
+            let mut t2 = opencode_acp_resume_handshake(sid);
+            t2.push(opencode_acp_text(sid, "handled racing steer"));
+            t2.push(opencode_acp_usage(sid, 40, 0.02));
+            t2.push(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":30,"outputTokens":10,"totalTokens":40}}}"#.to_owned());
+            t2.extend(opencode_acp_settle_tail(100, 101, 0));
+            vec![lines(&s), lines(&t2)]
+        } else {
+            vec![lines(&s)]
+        };
+        let rig = rig_for(opencode_acp_engine(&scripts));
+        let session_id = rig
+            .manager
+            .create_session(create_spec("work"))
+            .await
+            .unwrap();
+        let procs = listed(&pids, 1).await;
+        wait_text(&rig.store, &session_id, marker).await;
+        if send_steer {
+            let ok = rig
+                .manager
+                .steer(&session_id, None, "racing steer", false)
+                .await
+                .unwrap();
+            assert_eq!(ok.delivery, Delivery::Injected);
+        }
+        rig.manager.interrupt(&session_id, None).await.unwrap();
+        let expected = if send_steer {
+            SessionState::Completed
+        } else {
+            SessionState::WaitingInput
+        };
+        let events = wait_state(&rig.store, &session_id, expected).await;
+        let interrupted_count = events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnInterrupted(i) if i.agent_id == "a1"))
+            .count();
+        assert_eq!(interrupted_count, 1, "opencode acp {name}: {events:#?}");
+        if send_steer {
+            let specs = rig.engine.specs();
+            assert_eq!(specs.len(), 2, "opencode acp {name}: steer must requeue");
+            assert_eq!(specs[1].prompt, "racing steer");
+        }
+        assert_gone(&procs).await;
+    }
 }
 
 async fn steer_into_background_wait_uses_turn_start() {
@@ -1815,6 +2153,178 @@ async fn late_steer_is_delivered_once() {
     grok_acp_steer_into_wait_and_race_delivers_once().await;
     grok_acp_second_steer_during_fallback_delivers_once().await;
     grok_acp_uninjected_inflight_steer_before_crash_requeues_once().await;
+    opencode_acp_steer_and_flush_delivers_once().await;
+    opencode_acp_rejected_and_crash_steer_requeues_once().await;
+}
+
+async fn opencode_acp_steer_and_flush_delivers_once() {
+    let sid = "ses_oc_steer_1";
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = dir.path().join("stdin.jsonl");
+    let mut s1 = vec![format!("#record {}", recorded.display())];
+    s1.extend(opencode_acp_handshake(sid));
+    s1.extend(opencode_acp_visible(sid, "working"));
+    s1.extend([
+        "#await _session/steering 100".to_owned(),
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"injected"}}"#.to_owned(),
+        opencode_acp_usage(sid, 100, 0.01),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":80,"outputTokens":20,"totalTokens":100}}}"#.to_owned(),
+        "#await _session/steering 101".to_owned(),
+        r#"{"jsonrpc":"2.0","id":101,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+        "#await session/prompt 102".to_owned(),
+        r#"{"jsonrpc":"2.0","id":102,"error":{"code":-32603,"message":"Internal error: {\"queued\":1,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        "#await session/prompt 103".to_owned(),
+        opencode_acp_text(sid, "flushed answer"),
+        opencode_acp_usage(sid, 140, 0.02),
+        r#"{"jsonrpc":"2.0","id":103,"result":{"stopReason":"end_turn","usage":{"inputTokens":30,"outputTokens":10,"totalTokens":40}}}"#.to_owned(),
+    ]);
+    s1.extend(opencode_acp_settle_tail(104, 105, 0));
+
+    let rig = rig_for(opencode_acp_engine(&[lines(&s1)]));
+    let session_id = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &session_id, "working").await;
+    let ok = rig
+        .manager
+        .steer(&session_id, None, "/compact check this", false)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Injected);
+    let events = wait_state(&rig.store, &session_id, SessionState::Completed).await;
+    assert_eq!(
+        rig.engine.specs().len(),
+        1,
+        "injected steer flushed in-turn must never requeue"
+    );
+    assert_eq!(root_usage(&events), vec![(110, None, 30)]);
+    let frames = std::fs::read_to_string(&recorded).unwrap();
+    assert!(
+        frames.contains(r#""text":"/compact check this""#),
+        "slash steer must be sent verbatim: {frames}"
+    );
+    assert!(
+        frames.contains(r#""prompt":[]"#),
+        "queued steer must trigger an empty flush prompt: {frames}"
+    );
+
+    // Late _session/steering reply arriving after session/prompt (id 6) and
+    // busy probe (id 101): settle must wait for id 100 before querying hold,
+    // flush in-turn, and never requeue the already-persisted steer.
+    let sid_late = "ses_oc_steer_late";
+    let mut s_late = opencode_acp_handshake(sid_late);
+    s_late.extend(opencode_acp_visible(sid_late, "finishing with late steer"));
+    s_late.extend([
+        "#await _session/steering 100".to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":60,"outputTokens":10,"totalTokens":70}}}"#.to_owned(),
+        "#await _session/steering 101".to_owned(),
+        r#"{"jsonrpc":"2.0","id":101,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"injected"}}"#.to_owned(),
+        "#await session/prompt 102".to_owned(),
+        r#"{"jsonrpc":"2.0","id":102,"error":{"code":-32603,"message":"Internal error: {\"queued\":1,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        "#await session/prompt 103".to_owned(),
+        opencode_acp_text(sid_late, "flushed late steer"),
+        r#"{"jsonrpc":"2.0","id":103,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":5,"totalTokens":25}}}"#.to_owned(),
+    ]);
+    s_late.extend(opencode_acp_settle_tail(104, 105, 0));
+
+    let rig_late = rig_for(opencode_acp_engine(&[lines(&s_late)]));
+    let session_late = rig_late
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig_late.store, &session_late, "finishing with late steer").await;
+    let ok_late = rig_late
+        .manager
+        .steer(&session_late, None, "late steer once", false)
+        .await
+        .unwrap();
+    assert_eq!(ok_late.delivery, Delivery::Injected);
+    wait_state(&rig_late.store, &session_late, SessionState::Completed).await;
+    assert_eq!(
+        rig_late.engine.specs().len(),
+        1,
+        "late-confirmed steer must flush in-turn and never requeue"
+    );
+}
+
+async fn opencode_acp_rejected_and_crash_steer_requeues_once() {
+    let sid = "ses_oc_steer_2";
+    let mut r1 = opencode_acp_handshake(sid);
+    r1.extend(opencode_acp_visible(sid, "finishing"));
+    r1.extend([
+        "#await _session/steering 100".to_owned(),
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#.to_owned(),
+    ]);
+    r1.extend(opencode_acp_settle_tail(101, 102, 0));
+    let mut r2 = opencode_acp_resume_handshake(sid);
+    r2.extend([
+        opencode_acp_text(sid, "handled rejected steer"),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#.to_owned(),
+    ]);
+    r2.extend(opencode_acp_settle_tail(100, 101, 0));
+    let rig = rig_for(opencode_acp_engine(&[lines(&r1), lines(&r2)]));
+    let session_id = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &session_id, "finishing").await;
+    let ok = rig
+        .manager
+        .steer(&session_id, None, "requeue me once", false)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Injected);
+    wait_state(&rig.store, &session_id, SessionState::Completed).await;
+    let prompts: Vec<String> = rig.engine.specs().into_iter().map(|s| s.prompt).collect();
+    assert_eq!(prompts, ["work", "requeue me once"]);
+
+    let mut c1 = opencode_acp_handshake(sid);
+    c1.extend(opencode_acp_visible(sid, "inflight before crash"));
+    c1.extend([
+        "#await _session/steering 100".to_owned(),
+        "#exit 1".to_owned(),
+    ]);
+    let mut c2 = opencode_acp_resume_handshake(sid);
+    c2.extend([
+        opencode_acp_text(sid, "recovered"),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#.to_owned(),
+    ]);
+    c2.extend(opencode_acp_settle_tail(100, 101, 0));
+    let mut c3 = opencode_acp_resume_handshake(sid);
+    c3.extend([
+        opencode_acp_text(sid, "handled crash steer"),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#.to_owned(),
+    ]);
+    c3.extend(opencode_acp_settle_tail(100, 101, 0));
+    let rig = rig_for(opencode_acp_engine(&[lines(&c1), lines(&c2), lines(&c3)]));
+    let session_id = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &session_id, "inflight before crash").await;
+    let ok = rig
+        .manager
+        .steer(&session_id, None, "must survive crash", false)
+        .await
+        .unwrap();
+    assert_eq!(ok.delivery, Delivery::Injected);
+    wait_state(&rig.store, &session_id, SessionState::Completed).await;
+    let prompts: Vec<String> = rig.engine.specs().into_iter().map(|s| s.prompt).collect();
+    assert_eq!(
+        prompts
+            .iter()
+            .filter(|p| p.contains("must survive crash"))
+            .count(),
+        1,
+        "unconfirmed steer before crash must requeue once: {prompts:?}"
+    );
 }
 
 async fn steer_unconfirmed_before_backstop_cancel_requeues_once() {
@@ -1930,4 +2440,189 @@ async fn steer_unconfirmed_before_operator_interrupt_requeues_once() {
 async fn steer_unconfirmed_before_cancel_requeues_once() {
     steer_unconfirmed_before_backstop_cancel_requeues_once().await;
     steer_unconfirmed_before_operator_interrupt_requeues_once().await;
+}
+
+fn opencode_acp_question_transcript(sid: &str) -> String {
+    let req0 = json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "sessionId": sid,
+            "toolCallId": "call_q0",
+            "message": "Questions",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q0": {
+                        "type": "string",
+                        "title": "Pick",
+                        "description": "Pick?",
+                        "oneOf": [
+                            {"const": "opt_a", "title": "A", "description": "a"},
+                            {"const": "opt_b", "title": "B", "description": "b"}
+                        ]
+                    },
+                    "q0_custom": {
+                        "type": "string",
+                        "title": "Pick (other)",
+                        "description": "Type your own answer"
+                    },
+                    "q1": {
+                        "type": "array",
+                        "title": "Tags",
+                        "description": "Tags?",
+                        "items": {
+                            "anyOf": [
+                                {"const": "tag_a", "title": "Alpha"},
+                                {"const": "tag_b", "title": "Beta"}
+                            ]
+                        }
+                    },
+                    "q1_custom": {
+                        "type": "string",
+                        "title": "Tags (other)",
+                        "description": "Other tag"
+                    },
+                    "q2": {
+                        "type": "string",
+                        "title": "Reason",
+                        "description": "Why?"
+                    }
+                },
+                "required": []
+            }
+        }
+    });
+    let req1 = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "sessionId": sid,
+            "toolCallId": "call_q1",
+            "message": "Followup",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "q0": {
+                        "type": "string",
+                        "title": "Note",
+                        "description": "One line?"
+                    }
+                },
+                "required": []
+            }
+        }
+    });
+    format!(
+        "{}\n",
+        [
+            json!({"d": "<", "m": req0}).to_string(),
+            json!({"d": ">", "m": {"id": 0}}).to_string(),
+            json!({"d": "<", "m": req1}).to_string(),
+            json!({"d": ">", "m": {"id": 1}}).to_string(),
+        ]
+        .join("\n")
+    )
+}
+
+#[tokio::test]
+async fn opencode_acp_questions_round_trip_through_harness() {
+    let dir = tempfile::tempdir().unwrap();
+    let seen_path = dir.path().join("seen-stdin.jsonl");
+    let transcript_path = dir.path().join("questions-transcript.jsonl");
+    let sid = "ses_oc_q_e2e";
+    fs::write(&transcript_path, opencode_acp_question_transcript(sid)).unwrap();
+
+    let mut script = vec![format!("#record {}", seen_path.display())];
+    script.extend(opencode_acp_handshake(sid));
+    script.push(format!("#transcript {}", transcript_path.display()));
+    script.push(opencode_acp_text(sid, "questions done"));
+    script.push(
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":4,"totalTokens":24}}}"#
+            .to_owned(),
+    );
+    script.extend(opencode_acp_settle_tail(100, 101, 0));
+
+    let rig = rig_for(opencode_acp_engine(&[lines(&script)]));
+    let session_id = rig
+        .manager
+        .create_session(create_spec("ask me"))
+        .await
+        .unwrap();
+
+    let events = wait_until(&rig.store, &session_id, |ev| {
+        ev.iter().any(|e| matches!(e, Event::QuestionAsked(_)))
+    })
+    .await;
+    let first_q = events
+        .iter()
+        .find_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q.question_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let res = rig
+        .harness
+        .answer_question(
+            &first_q,
+            json!({
+                "q0": {"other": "custom pick"},
+                "q1": {"selected": ["Alpha", "Beta"], "other": "Gamma"},
+                "q2": {"text": "because"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res, PendingResolution::Blocking);
+
+    let events = wait_until(&rig.store, &session_id, |ev| {
+        ev.iter()
+            .filter(|e| matches!(e, Event::QuestionAsked(_)))
+            .count()
+            >= 2
+    })
+    .await;
+    let second_q = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::QuestionAsked(q) => Some(q.question_id.clone()),
+            _ => None,
+        })
+        .nth(1)
+        .unwrap();
+    let res = rig
+        .harness
+        .answer_question(&second_q, json!("shorthand reply"))
+        .await
+        .unwrap();
+    assert_eq!(res, PendingResolution::Blocking);
+
+    let _ = wait_completed_within(&rig, &session_id, Duration::from_secs(10)).await;
+
+    let seen: Vec<Value> = fs::read_to_string(&seen_path)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let reply0 = seen
+        .iter()
+        .find(|v| v.get("id") == Some(&json!(0)) && v.get("result").is_some())
+        .expect("missing reply for elicitation id 0");
+    assert_eq!(reply0["result"]["action"], "accept");
+    assert!(reply0["result"]["content"].get("q0").is_none());
+    assert_eq!(reply0["result"]["content"]["q0_custom"], "custom pick");
+    assert_eq!(reply0["result"]["content"]["q1"], json!(["tag_a", "tag_b"]));
+    assert_eq!(reply0["result"]["content"]["q1_custom"], "Gamma");
+    assert_eq!(reply0["result"]["content"]["q2"], "because");
+
+    let reply1 = seen
+        .iter()
+        .find(|v| v.get("id") == Some(&json!(1)) && v.get("result").is_some())
+        .expect("missing reply for elicitation id 1");
+    assert_eq!(reply1["result"]["action"], "accept");
+    assert_eq!(reply1["result"]["content"]["q0"], "shorthand reply");
 }

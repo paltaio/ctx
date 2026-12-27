@@ -334,3 +334,87 @@ async fn a_switch_away_and_back_keeps_each_engines_baseline() {
     ]);
     wait_baselines(&rig.store, &sid, &expected).await;
 }
+
+#[tokio::test]
+async fn opencode_cost_diffs_across_acp_failed_and_run_turns_in_session() {
+    let sid_oc = "ses_cost_e2e";
+    let acp_ok = |total_cost: f64, text: &str| {
+        lines(&[
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+            format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"usage_update","used":100,"size":1047576,"cost":{{"amount":{total_cost},"currency":"USD"}}}}}}}}"#
+            ),
+            r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":80,"outputTokens":20,"totalTokens":100}}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+            r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+            "#drain".to_owned(),
+        ])
+    };
+    let acp_fail = lines(&[
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":2,"result":{"configOptions":[]}}"#.to_owned(),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid_oc}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32603,"message":"Internal error: transient 500","data":{"service":"session","errorName":"provider.internal","status":500}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]);
+    let run_turn = lines(&[
+        format!(
+            r#"{{"type":"step_start","timestamp":1,"sessionID":"{sid_oc}","part":{{"id":"p1","type":"step-start"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"text","timestamp":2,"sessionID":"{sid_oc}","part":{{"id":"p2","type":"text","text":"compacted"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"step_finish","timestamp":3,"sessionID":"{sid_oc}","part":{{"id":"p3","type":"step-finish","reason":"stop","cost":0.03,"tokens":{{"input":10,"output":2,"reasoning":0,"cache":{{"read":0,"write":0}}}}}}}}"#
+        ),
+    ]);
+
+    let engine = ScriptEngine::opencode_acp(&[
+        acp_ok(0.05, "t1"),
+        acp_ok(0.12, "t2"),
+        acp_fail,
+        acp_ok(0.17, "t3"),
+        run_turn,
+        acp_ok(0.26, "t5"),
+    ]);
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig.manager.create_session(create_spec("t1")).await.unwrap();
+    wait_until(&rig.store, &sid, |events| completions(events) == 1).await;
+
+    let mut events = Vec::new();
+    for (n, prompt) in [(2, "t2"), (3, "t3"), (4, "/compact"), (5, "t5")] {
+        rig.manager
+            .send(&sid, None, prompt, None, None, None, true, false)
+            .await
+            .unwrap();
+        events = wait_until(&rig.store, &sid, |events| completions(events) == n).await;
+    }
+
+    let costs: Vec<f64> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Usage(u) => u.cost_usd,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(costs.len(), 5, "expected 5 settled usage events: {costs:?}");
+    for (got, expected) in costs.iter().zip([0.05, 0.07, 0.05, 0.03, 0.06]) {
+        assert!(
+            (got - expected).abs() < 1e-9,
+            "got {got}, expected {expected} in {costs:?}"
+        );
+    }
+}

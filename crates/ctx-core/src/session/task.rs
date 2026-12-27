@@ -3003,6 +3003,94 @@ async fn run_turn(job: TurnJob) {
         }
     };
     let answered = parser.answer_waiting();
+    if matches!(stop, Stop::Ceiling)
+        && answered
+        && let Some((grace, events)) = parser.on_ceiling()
+    {
+        if !events.is_empty() {
+            raw = match forward_events(&agent, turn, events, raw, parser.as_mut(), &mut feed, &tx)
+                .await
+            {
+                Ok(raw) => raw,
+                Err(bail) => {
+                    process.terminate().await;
+                    if let Some(detail) = bail {
+                        let unconfirmed = parser.unconfirmed_steers();
+                        refuse_unconfirmed(&unconfirmed, &mut handed_injects, &tx, &agent, turn)
+                            .await;
+                        let outcome = parser.finish();
+                        let end = TurnEnded::RawLog { outcome, detail };
+                        report_end(&mut ctl, &tx, &agent, turn, end).await;
+                    }
+                    return;
+                }
+            };
+        }
+        let grace_until = Instant::now().checked_add(grace);
+        let grace_cut = Cut {
+            token: &token,
+            ceiling: grace_until,
+        };
+        let _ = write_frames(process.as_mut(), parser.as_mut(), grace_cut).await;
+        if token.is_cancelled() {
+            end_cancelled(
+                parser,
+                &mut handed_injects,
+                process.as_mut(),
+                &mut ctl,
+                &tx,
+                &agent,
+                turn,
+            )
+            .await;
+            return;
+        }
+        while !parser.turn_over() {
+            let line = tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    end_cancelled(
+                        parser,
+                        &mut handed_injects,
+                        process.as_mut(),
+                        &mut ctl,
+                        &tx,
+                        &agent,
+                        turn,
+                    )
+                    .await;
+                    return;
+                }
+                _ = reach(grace_until) => break,
+                next = process.next_line() => match next {
+                    Ok(Some(line)) => line,
+                    Ok(None) | Err(_) => break,
+                },
+            };
+            let forwarded = match feed_output(line, raw, parser.as_mut()).await {
+                Ok((raw, events)) => {
+                    forward_events(&agent, turn, events, raw, parser.as_mut(), &mut feed, &tx).await
+                }
+                Err(bail) => Err(bail),
+            };
+            raw = match forwarded {
+                Ok(raw) => raw,
+                Err(bail) => {
+                    process.terminate().await;
+                    if let Some(detail) = bail {
+                        let unconfirmed = parser.unconfirmed_steers();
+                        refuse_unconfirmed(&unconfirmed, &mut handed_injects, &tx, &agent, turn)
+                            .await;
+                        let outcome = parser.finish();
+                        let end = TurnEnded::RawLog { outcome, detail };
+                        report_end(&mut ctl, &tx, &agent, turn, end).await;
+                    }
+                    return;
+                }
+            };
+            let _ = write_frames(process.as_mut(), parser.as_mut(), grace_cut).await;
+        }
+    }
     let exit = if matches!(stop, Stop::Eof)
         || (matches!(stop, Stop::Over) && !parser.terminate_on_over())
     {

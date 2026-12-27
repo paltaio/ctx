@@ -7,17 +7,20 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use ctx::config::EngineSettingsConfig;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, ForkPrefix, LoginCtx, LoginInputs,
-    LoginSink, ProfileAuth, SteerAdvert, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    LoginSink, NativeEnd, NativeOp, ProfileAuth, SteerAdvert, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::wire::Event;
-use ctx_adapters::opencode::{OpencodeEngine, OpencodeParser, OpencodeSettings};
-use serde_json::Value;
+use ctx_adapters::grok::GrokAcpParser;
+use ctx_adapters::opencode::{OpencodeAcpParser, OpencodeEngine, OpencodeParser, OpencodeSettings};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -641,7 +644,12 @@ fn session_files_materialize_the_turn_plugin_and_optional_prologue() {
     assert_eq!(index.name, "ctx-turn/index.js");
     assert!(index.content.contains("opencode_worktree_remove"));
     assert!(index.content.contains("backgroundTimeoutMs"));
-    assert!(index.content.contains("dropped: state.dropped.size"));
+    assert!(
+        index
+            .content
+            .contains("for (const s of sessions.values()) dropped += s.dropped.size")
+    );
+    assert!(index.content.contains("state.done"));
     assert_eq!(prologue.name, "prologue.md");
     assert_eq!(prologue.content, "harness instructions\nwith lines");
 
@@ -663,9 +671,9 @@ fn session_files_materialize_the_turn_plugin_and_optional_prologue() {
 }
 
 #[test]
-fn window_and_cap_surfaces_attest_none() {
+fn window_and_cap_surfaces_attest_runtime_window() {
     let engine = OpencodeEngine::new();
-    assert!(!engine.runtime_window());
+    assert!(engine.runtime_window());
     assert_eq!(engine.context_window(MODEL), None);
     assert_eq!(engine.input_cap(), None);
     assert_eq!(engine.shell_ceiling_s(120), None);
@@ -677,10 +685,31 @@ fn the_adapter_declares_cost_reporting() {
 }
 
 #[test]
-fn the_advert_carries_no_steer_channel_on_either_kind() {
+fn the_advert_exposes_injected_steer_on_watched_acp_turns_only() {
     let engine = OpencodeEngine::new();
-    assert_eq!(engine.steer_advert(), SteerAdvert::default());
+    let expected = SteerAdvert {
+        main: Some(ctx::engine::SteerClass::Injected),
+        native: None,
+    };
+    assert_eq!(engine.steer_advert(), expected);
     assert_eq!(engine.turn_steer(&spec(None)), SteerAdvert::default());
+    let watched = TurnSpec {
+        watched: true,
+        ..spec(None)
+    };
+    assert_eq!(engine.turn_steer(&watched), expected);
+    let slash = TurnSpec {
+        watched: true,
+        prompt: "  /compact".to_owned(),
+        ..spec(None)
+    };
+    assert_eq!(engine.turn_steer(&slash), SteerAdvert::default());
+    let oversized = TurnSpec {
+        watched: true,
+        prompt: "a".repeat(4 * 1024 * 1024 + 1),
+        ..spec(None)
+    };
+    assert_eq!(engine.turn_steer(&oversized), SteerAdvert::default());
 }
 
 #[test]
@@ -1709,4 +1738,1809 @@ async fn health_reports_unsupported() {
         panic!("health is not routed yet");
     };
     assert_eq!(op, "health");
+}
+
+fn watched_spec(engine_session: Option<&str>) -> TurnSpec {
+    TurnSpec {
+        watched: true,
+        ..spec(engine_session)
+    }
+}
+
+fn opencode_env_val<'a>(env: &'a [(String, String)], key: &str) -> &'a str {
+    env.iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap()
+}
+
+#[test]
+fn acp_demotion_predicate_controls_argv_config_parser_and_steer_advert() {
+    let engine = OpencodeEngine::new();
+    let watched = watched_spec(None);
+    let ExecSpec::Sandbox {
+        argv,
+        env,
+        stdin,
+        interactive,
+        ..
+    } = engine.turn_command(&watched)
+    else {
+        panic!("expected sandbox exec");
+    };
+    assert_eq!(argv, ["/ctx/engine-bin/opencode/opencode", "acp"]);
+    assert!(interactive);
+    let init: Value = serde_json::from_str(stdin.as_deref().unwrap().trim()).unwrap();
+    assert_eq!(init["method"], "initialize");
+    assert_eq!(init["params"]["protocolVersion"], 1);
+    assert_eq!(
+        init["params"]["clientCapabilities"]["elicitation"]["form"],
+        json!({})
+    );
+    assert_eq!(
+        init["params"]["clientCapabilities"]["session"]["compaction"],
+        json!({})
+    );
+    assert_eq!(
+        init["params"]["clientCapabilities"]["_meta"]["opencode/child-session-updates"],
+        true
+    );
+    let cfg: Value =
+        serde_json::from_str(opencode_env_val(&env, "OPENCODE_CONFIG_CONTENT")).unwrap();
+    assert!(cfg.get("permission").is_none());
+    for denied in [
+        "execute",
+        "websearch",
+        "automation*",
+        "opencode*",
+        "generate*",
+        "classify",
+        "machine*",
+    ] {
+        assert_eq!(cfg["tools"][denied], false, "{denied}");
+    }
+    assert!(cfg["tools"].get("question").is_none(), "{}", cfg["tools"]);
+    assert_eq!(
+        cfg["plugins"][0]["options"],
+        json!({"backgroundGraceMs": 5000, "shellGraceMs": 600_000})
+    );
+    assert_eq!(
+        engine.turn_steer(&watched).main,
+        Some(ctx::engine::SteerClass::Injected)
+    );
+
+    for (label, acp_turn) in [
+        ("resumed", watched_spec(Some("ses_resume_1"))),
+        (
+            "at 4 MiB cap",
+            TurnSpec {
+                watched: true,
+                prompt: "a".repeat(4 * 1024 * 1024),
+                ..spec(None)
+            },
+        ),
+    ] {
+        let ExecSpec::Sandbox {
+            argv, interactive, ..
+        } = engine.turn_command(&acp_turn)
+        else {
+            panic!("expected sandbox exec");
+        };
+        assert_eq!(
+            argv,
+            ["/ctx/engine-bin/opencode/opencode", "acp"],
+            "{label}"
+        );
+        assert!(interactive, "{label}");
+        assert_eq!(
+            engine.turn_steer(&acp_turn).main,
+            Some(ctx::engine::SteerClass::Injected),
+            "{label}"
+        );
+    }
+
+    assert_acp_demotions_fall_back_to_run(&engine);
+}
+
+fn assert_acp_demotions_fall_back_to_run(engine: &OpencodeEngine) {
+    for (label, demoted) in [
+        ("unwatched", spec(None)),
+        (
+            "leading slash",
+            TurnSpec {
+                watched: true,
+                prompt: "/init".to_owned(),
+                ..spec(None)
+            },
+        ),
+        (
+            "leading whitespace then slash",
+            TurnSpec {
+                watched: true,
+                prompt: " \n\t/compact".to_owned(),
+                ..spec(None)
+            },
+        ),
+        (
+            "over 4 MiB",
+            TurnSpec {
+                watched: true,
+                prompt: "a".repeat(4 * 1024 * 1024 + 1),
+                ..spec(None)
+            },
+        ),
+    ] {
+        let ExecSpec::Sandbox {
+            argv,
+            env,
+            interactive,
+            ..
+        } = engine.turn_command(&demoted)
+        else {
+            panic!("expected sandbox exec");
+        };
+        assert!(argv.iter().any(|a| a == "run"), "{label}: {argv:?}");
+        assert!(!interactive, "{label}");
+        assert_eq!(
+            engine.turn_steer(&demoted),
+            SteerAdvert::default(),
+            "{label}"
+        );
+        let cfg: Value =
+            serde_json::from_str(opencode_env_val(&env, "OPENCODE_CONFIG_CONTENT")).unwrap();
+        assert_eq!(cfg["tools"]["question"], false, "{label}");
+        assert_eq!(cfg["plugins"][0]["options"]["hold"], false, "{label}");
+    }
+}
+
+struct AcpReplay {
+    events: Vec<Event>,
+    stdin: Vec<String>,
+    native_ops: Vec<NativeOp>,
+    compactions: Vec<ctx::engine::Compaction>,
+    questions: Vec<ctx::engine::NativeQuestion>,
+    settles: usize,
+    occupancy: Option<u64>,
+    window: Option<u64>,
+    unconfirmed_steers: Vec<usize>,
+    outcome: TurnOutcome,
+}
+
+fn replay_acp_fixture(rel: &str, steer_after_line: Option<usize>) -> AcpReplay {
+    let mut parser = OpencodeAcpParser::new(&watched_spec(None));
+    let mut events = Vec::new();
+    let mut stdin = Vec::new();
+    let mut native_ops = Vec::new();
+    let mut compactions = Vec::new();
+    let mut questions = Vec::new();
+    let mut settles = 0;
+    let mut was_over = false;
+
+    let path = common_turn::fixture_path("opencode-acp", rel);
+    for (idx, line) in std::fs::read_to_string(&path).unwrap().lines().enumerate() {
+        events.extend(parser.feed_line(line));
+        stdin.extend(parser.take_stdin());
+        native_ops.extend(parser.take_native_ops());
+        compactions.extend(parser.take_compactions());
+        questions.extend(parser.take_questions());
+        if steer_after_line == Some(idx) {
+            assert!(parser.steer_text("mid-turn steer"));
+            stdin.extend(parser.take_stdin());
+        }
+        if parser.turn_over() && !was_over {
+            settles += 1;
+            was_over = true;
+        }
+    }
+    let occupancy = parser.occupancy();
+    let window = parser.context_window();
+    let unconfirmed_steers = parser.unconfirmed_steers();
+    let outcome = Box::new(parser).finish();
+    AcpReplay {
+        events,
+        stdin,
+        native_ops,
+        compactions,
+        questions,
+        settles,
+        occupancy,
+        window,
+        unconfirmed_steers,
+        outcome,
+    }
+}
+
+#[test]
+fn acp_replays_all_captured_scenarios_with_one_settle_each() {
+    // 1. Completing scenarios settle once as Completed with zero degraded logs.
+    for name in [
+        "fg-shell.jsonl",
+        "bg-child.jsonl",
+        "two-children.jsonl",
+        "bg-shell.jsonl",
+        "shell-timeout.jsonl",
+        "endless-shell.jsonl",
+        "child-and-endless-shell.jsonl",
+        "wake-starts-child.jsonl",
+        "child-bg-shell.jsonl",
+        "child-endless-shell.jsonl",
+        "child-fails.jsonl",
+        "compaction.jsonl",
+        "env-permission-once.jsonl",
+        "question-accept.jsonl",
+        "file-tools.jsonl",
+        "reasoning.jsonl",
+        "retry-recovered.jsonl",
+    ] {
+        let r = replay_acp_fixture(name, None);
+        assert_eq!(r.settles, 1, "{name}: must settle exactly once");
+        assert_eq!(r.outcome.end, Some(TurnEnd::Completed), "{name}");
+        assert!(r.outcome.engine_session.is_some(), "{name}");
+        assert!(
+            !r.events.iter().any(
+                |e| matches!(e, Event::Log(l) if l.message.contains("unrecognized engine output"))
+            ),
+            "{name}: unexpected degraded event: {:?}",
+            r.events
+        );
+    }
+
+    // Specific scenario assertions:
+    assert_acp_scenario_details();
+
+    // 2. Wake error settles once as Failed.
+    let wake_err = replay_acp_fixture("wake-error.jsonl", None);
+    assert_eq!(wake_err.settles, 1);
+    assert_eq!(wake_err.outcome.end, Some(TurnEnd::Failed));
+
+    // 3. Cancel while waiting / during wake settles once as Interrupted.
+    for name in ["cancel-while-waiting.jsonl", "cancel-during-wake.jsonl"] {
+        let r = replay_acp_fixture(name, None);
+        assert_eq!(r.settles, 1, "{name}");
+        assert_eq!(r.outcome.end, Some(TurnEnd::Interrupted), "{name}");
+    }
+
+    // 4. Dead event stream at settle with owed > 0 completes and logs error.
+    let dead = replay_acp_fixture("dead-stream-settle.jsonl", None);
+    assert_eq!(dead.settles, 1);
+    assert_eq!(dead.outcome.end, Some(TurnEnd::Completed));
+    assert!(dead.events.iter().any(|e| matches!(
+        e,
+        Event::Log(l) if l.level == "error" && l.message.contains("background result lost")
+    )));
+
+    // 5. Interactive steers settle once with steer confirmed ("injected").
+    for name in [
+        "interactive/steer-while-waiting.jsonl",
+        "interactive/steer-during-wake.jsonl",
+    ] {
+        let r = replay_acp_fixture(name, Some(6));
+        assert_eq!(r.settles, 1, "{name}");
+        assert_eq!(r.outcome.end, Some(TurnEnd::Completed), "{name}");
+        assert!(
+            r.unconfirmed_steers.is_empty(),
+            "{name}: injected steer must be confirmed: {:?}",
+            r.unconfirmed_steers
+        );
+    }
+}
+
+fn assert_acp_scenario_details() {
+    let child_bg = replay_acp_fixture("child-bg-shell.jsonl", None);
+    let child_close: Vec<Option<&str>> = child_bg
+        .native_ops
+        .iter()
+        .filter_map(|op| match op {
+            NativeOp::Close {
+                end: NativeEnd::Completed { message },
+                ..
+            } => Some(message.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        child_close,
+        [Some("done after tool")],
+        "distinct child messageIds must flush separately instead of concatenating"
+    );
+    let child_finals: Vec<&str> = child_bg
+        .native_ops
+        .iter()
+        .filter_map(|op| match op {
+            NativeOp::Events { events, .. } => Some(events.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|e| match e {
+            Event::AgentText(t) if t.r#final == Some(true) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(child_finals, ["done after tool", "done after tool"]);
+
+    let endless = replay_acp_fixture("endless-shell.jsonl", None);
+    assert_eq!(endless.outcome.stopped_commands, Some(1));
+    assert!(endless.occupancy.is_some());
+
+    let child_endless = replay_acp_fixture("child-and-endless-shell.jsonl", None);
+    assert_eq!(child_endless.outcome.stopped_commands, Some(1));
+    assert!(child_endless.native_ops.iter().any(|op| matches!(
+        op,
+        NativeOp::Close {
+            end: NativeEnd::Completed { .. },
+            ..
+        }
+    )));
+
+    let child_fails = replay_acp_fixture("child-fails.jsonl", None);
+    assert!(child_fails.native_ops.iter().any(|op| matches!(
+        op,
+        NativeOp::Close {
+            end: NativeEnd::Failed { message },
+            ..
+        } if !message.contains("\"metadata\"") && message.contains("provider.invalid-request")
+    )));
+
+    let compact = replay_acp_fixture("compaction.jsonl", None);
+    assert_eq!(compact.compactions.len(), 1);
+    assert_eq!(compact.window, Some(1_047_576));
+
+    let env_perm = replay_acp_fixture("env-permission-once.jsonl", None);
+    assert!(
+        env_perm
+            .stdin
+            .iter()
+            .any(|f| f.contains(r#""outcome":"selected""#) && f.contains(r#""optionId":"once""#)),
+        "expected once permission reply: {:?}",
+        env_perm.stdin
+    );
+
+    let q_accept = replay_acp_fixture("question-accept.jsonl", None);
+    assert_eq!(q_accept.questions.len(), 1);
+
+    let file_tools = replay_acp_fixture("file-tools.jsonl", None);
+    let paths: Vec<(&str, &str)> = file_tools
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolStarted(s) => {
+                Some((s.tool.as_str(), s.args["file_path"].as_str().unwrap_or("")))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, [("write", "/tmp/outside-allow.txt")]);
+
+    let reasoning = replay_acp_fixture("reasoning.jsonl", None);
+    assert!(
+        reasoning
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::AgentReasoning(_)))
+    );
+    let usage = reasoning.outcome.usage.unwrap();
+    // inputTokens 3622 + cachedReadTokens 10 = 3632; outputTokens 5 + thoughtTokens 7 = 12.
+    assert_eq!(usage.input_tokens, 3632);
+    assert_eq!(usage.cached_input_tokens, Some(10));
+    assert_eq!(usage.output_tokens, 12);
+
+    let retry = replay_acp_fixture("retry-recovered.jsonl", None);
+    assert_eq!(retry.outcome.rate_limit, None);
+    assert!(retry.events.iter().any(|e| matches!(
+        e,
+        Event::Log(l) if l.level == "warn" && l.message.starts_with("opencode retry:")
+    )));
+}
+
+fn acp_parser_after_prompt(sid: &str) -> OpencodeAcpParser {
+    let mut p = OpencodeAcpParser::new(&watched_spec(None));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#.to_owned(),
+    ] {
+        let _ = p.feed_line(&line);
+    }
+    p
+}
+
+fn assert_acp_multi_and_freeform_questions(parser: &mut OpencodeAcpParser) {
+    let multi_and_freeform = r#"{"jsonrpc":"2.0","id":3,"method":"elicitation/create","params":{"mode":"form","sessionId":"ses_q1","toolCallId":"c2c","message":"Questions","requestedSchema":{"type":"object","properties":{"q0":{"type":"array","title":"Tags","description":"Tags?","items":{"anyOf":[{"const":"tag_a","title":"Alpha"},{"const":"tag_b","title":"Beta"}]}},"q0_custom":{"type":"string","title":"Tags (other)","description":"Other tag"},"q1":{"type":"string","title":"Reason","description":"Why?"}},"required":[]}}}"#;
+    let _ = parser.feed_line(multi_and_freeform);
+    let qs = parser.take_questions();
+    assert_eq!(qs.len(), 1);
+    assert!(parser.answer_question(
+        &qs[0].id,
+        &json!({
+            "q0": {"selected": ["Alpha", "Beta"], "other": "Gamma", "source": "operator"},
+            "q1": {"text": "because", "source": "operator"}
+        }),
+    ));
+    let reply: Value = serde_json::from_str(&parser.take_stdin()[0]).unwrap();
+    assert_eq!(reply["result"]["action"], "accept");
+    assert_eq!(reply["result"]["content"]["q0"], json!(["tag_a", "tag_b"]));
+    assert_eq!(reply["result"]["content"]["q0_custom"], "Gamma");
+    assert_eq!(reply["result"]["content"]["q1"], "because");
+
+    // Partial answer fills omitted freeform entry with a no-answer note.
+    let _ = parser.feed_line(multi_and_freeform);
+    let qs = parser.take_questions();
+    assert!(parser.answer_question(
+        &qs[0].id,
+        &json!({"q0": {"selected": ["Alpha"], "source": "operator"}}),
+    ));
+    let reply: Value = serde_json::from_str(&parser.take_stdin()[0]).unwrap();
+    assert_eq!(reply["result"]["action"], "accept");
+    assert_eq!(reply["result"]["content"]["q0"], json!(["tag_a"]));
+    assert!(
+        reply["result"]["content"]["q1"]
+            .as_str()
+            .unwrap()
+            .contains("No answer")
+    );
+}
+
+#[test]
+fn acp_questions_accept_custom_decline_and_expiry() {
+    let mut parser = OpencodeAcpParser::new(&watched_spec(None));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_q1"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_q1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+    ] {
+        let _ = parser.feed_line(line);
+        let _ = parser.take_stdin();
+    }
+
+    let make_req = |req_id: u64, call_id: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{req_id},"method":"elicitation/create","params":{{"mode":"form","sessionId":"ses_q1","toolCallId":"{call_id}","message":"Questions","requestedSchema":{{"type":"object","properties":{{"q0":{{"type":"string","title":"Pick","description":"Pick?","oneOf":[{{"const":"opt_a","title":"A","description":"a"}},{{"const":"opt_b","title":"B","description":"b"}}]}},"q0_custom":{{"type":"string","title":"Pick (other)","description":"Type your own answer"}}}},"required":[]}}}}}}"#
+        )
+    };
+
+    // Single-select option object -> accept with q0 mapped to const value.
+    let _ = parser.feed_line(&make_req(0, "c1"));
+    let qs = parser.take_questions();
+    assert_eq!(qs.len(), 1);
+    assert!(parser.answer_question(
+        &qs[0].id,
+        &json!({"q0": {"selected": ["B"], "source": "operator"}}),
+    ));
+    let reply: Value = serde_json::from_str(&parser.take_stdin()[0]).unwrap();
+    assert_eq!(reply["result"]["action"], "accept");
+    assert_eq!(reply["result"]["content"]["q0"], "opt_b");
+    assert!(reply["result"]["content"].get("q0_custom").is_none());
+
+    // Custom `other` field -> accept with q0_custom.
+    let _ = parser.feed_line(&make_req(1, "c2"));
+    let qs = parser.take_questions();
+    assert!(parser.answer_question(
+        &qs[0].id,
+        &json!({"q0": {"other": "custom text", "source": "operator"}}),
+    ));
+    let reply: Value = serde_json::from_str(&parser.take_stdin()[0]).unwrap();
+    assert_eq!(reply["result"]["action"], "accept");
+    assert!(reply["result"]["content"].get("q0").is_none());
+    assert_eq!(reply["result"]["content"]["q0_custom"], "custom text");
+
+    // Selected option plus `other` -> both keys populated.
+    let _ = parser.feed_line(&make_req(2, "c2b"));
+    let qs = parser.take_questions();
+    assert!(parser.answer_question(
+        &qs[0].id,
+        &json!({"q0": {"selected": ["A"], "other": "extra detail", "source": "operator"}}),
+    ));
+    let reply: Value = serde_json::from_str(&parser.take_stdin()[0]).unwrap();
+    assert_eq!(reply["result"]["action"], "accept");
+    assert_eq!(reply["result"]["content"]["q0"], "opt_a");
+    assert_eq!(reply["result"]["content"]["q0_custom"], "extra detail");
+
+    assert_acp_multi_and_freeform_questions(&mut parser);
+
+    // Decline / empty -> accept with note (never decline/cancel).
+    let _ = parser.feed_line(&make_req(4, "c3"));
+    let qs = parser.take_questions();
+    assert!(parser.answer_question(&qs[0].id, &json!({})));
+    let reply: Value = serde_json::from_str(&parser.take_stdin()[0]).unwrap();
+    assert_eq!(reply["result"]["action"], "accept");
+    assert!(
+        reply["result"]["content"]["q0_custom"]
+            .as_str()
+            .unwrap()
+            .contains("No answer")
+    );
+
+    // Expiry -> accept with note (never decline/cancel).
+    let _ = parser.feed_line(&make_req(5, "c4"));
+    let qs = parser.take_questions();
+    assert!(parser.expire_question(&qs[0].id));
+    let reply: Value = serde_json::from_str(&parser.take_stdin()[0]).unwrap();
+    assert_eq!(reply["result"]["action"], "accept");
+    assert!(
+        reply["result"]["content"]["q0_custom"]
+            .as_str()
+            .unwrap()
+            .contains("No answer")
+    );
+
+    // $/cancel_request clears open elicitation without replying.
+    let _ = parser.feed_line(&make_req(6, "c5"));
+    let qs = parser.take_questions();
+    let _ = parser
+        .feed_line(r#"{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":6}}"#);
+    assert!(parser.take_stdin().is_empty());
+    assert!(!parser.answer_question(
+        &qs[0].id,
+        &json!({"q0": {"selected": ["A"], "source": "operator"}}),
+    ));
+}
+
+#[test]
+fn acp_cost_diff_across_acp_failed_and_run_turns() {
+    let engine = OpencodeEngine::new();
+    let run_acp = |session: Option<&str>, baseline: Option<TurnUsage>, total_cost: Option<f64>| {
+        let mut s = watched_spec(session);
+        s.usage_baseline = baseline;
+        let mut p = engine.turn_parser(&s);
+        let sid = session.unwrap_or("ses_cost_1");
+        let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+        let _ = p.feed_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#
+        ));
+        let _ = p.feed_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+        ));
+        let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#);
+        let _ = p.feed_line(
+            r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+        );
+        if let Some(cost) = total_cost {
+            let _ = p.feed_line(&format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":100,"size":1047576,"cost":{{"amount":{cost},"currency":"USD"}}}}}}}}"#
+            ));
+            let _ = p.feed_line(
+                r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":80,"outputTokens":20,"totalTokens":100}}}"#,
+            );
+            let _ = p.feed_line(
+                r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#,
+            );
+            let _ = p.feed_line(
+                r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+            );
+        } else {
+            let _ = p.feed_line(
+                r#"{"jsonrpc":"2.0","id":6,"error":{"code":-32603,"message":"Internal error: boom","data":{"errorName":"provider.internal","status":500}}}"#,
+            );
+        }
+        p.finish()
+    };
+
+    // Turn 1: ACP fresh, total 0.05 -> delta 0.05, baseline 0.05.
+    let t1 = run_acp(None, None, Some(0.05));
+    assert!((t1.usage.unwrap().cost_usd.unwrap() - 0.05).abs() < 1e-9);
+    let b1 = t1.reported_totals.unwrap();
+    assert!((b1.cost_usd.unwrap() - 0.05).abs() < 1e-9);
+
+    // Turn 2: ACP resume, total 0.12 -> delta 0.07, baseline 0.12.
+    let t2 = run_acp(Some("ses_cost_1"), Some(b1), Some(0.12));
+    assert!((t2.usage.unwrap().cost_usd.unwrap() - 0.07).abs() < 1e-9);
+    let b2 = t2.reported_totals.unwrap();
+    assert!((b2.cost_usd.unwrap() - 0.12).abs() < 1e-9);
+
+    // Turn 3: Failed ACP emits no reported_totals -> stored baseline stays 0.12.
+    let t3 = run_acp(Some("ses_cost_1"), Some(b2.clone()), None);
+    assert_eq!(t3.end, Some(TurnEnd::Failed));
+    assert_eq!(t3.reported_totals, None);
+
+    // Turn 4: ACP after failed ACP, total 0.17 -> delta 0.05, baseline 0.17.
+    let t4 = run_acp(Some("ses_cost_1"), Some(b2), Some(0.17));
+    assert!((t4.usage.unwrap().cost_usd.unwrap() - 0.05).abs() < 1e-9);
+    let b4 = t4.reported_totals.unwrap();
+
+    // Turn 5: `run` turn (demoted via leading `/`) adds its own 0.03 to running total -> 0.20.
+    let mut run_spec = TurnSpec {
+        watched: true,
+        prompt: "/compact".to_owned(),
+        ..spec(Some("ses_cost_1"))
+    };
+    run_spec.usage_baseline = Some(b4);
+    let mut run_p = engine.turn_parser(&run_spec);
+    let _ = run_p.feed_line(
+        r#"{"type":"step_finish","timestamp":1,"sessionID":"ses_cost_1","part":{"type":"step-finish","reason":"stop","cost":0.03,"tokens":{"input":10,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}}"#,
+    );
+    let t5 = run_p.finish();
+    assert!((t5.usage.unwrap().cost_usd.unwrap() - 0.03).abs() < 1e-9);
+    let b5 = t5.reported_totals.unwrap();
+    assert!((b5.cost_usd.unwrap() - 0.20).abs() < 1e-9);
+
+    // Turn 6: ACP after `run`, total 0.26 -> delta 0.06, baseline 0.26.
+    let t6 = run_acp(Some("ses_cost_1"), Some(b5), Some(0.26));
+    assert!((t6.usage.unwrap().cost_usd.unwrap() - 0.06).abs() < 1e-9);
+    assert!((t6.reported_totals.unwrap().cost_usd.unwrap() - 0.26).abs() < 1e-9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_settle_is_bounded() {
+    // 1. Plugin marker wait is bounded at 5 s.
+    let mut p = OpencodeAcpParser::new(&watched_spec(None));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_b1"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+    ] {
+        let _ = p.feed_line(line);
+    }
+    let d = p.deadline().expect("5 s marker deadline");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(tokio::time::Instant::now() >= d);
+    let events = p.on_deadline();
+    assert!(p.turn_over());
+    assert_eq!(p.deadline(), None);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Log(l) if l.level == "error" && l.message.contains("ctx-turn-hold")
+    )));
+    let outcome = Box::new(p).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert!(outcome.input_undelivered);
+
+    // 2. Busy probe is bounded at 100 probes / 10 s at 100 ms intervals even when always busy.
+    let mut p = acp_parser_after_prompt("ses_b2");
+    let frames = p.take_stdin();
+    let first_probe: Value = serde_json::from_str(frames.last().unwrap()).unwrap();
+    let mut next_probe_id = first_probe["id"].as_u64().unwrap();
+    let mut probes_seen = 1u32;
+    let start = tokio::time::Instant::now();
+    while !p.turn_over() {
+        let _ = p.feed_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{next_probe_id},"error":{{"code":-32602,"message":"busy"}}}}"#
+        ));
+        if p.turn_over() {
+            break;
+        }
+        let d = p.deadline().expect("100 ms probe wait deadline");
+        let now = tokio::time::Instant::now();
+        assert!(d > now);
+        tokio::time::advance(d - now).await;
+        let _ = p.on_deadline();
+        for f in p.take_stdin() {
+            let v: Value = serde_json::from_str(&f).unwrap();
+            if v["method"] == "_session/steering" {
+                next_probe_id = v["id"].as_u64().unwrap();
+                probes_seen += 1;
+            }
+        }
+        assert!(probes_seen <= 100, "exceeded 100 probes: {probes_seen}");
+    }
+    assert!(probes_seen <= 100 && start.elapsed() <= Duration::from_secs(10));
+    assert_eq!(p.deadline(), None);
+    assert_eq!(Box::new(p).finish().end, Some(TurnEnd::Completed));
+
+    // 3. Hung busy probe (no RPC reply) times out at 10 s budget.
+    let mut p = acp_parser_after_prompt("ses_b3");
+    let _ = p.take_stdin();
+    let d = p.deadline().expect("10 s probe budget");
+    tokio::time::advance(d - tokio::time::Instant::now()).await;
+    let _ = p.on_deadline();
+    assert!(p.turn_over());
+    assert_eq!(Box::new(p).finish().end, Some(TurnEnd::Completed));
+
+    // 4. Hung hold query settles as completed inside the settle budget.
+    assert_hung_hold_query_bounds().await;
+
+    // 5. Flush prompts are capped at 5 even when hold_query keeps reporting queued: 1.
+    assert_flush_cap_and_shell_cancel_bounds().await;
+}
+
+fn assert_hold_query_warning(events: &[Event]) {
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::Log(l) if l.level == "warn"
+                && l.message.contains("did not answer the hold query")
+        )),
+        "{events:?}"
+    );
+}
+
+async fn assert_hung_hold_query_bounds() {
+    let start = tokio::time::Instant::now();
+    let mut p = acp_parser_after_prompt("ses_b6");
+    let _ = p.feed_line(ACP_IDLE_100);
+    let d = p.deadline().expect("hold query deadline");
+    tokio::time::advance(d - tokio::time::Instant::now()).await;
+    assert_hold_query_warning(&p.on_deadline());
+    assert!(p.turn_over());
+    assert_eq!(p.deadline(), None);
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(Box::new(p).finish().end, Some(TurnEnd::Completed));
+
+    // A query sent when the wait for a steer runs out gets time of its own.
+    let mut p = acp_parser_prompting("ses_b7");
+    assert!(p.steer_text("lost steer"));
+    let _ = p.feed_line(ACP_PROMPT_DONE);
+    let _ = p.feed_line(
+        r#"{"jsonrpc":"2.0","id":101,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#,
+    );
+    let drained = p.deadline().expect("steer drain deadline");
+    tokio::time::advance(drained - tokio::time::Instant::now()).await;
+    let _ = p.on_deadline();
+    let queried = p.deadline().expect("hold query deadline after the drain");
+    assert_eq!(queried - drained, Duration::from_secs(2));
+    tokio::time::advance(queried - drained).await;
+    assert_hold_query_warning(&p.on_deadline());
+    assert!(p.turn_over());
+    assert_eq!(p.unconfirmed_steers(), [0]);
+    assert_eq!(Box::new(p).finish().end, Some(TurnEnd::Completed));
+}
+
+async fn assert_flush_cap_and_shell_cancel_bounds() {
+    let mut p = acp_parser_after_prompt("ses_b4");
+    let mut flushes = 0u32;
+    while !p.turn_over() {
+        let frames = p.take_stdin();
+        let last: Value = serde_json::from_str(frames.last().unwrap()).unwrap();
+        let id = last["id"].as_u64().unwrap();
+        match last["method"].as_str() {
+            Some("_session/steering") => {
+                let _ = p.feed_line(&format!(
+                    r#"{{"jsonrpc":"2.0","id":{id},"result":{{"outcome":"promptRequired","reason":"noRunningTurn"}}}}"#
+                ));
+            }
+            Some("session/prompt") => {
+                let is_empty = last["params"]["prompt"].as_array().unwrap().is_empty();
+                if is_empty {
+                    flushes += 1;
+                    let _ = p.feed_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn","usage":{{"inputTokens":5,"outputTokens":1,"totalTokens":6}}}}}}"#
+                    ));
+                } else {
+                    let _ = p.feed_line(&format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"Internal error: {{\"queued\":1,\"owed\":0,\"dropped\":0}}","data":{{"service":"command","errorName":"CommandExecutionError"}}}}}}"#
+                    ));
+                }
+            }
+            other => panic!("unexpected settle frame {other:?}"),
+        }
+    }
+    assert_eq!(flushes, 5);
+    let outcome = Box::new(p).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.usage.unwrap().input_tokens, 35);
+
+    // 6. Root shell hold is bounded at 630 s; interrupt cancel grace is bounded at 2 s.
+    let mut p = OpencodeAcpParser::new(&watched_spec(None));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_b5"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_b5","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_b5","update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"shell","status":"pending","rawInput":{}}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_b5","update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[],"rawOutput":{"metadata":{"status":"running","shellID":"sh_1"}}}}}"#,
+    ] {
+        let _ = p.feed_line(line);
+    }
+    assert!(p.background_wait());
+    let hold_deadline = p.deadline().expect("630 s root shell hold");
+    tokio::time::advance(Duration::from_secs(630)).await;
+    assert!(tokio::time::Instant::now() >= hold_deadline);
+    let _ = p.on_deadline();
+    assert!(!p.background_wait());
+    assert_eq!(p.deadline(), None);
+
+    assert!(p.interrupt());
+    let cancel_deadline = p.deadline().expect("2 s cancel grace");
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(tokio::time::Instant::now() >= cancel_deadline);
+    let _ = p.on_deadline();
+    assert!(p.turn_over());
+    assert_eq!(Box::new(p).finish().end, Some(TurnEnd::Interrupted));
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_plugin_faults() {
+    // 1. Missing plugin marker -> fails after 5 s naming plugin, input_undelivered = true.
+    let mut missing = OpencodeAcpParser::new(&watched_spec(None));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_pf1"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+    ] {
+        let _ = missing.feed_line(line);
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let events = missing.on_deadline();
+    assert!(missing.turn_over());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Log(l) if l.level == "error" && l.message.contains("ctx-turn-hold")
+    )));
+    let out = Box::new(missing).finish();
+    assert_eq!(out.end, Some(TurnEnd::Failed));
+    assert!(out.input_undelivered);
+
+    // 2. Dead event stream before prompt -> fails naming plugin, input_undelivered = true.
+    let mut dead_pre = OpencodeAcpParser::new(&watched_spec(None));
+    let mut events = Vec::new();
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_pf2"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_pf2","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0,\"dead\":\"ended\"}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+    ] {
+        events.extend(dead_pre.feed_line(line));
+    }
+    assert!(dead_pre.turn_over());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Log(l) if l.level == "error" && l.message.contains("ctx-turn-hold") && l.message.contains("dead")
+    )));
+    let out = Box::new(dead_pre).finish();
+    assert_eq!(out.end, Some(TurnEnd::Failed));
+    assert!(out.input_undelivered);
+
+    // 3. Dead event stream during wait (owed > 0 at settle) -> completes with answer + error log.
+    let mut dead_settle = OpencodeAcpParser::new(&watched_spec(None));
+    let mut events = Vec::new();
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_pf3"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_pf3","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_pf3","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"answer before loss"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":4,"totalTokens":24}}}"#,
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#,
+        r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":1,\"dropped\":0,\"dead\":\"stream closed\"}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+    ] {
+        events.extend(dead_settle.feed_line(line));
+    }
+    assert!(dead_settle.turn_over());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::Log(l) if l.level == "error" && l.message.contains("background result lost")
+    )));
+    let out = Box::new(dead_settle).finish();
+    assert_eq!(out.end, Some(TurnEnd::Completed));
+    assert_eq!(out.final_text.as_deref(), Some("answer before loss"));
+    assert!(!out.input_undelivered);
+}
+
+#[test]
+fn acp_parsers_bound_their_buffers() {
+    let flood_lines: usize = 1_000_000;
+    let payload = "x".repeat(128);
+    let oc_spec = watched_spec(None);
+    let mut grok_spec = watched_spec(None);
+    grok_spec.model = "grok-4.5".to_owned();
+
+    std::thread::scope(|scope| {
+        let oc_handle = scope.spawn(|| {
+            let mut oc = OpencodeAcpParser::new(&oc_spec);
+            for line in [
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_flood"}}"#,
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_flood","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+                r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+            ] {
+                let _ = oc.feed_line(line);
+                let _ = oc.take_stdin();
+            }
+            let oc_chunk = format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ses_flood","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"{payload}"}}}}}}}}"#
+            );
+            for _ in 0..flood_lines {
+                let _ = oc.feed_stderr_line(&payload);
+                let _ = oc.feed_line(&oc_chunk);
+            }
+            let _ = oc.feed_line(
+                r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#,
+            );
+            let _ = oc.feed_line(
+                r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#,
+            );
+            let _ = oc.feed_line(
+                r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#,
+            );
+            let oc_out = Box::new(oc).finish();
+            assert_eq!(oc_out.end, Some(TurnEnd::Completed));
+            assert!(
+                oc_out.final_text.as_deref().unwrap_or("").len() <= 1024 * 1024,
+                "opencode ACP delta buffer must be capped"
+            );
+        });
+
+        let gr_handle = scope.spawn(|| {
+            let mut gr = GrokAcpParser::new(&grok_spec);
+            let _ = gr.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+            let _ = gr.feed_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"gr_flood"}}"#);
+            let _ = gr.take_stdin();
+            let gr_chunk = format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"gr_flood","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{payload}"}}}}}}}}"#
+            );
+            for _ in 0..flood_lines {
+                let _ = gr.feed_stderr_line(&payload);
+                let _ = gr.feed_line(&gr_chunk);
+            }
+            let _ = gr.feed_line(
+                r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"sessionId":"gr_flood","inputTokens":10,"usage":{"inputTokens":10,"outputTokens":2,"costUsdTicks":100}}}}"#,
+            );
+            let gr_out = Box::new(gr).finish();
+            assert_eq!(gr_out.end, Some(TurnEnd::Completed));
+            assert!(
+                gr_out.final_text.as_deref().unwrap_or("").len() <= 1024 * 1024,
+                "grok ACP delta buffer must be capped"
+            );
+        });
+
+        oc_handle.join().unwrap();
+        gr_handle.join().unwrap();
+    });
+}
+
+#[test]
+fn acp_pre_prompt_eof_and_undrained_prompt_mark_input_undelivered() {
+    let mut with_effort = watched_spec(None);
+    with_effort.effort = Some("high".to_owned());
+
+    let phases: [(&str, &[&str]); 6] = [
+        ("init", &[]),
+        (
+            "session",
+            &[r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#],
+        ),
+        (
+            "configuring_model",
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_u1"}}"#,
+            ],
+        ),
+        (
+            "configuring_effort",
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_u1"}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+            ],
+        ),
+        (
+            "waiting_marker",
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_u1"}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+                r#"{"jsonrpc":"2.0","id":4,"result":{"configOptions":[]}}"#,
+            ],
+        ),
+        (
+            "pre_prompt_check",
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_u1"}}"#,
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_u1","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+                r#"{"jsonrpc":"2.0","id":4,"result":{"configOptions":[]}}"#,
+            ],
+        ),
+    ];
+
+    for (label, lines) in phases {
+        let mut parser = OpencodeAcpParser::new(&with_effort);
+        for line in lines {
+            let _ = parser.feed_line(line);
+            let _ = parser.take_stdin();
+        }
+        let outcome = Box::new(parser).finish();
+        assert!(
+            outcome.input_undelivered,
+            "eof during {label} must set input_undelivered"
+        );
+    }
+
+    // Main prompt queued in pending_stdin but EOF before take_stdin() drains it.
+    let pre_hold_ok = r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#;
+    let mut undrained = OpencodeAcpParser::new(&watched_spec(None));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_u2"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_u2","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+    ] {
+        let _ = undrained.feed_line(line);
+        let _ = undrained.take_stdin();
+    }
+    let _ = undrained.feed_line(pre_hold_ok);
+    let outcome = Box::new(undrained).finish();
+    assert!(
+        outcome.input_undelivered,
+        "eof before take_stdin drains session/prompt must set input_undelivered"
+    );
+
+    // Once take_stdin() drains session/prompt, a subsequent EOF leaves input_undelivered false.
+    let mut drained = OpencodeAcpParser::new(&watched_spec(None));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_u3"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_u3","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"ctx-turn-hold","description":"2"}]}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#,
+        pre_hold_ok,
+    ] {
+        let _ = drained.feed_line(line);
+        let _ = drained.take_stdin();
+    }
+    let outcome = Box::new(drained).finish();
+    assert!(
+        !outcome.input_undelivered,
+        "eof after take_stdin drained session/prompt must not set input_undelivered"
+    );
+}
+
+fn acp_parser_prompting(sid: &str) -> OpencodeAcpParser {
+    let mut p = OpencodeAcpParser::new(&watched_spec(None));
+    for line in [
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+        ),
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+    ] {
+        let _ = p.feed_line(&line);
+        let _ = p.take_stdin();
+    }
+    p
+}
+
+const ACP_PROMPT_DONE: &str = r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#;
+const ACP_BUSY_100: &str = r#"{"jsonrpc":"2.0","id":100,"error":{"code":-32602,"message":"busy"}}"#;
+const ACP_IDLE_100: &str =
+    r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#;
+
+fn acp_chunk(sid: &str, message_id: &str, text: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"{message_id}","content":{{"type":"text","text":"{text}"}}}}}}}}"#
+    )
+}
+
+fn final_texts(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::AgentText(t) if t.r#final == Some(true) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A parser whose prompt answered `prompt answer`, with the first busy
+/// probe (id 100) sent, and the events so far.
+fn acp_parser_settling(sid: &str) -> (OpencodeAcpParser, Vec<Event>) {
+    let mut p = acp_parser_prompting(sid);
+    let mut events = p.feed_line(&acp_chunk(sid, "m1", "prompt answer"));
+    events.extend(p.feed_line(ACP_PROMPT_DONE));
+    let _ = p.take_stdin();
+    (p, events)
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_text_of_a_wake_during_settle_is_logged_as_the_result() {
+    let (mut p, mut events) = acp_parser_settling("ses_st1");
+    events.extend(p.feed_line(ACP_BUSY_100));
+    events.extend(p.feed_line(&acp_chunk("ses_st1", "m2", "wake ")));
+    events.extend(p.feed_line(&acp_chunk("ses_st1", "m2", "answer")));
+    tokio::time::advance(Duration::from_millis(100)).await;
+    events.extend(p.on_deadline());
+    events.extend(p.feed_line(
+        r#"{"jsonrpc":"2.0","id":101,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#,
+    ));
+    events.extend(p.feed_line(r#"{"jsonrpc":"2.0","id":102,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#));
+    assert!(p.turn_over());
+    let out = Box::new(p).finish();
+    assert_eq!(out.end, Some(TurnEnd::Completed));
+    assert_eq!(out.final_text.as_deref(), Some("wake answer"));
+    assert_eq!(final_texts(&events), ["prompt answer", "wake answer"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_wake_that_outlasts_the_settle_budget_keeps_the_prompt_answer() {
+    // The budget ends during the pause between two probes, and during a probe.
+    for reply_to_last_probe in [true, false] {
+        let (mut p, mut events) = acp_parser_settling("ses_st2");
+        events.extend(p.feed_line(ACP_BUSY_100));
+        events.extend(p.feed_line(&acp_chunk("ses_st2", "m2", "half a sen")));
+        if reply_to_last_probe {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            events.extend(p.on_deadline());
+        } else {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            events.extend(p.on_deadline());
+            assert!(!p.turn_over());
+            tokio::time::advance(Duration::from_millis(9_900)).await;
+            events.extend(p.on_deadline());
+        }
+        assert!(p.turn_over());
+        let out = Box::new(p).finish();
+        assert_eq!(out.end, Some(TurnEnd::Completed));
+        assert_eq!(out.final_text.as_deref(), Some("prompt answer"));
+        assert_eq!(final_texts(&events), ["prompt answer"]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn acp_ceiling_during_settle_logs_the_text_it_returns() {
+    for step in ["probing", "probe wait", "querying"] {
+        let (mut p, mut events) = acp_parser_settling("ses_st3");
+        match step {
+            "probe wait" => events.extend(p.feed_line(ACP_BUSY_100)),
+            "querying" => events.extend(p.feed_line(ACP_IDLE_100)),
+            _ => {}
+        }
+        let _ = p.take_stdin();
+        events.extend(p.feed_line(&acp_chunk("ses_st3", "m2", "wake answer")));
+        assert!(p.answer_waiting(), "{step}");
+        let (grace, flushed) = p.on_ceiling().unwrap_or_else(|| panic!("{step}"));
+        events.extend(flushed);
+        assert_eq!(grace, Duration::ZERO, "{step}");
+        assert!(
+            p.take_stdin().is_empty(),
+            "{step}: nothing is left to cancel"
+        );
+        let out = Box::new(p).finish();
+        assert_eq!(out.end, Some(TurnEnd::Completed), "{step}");
+        assert_eq!(out.final_text.as_deref(), Some("wake answer"), "{step}");
+        assert_eq!(
+            final_texts(&events),
+            ["prompt answer", "wake answer"],
+            "{step}"
+        );
+    }
+}
+
+#[test]
+fn acp_ceiling_emits_final_agent_text_and_handles_settle_flush() {
+    // 1. Ceiling during Prompting: on_ceiling returns flushed final AgentText
+    // and ignores mid-cancel content/tool updates while accepting usage + cancel reply.
+    let mut p = acp_parser_prompting("ses_c1");
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{"rootSessionId":"ses_c1","childSessionId":"ses_k1","parentSessionId":"ses_c1","depth":1,"title":"kid","type":"status","status":"running"}}"#);
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_c1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"prompt ceiling reply"}}}}"#);
+    assert!(p.answer_waiting());
+    let (grace, flushed) = p.on_ceiling().expect("ceiling grace expected");
+    assert_eq!(grace, Duration::from_secs(2));
+    assert!(
+        flushed.iter().any(|e| matches!(
+            e,
+            Event::AgentText(t) if t.r#final == Some(true) && t.text == "prompt ceiling reply"
+        )),
+        "on_ceiling must flush final AgentText immediately: {flushed:?}"
+    );
+    assert!(
+        p.take_stdin()
+            .iter()
+            .any(|f| f.contains(r#""method":"session/cancel""#))
+    );
+    // Mid-cancel content and tool frames are ignored and must not corrupt final_text.
+    assert!(
+        p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_c1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"mid-cancel noise"}}}}"#)
+            .is_empty()
+    );
+    assert!(
+        p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_c1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"late thought"}}}}"#)
+            .is_empty()
+    );
+    assert!(
+        p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_c1","update":{"sessionUpdate":"tool_call","toolCallId":"late_1","name":"shell","status":"pending","rawInput":{}}}}"#)
+            .is_empty()
+    );
+    // Usage updates and the matching prompt_id cancel reply still apply cleanly.
+    assert!(
+        p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_c1","update":{"sessionUpdate":"usage_update","used":45,"size":1047576,"cost":{"amount":0.02,"currency":"USD"}}}}"#)
+            .is_empty()
+    );
+    let cancel_events = p.feed_line(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"cancelled","usage":{"inputTokens":40,"outputTokens":5,"totalTokens":45}}}"#);
+    assert!(
+        cancel_events.is_empty(),
+        "final AgentText was already emitted by on_ceiling: {cancel_events:?}"
+    );
+    let out = Box::new(p).finish();
+    assert_eq!(out.end, Some(TurnEnd::Completed));
+    assert_eq!(out.final_text.as_deref(), Some("prompt ceiling reply"));
+    assert_eq!(out.usage.unwrap().input_tokens, 40);
+
+    // 2. Ceiling during SettleStep::Flushing: on_ceiling flushes final AgentText,
+    // sends session/cancel, and folds flush usage when cancel reply arrives.
+    let mut pf = acp_parser_prompting("ses_c2");
+    let _ = pf.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_c2","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"initial reply"}}}}"#);
+    let _ = pf.feed_line(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110}}}"#);
+    let _ = pf.take_stdin();
+    let _ = pf.feed_line(r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#);
+    let _ = pf.take_stdin();
+    let _ = pf.feed_line(r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":1,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#);
+    let flush_frames = pf.take_stdin();
+    let flush_req: Value = serde_json::from_str(flush_frames.last().unwrap()).unwrap();
+    let flush_id = flush_req["id"].as_u64().unwrap();
+    assert_eq!(flush_req["method"], "session/prompt");
+
+    let _ = pf.feed_line(r#"{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{"rootSessionId":"ses_c2","childSessionId":"ses_k2","parentSessionId":"ses_c2","depth":1,"title":"kid","type":"status","status":"running"}}"#);
+    let _ = pf.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_c2","update":{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"flush ceiling reply"}}}}"#);
+    assert!(pf.answer_waiting());
+    let (grace, flushed) = pf.on_ceiling().expect("flush ceiling grace expected");
+    assert_eq!(grace, Duration::from_secs(2));
+    assert!(
+        flushed.iter().any(|e| matches!(
+            e,
+            Event::AgentText(t) if t.r#final == Some(true) && t.text == "flush ceiling reply"
+        )),
+        "flush on_ceiling must emit final AgentText: {flushed:?}"
+    );
+    assert!(
+        pf.take_stdin()
+            .iter()
+            .any(|f| f.contains(r#""method":"session/cancel""#))
+    );
+    let cancel_events = pf.feed_line(&format!(
+        r#"{{"jsonrpc":"2.0","id":{flush_id},"result":{{"stopReason":"cancelled","usage":{{"inputTokens":50,"outputTokens":5,"totalTokens":55}}}}}}"#
+    ));
+    assert!(cancel_events.is_empty());
+    let out = Box::new(pf).finish();
+    assert_eq!(out.end, Some(TurnEnd::Completed));
+    assert_eq!(out.final_text.as_deref(), Some("flush ceiling reply"));
+    assert_eq!(out.usage.unwrap().input_tokens, 150);
+}
+
+#[test]
+fn acp_retry_null_keeps_pending_retry_until_progress() {
+    let cases = [
+        (
+            "429",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_rn","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/retry":{"attempt":2,"nextRetryAt":"2026-12-25T03:39:04.864Z","error":{"type":"provider.rate-limit","message":"rate limited","status":429}}}}}}"#,
+            true,
+        ),
+        (
+            "503",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_rn","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/retry":{"attempt":2,"nextRetryAt":"2026-12-25T03:39:04.864Z","error":{"type":"provider.internal","message":"unavailable","status":503}}}}}}"#,
+            false,
+        ),
+    ];
+    for (label, retry_line, expect_limit) in cases {
+        let mut p = acp_parser_prompting("ses_rn");
+        let _ = p.feed_line(retry_line);
+        let null_events = p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_rn","update":{"sessionUpdate":"session_info_update","_meta":{"opencode/retry":null}}}}"#);
+        assert!(null_events.is_empty(), "{label}: retry null must be silent");
+        let out = Box::new(p).finish();
+        if expect_limit {
+            assert!(
+                out.rate_limit.is_some() && out.overload.is_none(),
+                "{label}: retry null before EOF must preserve rate_limit: {out:?}"
+            );
+        } else {
+            assert!(
+                out.overload.is_some() && out.rate_limit.is_none(),
+                "{label}: retry null before EOF must preserve overload: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn acp_answer_waiting_tracks_injected_steer_and_settling_phases() {
+    // 1. Accepted steer during background wait clears answer_waiting until the model replies.
+    let mut p = acp_parser_prompting("ses_aw1");
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{"rootSessionId":"ses_aw1","childSessionId":"ses_k1","parentSessionId":"ses_aw1","depth":1,"title":"kid","type":"status","status":"running"}}"#);
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_aw1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"waiting"}}}}"#);
+    assert!(p.answer_waiting());
+    assert!(p.steer_text("change course"));
+    let _ = p.take_stdin();
+    assert!(
+        !p.answer_waiting(),
+        "in-flight steer must clear answer_waiting"
+    );
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"injected"}}"#);
+    assert!(
+        !p.answer_waiting(),
+        "accepted steer must keep answer_waiting false until answered"
+    );
+    assert!(
+        p.on_ceiling().is_none(),
+        "ceiling during unanswered steer must not trigger answer_waiting cancel grace"
+    );
+    let _ = p.feed_line(&acp_chunk("ses_aw1", "m1", " for the kid"));
+    assert!(
+        !p.answer_waiting(),
+        "the rest of a message begun before the steer must not answer it"
+    );
+    let _ = p.feed_line(&acp_chunk("ses_aw1", "m2", "steered answer"));
+    assert!(
+        p.answer_waiting(),
+        "new root text chunk after injected steer restores answer_waiting"
+    );
+
+    // 2. Post-prompt Settling (Probing, ProbeWait, Querying) reports answer_waiting == true
+    // when final_text is present and no steer is unanswered or in flight.
+    let mut s = acp_parser_prompting("ses_aw2");
+    let _ = s.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_aw2","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"done"}}}}"#);
+    let _ = s.feed_line(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#);
+    let _ = s.take_stdin();
+    assert!(
+        s.answer_waiting(),
+        "Settling::Probing with final_text must report answer_waiting"
+    );
+    let _ = s.feed_line(r#"{"jsonrpc":"2.0","id":100,"error":{"code":-32602,"message":"busy"}}"#);
+    assert!(
+        s.answer_waiting(),
+        "Settling::ProbeWait with final_text must report answer_waiting"
+    );
+    let _ = s.on_deadline();
+    let _ = s.take_stdin();
+    let _ = s.feed_line(r#"{"jsonrpc":"2.0","id":101,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#);
+    let _ = s.take_stdin();
+    assert!(
+        s.answer_waiting(),
+        "Settling::Querying with final_text must report answer_waiting"
+    );
+    assert_eq!(
+        s.on_ceiling(),
+        Some((Duration::ZERO, Vec::new())),
+        "no active prompt to cancel during Settling::Querying"
+    );
+    assert!(s.take_stdin().is_empty());
+}
+
+#[test]
+fn acp_message_that_was_thinking_at_the_steer_does_not_answer_it() {
+    let sid = "ses_aw3";
+    let mut p = acp_parser_prompting(sid);
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{"rootSessionId":"ses_aw3","childSessionId":"ses_k1","parentSessionId":"ses_aw3","depth":1,"title":"kid","type":"status","status":"running"}}"#);
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_aw3","update":{"sessionUpdate":"agent_thought_chunk","messageId":"m1:reasoning:0","content":{"type":"text","text":"hm"}}}}"#);
+    assert!(p.steer_text("change course"));
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"injected"}}"#);
+    let _ = p.feed_line(&acp_chunk(sid, "m1", "waiting"));
+    assert!(!p.answer_waiting(), "m1 began before the steer");
+    let _ = p.feed_line(&acp_chunk(sid, "m2", "steered answer"));
+    assert!(p.answer_waiting());
+}
+
+#[test]
+fn acp_resume_is_lost_only_when_the_session_is_not_found() {
+    let path = common_turn::fixture_path("opencode", "lookups/acp.jsonl");
+    let mut lost = Vec::new();
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        let case = record["case"].as_str().unwrap().to_owned();
+        let mut p = OpencodeAcpParser::new(&watched_spec(Some("ses_old")));
+        for frame in record["stream"].as_array().unwrap() {
+            let _ = p.feed_line(&frame.to_string());
+        }
+        let out = Box::new(p).finish();
+        assert_eq!(out.end, Some(TurnEnd::Failed), "{case}");
+        assert!(out.input_undelivered, "{case}");
+        if out.lost_session {
+            lost.push(case);
+        }
+    }
+    assert_eq!(lost, ["unknown", "deleted"]);
+}
+
+/// The turn plugin waits for background work inside the engine, against an
+/// event stream that can trail it. The harness drives the shipped file
+/// through those races on a virtual clock.
+#[test]
+#[ignore = "requires node 24 on PATH, which the dev shell does not have"]
+fn the_turn_plugin_survives_its_event_races() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = std::process::Command::new("node")
+        .arg(common_turn::fixture_path("opencode", "plugin_harness.mjs"))
+        .arg(root.join("../ctx-adapters/src/opencode_plugin/index.js"))
+        .output()
+        .expect("node runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(
+        stdout.lines().filter(|l| l.starts_with("ok ")).count(),
+        6,
+        "{stdout}"
+    );
+}
+
+#[test]
+fn run_retry_clears_background_wait_and_surfaces_limit_or_overload() {
+    let cases = [
+        (
+            "429",
+            r#"{"type":"retry","timestamp":4,"sessionID":"ses_r1","attempt":1,"nextRetryAt":100,"error":{"type":"provider.rate-limit","message":"limited","status":429}}"#,
+            true,
+        ),
+        (
+            "503",
+            r#"{"type":"retry","timestamp":4,"sessionID":"ses_r1","attempt":1,"nextRetryAt":100,"error":{"type":"provider.internal","message":"unavailable","status":503}}"#,
+            false,
+        ),
+    ];
+    for (label, retry_line, expect_limit) in cases {
+        let mut p = OpencodeParser::default();
+        let _ = p.feed_line(r#"{"type":"step_start","timestamp":1,"sessionID":"ses_r1","part":{"id":"p1","type":"step-start"}}"#);
+        let _ = p.feed_line(r#"{"type":"text","timestamp":2,"sessionID":"ses_r1","part":{"id":"p2","type":"text","text":"waiting"}}"#);
+        let _ = p.feed_line(r#"{"type":"step_finish","timestamp":3,"sessionID":"ses_r1","part":{"id":"p3","type":"step-finish","reason":"stop","cost":0.001,"tokens":{"input":10,"output":2,"reasoning":0,"cache":{"read":0,"write":0}}}}"#);
+        assert!(p.background_wait(), "{label}");
+        assert!(p.answer_waiting(), "{label}");
+
+        let _ = p.feed_line(retry_line);
+        assert!(
+            !p.background_wait(),
+            "{label}: retry after step_finish(stop) must clear WaitingBackground"
+        );
+        assert!(
+            !p.answer_waiting(),
+            "{label}: retry after step_finish(stop) must clear answer_waiting"
+        );
+        let out = Box::new(p).finish();
+        assert_eq!(out.end, None, "{label}: retry must clear prior Completed");
+        if expect_limit {
+            assert!(out.rate_limit.is_some(), "{label}: {out:?}");
+            assert!(out.overload.is_none(), "{label}: {out:?}");
+        } else {
+            assert!(out.overload.is_some(), "{label}: {out:?}");
+            assert!(out.rate_limit.is_none(), "{label}: {out:?}");
+        }
+    }
+}
+
+#[test]
+fn acp_settle_waits_for_inflight_steer_and_bounds_on_deadline() {
+    // 1. session/prompt (id 6) returns before in-flight _session/steering (id 100).
+    let mut p = acp_parser_prompting("ses_ds1");
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_ds1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"initial"}}}}"#);
+    assert!(p.steer_text("late steer"));
+    let steer_frames = p.take_stdin();
+    let steer_req: Value = serde_json::from_str(&steer_frames[0]).unwrap();
+    assert_eq!(steer_req["id"], 100);
+    assert_eq!(steer_req["method"], "_session/steering");
+
+    // Prompt finishes before id 100 responds; busy probe (id 101) arrives first.
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":4,"totalTokens":24}}}"#);
+    let probe_frames = p.take_stdin();
+    let probe_req: Value = serde_json::from_str(&probe_frames[0]).unwrap();
+    assert_eq!(probe_req["id"], 101);
+    assert_eq!(probe_req["method"], "_session/steering");
+
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":101,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#);
+    assert!(
+        p.take_stdin().is_empty(),
+        "hold_query must wait while id 100 is still in flight"
+    );
+    assert!(!p.turn_over());
+    assert!(
+        !p.answer_waiting(),
+        "DrainingSteers must return false from answer_waiting"
+    );
+    assert!(
+        p.deadline().is_some(),
+        "DrainingSteers must be bounded by the settle deadline"
+    );
+
+    // Late id 100 arrives as injected -> immediately sends hold_query (id 102).
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"injected"}}"#);
+    assert!(
+        !p.answer_waiting(),
+        "injected steer awaiting flush must keep answer_waiting false during Querying"
+    );
+    let query_frames = p.take_stdin();
+    assert_eq!(query_frames.len(), 1);
+    let query_req: Value = serde_json::from_str(&query_frames[0]).unwrap();
+    assert_eq!(query_req["id"], 102);
+    assert_eq!(query_req["method"], "session/prompt");
+
+    // hold_query reports queued: 1 -> parser sends empty flush prompt (id 103).
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":102,"error":{"code":-32603,"message":"Internal error: {\"queued\":1,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#);
+    let flush_frames = p.take_stdin();
+    let flush_req: Value = serde_json::from_str(&flush_frames[0]).unwrap();
+    assert_eq!(flush_req["id"], 103);
+    assert_eq!(flush_req["params"]["prompt"], json!([]));
+
+    // Flush completes and settle finishes cleanly with steer confirmed.
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_ds1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"after steer"}}}}"#);
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":103,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":3,"totalTokens":13}}}"#);
+    let _ = p.take_stdin();
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":104,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#);
+    let _ = p.take_stdin();
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","id":105,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#);
+    assert!(p.turn_over());
+    assert!(p.unconfirmed_steers().is_empty());
+    let out = Box::new(p).finish();
+    assert_eq!(out.end, Some(TurnEnd::Completed));
+    assert_eq!(out.final_text.as_deref(), Some("after steer"));
+
+    // 2. Boundedness: if id 100 never replies, on_deadline advances out of DrainingSteers.
+    let mut b = acp_parser_prompting("ses_ds2");
+    let _ = b.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_ds2","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"initial"}}}}"#);
+    assert!(b.steer_text("lost steer"));
+    let _ = b.take_stdin();
+    let _ = b.feed_line(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#);
+    let _ = b.take_stdin();
+    let _ = b.feed_line(r#"{"jsonrpc":"2.0","id":101,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#);
+    assert!(b.take_stdin().is_empty());
+    assert!(b.deadline().is_some());
+
+    // Simulate settle deadline expiry: parser proceeds to hold_query and completes.
+    let _ = b.on_deadline();
+    let query_frames = b.take_stdin();
+    assert_eq!(query_frames.len(), 1);
+    let query_req: Value = serde_json::from_str(&query_frames[0]).unwrap();
+    assert_eq!(query_req["id"], 102);
+    let _ = b.feed_line(r#"{"jsonrpc":"2.0","id":102,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#);
+    assert!(b.turn_over());
+    assert_eq!(b.unconfirmed_steers(), [0]);
+}
+
+fn write_fake_lookup_opencode(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fake_bin = dir.join("fake-opencode");
+    std::fs::write(
+        &fake_bin,
+        r#"#!/bin/sh
+if [ "$1" = "--standalone" ] && [ "$2" = "api" ] && [ "$3" = "session.get" ]; then
+  cat > "$CAPTURE_LOOKUP_STDIN"
+  case "$FAKE_MODE" in
+    not_found)
+      printf '%s\n' '{"_tag":"SessionNotFoundError","message":"missing"}' >&2
+      exit 1
+      ;;
+    other_fail)
+      printf '%s\n' 'database locked' >&2
+      printf '%s\n' 'CTX_OPENCODE_SESSION_NOT_FOUND' >&2
+      exit 23
+      ;;
+    ok)
+      printf '%s\n' '{"id":"ok"}'
+      exit 0
+      ;;
+  esac
+fi
+printf '%s\n' "$$" > "$CAPTURE_PID"
+printf '%s\n' "$@" > "$CAPTURE_ARGS"
+cat > "$CAPTURE_STDIN"
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_bin, perms).unwrap();
+    fake_bin
+}
+
+#[test]
+fn resume_lookup_wrapper_executes_through_sh() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let stored = "ses_8f2c1b8e6d0f4a4e";
+    let argv = sandbox_exec(OpencodeEngine::new().turn_command(&spec(Some(stored)))).argv;
+    assert_eq!(argv[0], "sh");
+    assert_eq!(argv[1], "-c");
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_bin = write_fake_lookup_opencode(dir.path());
+    let capture_stdin = dir.path().join("run-stdin.bin");
+    let capture_args = dir.path().join("run-args.txt");
+    let capture_pid = dir.path().join("run-pid.txt");
+    let capture_lookup_stdin = dir.path().join("lookup-stdin.bin");
+
+    let run_case = |mode: &str, stdin_bytes: &[u8]| {
+        let mut sh_args = argv[1..].to_vec();
+        sh_args[3] = fake_bin.to_string_lossy().into_owned();
+        let mut child = Command::new("/bin/sh")
+            .args(&sh_args)
+            .env("FAKE_MODE", mode)
+            .env("CAPTURE_STDIN", &capture_stdin)
+            .env("CAPTURE_ARGS", &capture_args)
+            .env("CAPTURE_PID", &capture_pid)
+            .env("CAPTURE_LOOKUP_STDIN", &capture_lookup_stdin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        (child_pid, output)
+    };
+
+    // (a) SessionNotFoundError -> exit 66 + CTX_OPENCODE_SESSION_NOT_FOUND.
+    let (_, not_found) = run_case("not_found", b"prompt");
+    assert_eq!(not_found.status.code(), Some(66));
+    assert!(not_found.stdout.is_empty());
+    let stderr = String::from_utf8(not_found.stderr).unwrap();
+    assert_eq!(stderr.trim(), "CTX_OPENCODE_SESSION_NOT_FOUND");
+    let mut p_nf = OpencodeParser::default();
+    for line in stderr.lines() {
+        let _ = p_nf.feed_stderr_line(line);
+    }
+    let out_nf = Box::new(p_nf).finish();
+    assert!(out_nf.lost_session && out_nf.input_undelivered);
+
+    // (b) Non-not-found failure with trailing CTX_OPENCODE_SESSION_NOT_FOUND in output:
+    // original exit code + CTX_OPENCODE_LOOKUP_FAILED first -> parser keeps Failed, not NotFound.
+    let (_, other_fail) = run_case("other_fail", b"prompt");
+    assert_eq!(other_fail.status.code(), Some(23));
+    assert!(other_fail.stdout.is_empty());
+    let stderr = String::from_utf8(other_fail.stderr).unwrap();
+    let stderr_lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(stderr_lines[0], "CTX_OPENCODE_LOOKUP_FAILED");
+    assert!(stderr_lines.contains(&"CTX_OPENCODE_SESSION_NOT_FOUND"));
+    let mut p_fail = OpencodeParser::default();
+    for line in &stderr_lines {
+        let _ = p_fail.feed_stderr_line(line);
+    }
+    let out_fail = Box::new(p_fail).finish();
+    assert!(
+        !out_fail.lost_session && out_fail.input_undelivered,
+        "first lookup marker must stay authoritative: {out_fail:?}"
+    );
+
+    // (c) Lookup success -> exec replaces shell PID, lookup gets /dev/null,
+    // and run receives exact args + byte-exact stdin (quotes, newlines, UTF-8).
+    let payload = "café 'single' \"double\" $HOME `id`\nline 2\n\0";
+    let (sh_pid, ok_out) = run_case("ok", payload.as_bytes());
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert!(ok_out.stdout.is_empty());
+    assert!(ok_out.stderr.is_empty());
+    let recorded_pid: u32 = std::fs::read_to_string(&capture_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        recorded_pid, sh_pid,
+        "wrapper must exec into opencode without forking"
+    );
+    assert!(
+        std::fs::read(&capture_lookup_stdin).unwrap().is_empty(),
+        "lookup must read from /dev/null"
+    );
+    assert_eq!(
+        std::fs::read(&capture_stdin).unwrap(),
+        payload.as_bytes(),
+        "run must receive byte-exact stdin"
+    );
+    let recorded_args: Vec<String> = std::fs::read_to_string(&capture_args)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(recorded_args, argv[6..]);
+}
+
+#[test]
+fn tool_failure_errors_scrub_provider_bodies_and_credentials() {
+    let raw_secret = r#"upstream failed Authorization: Bearer sk-or-v1-secret-token-999 body: {"error":{"message":"bad key","code":401,"secret":"leaked-body"}}"#;
+
+    // 1. opencode run: tool_use with status == "error".
+    let mut run_p = OpencodeParser::default();
+    let run_line = json!({
+        "type": "tool_use",
+        "timestamp": 1,
+        "sessionID": "ses_scrub_run",
+        "part": {
+            "id": "call_1",
+            "callID": "call_1",
+            "type": "tool",
+            "tool": "subagent",
+            "state": {
+                "status": "error",
+                "input": {"prompt": "hi"},
+                "error": raw_secret,
+            }
+        }
+    })
+    .to_string();
+    let run_events = run_p.feed_line(&run_line);
+    let run_err = run_events
+        .iter()
+        .find_map(|e| match e {
+            Event::ToolFinished(f) if !f.ok => f.error.as_deref(),
+            _ => None,
+        })
+        .expect("run ToolFinished error expected");
+    assert!(
+        !run_err.contains("sk-or-v1-secret-token-999") && !run_err.contains("leaked-body"),
+        "run tool error must scrub credentials and bodies: {run_err}"
+    );
+
+    // 2. opencode acp: tool_call_update with status == "failed" (both content text and rawOutput.error).
+    let mut acp_p = acp_parser_prompting("ses_scrub_acp");
+    let _ = acp_p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_scrub_acp","update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"webfetch","status":"pending","rawInput":{}}}}"#);
+    let acp_content_fail = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "ses_scrub_acp",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c1",
+                "status": "failed",
+                "content": [{"type": "content", "content": {"type": "text", "text": raw_secret}}]
+            }
+        }
+    })
+    .to_string();
+    let acp_events_1 = acp_p.feed_line(&acp_content_fail);
+    let acp_err_1 = acp_events_1
+        .iter()
+        .find_map(|e| match e {
+            Event::ToolFinished(f) if !f.ok => f.error.as_deref(),
+            _ => None,
+        })
+        .expect("acp content ToolFinished error expected");
+    assert!(
+        !acp_err_1.contains("sk-or-v1-secret-token-999") && !acp_err_1.contains("leaked-body"),
+        "acp content tool error must scrub credentials and bodies: {acp_err_1}"
+    );
+
+    let _ = acp_p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_scrub_acp","update":{"sessionUpdate":"tool_call","toolCallId":"c2","name":"subagent","status":"pending","rawInput":{}}}}"#);
+    let acp_raw_fail = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "ses_scrub_acp",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c2",
+                "status": "failed",
+                "rawOutput": {"error": raw_secret}
+            }
+        }
+    })
+    .to_string();
+    let acp_events_2 = acp_p.feed_line(&acp_raw_fail);
+    let acp_err_2 = acp_events_2
+        .iter()
+        .find_map(|e| match e {
+            Event::ToolFinished(f) if !f.ok => f.error.as_deref(),
+            _ => None,
+        })
+        .expect("acp rawOutput ToolFinished error expected");
+    assert!(
+        !acp_err_2.contains("sk-or-v1-secret-token-999") && !acp_err_2.contains("leaked-body"),
+        "acp rawOutput tool error must scrub credentials and bodies: {acp_err_2}"
+    );
+}
+
+#[test]
+fn acp_cancelling_ignores_unrelated_response_ids() {
+    let mut p = acp_parser_prompting("ses_canc");
+    let _ = p.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_canc","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"partial"}}}}"#);
+    assert!(p.interrupt());
+    let _ = p.take_stdin();
+    assert!(!p.turn_over());
+
+    // Unrelated response id during Cancelling must be ignored (no settlement, no usage).
+    let stray = p.feed_line(r#"{"jsonrpc":"2.0","id":999,"result":{"stopReason":"end_turn","usage":{"inputTokens":999,"outputTokens":99,"totalTokens":1098}}}"#);
+    assert!(stray.is_empty());
+    assert!(!p.turn_over());
+
+    // Matching prompt_id (6) folds usage and settles Interrupted.
+    let events = p.feed_line(r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"cancelled","usage":{"inputTokens":30,"outputTokens":5,"totalTokens":35}}}"#);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::AgentText(t) if t.r#final == Some(true) && t.text == "partial"
+    )));
+    assert!(p.turn_over());
+    let out = Box::new(p).finish();
+    assert_eq!(out.end, Some(TurnEnd::Interrupted));
+    assert_eq!(out.usage.unwrap().input_tokens, 30);
 }

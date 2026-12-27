@@ -17,8 +17,8 @@ use ctx::server::EventHub;
 use ctx::session::{ManagerConfig, SessionManager};
 use ctx::store::{AgentMeta, FsStore, Store};
 use ctx::wire::{
-    AgentStatus, Caps, Delivery, EngineDeathPolicy, Event, Policies, QuestionPolicy, SessionCreate,
-    SessionState,
+    AgentStatus, Caps, Delivery, EngineDeathPolicy, Event, Policies, QuestionPolicy,
+    RateLimitedAction, SessionCreate, SessionState,
 };
 use futures_util::future::join_all;
 use nix::sys::stat::Mode;
@@ -32,7 +32,7 @@ use common_fake::{
     EXIT_FAILED, EXIT_OK, HoldingRig, RecordingRunner, Rig, ScriptEngine, create_spec, final_line,
     holding_two_engine_rig, interrupts, lines, rig_with, seq_log, session_line, sleep_line,
     spawn_spec, text_line, two_engine_spec, usage_line, usage_totals, wait_root_row, wait_state,
-    wait_text, wait_until,
+    wait_text, wait_until, wait_until_within,
 };
 #[path = "common/process.rs"]
 #[expect(dead_code, reason = "this binary counts nothing")]
@@ -240,6 +240,462 @@ async fn background_wait_holds_only_the_stall_timer() {
     Box::pin(claude_background_wait_holds_only_the_stall_timer()).await;
     Box::pin(grok_acp_background_wait_holds_only_the_stall_timer()).await;
     Box::pin(opencode_run_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(opencode_acp_background_wait_holds_only_the_stall_timer()).await;
+}
+
+fn opencode_acp_handshake(sid: &str) -> Vec<String> {
+    vec![
+        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
+        "#await session/new 2".to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
+        ),
+        "#await session/set_config_option 3".to_owned(),
+        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
+        "#await session/prompt 5".to_owned(),
+        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        "#await session/prompt 6".to_owned(),
+    ]
+}
+
+fn opencode_acp_bg_wait_scripts() -> [String; 7] {
+    let sid = "ses_oc_acp_bg";
+    let hs = opencode_acp_handshake(sid);
+    let settle_done = [
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":10,"cachedReadTokens":20,"totalTokens":150}}}"#.to_owned(),
+        "#await _session/steering 100".to_owned(),
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+        "#await session/prompt 101".to_owned(),
+        r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ];
+
+    let mut child_survives = hs.clone();
+    child_survives.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid1","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"waiting for kid"}}}}}}}}"#),
+        sleep_line(ms(STALL * 3)),
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid1","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"completed"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{{"type":"text","text":"after kid"}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":150,"size":1047576,"cost":{{"amount":0.02,"currency":"USD"}}}}}}}}"#),
+    ]);
+    child_survives.extend(settle_done.clone());
+
+    let mut shell_survives = hs.clone();
+    shell_survives.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","name":"shell","status":"pending","rawInput":{{}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress","rawInput":{{"command":"sleep 10"}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{{"type":"content","content":{{"type":"text","text":"moved to background"}}}}],"rawOutput":{{"metadata":{{"status":"running","shellID":"sh_1","pid":99}}}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"waiting on shell"}}}}}}}}"#),
+        sleep_line(ms(STALL * 3)),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{{"type":"text","text":"shell done"}}}}}}}}"#),
+    ]);
+    shell_survives.extend(settle_done);
+
+    let mut silent = hs.clone();
+    silent.push(sleep_line(30_000));
+
+    let mut ceiling_with_usage = hs.clone();
+    ceiling_with_usage.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid2","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"ceiling answer with usage"}}}}}}}}"#),
+        "#await session/cancel".to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":200,"size":1047576,"cost":{{"amount":0.05,"currency":"USD"}}}}}}}}"#),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"cancelled","usage":{"inputTokens":180,"outputTokens":10,"cachedReadTokens":10,"totalTokens":200}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]);
+
+    let mut ceiling_no_result = hs.clone();
+    ceiling_no_result.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid3","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"ceiling answer no result"}}}}}}}}"#),
+        sleep_line(30_000),
+    ]);
+
+    let flush_prefix = [
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"initial before flush"}}}}}}}}"#),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110}}}"#.to_owned(),
+        "#await _session/steering 100".to_owned(),
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+        "#await session/prompt 101".to_owned(),
+        r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":1,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
+        "#await session/prompt 102".to_owned(),
+    ];
+
+    let mut flush_ceiling_with_usage = hs.clone();
+    flush_ceiling_with_usage.extend(flush_prefix.clone());
+    flush_ceiling_with_usage.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid4","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{{"type":"text","text":"flush ceiling with usage"}}}}}}}}"#),
+        "#await session/cancel".to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":155,"size":1047576,"cost":{{"amount":0.07,"currency":"USD"}}}}}}}}"#),
+        r#"{"jsonrpc":"2.0","id":102,"result":{"stopReason":"cancelled","usage":{"inputTokens":50,"outputTokens":5,"totalTokens":55}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]);
+
+    let mut flush_ceiling_no_result = hs;
+    flush_ceiling_no_result.extend(flush_prefix);
+    flush_ceiling_no_result.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid5","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{{"type":"text","text":"flush ceiling no result"}}}}}}}}"#),
+        sleep_line(30_000),
+    ]);
+
+    [
+        lines(&child_survives),
+        lines(&shell_survives),
+        lines(&silent),
+        lines(&ceiling_with_usage),
+        lines(&ceiling_no_result),
+        lines(&flush_ceiling_with_usage),
+        lines(&flush_ceiling_no_result),
+    ]
+}
+
+async fn run_opencode_acp_clock_case_with_stall(
+    script: String,
+    stall: Duration,
+    turn_max_s: u64,
+) -> (
+    End,
+    Vec<(u64, Option<u64>, u64, Option<f64>)>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let rig = rig_of(ScriptEngine::opencode_acp(&[script]), stall);
+    let sid = start(&rig, turn_max_s).await;
+    let outcome = end(&rig, &sid).await;
+    let events = common_fake::decode(&rig.store.events_after(&sid, 0).unwrap());
+    let usages = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Usage(u) => Some((
+                u.input_tokens,
+                u.cached_input_tokens,
+                u.output_tokens,
+                u.cost_usd,
+            )),
+            _ => None,
+        })
+        .collect();
+    let final_texts = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::AgentText(t) if t.r#final == Some(true) => Some(t.text.clone()),
+            _ => None,
+        })
+        .collect();
+    let tools = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolStarted(t) => Some(t.call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    (outcome, usages, final_texts, tools)
+}
+
+async fn run_opencode_acp_clock_case(
+    script: String,
+    turn_max_s: u64,
+) -> (
+    End,
+    Vec<(u64, Option<u64>, u64, Option<f64>)>,
+    Vec<String>,
+    Vec<String>,
+) {
+    run_opencode_acp_clock_case_with_stall(script, STALL, turn_max_s).await
+}
+
+async fn opencode_acp_ceiling_races() {
+    let sid = "ses_oc_acp_race";
+    let hs = opencode_acp_handshake(sid);
+
+    let mut mid_cancel = hs.clone();
+    mid_cancel.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid6","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"frozen ceiling answer"}}}}}}}}"#),
+        "#await session/cancel".to_owned(),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{{"type":"text","text":"late mid-cancel garbage"}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"c_late","name":"shell","status":"pending","rawInput":{{}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":210,"size":1047576,"cost":{{"amount":0.06,"currency":"USD"}}}}}}}}"#),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"cancelled","usage":{"inputTokens":200,"outputTokens":10,"totalTokens":210}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]);
+
+    let mut during_settling = hs.clone();
+    during_settling.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"settled answer before ceiling"}}}}}}}}"#),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":110,"outputTokens":10,"totalTokens":120}}}"#.to_owned(),
+        "#await _session/steering 100".to_owned(),
+        sleep_line(30_000),
+    ]);
+
+    let mut steer_ceil = hs;
+    steer_ceil.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid_sc","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"stale pre-steer answer"}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1b","content":{{"type":"text","text":"waiting for steer"}}}}}}}}"#),
+        "#await _session/steering 100".to_owned(),
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"injected"}}"#.to_owned(),
+        sleep_line(30_000),
+    ]);
+
+    let run_steer_ceil = async {
+        let engine =
+            ScriptEngine::opencode_acp(&[lines(&steer_ceil)]).with_steer_advert(SteerAdvert {
+                main: Some(SteerClass::Injected),
+                native: None,
+            });
+        let rig_sc = rig_of(engine, STALL);
+        let sid_sc = start(&rig_sc, 2).await;
+        wait_text(&rig_sc.store, &sid_sc, "stale pre-steer answer").await;
+        let ack = rig_sc
+            .manager
+            .steer(&sid_sc, None, "redirect work", false)
+            .await
+            .unwrap();
+        assert_eq!(ack.delivery, Delivery::Injected);
+        end(&rig_sc, &sid_sc).await
+    };
+
+    let (
+        (ceil_frozen, ceil_frozen_events, ceil_frozen_finals, ceil_frozen_tools),
+        (ceil_settling, _, ceil_settling_finals, _),
+        sc_end,
+    ) = tokio::join!(
+        run_opencode_acp_clock_case(lines(&mid_cancel), 1),
+        run_opencode_acp_clock_case_with_stall(lines(&during_settling), Duration::from_secs(10), 1),
+        run_steer_ceil,
+    );
+
+    assert_eq!(ceil_frozen.status, AgentStatus::Completed);
+    assert_eq!(ceil_frozen.result.as_deref(), Some("frozen ceiling answer"));
+    assert_eq!(ceil_frozen.death, None);
+    assert_eq!(ceil_frozen_events, [(200, None, 10, Some(0.06))]);
+    assert_eq!(ceil_frozen_finals, ["frozen ceiling answer"]);
+    assert!(ceil_frozen_tools.is_empty(), "{ceil_frozen_tools:?}");
+
+    assert_eq!(ceil_settling.status, AgentStatus::Completed);
+    assert_eq!(
+        ceil_settling.result.as_deref(),
+        Some("settled answer before ceiling")
+    );
+    assert_eq!(ceil_settling.death, None);
+    assert_eq!(ceil_settling_finals, ["settled answer before ceiling"]);
+
+    assert_eq!(sc_end.status, AgentStatus::Failed);
+    assert!(
+        sc_end
+            .death
+            .as_deref()
+            .is_some_and(|d| d.contains("turn ran past 2s")),
+        "{sc_end:?}"
+    );
+}
+
+/// Runs a turn that reaches its ceiling while the engine retries the model
+/// call of a wake, up to the wait or the end that follows.
+async fn opencode_acp_retry_at_the_ceiling(script: &[String]) -> Vec<Event> {
+    let rig = rig_of(ScriptEngine::opencode_acp(&[lines(script)]), STALL);
+    let sid = start(&rig, 1).await;
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                Event::RateLimited(_)
+                    | Event::EngineRetrying(_)
+                    | Event::EngineDied(_)
+                    | Event::SessionResult(_)
+            )
+        })
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_opencode_acp_retry_at_the_ceiling_waits_for_the_provider() {
+    let sid = "ses_oc_acp_retry";
+    let retry = |kind: &str, status: u16| {
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"session_info_update","_meta":{{"opencode/retry":{{"attempt":1,"nextRetryAt":"2099-01-01T00:00:00.000Z","error":{{"type":"{kind}","message":"refused","status":{status}}}}}}}}}}}}}"#
+        )
+    };
+    let text = format!(
+        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"waiting on the build"}}}}}}}}"#
+    );
+
+    let mut moved_shell = opencode_acp_handshake(sid);
+    moved_shell.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","name":"shell","status":"pending","rawInput":{{}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[],"rawOutput":{{"metadata":{{"status":"running","shellID":"sh_1","pid":99}}}}}}}}}}"#),
+        text.clone(),
+        retry("provider.rate-limit", 429),
+        sleep_line(30_000),
+    ]);
+    let mut live_child = opencode_acp_handshake(sid);
+    live_child.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        text,
+        retry("provider.internal", 503),
+        sleep_line(30_000),
+    ]);
+    let (limited, overloaded) = tokio::join!(
+        opencode_acp_retry_at_the_ceiling(&moved_shell),
+        opencode_acp_retry_at_the_ceiling(&live_child),
+    );
+
+    assert!(
+        limited.iter().any(
+            |event| matches!(event, Event::RateLimited(l) if l.action == RateLimitedAction::Waiting)
+        ),
+        "{limited:#?}"
+    );
+    assert!(
+        overloaded
+            .iter()
+            .any(|event| matches!(event, Event::EngineRetrying(r) if r.retry_at.is_some())),
+        "{overloaded:#?}"
+    );
+    for events in [&limited, &overloaded] {
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::SessionResult(_))),
+            "{events:#?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_opencode_acp_answer_survives_a_hold_query_that_hangs() {
+    let sid = "ses_oc_acp_hung";
+    let mut script = opencode_acp_handshake(sid);
+    script.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"the finished answer"}}}}}}}}"#),
+        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"totalTokens":110}}}"#.to_owned(),
+        "#await _session/steering 100".to_owned(),
+        r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
+        "#await session/prompt 101".to_owned(),
+        "#drain".to_owned(),
+    ]);
+    // Longer than the wait for the query, so a parser without one stalls.
+    let stall = Duration::from_secs(15);
+    let rig = rig_of(ScriptEngine::opencode_acp(&[lines(&script)]), stall);
+    let session = start(&rig, 60).await;
+    let events = wait_until_within(&rig.store, &session, stall * 2, |events| {
+        events.iter().any(|event| {
+            matches!(event, Event::SessionState(s)
+                if matches!(s.state, SessionState::Completed | SessionState::Failed))
+        })
+    })
+    .await;
+
+    assert!(
+        events.iter().any(
+            |event| matches!(event, Event::SessionResult(r) if r.text == "the finished answer")
+        ),
+        "{events:#?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::EngineDied(_))),
+        "{events:#?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            Event::Log(l) if l.level == "warn" && l.message.contains("did not answer the hold query")
+        )),
+        "{events:#?}"
+    );
+}
+
+async fn opencode_acp_background_wait_holds_only_the_stall_timer() {
+    let [
+        child_survives,
+        shell_survives,
+        silent,
+        ceiling_with_usage,
+        ceiling_no_result,
+        flush_ceiling_with_usage,
+        flush_ceiling_no_result,
+    ] = opencode_acp_bg_wait_scripts();
+    let (
+        (child_survives, _, _, _),
+        (shell_survives, _, _, _),
+        (silent, _, _, _),
+        (ceil_usage, ceil_usage_events, ceil_usage_finals, _),
+        (ceil_empty, ceil_empty_events, ceil_empty_finals, _),
+        (flush_usage, flush_usage_events, flush_usage_finals, _),
+        (flush_empty, _, flush_empty_finals, _),
+        (),
+    ) = tokio::join!(
+        run_opencode_acp_clock_case(child_survives, 60),
+        run_opencode_acp_clock_case(shell_survives, 60),
+        run_opencode_acp_clock_case(silent, 60),
+        run_opencode_acp_clock_case(ceiling_with_usage, 1),
+        run_opencode_acp_clock_case(ceiling_no_result, 1),
+        run_opencode_acp_clock_case(flush_ceiling_with_usage, 1),
+        run_opencode_acp_clock_case(flush_ceiling_no_result, 1),
+        opencode_acp_ceiling_races(),
+    );
+    assert_eq!(child_survives.status, AgentStatus::Completed);
+    assert_eq!(child_survives.result.as_deref(), Some("after kid"));
+    assert_eq!(child_survives.death, None);
+    assert_eq!(shell_survives.status, AgentStatus::Completed);
+    assert_eq!(shell_survives.result.as_deref(), Some("shell done"));
+    assert_eq!(shell_survives.death, None);
+    assert!(
+        silent
+            .death
+            .as_deref()
+            .is_some_and(|d| d.contains("no output for")),
+        "{silent:?}"
+    );
+    assert_eq!(ceil_usage.status, AgentStatus::Completed);
+    assert_eq!(
+        ceil_usage.result.as_deref(),
+        Some("ceiling answer with usage")
+    );
+    assert_eq!(ceil_usage.death, None);
+    assert_eq!(ceil_usage_events, [(190, Some(10), 10, Some(0.05))]);
+    assert_eq!(ceil_usage_finals, ["ceiling answer with usage"]);
+    assert_eq!(ceil_empty.status, AgentStatus::Completed);
+    assert_eq!(
+        ceil_empty.result.as_deref(),
+        Some("ceiling answer no result")
+    );
+    assert_eq!(ceil_empty.death, None);
+    assert!(ceil_empty_events.is_empty(), "{ceil_empty_events:?}");
+    assert_eq!(ceil_empty_finals, ["ceiling answer no result"]);
+    assert_eq!(flush_usage.status, AgentStatus::Completed);
+    assert_eq!(
+        flush_usage.result.as_deref(),
+        Some("flush ceiling with usage")
+    );
+    assert_eq!(flush_usage.death, None);
+    assert_eq!(flush_usage_events, [(150, None, 15, Some(0.07))]);
+    assert!(
+        flush_usage_finals
+            .iter()
+            .any(|t| t == "flush ceiling with usage"),
+        "{flush_usage_finals:?}"
+    );
+    assert_eq!(flush_empty.status, AgentStatus::Completed);
+    assert_eq!(
+        flush_empty.result.as_deref(),
+        Some("flush ceiling no result")
+    );
+    assert_eq!(flush_empty.death, None);
+    assert!(
+        flush_empty_finals
+            .iter()
+            .any(|t| t == "flush ceiling no result"),
+        "{flush_empty_finals:?}"
+    );
 }
 
 async fn opencode_run_background_wait_holds_only_the_stall_timer() {
