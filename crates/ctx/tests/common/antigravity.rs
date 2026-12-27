@@ -1,0 +1,194 @@
+//! The stream of `antigravity acp`, as lines for the fake engine and for
+//! the parser alone.
+
+use serde_json::{Value, json};
+
+/// The engine's id of the conversation.
+pub(crate) const SID: &str = "01a2ab20-0000-7000-8000-000000000001";
+
+/// The id the drive gives its prompt.
+pub(crate) const PROMPT_ID: u64 = 7;
+
+fn result(id: u64, result: &Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+}
+
+pub(crate) fn error(id: u64, code: i64, message: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
+}
+
+/// What `session/load` says about a conversation the CLI could not save
+/// when it began, as on a full disk.
+pub(crate) fn never_saved() -> String {
+    format!(
+        "Failed to load session {SID}: failed to ensure trajectory loaded: load trajectory {SID}: \
+         open backend /ctx/profile/antigravity/.gemini/antigravity-cli/conversations/{SID}.db: \
+         trajectory db is not initialized"
+    )
+}
+
+pub(crate) fn initialized() -> String {
+    result(1, &json!({"protocolVersion": 1}))
+}
+
+/// The answer to the request for a new conversation.
+pub(crate) fn opened() -> String {
+    result(2, &json!({"sessionId": SID}))
+}
+
+/// The answer to the request to resume it, which a new conversation gets
+/// too when the turn has a prologue.
+pub(crate) fn resumed() -> String {
+    result(3, &json!({"sessionId": SID}))
+}
+
+pub(crate) fn configured() -> String {
+    result(5, &json!({"configOptions": []}))
+}
+
+/// Everything up to the prompt of a new conversation with a prologue.
+pub(crate) fn handshake() -> Vec<String> {
+    vec![
+        initialized(),
+        "#await session/new 2".to_owned(),
+        opened(),
+        "#await session/resume 3".to_owned(),
+        resumed(),
+        "#await session/set_config_option 5".to_owned(),
+        configured(),
+        "#await session/prompt 7".to_owned(),
+    ]
+}
+
+/// Everything up to the prompt of a stored conversation.
+pub(crate) fn resume_handshake() -> Vec<String> {
+    let mut lines = handshake();
+    lines.drain(1..3);
+    lines
+}
+
+pub(crate) fn update(update: &Value) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": SID, "update": update},
+    })
+    .to_string()
+}
+
+pub(crate) fn text(step: u32, text: &str) -> String {
+    update(&json!({
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": format!("step-{step}"),
+        "content": {"type": "text", "text": text},
+    }))
+}
+
+pub(crate) fn thought(step: u32, text: &str) -> String {
+    update(&json!({
+        "sessionUpdate": "agent_thought_chunk",
+        "messageId": format!("step-{step}"),
+        "content": {"type": "text", "text": text},
+    }))
+}
+
+fn usage(input: u64, cached: u64, output: u64) -> Value {
+    json!({"inputTokens": input, "cachedReadTokens": cached, "cachedWriteTokens": 0,
+        "outputTokens": output, "thoughtTokens": 0, "totalTokens": input + cached + output})
+}
+
+/// The running token count of the prompt, which follows each model call.
+pub(crate) fn count(input: u64, cached: u64, output: u64) -> String {
+    let turn = usage(input, cached, output);
+    update(&json!({
+        "sessionUpdate": "usage_update",
+        "used": input + cached + output,
+        "size": 1_048_576,
+        "_meta": {"antigravity": {"turnUsage": turn}},
+    }))
+}
+
+/// A complete answer of 1000 input tokens, 400 of them cached, and 50
+/// output tokens.
+pub(crate) fn answer(step: u32, words: &str) -> [String; 2] {
+    [text(step, words), count(600, 400, 50)]
+}
+
+/// The answer to the prompt, with the usage of [`answer`].
+pub(crate) fn ended(stop: &str) -> String {
+    let usage = usage(600, 400, 50);
+    result(PROMPT_ID, &json!({"stopReason": stop, "usage": usage}))
+}
+
+/// The answer to the prompt without a usage.
+pub(crate) fn ended_unmetered() -> String {
+    result(PROMPT_ID, &json!({"stopReason": "end_turn"}))
+}
+
+pub(crate) fn tool(id: &str, name: &str, input: &Value) -> String {
+    update(&json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "name": name,
+        "status": "in_progress",
+        "title": name,
+        "rawInput": input,
+    }))
+}
+
+/// A command that waits `wait_ms` in the foreground.
+pub(crate) fn command(id: &str, wait_ms: u64) -> String {
+    tool(
+        id,
+        "run_command",
+        &json!({"CommandLine": "sleep 300", "WaitMsBeforeAsync": wait_ms}),
+    )
+}
+
+pub(crate) fn command_ended(id: &str, status: &str, exit_code: i64) -> String {
+    update(&json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": id,
+        "status": status,
+        "rawOutput": {"output": "over", "exit_code": exit_code},
+        "content": [{"type": "content", "content": {"type": "text", "text": "over"}}],
+    }))
+}
+
+/// A subagent starts; its call ends at once.
+pub(crate) fn subagent(id: &str) -> [String; 2] {
+    [
+        tool(
+            id,
+            "invoke_subagent",
+            &json!({"Prompt": "look around", "Role": "Helper", "TypeName": "self"}),
+        ),
+        update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": "completed",
+        })),
+    ]
+}
+
+/// The text the CLI writes when a model call fails for good.
+pub(crate) fn failure(step: u32, cause: &str) -> String {
+    text(step, &format!("\n\u{26a0} {cause}\n"))
+}
+
+/// A turn on a new conversation that answers with `words`.
+pub(crate) fn done(words: &str) -> String {
+    finished(handshake(), words)
+}
+
+/// A turn on a stored conversation that answers with `words`.
+pub(crate) fn resumed_done(words: &str) -> String {
+    finished(resume_handshake(), words)
+}
+
+fn finished(mut lines: Vec<String>, words: &str) -> String {
+    lines.extend(answer(1, words));
+    lines.push(ended("end_turn"));
+    lines.push("#drain".to_owned());
+    lines.join("\n") + "\n"
+}

@@ -81,6 +81,9 @@ pub(crate) struct ScriptEngine {
     /// parse through [`OpencodeAcpParser`] and the exec keeps stdin open
     /// for frames.
     opencode_acp: bool,
+    /// Whether every turn runs the antigravity ACP drive: it parses through
+    /// [`AntigravityAcpParser`] and the exec keeps stdin open for frames.
+    antigravity_acp: bool,
     /// Whether the engine reports its context window at runtime through
     /// the parser, so a static-windowed ladder rescales when the parsed
     /// stream reports one. Independent of the app-server drive.
@@ -153,6 +156,7 @@ impl ScriptEngine {
             app_server: false,
             grok_acp: false,
             opencode_acp: false,
+            antigravity_acp: false,
             runtime_window: false,
             surface: None,
             input_cap: None,
@@ -401,16 +405,6 @@ impl ScriptEngine {
         })
     }
 
-    /// An engine whose turns parse through the antigravity ACP parser, so
-    /// its stream and stderr shapes drive the session layer end to end;
-    /// the scripts must play ACP-shaped output.
-    pub(crate) fn antigravity_parsed(scripts: &[String]) -> Arc<Self> {
-        Arc::new(Self {
-            parser: Some(|| Box::new(ctx::engine::antigravity::AntigravityAcpParser::default())),
-            ..Self::base(scripts)
-        })
-    }
-
     /// An engine whose turns parse through the real claude normalizer and
     /// report their context window at runtime, so a captured claude
     /// stream drives divergence detection and the ladder rescale end to
@@ -492,6 +486,24 @@ impl ScriptEngine {
         })
     }
 
+    /// An engine mirroring the antigravity ACP drive: every turn parses
+    /// through [`AntigravityAcpParser`] over ACP-shaped scripts with stdin
+    /// open and a runtime-reported window.
+    pub(crate) fn antigravity_acp(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            antigravity_acp: true,
+            runtime_window: true,
+            ..Self::base(scripts)
+        })
+    }
+
+    /// Gives the engine another id; call on a freshly built engine, before
+    /// it is shared.
+    pub(crate) fn named(mut self: Arc<Self>, id: &str) -> Arc<Self> {
+        id.clone_into(&mut Arc::get_mut(&mut self).unwrap().id);
+        self
+    }
+
     pub(crate) fn specs(&self) -> Vec<TurnSpec> {
         self.specs.lock().unwrap().clone()
     }
@@ -527,7 +539,10 @@ impl Engine for ScriptEngine {
             stdin: None,
             // The drive's frames need a writable stdin; the fake CLI
             // never reads it.
-            interactive: self.app_server || self.grok_acp || self.opencode_acp,
+            interactive: self.app_server
+                || self.grok_acp
+                || self.opencode_acp
+                || self.antigravity_acp,
             tty: false,
         }
     }
@@ -581,6 +596,8 @@ impl Engine for ScriptEngine {
             Box::new(ctx::engine::opencode::OpencodeParser::with_baseline(
                 t.usage_baseline.as_ref().and_then(|u| u.cost_usd),
             ))
+        } else if self.antigravity_acp {
+            Box::new(ctx::engine::antigravity::AntigravityAcpParser::new(t))
         } else {
             self.parser()
         }

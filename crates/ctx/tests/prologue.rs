@@ -852,11 +852,11 @@ async fn the_bridge_section_comes_and_goes_with_the_attached_client() {
     );
 }
 
-/// The antigravity settings are the whole authored set, and no prologue
-/// text lands in them: the CLI truncates its instruction files, so ctx
-/// writes none.
+/// The antigravity settings and hooks are the whole authored set, and no
+/// prologue text lands in them: the CLI truncates its instruction files, so
+/// ctx writes none.
 #[tokio::test]
-async fn the_antigravity_authored_set_is_the_settings_alone() {
+async fn the_antigravity_authored_set_is_the_settings_and_the_hooks() {
     let rig = rig_with(
         ScriptEngine::new(&[lines(&[final_line("done"), EXIT_OK.to_owned()])])
             .with_antigravity_session_files(),
@@ -876,13 +876,18 @@ async fn the_antigravity_authored_set_is_the_settings_alone() {
         .join(&sid)
         .join("engine/fake/.gemini");
     let names = |dir: &std::path::Path| -> Vec<String> {
-        std::fs::read_dir(dir)
+        let mut names: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect()
+            .collect();
+        names.sort();
+        names
     };
-    assert_eq!(names(&home), ["antigravity-cli"]);
+    assert_eq!(names(&home), ["antigravity-cli", "config"]);
     assert_eq!(names(&home.join("antigravity-cli")), ["settings.json"]);
+    assert_eq!(names(&home.join("config")), ["hooks.json"]);
+    let hooks = std::fs::read_to_string(home.join("config/hooks.json")).unwrap();
+    assert!(!hooks.contains("`ctx "), "{hooks}");
     let settings = std::fs::read_to_string(home.join("antigravity-cli/settings.json")).unwrap();
     assert!(!settings.contains("`ctx "), "{settings}");
     let specs = rig.engine.specs();

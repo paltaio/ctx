@@ -6,30 +6,32 @@
 //! the exec env alone; the key counts only while `settings.json` names
 //! the `gemini` model provider, so that file differs per profile kind.
 //!
-//! A turn opens `antigravity acp` and stops after the protocol
-//! handshake: it fails before its prompt is written, and says so in a
-//! `log` event.
+//! A turn is one `antigravity acp` process, watched or not, fresh or
+//! resumed. The prologue rides the protocol; the CLI cuts its instruction
+//! files at a size of its own, so ctx writes none.
 
 use std::path::Path;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, InputCap,
     LoginCtx, LoginEnv, LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile,
-    ShadowEntry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, UsageInfo, degraded, nonempty,
-    oauth_status, proxy_env, read_credentials_json, remove_credentials_file, unsupported,
+    ShadowEntry, TurnParser, TurnSpec, UsageInfo, nonempty, oauth_status, proxy_env,
+    read_credentials_json, remove_credentials_file, unsupported,
 };
 use ctx_image::cache::ANTIGRAVITY_PIN;
 use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
-use ctx_wire::wire::{Event, Log};
 
-use crate::acp::{self, Inbound};
-use crate::helpers::{frame, is_bare_tool_name, now_unix_secs, rfc3339_secs};
+use crate::helpers::{is_bare_tool_name, now_unix_secs, rfc3339_secs};
+
+pub use turn::AntigravityAcpParser;
+
+mod turn;
 
 pub const ENGINE_ID: &str = "antigravity";
 
@@ -70,12 +72,24 @@ const SHADOW: &[ShadowEntry] = &[
     ShadowEntry::file(".gemini/antigravity-cli/conversation_summaries.db"),
     ShadowEntry::file(SETTINGS_FILE),
     ShadowEntry::file(".gemini/config/AGENTS.md"),
-    ShadowEntry::file(".gemini/config/hooks.json"),
+    ShadowEntry::file(HOOKS_FILE),
     ShadowEntry::file(".gemini/config/mcp_config.json"),
 ];
 
 /// The CLI's settings, written by ctx per session.
 const SETTINGS_FILE: &str = ".gemini/antigravity-cli/settings.json";
+
+/// The CLI's hooks, written by ctx per session.
+const HOOKS_FILE: &str = ".gemini/config/hooks.json";
+
+/// The tools every session is denied. Both start turns of their own that
+/// outlive the one that asked for them.
+const ALWAYS_DENIED: [&str; 2] = ["schedule", "swarm"];
+
+/// What the hook prints for a denied tool. It needs `sh` alone, and the
+/// CLI lets a call through when its hook fails.
+const DENY_COMMAND: &str =
+    r#"printf '%s' '{"decision":"deny","reason":"This tool is turned off in this session."}'"#;
 
 /// The credential file a consumer login leaves in the profile. The CLI
 /// keeps it when the provider refuses the login, so its presence does
@@ -110,12 +124,9 @@ const RESERVED_ENV_EXTRA: [&str; 3] = [
 
 /// The most prompt text one input takes, in bytes. The CLI cuts a user
 /// message at 192,000 bytes without an error; the difference is left
-/// for the tags it wraps the text in and the characters that keep a
-/// leading `/` from running as a command.
+/// for the tags it wraps the text in and the characters that keep a slash
+/// from running as a command.
 const INPUT_CAP: InputCap = InputCap::Bytes(188_000);
-
-/// The id of the `initialize` request.
-const INIT_ID: u64 = 1;
 
 /// The keys of the `[engines.antigravity.settings]` surface.
 const SETTINGS_KEYS: [&str; 1] = ["deny"];
@@ -163,6 +174,19 @@ impl AntigravitySettings {
     /// The tool names the deployment denies.
     pub fn deny(&self) -> &[String] {
         &self.deny
+    }
+
+    /// The session-owned `hooks.json`: a hook that denies tools by name,
+    /// those of subagents included. The model still sees them, and a hook
+    /// is no security boundary, since the CLI ignores one that fails.
+    fn hooks_json(&self) -> String {
+        let configured = self.deny.iter().map(String::as_str);
+        let names: Vec<&str> = ALWAYS_DENIED.into_iter().chain(configured).collect();
+        let hooks = json!({"ctx": {"PreToolUse": [{
+            "matcher": format!("^({})$", names.join("|")),
+            "hooks": [{"type": "command", "command": DENY_COMMAND, "timeout": 10}],
+        }]}});
+        format!("{hooks}\n")
     }
 }
 
@@ -227,23 +251,22 @@ impl Engine for AntigravityEngine {
     }
 
     fn turn_command(&self, _t: &TurnSpec) -> ExecSpec {
-        let init = frame(
-            Some(INIT_ID),
-            "initialize",
-            Some(json!({"protocolVersion": 1, "clientCapabilities": {}})),
-        );
         ExecSpec::Sandbox {
+            // The log goes to stderr: only there does the CLI say when a
+            // spent quota resets.
             argv: [
                 BIN,
                 "acp",
                 "--dangerously-skip-permissions",
                 "--disable-telemetry",
+                "--log-file",
+                "/dev/stderr",
             ]
             .map(str::to_owned)
             .to_vec(),
             env: antigravity_env(),
             cwd: Some("/workspace".to_owned()),
-            stdin: Some(format!("{init}\n")),
+            stdin: Some(format!("{}\n", turn::initialize_frame())),
             interactive: true,
             tty: false,
         }
@@ -251,6 +274,15 @@ impl Engine for AntigravityEngine {
 
     fn parser(&self) -> Box<dyn TurnParser> {
         Box::new(AntigravityAcpParser::default())
+    }
+
+    fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
+        Box::new(AntigravityAcpParser::new(t))
+    }
+
+    /// The stream names the window after each model call.
+    fn runtime_window(&self) -> bool {
+        true
     }
 
     fn input_cap(&self) -> Option<InputCap> {
@@ -283,10 +315,16 @@ impl Engine for AntigravityEngine {
         _kit: Option<&ResolvedKit>,
         auth: &ProfileAuth,
     ) -> Vec<SessionFile> {
-        vec![SessionFile {
-            name: SETTINGS_FILE.to_owned(),
-            content: settings_json(auth.kind),
-        }]
+        vec![
+            SessionFile {
+                name: SETTINGS_FILE.to_owned(),
+                content: settings_json(auth.kind),
+            },
+            SessionFile {
+                name: HOOKS_FILE.to_owned(),
+                content: self.settings.hooks_json(),
+            },
+        ]
     }
 
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
@@ -403,51 +441,18 @@ async fn read_login(profile_dir: &Path) -> Result<Option<Login>, EngineError> {
     read_credentials_json(&profile_dir.join(TOKEN_FILE)).await
 }
 
-/// The parser of one `antigravity acp` turn. It declares the turn over
-/// once the CLI answers the handshake, before any prompt is written, so
-/// the turn ends as failed with its input undelivered.
-#[derive(Debug, Default)]
-pub struct AntigravityAcpParser {
-    over: bool,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl TurnParser for AntigravityAcpParser {
-    fn feed_line(&mut self, line: &str) -> Vec<Event> {
-        let line = line.trim();
-        if line.is_empty() || self.over {
-            return Vec::new();
-        }
-        let record = serde_json::from_str::<Value>(line).ok();
-        match record
-            .as_ref()
-            .and_then(Value::as_object)
-            .and_then(acp::inbound)
-        {
-            Some(Inbound::Response { id: INIT_ID }) => {
-                self.over = true;
-                vec![Event::Log(Log {
-                    level: "error".to_owned(),
-                    message: "antigravity turns are not supported: the prompt was not sent"
-                        .to_owned(),
-                })]
-            }
-            _ => vec![degraded(line)],
-        }
-    }
-
-    fn engine_session(&self) -> Option<String> {
-        None
-    }
-
-    fn turn_over(&self) -> bool {
-        self.over
-    }
-
-    fn finish(self: Box<Self>) -> TurnOutcome {
-        TurnOutcome {
-            end: Some(TurnEnd::Failed),
-            input_undelivered: true,
-            ..TurnOutcome::default()
-        }
+    /// The CLI cuts a message at 192,000 bytes and wraps it in 413 bytes
+    /// of its own.
+    #[test]
+    fn the_input_cap_leaves_room_for_the_wrapper_and_every_escape() {
+        let text = "/goal ".repeat(40_000);
+        let text = INPUT_CAP.head(&text);
+        let sent = turn::escape_slash_text(text);
+        assert_eq!(sent.len(), 188_000 + turn::ESCAPES_MAX * 3);
+        assert!(sent.len() + 413 <= 192_000, "{}", sent.len());
     }
 }

@@ -17,6 +17,9 @@ use ctx::wire::{
 };
 use serde_json::{Value, json};
 
+#[path = "common/antigravity.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the frames")]
+mod common_antigravity;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
@@ -24,6 +27,7 @@ mod common_fake;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_process;
 
+use common_antigravity as agy;
 use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, final_line, gate_line, lines, rig_with, sleep_line,
     wait_state, wait_text, wait_until,
@@ -324,6 +328,40 @@ async fn acp_eof_mid_prompt_is_a_death() {
 
     grok_acp_eof_mid_prompt_is_a_death().await;
     opencode_acp_eof_mid_prompt_is_a_death().await;
+    antigravity_eof_mid_prompt_is_a_death().await;
+}
+
+async fn antigravity_eof_mid_prompt_is_a_death() {
+    let after = |parts: &[&[String]]| lines(&[&agy::handshake()[..], &parts.concat()].concat());
+    let cases = [
+        ("mid handshake", lines(&agy::handshake()[..3])),
+        ("before any text", after(&[])),
+        ("mid answer", after(&[&[agy::text(1, "partial")]])),
+        (
+            "mid wait",
+            after(&[&agy::subagent("s1"), &agy::answer(1, "waiting on it")]),
+        ),
+        ("after an answer", after(&[&agy::answer(1, "all but over")])),
+        ("mid tool", after(&[&[agy::command("c1", 5000)]])),
+        ("after an error", after(&[&[agy::failure(1, "boom")]])),
+    ];
+    for (name, script) in cases {
+        let rig = rig_for(ScriptEngine::antigravity_acp(&[script]));
+        let mut spec = create_spec("work");
+        spec.policies = Some(no_retry_policies(60));
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+        assert!(
+            events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+            "antigravity acp {name}: expected EngineDied, got {events:#?}"
+        );
+        assert!(
+            !events.iter().any(
+                |e| matches!(e, Event::AgentFinished(f) if f.status == AgentStatus::Completed)
+            ),
+            "antigravity acp {name}: EOF must never complete: {events:#?}"
+        );
+    }
 }
 
 async fn opencode_acp_eof_mid_prompt_is_a_death() {
@@ -1154,6 +1192,160 @@ async fn opencode_acp_ceiling_counts_moved_shells() {
     );
 }
 
+/// Runs one antigravity turn beside a child process that ignores SIGTERM,
+/// and returns its events, how long it took, and the session's result. The
+/// child is gone by then.
+async fn antigravity_wait(
+    turn: Vec<String>,
+    turn_max_s: u64,
+    transcript: &[Value],
+) -> (Vec<Event>, Duration, Option<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = dir.path().join("pids");
+    let mut script = vec![format!("#child {} ignore-term hold", pids.display())];
+    script.extend(agy::handshake());
+    script.extend(turn);
+    let rig = rig_for(ScriptEngine::antigravity_acp(&[lines(&script)]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(turn_max_s));
+    let started = tokio::time::Instant::now();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    if !transcript.is_empty() {
+        let logs = rig
+            .store
+            .engine_state_dir(&sid, "fake")
+            .unwrap()
+            .join(format!(
+                ".gemini/antigravity-cli/brain/{}/.system_generated/logs",
+                agy::SID
+            ));
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("transcript_full.jsonl"),
+            lines(&transcript.iter().map(Value::to_string).collect::<Vec<_>>()),
+        )
+        .unwrap();
+    }
+    let procs = listed(&pids, 1).await;
+    let events = wait_completed_within(&rig, &sid, Duration::from_secs(30)).await;
+    let elapsed = started.elapsed();
+    assert_gone(&procs).await;
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+        "{events:#?}"
+    );
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.clone()),
+        _ => None,
+    });
+    (events, elapsed, result)
+}
+
+async fn antigravity_background_work_follows_the_table() {
+    let usage = vec![(1000, Some(400), 50)];
+    let stopped = |events: &[Event], count: u32| {
+        let told = format!("commands stopped with it: {count}");
+        assert!(
+            infos(events).iter().any(|m| m.contains(&told)),
+            "expected {told:?} in {:?}",
+            infos(events)
+        );
+    };
+    let parked = || sleep_line(60_000);
+    let turn = |parts: &[&[String]]| parts.concat();
+    let child = "01a2ab20-0000-7000-8000-00000000000c";
+    let ended_child = [
+        json!({"type": "GENERIC", "content": format!("Created the following subagent:\n{{\"conversationId\":  \"{child}\"}}")}),
+        json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "manage_subagents", "args": {"Action": "kill_all"}}]}),
+    ];
+
+    let requested = turn(&[
+        &[agy::command("c1", 500)],
+        &agy::answer(1, "server up"),
+        &[parked()],
+    ]);
+    let moved = turn(&[
+        &[agy::command("c1", 5000)],
+        &agy::answer(1, "building"),
+        &[parked()],
+    ]);
+    let wakes = turn(&[
+        &agy::subagent("s1"),
+        &agy::answer(1, "waiting"),
+        &[sleep_line(6000)],
+        &agy::answer(3, "\n\nit is done"),
+        &[agy::ended("end_turn"), "#drain".to_owned()],
+    ]);
+    let both = || {
+        turn(&[
+            &agy::subagent("s1"),
+            &[agy::command("c1", 500)],
+            &agy::answer(1, "both run"),
+            &[parked()],
+        ])
+    };
+    // The connection drops inside an answer, and the next attempt takes
+    // longer than the command gets.
+    let retried = turn(&[
+        &[agy::command("c1", 500)],
+        &agy::answer(1, "partial "),
+        &[sleep_line(7500)],
+        &agy::answer(3, "\n\nwhole"),
+        &[agy::ended("end_turn"), "#drain".to_owned()],
+    ]);
+    let broken_call = [
+        json!({"type": "PLANNER_RESPONSE", "status": "ERROR", "content": "partial "}),
+        json!({"type": "ERROR_MESSAGE", "status": "DONE"}),
+    ];
+    let (requested, moved, wakes, held, freed, retried) = tokio::join!(
+        antigravity_wait(requested, 60, &[]),
+        antigravity_wait(moved, 7, &[]),
+        antigravity_wait(wakes, 60, &[]),
+        antigravity_wait(both(), 7, &[]),
+        antigravity_wait(both(), 60, &ended_child),
+        antigravity_wait(retried, 60, &broken_call),
+    );
+
+    let (events, elapsed, result) = requested;
+    assert_eq!(result.as_deref(), Some("server up"));
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(20)).contains(&elapsed),
+        "a command asked for gets 5 s, took {elapsed:?}"
+    );
+    stopped(&events, 1);
+    assert_eq!(root_usage(&events), usage);
+
+    // Only the turn's ceiling ends these two so early.
+    for ((events, elapsed, result), text) in [(moved, "building"), (held, "both run")] {
+        assert_eq!(result.as_deref(), Some(text));
+        assert!(
+            elapsed >= Duration::from_secs(7),
+            "{text}: took {elapsed:?}"
+        );
+        stopped(&events, 1);
+        assert_eq!(root_usage(&events), usage, "{text}");
+    }
+
+    let (events, elapsed, result) = wakes;
+    assert_eq!(result.as_deref(), Some("it is done"));
+    assert!(elapsed >= Duration::from_secs(6), "took {elapsed:?}");
+    assert_eq!(infos(&events), [""; 0]);
+    assert_eq!(root_usage(&events), usage);
+
+    // The transcript names the end of the subagent, which leaves the
+    // command that was asked for.
+    let (events, elapsed, result) = freed;
+    assert_eq!(result.as_deref(), Some("both run"));
+    assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
+    stopped(&events, 1);
+
+    // The prompt is answered while the command still runs.
+    let (events, elapsed, result) = retried;
+    assert_eq!(result.as_deref(), Some("whole"));
+    assert!(elapsed >= Duration::from_millis(7500), "took {elapsed:?}");
+    stopped(&events, 1);
+}
+
 #[tokio::test]
 async fn background_work_follows_the_table() {
     tokio::join!(
@@ -1176,6 +1368,7 @@ async fn background_work_follows_the_table() {
         claude_background_shell_settles_at_five_seconds_and_cleans_tree(),
         claude_background_shell_kills_before_delayed_wake_turn(),
         grok_acp_requested_command_settles_at_five_seconds_and_cleans_tree(),
+        antigravity_background_work_follows_the_table(),
     );
 }
 

@@ -231,6 +231,23 @@ const OPENCODE_ACP_OVERLOADS: &[&str] = &[
     "r529_null_stall",
 ];
 
+const ANTIGRAVITY_LIMITS: &[&str] = &["x429", "x429_quota", "x429_quota_noreset"];
+
+const ANTIGRAVITY_DEATHS: &[&str] = &[
+    "proxy403",
+    "refused",
+    "reset",
+    "reset_mid",
+    "safety",
+    "silent",
+    "tool_then_401",
+    "x400",
+    "x401",
+    "x403",
+    "x404",
+    "x500",
+];
+
 const OPENCODE_RUN_DEATHS: &[&str] = &[
     "e400",
     "e401",
@@ -580,6 +597,42 @@ fn check_opencode_acp_body(case: &str, events: &[Event]) {
     }
 }
 
+/// The CLI retries without a word, and a subagent's failure is only in its
+/// log.
+fn check_antigravity_completed(case: &str, events: &[Event]) {
+    for level in ["error", "warn"] {
+        assert_eq!(logs(events, level), [""; 0], "antigravity acp {case}");
+    }
+}
+
+fn check_antigravity_proxy(case: &str, events: &[Event]) {
+    let expected = match case {
+        "proxy403" => "Forbidden",
+        "refused" => "There was a network issue connecting to the server",
+        other => panic!("unexpected antigravity proxy case {other}"),
+    };
+    let errors = logs(events, "error");
+    assert_eq!(errors.len(), 1, "antigravity acp {case}: {errors:?}");
+    assert!(
+        errors[0].contains(expected),
+        "antigravity acp {case}: {errors:?}"
+    );
+}
+
+fn check_antigravity_body(case: &str, events: &[Event]) {
+    let expected = match case {
+        "b400_json" => "Error 400 INVALID_ARGUMENT: Bad field, see [redacted] now",
+        "b429_json" => "Error 429 RESOURCE_EXHAUSTED: Rate limited, see [redacted] now",
+        "b500_html" => "Error 500: the provider's answer holds no error message",
+        "b502_plain" => "Error 502: the provider's answer holds no error message",
+        "b_rpc" => "session/new was refused: provider said",
+        "b_unknown_frame" => "ended without a metered answer",
+        other => panic!("no text for antigravity acp {other}"),
+    };
+    let expected = format!("antigravity turn failed: {expected}");
+    assert_eq!(logs(events, "error"), [expected], "antigravity acp {case}");
+}
+
 fn claude_engine(scripts: &[String]) -> Arc<ScriptEngine> {
     ScriptEngine::claude_parsed(200_000, scripts)
 }
@@ -800,6 +853,38 @@ const DRIVES: &[Drive] = &[
             (End::Died, OPENCODE_RUN_DEATHS),
         ],
     },
+    Drive {
+        name: "antigravity acp",
+        faults: "antigravity/provider-faults/acp.jsonl",
+        bodies: "antigravity/provider-faults/acp-bodies.jsonl",
+        lookups: Some("antigravity/lookups/acp.jsonl"),
+        opened: |rest| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}
+{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{THREAD}"}}}}
+{{"jsonrpc":"2.0","id":3,"result":{{"sessionId":"{THREAD}"}}}}
+{{"jsonrpc":"2.0","id":5,"result":{{"configOptions":[]}}}}
+{rest}
+"#
+            )
+        },
+        answered: r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{"sessionUpdate":"agent_message_chunk","messageId":"step-1","content":{"type":"text","text":"done"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"01a2ab20-0000-7000-8000-000000000001","update":{"sessionUpdate":"usage_update","used":12,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}}}}
+{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#,
+        odd_failure: r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32002,"message":"Session not found: 01a2ab20-0000-7000-8000-000000000001"}}"#,
+        stalled_limit: None,
+        stalled_overload: None,
+        check_completed: check_antigravity_completed,
+        check_proxy: check_antigravity_proxy,
+        check_body: check_antigravity_body,
+        engine: ScriptEngine::antigravity_acp,
+        expected: &[
+            (End::Completed, &["child_429_then_ok", "x503_then_ok"]),
+            (End::Limited, ANTIGRAVITY_LIMITS),
+            (End::Overloaded, &["x503", "x529"]),
+            (End::Died, ANTIGRAVITY_DEATHS),
+        ],
+    },
 ];
 
 /// One captured turn.
@@ -939,6 +1024,38 @@ async fn provider_faults_map_per_engine() {
         }))
         .await;
     }
+}
+
+/// The reset time of a quota is only in the CLI's log, and a refused login
+/// says so beside the failure.
+#[tokio::test]
+async fn an_antigravity_failure_names_the_reset_and_the_login() {
+    let drive = DRIVES.iter().find(|d| d.name == "antigravity acp").unwrap();
+    let faults = faults(drive.faults);
+    let play = async |case: &str| {
+        let script = faults[case].script();
+        run(drive, &[script], None, |events| !ends(events).is_empty())
+            .await
+            .1
+    };
+    let (quota, plain, bare, login, overload) = tokio::join!(
+        play("x429_quota"),
+        play("x429"),
+        play("x429_quota_noreset"),
+        play("x401"),
+        play("x503"),
+    );
+    let reset = |events: &[Event]| limits(events)[0].reset_at.clone();
+    assert_eq!(reset(&quota).as_deref(), Some("2099-01-01T00:00:00Z"));
+    assert!(reset(&plain).is_some());
+    assert_eq!(reset(&bare), None);
+    let expired = |events: &[Event]| {
+        logs(events, "error")
+            .iter()
+            .any(|m| m.contains("login expired"))
+    };
+    assert!(expired(&login), "{login:#?}");
+    assert!(!expired(&overload));
 }
 
 #[tokio::test]
@@ -1154,7 +1271,9 @@ async fn lost_session_per_drive() {
         let answered = (drive.opened)(drive.answered);
         let lookups = faults(lookups_path);
         for (case, fault) in &lookups {
-            let gone = matches!(case.as_str(), "unknown" | "deleted");
+            // An empty file is all that is left of a conversation the engine
+            // could not save, so there is nothing to go on with.
+            let gone = matches!(case.as_str(), "unknown" | "deleted" | "empty_file");
             let rest = [fault.script(), answered.clone()];
             let (events, turns) = resumed(drive, answered.clone(), &rest, 2).await;
             assert_eq!(turns[0], (thread.clone(), "go on".to_owned()));

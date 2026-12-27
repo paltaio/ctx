@@ -12,6 +12,9 @@ use ctx::session::ManagerConfig;
 use ctx::store::Store;
 use ctx::wire::{EngineDeathPolicy, Event, Policies, SessionState};
 
+#[path = "common/antigravity.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the frames")]
+mod common_antigravity;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
@@ -249,11 +252,21 @@ async fn the_grok_parser_strips_ansi_from_stderr_before_surfacing_it() {
 
 #[tokio::test]
 async fn antigravity_stderr_stays_in_the_raw_log() {
+    let mut script = common_antigravity::handshake();
+    // Nothing is read once the turn is over, so the line comes while the
+    // engine still has requests to wait for.
+    script.insert(
+        3,
+        "#stderr E1227 10:00:00 errorreport.go:271] Error 401, Message: provider said no"
+            .to_owned(),
+    );
+    script.push(common_antigravity::failure(
+        1,
+        "Error 401, Message: signed out, Status: UNAUTHENTICATED, Details: []",
+    ));
+    script.push(common_antigravity::ended_unmetered());
     let rig = common_fake::rig_with(
-        ScriptEngine::antigravity_parsed(&[lines(&[
-            "#stderr I1227 10:00:00 errorreport.go:1] provider said no".to_owned(),
-            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
-        ])]),
+        ScriptEngine::antigravity_acp(&[lines(&script)]),
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
@@ -269,10 +282,11 @@ async fn antigravity_stderr_stays_in_the_raw_log() {
     let logs = logs(&events);
     assert!(
         !logs.iter().any(|m| m.contains("provider said no")),
-        "the provider's text must not reach an event, got {logs:?}"
+        "the CLI's log must not reach an event, got {logs:?}"
     );
     assert!(
-        logs.iter().any(|m| m.contains("the prompt was not sent")),
+        logs.iter()
+            .any(|m| m == "antigravity turn failed: Error 401 UNAUTHENTICATED: signed out"),
         "the turn says why it failed, got {logs:?}"
     );
 }

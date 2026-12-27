@@ -375,12 +375,14 @@ fn find_markup(text: &str) -> Option<usize> {
     })
 }
 
-/// How a key of a known provider starts, or a JSON web token.
-const KEY_STARTS: [&str; 11] = [
+/// How a key or an access token of a known provider starts, or a JSON web
+/// token.
+const KEY_STARTS: [&str; 12] = [
     "sk-",
     "sk_",
     "eyJ",
     "AIza",
+    "ya29.",
     "xai-",
     "gsk_",
     "sess-",
@@ -673,6 +675,10 @@ mod tests {
             ),
             ("password: correcthorse".to_owned(), "password: [redacted]"),
             ("AIzaSyA0123456789abcdef".to_owned(), "[redacted]"),
+            (
+                "token ya29.a0Example_0123-456789 expired".to_owned(),
+                "token [redacted] expired",
+            ),
             ("xai-0123456789ab".to_owned(), "[redacted]"),
             ("gsk_0123456789ab".to_owned(), "[redacted]"),
             ("sess-0123456789ab".to_owned(), "[redacted]"),

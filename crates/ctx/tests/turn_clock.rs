@@ -25,9 +25,13 @@ use nix::sys::stat::Mode;
 use nix::unistd::mkfifo;
 use serde_json::{Value, json};
 
+#[path = "common/antigravity.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the frames")]
+mod common_antigravity;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
+use common_antigravity as agy;
 use common_fake::{
     EXIT_FAILED, EXIT_OK, HoldingRig, RecordingRunner, Rig, ScriptEngine, create_spec, final_line,
     holding_two_engine_rig, interrupts, lines, rig_with, seq_log, session_line, sleep_line,
@@ -241,6 +245,52 @@ async fn background_wait_holds_only_the_stall_timer() {
     Box::pin(grok_acp_background_wait_holds_only_the_stall_timer()).await;
     Box::pin(opencode_run_background_wait_holds_only_the_stall_timer()).await;
     Box::pin(opencode_acp_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(antigravity_background_wait_holds_only_the_stall_timer()).await;
+}
+
+async fn antigravity_background_wait_holds_only_the_stall_timer() {
+    let script = |parts: &[&[String]]| lines(&[&agy::handshake()[..], &parts.concat()].concat());
+    let run = async |script: String, turn_max_s: u64| {
+        let rig = rig_of(ScriptEngine::antigravity_acp(&[script]), STALL);
+        let sid = start(&rig, turn_max_s).await;
+        end(&rig, &sid).await
+    };
+    let quiet = [sleep_line(ms(STALL * 3))];
+    let hang = [sleep_line(30_000)];
+    let kid = agy::subagent("s1");
+    let first = agy::answer(1, "waiting");
+    let [words, tally] = agy::answer(3, "after it");
+    let over = [words, tally, agy::ended("end_turn"), "#drain".to_owned()];
+    let asked = [agy::command("c1", 500)];
+    let killed = [agy::command_ended("c1", "failed", -1)];
+    let slow = [agy::command("c1", 10_000)];
+    let ran = [agy::command_ended("c1", "completed", 0)];
+    let begun = [agy::text(1, "I will")];
+    let (wait, signal, tool, silent, partial, unmetered, ceiling) = tokio::join!(
+        run(script(&[&kid, &first, &quiet, &over]), 60),
+        run(script(&[&kid, &asked, &first, &killed, &quiet, &over]), 60),
+        run(script(&[&slow, &quiet, &ran, &over]), 60),
+        run(script(&[&hang]), 60),
+        run(script(&[&begun, &hang]), 60),
+        run(script(&[&kid, &begun, &hang]), 60),
+        run(script(&[&kid, &first, &hang]), 2),
+    );
+    for (name, end) in [("wait", wait), ("signal", signal), ("tool", tool)] {
+        assert_eq!(end.status, AgentStatus::Completed, "{name}: {end:?}");
+        assert_eq!(end.result.as_deref(), Some("after it"), "{name}");
+        assert_eq!(end.death, None, "{name}");
+    }
+    for (name, end) in [
+        ("silent", silent),
+        ("partial", partial),
+        ("unmetered", unmetered),
+    ] {
+        let death = end.death.unwrap_or_default();
+        assert!(death.contains("no output for"), "{name}: {death}");
+    }
+    assert_eq!(ceiling.status, AgentStatus::Completed);
+    assert_eq!(ceiling.result.as_deref(), Some("waiting"));
+    assert_eq!(ceiling.death, None);
 }
 
 fn opencode_acp_handshake(sid: &str) -> Vec<String> {

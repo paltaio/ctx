@@ -30,6 +30,9 @@ use ctx::wire::{
 };
 use tempfile::TempDir;
 
+#[path = "common/antigravity.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the frames")]
+mod common_antigravity;
 #[path = "common/events.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_events;
@@ -40,6 +43,7 @@ mod common_fake;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_release_state;
 
+use common_antigravity as agy;
 use common_events::completions;
 use common_fake::{
     EXIT_FAILED, EXIT_OK, FaultStore, RecordingRunner, ScriptEngine, create_spec, final_line,
@@ -932,6 +936,136 @@ async fn undelivered_input_is_sent_again() {
     run_grok_acp_undelivered_arms().await;
     run_opencode_run_undelivered_arms().await;
     run_opencode_acp_undelivered_arms().await;
+    run_antigravity_undelivered_arms().await;
+}
+
+/// The second turn of a session: its name, its script, whether its spawn
+/// fails, the session of the third turn, and whether that one gets the
+/// input again.
+type AntigravityCase = (&'static str, String, bool, Option<&'static str>, bool);
+
+fn antigravity_undelivered_cases() -> Vec<AntigravityCase> {
+    let kept = Some(agy::SID);
+    let unread = || agy::error(3, -32603, "Failed to read session; retry, or load it");
+    let begun = |answers: &[String]| lines(&[&[agy::initialized()], answers].concat());
+    vec![
+        ("spawn failure", String::new(), true, kept, true),
+        ("eof before the handshake", String::new(), false, kept, true),
+        ("eof before the session", begun(&[]), false, kept, true),
+        (
+            "eof before the model",
+            begun(&[agy::resumed()]),
+            false,
+            kept,
+            true,
+        ),
+        (
+            "initialize refused",
+            lines(&[agy::error(1, -32603, "no")]),
+            false,
+            kept,
+            true,
+        ),
+        (
+            "unknown model",
+            begun(&[
+                agy::resumed(),
+                agy::error(5, -32602, "Unknown model ID: fake-1"),
+            ]),
+            false,
+            kept,
+            true,
+        ),
+        (
+            "damaged session",
+            begun(&[
+                unread(),
+                agy::error(4, -32603, "database disk image is malformed"),
+            ]),
+            false,
+            kept,
+            true,
+        ),
+        (
+            "lost session",
+            begun(&[unread(), agy::error(4, -32002, "Session not found: x")]),
+            false,
+            None,
+            true,
+        ),
+        (
+            "session that was never saved",
+            begun(&[unread(), agy::error(4, -32603, &agy::never_saved())]),
+            false,
+            None,
+            true,
+        ),
+        (
+            "a stall in the handshake",
+            begun(&[agy::resumed(), sleep_line(20_000)]),
+            false,
+            kept,
+            true,
+        ),
+        (
+            "failure after the prompt",
+            lines(
+                &[
+                    &agy::resume_handshake()[..],
+                    &[agy::failure(1, "boom"), agy::ended_unmetered()],
+                ]
+                .concat(),
+            ),
+            false,
+            kept,
+            false,
+        ),
+        (
+            "eof after the prompt",
+            lines(&agy::resume_handshake()),
+            false,
+            kept,
+            false,
+        ),
+    ]
+}
+
+async fn run_antigravity_undelivered_arms() {
+    let cases = antigravity_undelivered_cases();
+    for (name, second, fail_spawn, session, again) in cases {
+        let mut world = World::new();
+        if name.contains("stall") {
+            world.stall = Duration::from_secs(2);
+        }
+        let third = if session.is_some() {
+            agy::resumed_done("worked")
+        } else {
+            agy::done("worked")
+        };
+        let engine = ScriptEngine::antigravity_acp(&[agy::done("ready"), second, third]);
+        let daemon = world.daemon(&[&engine]);
+        if fail_spawn {
+            daemon.runner.fail_spawn(2);
+        }
+        let sid = daemon.create(create_spec("set up")).await;
+        world.completed(&sid, 1).await;
+        daemon.send(&sid, WORK).await;
+        world.completed(&sid, 2).await;
+
+        let expected = if again { WORK } else { NUDGE };
+        let prompts = daemon.prompts();
+        assert_eq!(prompts[..2], ["set up", WORK], "antigravity acp {name}");
+        assert!(
+            prompts[2].ends_with(expected),
+            "antigravity acp {name}: {prompts:?}"
+        );
+        assert_eq!(prompts.len(), 3, "antigravity acp {name}");
+        assert_eq!(
+            engine.specs()[2].engine_session.as_deref(),
+            session,
+            "antigravity acp {name}"
+        );
+    }
 }
 
 fn opencode_acp_done(sid: &str, text: &str) -> String {
@@ -2531,19 +2665,26 @@ async fn restart_after_settle_resumes_each_drive() {
         assert_eq!(listed, inputs, "each input ran in one turn, {at}");
     }
     restart_after_settle_opencode_acp().await;
+    let mut ready = agy::handshake();
+    ready.extend(agy::answer(1, "ready"));
+    ready.extend([
+        gate_line("settle"),
+        agy::ended("end_turn"),
+        "#drain".to_owned(),
+    ]);
+    restart_after_settle_acp(
+        "antigravity acp",
+        ScriptEngine::antigravity_acp,
+        agy::SID,
+        lines(&ready),
+        agy::resumed_done("resumed"),
+    )
+    .await;
 }
 
 async fn restart_after_settle_opencode_acp() {
-    let usage: fn(&Event) -> bool = |e| matches!(e, Event::Usage(_));
-    let finished: fn(&Event) -> bool = |e| matches!(e, Event::AgentFinished(_));
-    for (at, pick, stored, queued) in [
-        ("opencode acp before the usage", usage, false, true),
-        ("opencode acp after the usage", usage, true, true),
-        ("opencode acp after the finish", finished, true, false),
-    ] {
-        let sid_oc = "ses_oc_restart_1";
-        let world = World::new();
-        let engine = ScriptEngine::opencode_acp(&[lines(&[
+    let sid_oc = "ses_oc_restart_1";
+    let first = lines(&[
             r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
             format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid_oc}"}}}}"#),
             format!(
@@ -2565,7 +2706,38 @@ async fn restart_after_settle_opencode_acp() {
             r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
             r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
             "#drain".to_owned(),
-        ])]);
+        ]);
+    let resumed = opencode_acp_done(sid_oc, "resumed");
+    restart_after_settle_acp(
+        "opencode acp",
+        ScriptEngine::opencode_acp,
+        sid_oc,
+        first,
+        resumed,
+    )
+    .await;
+}
+
+/// Crashes the daemon around the end of a turn whose script is `first`: it
+/// says "ready", waits for the gate `settle`, and then ends. The next turn
+/// plays `resumed`.
+async fn restart_after_settle_acp(
+    name: &str,
+    drive: fn(&[String]) -> Arc<ScriptEngine>,
+    session: &str,
+    first: String,
+    resumed: String,
+) {
+    let usage: fn(&Event) -> bool = |e| matches!(e, Event::Usage(_));
+    let finished: fn(&Event) -> bool = |e| matches!(e, Event::AgentFinished(_));
+    for (at, pick, stored, queued) in [
+        ("before the usage", usage, false, true),
+        ("after the usage", usage, true, true),
+        ("after the finish", finished, true, false),
+    ] {
+        let at = format!("{name} {at}");
+        let world = World::new();
+        let engine = drive(std::slice::from_ref(&first));
         let daemon = world.daemon(&[&engine]);
         if stored {
             world.fault.crash_after(pick);
@@ -2581,7 +2753,7 @@ async fn restart_after_settle_opencode_acp() {
         world.crashed_under(&daemon, &sid).await;
         assert_eq!(daemon.spawned(), [WORK], "{at}");
 
-        let engine = ScriptEngine::opencode_acp(&[opencode_acp_done(sid_oc, "resumed")]);
+        let engine = drive(std::slice::from_ref(&resumed));
         let daemon = world.next_daemon(daemon, &[&engine]);
         assert!(daemon.manager.adopt_session(&sid).await.unwrap());
         daemon.send(&sid, "and this").await;
@@ -2594,7 +2766,7 @@ async fn restart_after_settle_opencode_acp() {
         assert_eq!(daemon.spawned(), [expected], "{at}");
         assert_eq!(
             daemon.engine.specs()[0].engine_session.as_deref(),
-            Some(sid_oc),
+            Some(session),
             "{at}"
         );
         let log = seq_log(&world.store, &sid);

@@ -18,12 +18,16 @@ use ctx::engine::{
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
 use ctx::wire::Event;
+use ctx_adapters::antigravity::AntigravityAcpParser;
 use ctx_adapters::grok::GrokAcpParser;
 use ctx_adapters::opencode::{OpencodeAcpParser, OpencodeEngine, OpencodeParser, OpencodeSettings};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[path = "common/antigravity.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the frames")]
+mod common_antigravity;
 #[path = "common/turn.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_turn;
@@ -2764,8 +2768,43 @@ fn acp_parsers_bound_their_buffers() {
             );
         });
 
+        let agy_handle = scope.spawn(|| {
+            let mut agy = AntigravityAcpParser::new(&watched_spec(None));
+            for line in [
+                common_antigravity::initialized(),
+                common_antigravity::opened(),
+                common_antigravity::configured(),
+            ] {
+                let _ = agy.feed_line(&line);
+                let _ = agy.take_stdin();
+            }
+            let chunk = common_antigravity::text(1, &payload);
+            let logged = format!("E1225 04:11:24 1 errorreport.go:271] {payload}");
+            for index in 0..flood_lines {
+                let line = if index % 2 == 0 { &payload } else { &logged };
+                let _ = agy.feed_stderr_line(line);
+                let _ = agy.feed_line(&chunk);
+            }
+            // One line of the log can be as long as the runner allows.
+            let _ = agy.feed_stderr_line(&format!(
+                "errorreport.go:271] {}",
+                "\u{e9}".repeat(8_000_000)
+            ));
+            let kept = format!("{agy:?}").len();
+            assert!(
+                kept < 1024 * 1024 + 2 * 64 * 1024,
+                "antigravity keeps 1 MiB of text and 64 KiB of the log, got {kept}"
+            );
+            let _ = agy.feed_line(&common_antigravity::count(600, 400, 50));
+            let _ = agy.feed_line(&common_antigravity::ended("end_turn"));
+            let out = Box::new(agy).finish();
+            assert_eq!(out.end, Some(TurnEnd::Completed));
+            assert!(out.final_text.as_deref().unwrap_or("").len() <= 1024 * 1024);
+        });
+
         oc_handle.join().unwrap();
         gr_handle.join().unwrap();
+        agy_handle.join().unwrap();
     });
 }
 

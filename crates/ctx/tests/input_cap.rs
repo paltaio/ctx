@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::{Engine, ExecSpec, InputCap, SteerAdvert, SteerClass, TurnSpec};
 use ctx::harness::HarnessConfig;
@@ -26,6 +27,9 @@ use ctx::wire::{
 };
 use serde_json::{Value, json};
 
+#[path = "common/antigravity.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the frames")]
+mod common_antigravity;
 #[path = "common/events.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_events;
@@ -36,6 +40,7 @@ mod common_fake;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_helper;
 
+use common_antigravity as agy;
 use common_events::completions;
 use common_fake::{
     EXIT_FAILED, EXIT_OK, Rig, ScriptEngine, bin_dir, create_spec, final_line, gate_line,
@@ -250,6 +255,139 @@ async fn input_cap_never_cuts_the_send_text() {
             assert_eq!(skips, if carried { 0 } else { 2 }, "{cap:?} at {size}");
         }
     }
+    antigravity_never_cuts_the_send_text().await;
+    antigravity_cuts_a_long_child_answer_itself().await;
+}
+
+/// The most text the antigravity CLI takes without a silent cut, once it
+/// has wrapped it in 413 bytes of its own.
+const ANTIGRAVITY_TEXT_MAX: usize = 192_000 - 413;
+
+/// The frames with that method in what the engine read on stdin.
+fn requests(record: &Path, method: &str) -> Vec<Value> {
+    std::fs::read_to_string(record)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|frame| frame["method"] == method)
+        .collect()
+}
+
+fn prompt_text(frame: &Value) -> &str {
+    frame["params"]["prompt"][0]["text"].as_str().unwrap()
+}
+
+/// A carry, a definition's extra and a send of up to the whole cap: what
+/// reaches the CLI's stdin fits its message and ends with the send text.
+async fn antigravity_never_cuts_the_send_text() {
+    let cap = AntigravityEngine::new().input_cap().unwrap();
+    assert_eq!(cap, InputCap::Bytes(188_000));
+    let extra = sized(cap, "extra", 600);
+    for (size, carried) in [(20, true), (100_000, true), (188_000, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("stdin");
+        let recorded = |script: String| format!("#record {}\n{script}", record.display());
+        // The first try dies before its prompt, so the text goes twice.
+        let refused = lines(&[agy::initialized(), agy::error(2, -32603, "not now")]);
+        let alpha = fake("alpha", &[long_turn(), done("alpha-1")]);
+        let beta = ScriptEngine::antigravity_acp(&[refused, recorded(agy::done("taken"))])
+            .named("beta")
+            .with_input_cap(cap);
+        let rig = pair(&alpha, &beta);
+        let mut spec = two_engine_spec("orchestrate", "beta");
+        spec.agents = Some(worker(Some("alpha"), &extra));
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        until("the root turn", || alpha.specs().len() == 1).await;
+        let history = worker_spawn(None, &sized(cap, "history", 6000));
+        rig.manager.spawn_agent(&sid, "a1", history).await.unwrap();
+        let finished = |count: usize| {
+            move |events: &[Event]| {
+                let done = events
+                    .iter()
+                    .filter(|e| matches!(e, Event::AgentFinished(_)));
+                done.count() == count
+            }
+        };
+        wait_until(&rig.store, &sid, finished(1)).await;
+
+        let over = sized(cap, "over", 188_001);
+        let refused = send(&rig, &sid, Some("a2"), &over, Some("beta")).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.wire_code(), ErrorCode::Invalid, "{refused}");
+        assert!(refused.to_string().contains("at most 188000"), "{refused}");
+
+        let text = sized(cap, "/usage and /goal ", size);
+        send(&rig, &sid, Some("a2"), &text, Some("beta"))
+            .await
+            .unwrap();
+        wait_until(&rig.store, &sid, finished(2)).await;
+        let prompts = prompts(&beta);
+        assert_eq!(prompts.len(), 2);
+        assert_eq!(prompts[0], prompts[1]);
+        assert_eq!(prompts[0].starts_with(REPLAY_BEGIN), carried, "at {size}");
+
+        let frames = requests(&record, "session/prompt");
+        assert_eq!(frames.len(), 1);
+        let sent = prompt_text(&frames[0]);
+        assert!(
+            sent.len() <= ANTIGRAVITY_TEXT_MAX,
+            "{} at {size}",
+            sent.len()
+        );
+        assert!(!sent.contains(" /goal") && !sent.starts_with('/'));
+        assert!(sent.replace('\u{200b}', "").ends_with(&text), "at {size}");
+        let opened = requests(&record, "session/resume");
+        let append = &opened[0]["params"]["_meta"]["antigravity"]["systemPrompt"]["append"];
+        assert!(append.as_str().unwrap().ends_with(&extra), "at {size}");
+    }
+}
+
+/// A child's answer above the cap reaches its parent cut by ctx, with the
+/// call that shows the rest.
+async fn antigravity_cuts_a_long_child_answer_itself() {
+    let cap = AntigravityEngine::new().input_cap().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (long, record) = (dir.path().join("long"), dir.path().join("stdin"));
+    let answer = sized(cap, "child", 250_001);
+    std::fs::write(&long, agy::text(1, &answer) + "\n").unwrap();
+    let mut root = agy::handshake();
+    root.extend(agy::answer(1, "up"));
+    root.extend([gate_line("go"), agy::ended("end_turn"), "#drain".to_owned()]);
+    let mut child = agy::handshake();
+    child.extend([
+        format!("#replay {}", long.display()),
+        agy::count(600, 400, 50),
+        agy::ended("end_turn"),
+        "#drain".to_owned(),
+    ]);
+    let told = format!(
+        "#record {}\n{}",
+        record.display(),
+        agy::resumed_done("read")
+    );
+    let engine = ScriptEngine::antigravity_acp(&[lines(&root), lines(&child), told]);
+    let rig = single(engine.with_input_cap(cap));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "up").await;
+    let help = spawn_spec("help");
+    rig.manager.spawn_agent(&sid, "a1", help).await.unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::AgentFinished(_)))
+    })
+    .await;
+    rig.runner.open_gate("go");
+    wait_text(&rig.store, &sid, "read").await;
+
+    let whole = format!("[ctx] Agent a2 completed: {answer}");
+    let seq = input_seq(&seq_log(&rig.store, &sid), &whole);
+    let frames = requests(&record, "session/prompt");
+    let sent = prompt_text(&frames[0]);
+    assert!(sent.len() <= ANTIGRAVITY_TEXT_MAX, "{}", sent.len());
+    assert_cut_to(cap, 188_000, sent, &whole, seq);
 }
 
 #[tokio::test]
