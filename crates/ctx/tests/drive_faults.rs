@@ -517,6 +517,38 @@ async fn claude_background_ceiling_completes_with_usage_and_cleans_tree() {
     assert_gone(&procs).await;
 }
 
+async fn grok_exec_background_commands_end_with_log_and_tree_cleanup() {
+    let script = lines(&[
+        r#"{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}"#.to_owned(),
+        r#"{"type":"tool_call","toolCallId":"call-1","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"sleep 60","description":"bg1","block_until_ms":0},"content":[],"locations":[]}"#.to_owned(),
+        r#"{"type":"tool_call_update","toolCallId":"call-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Background task task-1 started"}}],"rawOutput":{"type":"BackgroundTaskStarted","task_id":"task-1","task_type":"bash","status":"running","command":"sleep 60"},"locations":[]}"#.to_owned(),
+        r#"{"type":"tool_call","toolCallId":"call-2","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"sleep 90","description":"bg2","block_until_ms":0},"content":[],"locations":[]}"#.to_owned(),
+        r#"{"type":"tool_call_update","toolCallId":"call-2","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Background task task-2 started"}}],"rawOutput":{"type":"BackgroundTaskStarted","task_id":"task-2","task_type":"bash","status":"running","command":"sleep 90"},"locations":[]}"#.to_owned(),
+        r#"{"type":"text","data":"turn one over"}"#.to_owned(),
+        r#"{"type":"end","stopReason":"end_turn","sessionId":"01a2ab20-0000-7000-8000-000000000001","usage":{"input_tokens":750,"cache_read_input_tokens":250,"cache_creation_input_tokens":0,"output_tokens":20},"total_cost_usd":0.001}"#.to_owned(),
+    ]);
+    let rig = rig_for(ScriptEngine::grok_parsed(&[script]));
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let result = events.iter().find_map(|e| match e {
+        Event::SessionResult(r) => Some(r.text.as_str()),
+        _ => None,
+    });
+    assert_eq!(result, Some("turn one over"));
+    assert_eq!(root_usage(&events), vec![(1000, Some(250), 20)]);
+    let info_logs = infos(&events);
+    assert!(
+        info_logs
+            .iter()
+            .any(|m| m.contains("commands stopped with it: 2")),
+        "grok exec: expected stopped_commands info log, got {info_logs:?}"
+    );
+}
+
 #[tokio::test]
 async fn background_work_follows_the_table() {
     tokio::join!(
@@ -524,6 +556,7 @@ async fn background_work_follows_the_table() {
             background_wait_and_nudge().await;
             background_ceiling_completes_with_usage_and_cleans_tree().await;
             open_commands_end_with_log_and_tree_cleanup().await;
+            grok_exec_background_commands_end_with_log_and_tree_cleanup().await;
         },
         async {
             claude_background_agent_waits_and_wakes().await;
@@ -798,11 +831,91 @@ async fn interrupt_claude_scenarios() {
     }
 }
 
+async fn interrupt_grok_exec_scenarios() {
+    let scenarios = [
+        (
+            "during tool",
+            vec![
+                r#"{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}"#
+                    .to_owned(),
+                r#"{"type":"tool_call","toolCallId":"call-1","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"sleep 60","description":"slow"},"content":[],"locations":[]}"#
+                    .to_owned(),
+                r#"{"type":"text","data":"grok running tool"}"#.to_owned(),
+                r#"{"type":"usage","usage":{"input_tokens":750,"cache_read_input_tokens":250,"output_tokens":20}}"#
+                    .to_owned(),
+            ],
+            "grok running tool",
+        ),
+        (
+            "during answer",
+            vec![
+                r#"{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}"#
+                    .to_owned(),
+                r#"{"type":"text","data":"grok answering"}"#.to_owned(),
+                r#"{"type":"usage","usage":{"input_tokens":750,"cache_read_input_tokens":250,"output_tokens":20}}"#
+                    .to_owned(),
+            ],
+            "grok answering",
+        ),
+    ];
+    for (name, mut lines_vec, marker) in scenarios {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        lines_vec.insert(0, format!("#pid {}", pids.display()));
+        lines_vec.push(sleep_line(30_000));
+        let rig = rig_for(ScriptEngine::grok_parsed(&[lines(&lines_vec)]));
+        let sid = rig
+            .manager
+            .create_session(create_spec("work"))
+            .await
+            .unwrap();
+        let procs = listed(&pids, 1).await;
+        wait_text(&rig.store, &sid, marker).await;
+        rig.manager.interrupt(&sid, None).await.unwrap();
+        let events = wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+        let interrupted_count = events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnInterrupted(i) if i.agent_id == "a1"))
+            .count();
+        assert_eq!(interrupted_count, 1, "grok exec {name}: {events:#?}");
+        assert_gone(&procs).await;
+    }
+
+    // An unrequested SIGTERM cancelled end line with exit 0 settles as an
+    // engine death ("engine reported an interrupted turn"), never completed.
+    let sigterm_script = lines(&[
+        r#"{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}"#,
+        r#"{"type":"text","data":"partial"}"#,
+        r#"{"type":"end","stopReason":"cancelled","sessionId":"01a2ab20-0000-7000-8000-000000000001","requestId":"","cwd":"/workspace","usage_is_incomplete":true}"#,
+        "#exit 0",
+    ]);
+    let rig = rig_for(ScriptEngine::grok_parsed(&[sigterm_script]));
+    let mut spec = create_spec("work");
+    spec.policies = Some(no_retry_policies(60));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::EngineDied(d) if d.detail.contains("interrupted turn")
+        )),
+        "grok exec sigterm must report interrupted death: {events:#?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::AgentFinished(f) if f.agent_id == "a1" && f.status == AgentStatus::Completed
+        )),
+        "grok exec sigterm must never complete: {events:#?}"
+    );
+}
+
 #[tokio::test]
 async fn interrupt_settles_once_per_drive() {
     interrupt_app_server_scenarios().await;
     interrupt_exec_during_tool().await;
     interrupt_claude_scenarios().await;
+    interrupt_grok_exec_scenarios().await;
 }
 
 async fn steer_into_background_wait_uses_turn_start() {

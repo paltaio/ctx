@@ -49,6 +49,14 @@ const DRIVES: &[Drive] = &[
         writes_stdin: false,
     },
     Drive {
+        name: "grok exec",
+        engine: || Box::new(GrokEngine::new()),
+        spec: || common_turn::spec("grok-4.5", None),
+        fixtures: "grok",
+        prepare: |text| text,
+        writes_stdin: false,
+    },
+    Drive {
         name: "grok agent stdio",
         engine: || Box::new(GrokEngine::new()),
         spec: || TurnSpec {

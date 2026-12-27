@@ -42,19 +42,21 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport,
     LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow,
     LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
-    Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, ShadowEntry, SilenceDeadline,
-    SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
-    credentials_fresh, credentials_mtime, degraded, failed, nonempty, oauth_status, proxy_env,
-    read_credentials_json, remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
+    OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, ShadowEntry,
+    SilenceDeadline, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    TurnUsage, UNRECOGNIZED_OUTPUT, UsageInfo, credentials_fresh, credentials_mtime, degraded,
+    failed, nonempty, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
+    run_login_scaffold, unsupported, uuid_v4,
 };
+use ctx_image::cache::GROK_PIN;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::wire::{
-    Event, Log, QuestionOption, QuestionSpec, TaskPhase, TaskUpdate, TaskUsage, ToolStarted,
-    error_chain,
+    Event, Log, QuestionOption, QuestionSpec, TaskPhase, TaskUpdate, TaskUsage, error_chain,
 };
 
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
+use crate::codex_text;
 use crate::helpers::{
     days_from_civil, drain_lines, frame, now_unix_secs, strip_ansi, verification_url,
 };
@@ -110,6 +112,10 @@ const AUTH_FILE: &str = "auth.json";
 /// logout removes it with the credentials.
 const AUTH_LOCK_FILE: &str = "auth.json.lock";
 
+/// The commit lock the engine leaves beside the credential file during
+/// token refresh; logout removes it with the credentials.
+const AUTH_COMMIT_LOCK_FILE: &str = "auth.json.commit.lock";
+
 /// The one host a login flow's device exchange dials: the disposable
 /// login sandbox's whole egress allowlist. The verification URL is on
 /// `accounts.x.ai`, opened by the human's browser, never by the CLI.
@@ -124,26 +130,29 @@ const DEVICE_INSTRUCTIONS: &str = "Open the link and confirm the code in the bro
 
 /// The pinned env every turn exec carries beside the home pair: the
 /// native subagent and workflow tools removed from the tool schema,
-/// feedback and telemetry off, the post-turn summary request off, and
-/// a dumb terminal.
-const PINNED_ENV: [(&str, &str); 7] = [
+/// feedback and telemetry off, the post-turn summary request off,
+/// retries capped so overload backoff hands back quickly, and a dumb
+/// terminal.
+const PINNED_ENV: [(&str, &str); 8] = [
     ("GROK_SUBAGENTS", "0"),
     ("GROK_WORKFLOWS", "0"),
     ("GROK_FEEDBACK_ENABLED", "0"),
     ("GROK_TELEMETRY_ENABLED", "0"),
     ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
     ("GROK_TURN_SUMMARY", "0"),
+    ("GROK_MAX_RETRIES", "4"),
     ("TERM", "dumb"),
 ];
 
 /// Reserved beyond the keys the exec env itself sets: the auth and
 /// config overlays, the engine's own sandbox and its mode, the
 /// base-URL redirects outside the declared seam, the title-refresh,
-/// exit-timeout, and prompt-ack-timeout levers, the prompt-intake
-/// blackhole, the log-file redirect, and `RUST_LOG`, whose debug output
-/// breaks the empty-stderr contract. `XAI_API_KEY` stays unreserved -
-/// it is the auth surface env-kind profiles exist to set.
-const RESERVED_ENV_EXTRA: [&str; 16] = [
+/// exit-timeout, retry-deadline, prompt-ack-timeout, and host-backend
+/// levers, the prompt-intake blackhole, the log-file redirect, and
+/// `RUST_LOG`, whose debug output breaks the empty-stderr contract.
+/// `XAI_API_KEY` stays unreserved - it is the auth surface env-kind
+/// profiles exist to set.
+const RESERVED_ENV_EXTRA: [&str; 19] = [
     "GROK_AUTH",
     "GROK_AUTH_PATH",
     "GROK_AUTH_EARLY_INVALIDATION_SECS",
@@ -157,22 +166,31 @@ const RESERVED_ENV_EXTRA: [&str; 16] = [
     "GROK_TITLE_REFRESH",
     "GROK_LOG_FILE",
     "GROK_EXIT_TIMEOUT_SECS",
+    "GROK_HEADLESS_RETRY_DEADLINE_SECS",
     "GROK_PROMPT_ACK_TIMEOUT_SECS",
+    "GROK_AGENT_HOST_BACKEND",
+    "GROK_SHARED_DAEMON",
     "GROK_TEST_PROMPT_BLACKHOLE",
     "RUST_LOG",
 ];
 
-/// The session-owned `config.toml`: autoupdate and the startup
-/// catalog prefetch off, and the `.claude/` and `.cursor/` workspace
-/// compat trees off - the engine's only off switches; `CLAUDE.md`,
+/// The session-owned `config.toml`: web search off, autoupdate and the
+/// startup catalog prefetch off, the session summary pinned to
+/// `grok-4.5`, and the `.claude/` and `.cursor/` workspace compat
+/// trees off - the engine's only off switches; `CLAUDE.md`,
 /// `AGENTS.md`, and `.grok/rules/` stay user surfaces read by design.
 /// The `[marketplace]` key is delivery machinery, not a setting: the
 /// bootstrap rewrites any config that does not parse it as `true` by
 /// temp-file rename, which would replace the delivery symlink, so
 /// authoring it makes the bootstrap a no-op.
 const CONFIG_TOML: &str = "\
+disable_web_search = true
+
 [cli]
 auto_update = false
+
+[models]
+session_summary = \"grok-4.5\"
 
 [features]
 remote_fetch = false
@@ -193,6 +211,52 @@ mcps = false
 [marketplace]
 default_skills_installs_purged = true
 ";
+
+/// Runs inside the sandbox on a resumed exec turn with `--rules`:
+/// validates the stored `system_prompt.txt` (regular file, not a
+/// symlink, at most 1 MiB, contains `<human_rules>`), extracts the
+/// prefix before `<human_rules>` into a freshly created non-symlink
+/// per-agent file under `/tmp`, and `exec`s grok with
+/// `--system-prompt-file` so current `--rules` re-bind. On any check
+/// failure, emits a single marker line on stderr and `exec`s grok with
+/// `--rules` alone. Dynamic paths and arguments travel exclusively
+/// through positional parameters `$1`, `$2`, `$3`, and `"$@"`.
+const RESUME_PROLOGUE_SCRIPT: &str = "\
+src=$1
+tmp=$2
+bin=$3
+shift 3
+reason=
+if [ -L \"$src\" ]; then
+  reason='system_prompt.txt is a symlink'
+elif [ ! -f \"$src\" ]; then
+  reason='system_prompt.txt is missing or not a regular file'
+else
+  size=$(stat -c %s -- \"$src\" 2>/dev/null) || size=
+  case \"$size\" in
+    ''|*[!0-9]*) reason='system_prompt.txt size could not be read' ;;
+    *)
+      if [ \"$size\" -gt 1048576 ]; then
+        reason='system_prompt.txt exceeds 1048576 bytes'
+      fi
+      ;;
+  esac
+fi
+if [ -z \"$reason\" ]; then
+  rm -f -- \"$tmp\"
+  if ( set -C; awk 'BEGIN{f=0}{i=index($0,\"<human_rules>\");if(i>0){if(i>1)printf \"%s\",substr($0,1,i-1);f=1;exit 0}print}END{if(!f)exit 1}' < \"$src\" > \"$tmp\" ) 2>/dev/null; then
+    exec \"$bin\" --system-prompt-file \"$tmp\" \"$@\"
+  fi
+  rm -f -- \"$tmp\"
+  reason='system_prompt.txt lacks <human_rules>'
+fi
+printf 'ctx:grok-base-prompt: %s\\n' \"$reason\" >&2
+exec \"$bin\" \"$@\"
+";
+
+/// Stderr marker emitted by [`RESUME_PROLOGUE_SCRIPT`] when falling
+/// back to `--rules` alone.
+const BASE_PROMPT_STDERR_PREFIX: &str = "ctx:grok-base-prompt: ";
 
 /// The largest composed `session/prompt` text block a watched turn
 /// carries inline, in UTF-8 bytes. Above it grok spills the prompt to
@@ -312,6 +376,12 @@ impl Engine for GrokEngine {
         EngineId::new(ENGINE_ID)
     }
 
+    /// The built-in pin itself: the argv, the authored config, and the
+    /// stream contract fit that version and no older one.
+    fn min_version(&self) -> Option<&'static str> {
+        Some(GROK_PIN)
+    }
+
     fn steer_advert(&self) -> SteerAdvert {
         // Steers of the main agent ride `_x.ai/interject` on the ACP
         // drive and join the running turn at its next model call. A
@@ -357,6 +427,7 @@ impl Engine for GrokEngine {
                 "--always-approve",
                 "--verbatim",
                 "--disable-web-search",
+                "--no-wait-for-background",
                 "--cwd",
                 "/workspace",
                 "-m",
@@ -368,9 +439,10 @@ impl Engine for GrokEngine {
             argv.push("--effort".to_owned());
             argv.push(effort.clone());
         }
-        if let Some(rules) = rules_value(t) {
+        let rules = rules_value(t);
+        if let Some(rules) = &rules {
             argv.push("--rules".to_owned());
-            argv.push(rules);
+            argv.push(rules.clone());
         }
         if let Some(session) = &t.engine_session {
             argv.push("-r".to_owned());
@@ -383,6 +455,23 @@ impl Engine for GrokEngine {
             argv.push("--max-turns".to_owned());
             argv.push(max_turns.to_string());
         }
+        let argv = if let (Some(session), Some(_)) = (&t.engine_session, &rules) {
+            let src =
+                format!("{ENGINE_STATE_MOUNT}/sessions/%2Fworkspace/{session}/system_prompt.txt");
+            let tmp = format!("/tmp/ctx-grok-base-{}.txt", t.agent);
+            let mut wrapped = vec![
+                "sh".to_owned(),
+                "-c".to_owned(),
+                RESUME_PROLOGUE_SCRIPT.to_owned(),
+                "_".to_owned(),
+                src,
+                tmp,
+            ];
+            wrapped.extend(argv);
+            wrapped
+        } else {
+            argv
+        };
         ExecSpec::Sandbox {
             argv,
             env: grok_env(),
@@ -543,7 +632,8 @@ impl Engine for GrokEngine {
 
     async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
         remove_credentials_file(&p.dir.join(AUTH_FILE)).await?;
-        remove_credentials_file(&p.dir.join(AUTH_LOCK_FILE)).await
+        remove_credentials_file(&p.dir.join(AUTH_LOCK_FILE)).await?;
+        remove_credentials_file(&p.dir.join(AUTH_COMMIT_LOCK_FILE)).await
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
@@ -797,7 +887,7 @@ async fn login_exec(
     if credentials_fresh(&credentials, snapshot).await {
         return Ok(None);
     }
-    let authenticated = tokio::fs::try_exists(&credentials).await.unwrap_or(false);
+    let authenticated = has_scope_entry(&credentials).await;
     if code == 0 && authenticated {
         return Ok(None);
     }
@@ -941,6 +1031,17 @@ struct ScopeEntry {
     email: Option<String>,
 }
 
+/// Whether `path` exists as a JSON object holding at least one scope
+/// entry; an empty `{}` left behind by a refused refresh reads false.
+async fn has_scope_entry(path: &Path) -> bool {
+    read_credentials_json::<BTreeMap<String, ScopeEntry>>(path)
+        .await
+        .ok()
+        .flatten()
+        .and_then(scope_entry)
+        .is_some()
+}
+
 /// The file's single scope entry: the one whose key names the auth
 /// issuer, falling back to the first entry when every key is opaque.
 fn scope_entry(scopes: BTreeMap<String, ScopeEntry>) -> Option<ScopeEntry> {
@@ -998,28 +1099,25 @@ fn rfc3339_secs(value: &str) -> Option<i64> {
 /// it; the intermediate updates put nothing typed on the stream.
 /// `available_commands` is a constant inventory and drops to a log
 /// event; documented-but-uncaptured types degrade like any unknown
-/// line. Usage settles from `end.usage` alone - cache buckets count
-/// input-side, `reasoning_tokens` is a subset of `output_tokens` and
-/// never an addend, `cost_usd` is `total_cost_usd` - while occupancy
-/// is `input_tokens + cache_read_input_tokens` of the latest `usage`
+/// line. Usage settles from `end.usage` (or `error.usage` when present
+/// on a failed turn) - cache buckets count input-side,
+/// `reasoning_tokens` is a subset of `output_tokens` and never an
+/// addend, `cost_usd` is `total_cost_usd` - while occupancy is
+/// `input_tokens + cache_read_input_tokens` of the latest `usage`
 /// line, a whole-conversation snapshot, latest wins. An `end` settles
-/// the turn completed whatever its `stopReason`: `cancelled` is the
-/// turn-allowance stop behind a bare `max_turns_reached` line or the
-/// permission denial behind a terminal `failed` update carrying the
-/// cancellation text, and any other value - or a `cancelled` with
-/// neither discriminator preceding it - degrades to a log event. A
-/// sole `error` event fails the turn; the `Not signed in.` wording is
-/// a rejected credential, the shape a real 401 takes. A network fault
-/// emits no error line at all, and a stream ending with neither `end`
-/// nor `error` stays unclassified for the interrupt and engine-death
-/// machinery. `sessionId` rides only `end` and is a consistency
-/// cross-check against the id ctx minted: a mismatched `end` is
-/// foreign - excluded from classification and settlement, degraded to
-/// a log event, never adopted. A resume of an id the engine store
-/// lacks fails stderr-only - empty stdout, exit 1, then the
-/// remote-restore failure line - and the lost-session flag lands only
-/// when that stripped line arrives on a stream with no owned stdout
-/// events.
+/// `end_turn`, `max_turn_requests` after `max_turns_reached`, or a
+/// discriminated `cancelled` (behind `max_turns_reached` or a
+/// permission-denial update) as completed; an undiscriminated
+/// `cancelled` (emitted on SIGTERM/SIGINT) settles interrupted; any
+/// other `stopReason` settles completed and degrades to a log warning.
+/// An `error` event fails the turn: `Not signed in.` names a rejected
+/// credential, `http_status` 503 or 529 raises the overload signal,
+/// and a pre-open error marks `input_undelivered` (with `lost_session`
+/// only for missing local or remote session prefixes). `sessionId`
+/// rides only `end` and is a consistency cross-check against the id
+/// ctx minted: a mismatched `end` is foreign - excluded from
+/// classification and settlement, degraded to a log event, never
+/// adopted.
 #[derive(Debug, Default)]
 pub struct GrokParser {
     outcome: TurnOutcome,
@@ -1028,16 +1126,22 @@ pub struct GrokParser {
     /// The latest `usage` line's occupancy snapshot.
     occupancy: Option<u64>,
     /// What the previous stdout line was, discriminating a following
-    /// `cancelled` end.
+    /// `max_turn_requests` or `cancelled` end.
     preceding: Preceding,
-    /// Whether any stdout line arrived; a failed resume writes none.
-    saw_stdout: bool,
-    /// stderr carried the failed remote-restore line; `finish` folds
-    /// it into `lost_session` only when stdout stayed empty.
-    restore_failed_stderr: bool,
+    /// Whether the session opened on stdout (`available_commands` or
+    /// any turn frame arrived); an `error` line after this never marks
+    /// `lost_session` or `input_undelivered`.
+    saw_session_open: bool,
+    /// Background commands still running during the turn (`toolCallId -> task_id`);
+    /// `--no-wait-for-background` stops any left running when the turn completes.
+    background_tasks: BTreeMap<String, String>,
+    /// Pending `kill_command_or_subagent` calls (`toolCallId -> target task_id`).
+    pending_kills: BTreeMap<String, Option<String>>,
+    /// Tracks multiline provider response bodies on stderr.
+    stderr_lines: codex_text::Lines,
 }
 
-/// The stdout line classes that discriminate a `cancelled` end, read
+/// The stdout line classes that discriminate a following `end`, read
 /// from the immediately preceding line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Preceding {
@@ -1050,10 +1154,9 @@ enum Preceding {
     Denial,
 }
 
-/// The failed-resume stderr line's stable prefix: `-r` of an id the
-/// engine store lacks exits 1 with empty stdout and this line after
-/// two noise lines.
-const RESTORE_FAILED_STDERR: &str = "Error: Failed to restore session from remote:";
+/// Prefixes of an `error` line's message that indicate the session id
+/// does not exist locally or remotely.
+const LOST_SESSION_PREFIXES: [&str; 2] = ["No session found with ID:", "No saved copy of session "];
 
 /// The error-line prefix of a rejected credential; the engine maps a
 /// 401 onto this wording, so it never means an unconfigured profile.
@@ -1061,6 +1164,13 @@ const NOT_SIGNED_IN: &str = "Not signed in.";
 
 /// The terminal-update text of a permission denial.
 const USER_CANCELLED: &str = "User cancelled the execution";
+
+/// Placeholder `codex_text::shown` returns for a body carrying no
+/// error message.
+const UNREADABLE_BODY: &str = "the provider's answer holds no error message";
+
+/// Maximum characters of a scrubbed grok error text that enter an event.
+const ERROR_TEXT_MAX: usize = 500;
 
 impl GrokParser {
     /// Builds the parser for one turn: a resume carries the engine
@@ -1074,11 +1184,8 @@ impl GrokParser {
             ..Self::default()
         }
     }
-}
 
-impl TurnParser for GrokParser {
-    fn feed_line(&mut self, line: &str) -> Vec<Event> {
-        self.saw_stdout = true;
+    fn read_line(&mut self, line: &str) -> Vec<Event> {
         let preceding = std::mem::take(&mut self.preceding);
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
             let mut events = self.flush();
@@ -1087,6 +1194,7 @@ impl TurnParser for GrokParser {
         };
         match record.get("type").and_then(Value::as_str) {
             Some(kind @ ("thought" | "text")) => {
+                self.saw_session_open = true;
                 let Some(data) = record.get("data").and_then(Value::as_str) else {
                     return vec![degraded(line)];
                 };
@@ -1098,6 +1206,7 @@ impl TurnParser for GrokParser {
                 self.runs.push_text(data)
             }
             Some("available_commands") => {
+                self.saw_session_open = true;
                 let mut events = self.flush();
                 let count = |key: &str| {
                     record
@@ -1116,6 +1225,7 @@ impl TurnParser for GrokParser {
                 events
             }
             Some("usage") => {
+                self.saw_session_open = true;
                 let mut events = self.flush();
                 match record.get("usage").and_then(Value::as_object) {
                     Some(usage) => {
@@ -1132,24 +1242,41 @@ impl TurnParser for GrokParser {
                 events
             }
             Some("tool_call") => {
+                self.saw_session_open = true;
                 let mut events = self.flush();
-                match tool_call_event(&record) {
-                    Some(event) => events.push(event),
+                match acp::tool_call_event(&record, exec_tool_name) {
+                    Some(event) => {
+                        if let Event::ToolStarted(started) = &event
+                            && started.tool == "kill_command_or_subagent"
+                        {
+                            let target = started
+                                .args
+                                .get("task_id")
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_owned);
+                            self.pending_kills.insert(started.call_id.clone(), target);
+                        }
+                        events.push(event);
+                    }
                     None => events.push(degraded(line)),
                 }
                 events
             }
             Some("tool_call_update") => {
+                self.saw_session_open = true;
                 let mut events = self.flush();
                 events.extend(self.on_tool_update(&record, line));
                 events
             }
             Some("max_turns_reached") => {
+                self.saw_session_open = true;
                 let events = self.flush();
                 self.preceding = Preceding::MaxTurns;
                 events
             }
             Some("end") => {
+                self.saw_session_open = true;
                 let mut events = self.flush();
                 events.extend(self.on_end(&record, line, preceding));
                 events
@@ -1166,23 +1293,41 @@ impl TurnParser for GrokParser {
             }
         }
     }
+}
+
+impl TurnParser for GrokParser {
+    fn feed_line(&mut self, line: &str) -> Vec<Event> {
+        fit_grok_events(self.read_line(line))
+    }
 
     fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
-        // stderr is empty on every clean run; what arrives is
-        // ANSI-stripped (possible despite TERM=dumb) and surfaces
-        // whole - failures carry an `Error: ` mirror of the stdout
-        // error, and no known-benign suppression list exists.
         let stripped = strip_ansi(line);
         let line = stripped.trim();
         if line.is_empty() {
             return Vec::new();
         }
-        if line.starts_with(RESTORE_FAILED_STDERR) {
-            self.restore_failed_stderr = true;
+        if let Some(reason) = line.strip_prefix(BASE_PROMPT_STDERR_PREFIX) {
+            return vec![Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("grok base prompt fallback: {reason}"),
+            })];
         }
+        let Some(shown) = self.stderr_lines.show(line) else {
+            return Vec::new();
+        };
+        let shown = if let Some((prefix, _)) = split_grok_api_error(line) {
+            // `Unauthorized (401) from <url>: ...` is outside `codex_text`'s
+            // status matcher; mark the body open when trailing text follows.
+            if prefix.len() < line.len() {
+                let _ = self.stderr_lines.show("body=");
+            }
+            scrub_grok_text(line)
+        } else {
+            scrub_grok_text(&shown)
+        };
         vec![Event::Log(Log {
             level: "warn".to_owned(),
-            message: format!("grok stderr: {line}"),
+            message: format!("grok stderr: {shown}"),
         })]
     }
 
@@ -1198,8 +1343,10 @@ impl TurnParser for GrokParser {
         // A run truncated mid-chunk leaves its buffers unflushed; the
         // turn is interrupted and the raw log keeps the partial data.
         let mut outcome = self.outcome;
-        outcome.lost_session = self.restore_failed_stderr && !self.saw_stdout;
-        outcome
+        if outcome.end == Some(TurnEnd::Completed) && !self.background_tasks.is_empty() {
+            outcome.stopped_commands = u32::try_from(self.background_tasks.len()).ok();
+        }
+        fit_grok_outcome(outcome)
     }
 }
 
@@ -1213,16 +1360,54 @@ impl GrokParser {
     /// description line and `in_progress` partial output put nothing
     /// typed on the stream.
     fn on_tool_update(&mut self, record: &Map<String, Value>, line: &str) -> Vec<Event> {
+        if let Some(call_id) = record.get("toolCallId").and_then(Value::as_str)
+            && record
+                .get("rawOutput")
+                .and_then(|o| o.get("type"))
+                .and_then(Value::as_str)
+                == Some("Bash")
+        {
+            self.background_tasks.remove(call_id);
+        }
         match acp::tool_update(record, command_end) {
             ToolUpdate::Finished(event) => {
-                if let Event::ToolFinished(finished) = event.as_ref()
-                    && !finished.ok
-                    && finished
-                        .error
-                        .as_deref()
-                        .is_some_and(|text| text.contains(USER_CANCELLED))
-                {
-                    self.preceding = Preceding::Denial;
+                if let Event::ToolFinished(finished) = event.as_ref() {
+                    if !finished.ok
+                        && finished
+                            .error
+                            .as_deref()
+                            .is_some_and(|text| text.contains(USER_CANCELLED))
+                    {
+                        self.preceding = Preceding::Denial;
+                    }
+                    if let Some(target) = self.pending_kills.remove(&finished.call_id)
+                        && finished.ok
+                    {
+                        let target = target.as_deref().or_else(|| {
+                            record
+                                .get("rawOutput")
+                                .and_then(|o| o.get("task_id"))
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                        });
+                        if let Some(task_id) = target {
+                            self.background_tasks
+                                .retain(|call_id, id| id != task_id && call_id != task_id);
+                        }
+                    }
+                    if finished.ok
+                        && let Some(raw_output) = record.get("rawOutput")
+                        && raw_output.get("type").and_then(Value::as_str)
+                            == Some("BackgroundTaskStarted")
+                    {
+                        let task_id = raw_output
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or(&finished.call_id);
+                        self.background_tasks
+                            .insert(finished.call_id.clone(), task_id.to_owned());
+                    }
                 }
                 vec![*event]
             }
@@ -1232,8 +1417,7 @@ impl GrokParser {
     }
 
     /// Settles the turn from an `end` line: the session cross-check,
-    /// the usage fold, and the completed classification with its
-    /// unmatched-`stopReason` degradation.
+    /// the usage fold, and the stop-reason classification.
     fn on_end(
         &mut self,
         record: &Map<String, Value>,
@@ -1256,41 +1440,28 @@ impl GrokParser {
             (None, Some(id)) => self.outcome.engine_session = Some(id.to_owned()),
             _ => {}
         }
-        let usage = record.get("usage").and_then(Value::as_object);
-        let cost_usd = record.get("total_cost_usd").and_then(Value::as_f64);
-        let mut events = Vec::new();
-        if usage.is_none() && cost_usd.is_none() {
-            // Neither field carries a settlement; the line degrades
-            // instead of folding a fabricated zero usage.
-            events.push(degraded(line));
-        } else {
-            let count = |key: &str| {
-                usage
-                    .and_then(|u| u.get(key))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            };
-            self.outcome.usage = Some(TurnUsage {
-                input_tokens: count("input_tokens")
-                    + count("cache_read_input_tokens")
-                    + count("cache_creation_input_tokens"),
-                cached_input_tokens: usage
-                    .and_then(|u| u.get("cache_read_input_tokens"))
-                    .and_then(Value::as_u64),
-                output_tokens: count("output_tokens"),
-                cost_usd,
-            });
-        }
-        // Every arm classifies completed - the engine settled the turn
-        // with a full `end` and its usage. `end_turn` and a
-        // discriminated `cancelled` match; anything else surfaces its
-        // value as a log event.
-        self.outcome.end = Some(TurnEnd::Completed);
         let reason = record
             .get("stopReason")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if reason == "end_turn" || (reason == "cancelled" && preceding != Preceding::Other) {
+        let interrupted = reason == "cancelled" && preceding == Preceding::Other;
+        let mut events = Vec::new();
+        if let Some(usage) = fold_exec_usage(record) {
+            self.outcome.usage = Some(usage);
+        } else if !interrupted {
+            // Neither field carries a settlement; the line degrades
+            // instead of folding a fabricated zero usage.
+            events.push(degraded(line));
+        }
+        if interrupted {
+            self.outcome.end = Some(TurnEnd::Interrupted);
+            return events;
+        }
+        self.outcome.end = Some(TurnEnd::Completed);
+        if reason == "end_turn"
+            || (reason == "max_turn_requests" && preceding == Preceding::MaxTurns)
+            || (reason == "cancelled" && preceding != Preceding::Other)
+        {
             return events;
         }
         events.push(Event::Log(Log {
@@ -1300,11 +1471,34 @@ impl GrokParser {
         events
     }
 
-    /// Fails the turn on an engine-reported `error` line; the
-    /// `Not signed in.` wording names the rejected credential.
+    /// Fails the turn on an engine-reported `error` line: folds any
+    /// attached usage/cost, maps missing-session prefixes before
+    /// session open to `lost_session` + `input_undelivered`, maps
+    /// `http_status` 503/529 to `overload`, and scrubs provider bodies
+    /// and credentials from the emitted log.
     fn on_error(&mut self, record: &Map<String, Value>) -> Vec<Event> {
         self.outcome.end = Some(TurnEnd::Failed);
+        if let Some(usage) = fold_exec_usage(record) {
+            self.outcome.usage = Some(usage);
+        }
         let message = record.get("message").and_then(Value::as_str).unwrap_or("");
+        if !self.saw_session_open {
+            if is_lost_session_error(message) {
+                self.outcome.lost_session = true;
+            }
+            self.outcome.input_undelivered = true;
+        }
+        let scrubbed = scrub_grok_text(message);
+        if let Some(payload) = internal_error_payload(message)
+            && matches!(
+                payload.get("http_status").and_then(Value::as_u64),
+                Some(503 | 529)
+            )
+        {
+            self.outcome.overload = Some(OverloadSignal {
+                detail: scrubbed.clone(),
+            });
+        }
         let label = if message.starts_with(NOT_SIGNED_IN) {
             "grok turn failed (credential rejected)"
         } else {
@@ -1312,9 +1506,138 @@ impl GrokParser {
         };
         vec![Event::Log(Log {
             level: "error".to_owned(),
-            message: format!("{label}: {message}"),
+            message: format!("{label}: {scrubbed}"),
         })]
     }
+}
+
+/// Folds `usage` and `total_cost_usd` from an exec `end` or `error`
+/// record; returns `None` when neither field is present.
+fn fold_exec_usage(record: &Map<String, Value>) -> Option<TurnUsage> {
+    let usage = record.get("usage").and_then(Value::as_object);
+    let cost_usd = record.get("total_cost_usd").and_then(Value::as_f64);
+    if usage.is_none() && cost_usd.is_none() {
+        return None;
+    }
+    let count = |key: &str| {
+        usage
+            .and_then(|u| u.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    Some(TurnUsage {
+        input_tokens: count("input_tokens")
+            + count("cache_read_input_tokens")
+            + count("cache_creation_input_tokens"),
+        cached_input_tokens: usage
+            .and_then(|u| u.get("cache_read_input_tokens"))
+            .and_then(Value::as_u64),
+        output_tokens: count("output_tokens"),
+        cost_usd,
+    })
+}
+
+/// Whether a pre-open `error` message reports that the resumed session
+/// id does not exist locally or remotely.
+fn is_lost_session_error(message: &str) -> bool {
+    LOST_SESSION_PREFIXES
+        .iter()
+        .any(|prefix| message.starts_with(prefix))
+}
+
+/// Extracts the structured JSON object behind grok's `Internal error:`
+/// wrapper, if present.
+fn internal_error_payload(message: &str) -> Option<Value> {
+    let json = message.strip_prefix("Internal error:")?.trim();
+    let value: Value = serde_json::from_str(json).ok()?;
+    value.is_object().then_some(value)
+}
+
+/// Splits a grok API/auth error string into its status prefix and
+/// trailing provider response body, if it carries one.
+fn split_grok_api_error(raw: &str) -> Option<(&str, &str)> {
+    if let Some(at) = raw.find("API error (status ") {
+        let close = at + raw[at..].find(')')?;
+        let prefix = &raw[..=close];
+        let rest = raw[close + 1..].trim_start_matches(|c: char| c == ':' || c.is_whitespace());
+        return Some((prefix, rest));
+    }
+    if let Some(at) = raw.find("Unauthorized (401) from ") {
+        let after = at + "Unauthorized (401) from ".len();
+        let sep = after + raw[after..].find(": ")?;
+        return Some((&raw[..sep], &raw[sep + 2..]));
+    }
+    None
+}
+
+fn truncate_error(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(ERROR_TEXT_MAX) {
+        text.truncate(end);
+        text.push_str("...");
+    }
+    text
+}
+
+/// Strips provider response bodies and masks credentials in a grok
+/// error or diagnostic string.
+fn scrub_grok_text(raw: &str) -> String {
+    if let Some(payload) = internal_error_payload(raw) {
+        let Some(inner) = payload.get("message").and_then(Value::as_str) else {
+            return format!("Internal error: {UNREADABLE_BODY}");
+        };
+        return truncate_error(format!("Internal error: {}", scrub_grok_inner(inner)));
+    }
+    scrub_grok_inner(raw)
+}
+
+fn scrub_grok_inner(raw: &str) -> String {
+    if let Some((prefix, rest)) = split_grok_api_error(raw) {
+        let prefix = codex_text::shown(prefix);
+        let trimmed = rest.trim();
+        if let Ok(body) = serde_json::from_str::<Value>(trimmed)
+            && (body.is_object() || body.is_array())
+        {
+            let sentence = codex_text::shown(trimmed);
+            if sentence != UNREADABLE_BODY && !sentence.is_empty() {
+                return truncate_error(format!("{prefix}: {sentence}"));
+            }
+        }
+        return truncate_error(prefix);
+    }
+    codex_text::error_text(raw)
+}
+
+const FOREIGN_SESSION_PREFIX: &str = "foreign-session engine output: ";
+
+fn fit_grok_event(mut event: Event) -> Event {
+    if let Event::Log(log) = &mut event {
+        if let Some(line) = log.message.strip_prefix(UNRECOGNIZED_OUTPUT) {
+            log.message = format!(
+                "{UNRECOGNIZED_OUTPUT}{}",
+                codex_text::fit_json_line(line, scrub_grok_text)
+            );
+        } else if let Some(line) = log.message.strip_prefix(FOREIGN_SESSION_PREFIX) {
+            log.message = format!(
+                "{FOREIGN_SESSION_PREFIX}{}",
+                codex_text::fit_json_line(line, scrub_grok_text)
+            );
+        }
+    }
+    event
+}
+
+fn fit_grok_events(events: Vec<Event>) -> Vec<Event> {
+    events.into_iter().map(fit_grok_event).collect()
+}
+
+fn fit_grok_outcome(mut outcome: TurnOutcome) -> TurnOutcome {
+    if let Some(limit) = &mut outcome.rate_limit {
+        limit.detail = scrub_grok_text(&limit.detail);
+    }
+    if let Some(overload) = &mut outcome.overload {
+        overload.detail = scrub_grok_text(&overload.detail);
+    }
+    outcome
 }
 
 /// The `grok agent stdio` drive for one watched turn: a stateful
@@ -2517,24 +2840,12 @@ fn command_end(raw_output: &Value) -> Option<CommandEnd> {
     })
 }
 
-/// The `tool.started` a `tool_call` line opens its pair with; `None`
-/// for a line outside the captured shape. `rawInput` rides as the args
-/// verbatim - its `file_path` is absolute on `write` and
-/// `search_replace`, the lock-observer field; `locations[]` is empty
-/// on this line and never read.
-fn tool_call_event(record: &Map<String, Value>) -> Option<Event> {
-    let call_id = record
-        .get("toolCallId")
+/// The normalized tool name of an exec `tool_call` record.
+fn exec_tool_name(record: &Map<String, Value>) -> Option<String> {
+    record
+        .get("toolName")
         .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())?;
-    let name = record.get("toolName").and_then(Value::as_str)?;
-    Some(Event::ToolStarted(ToolStarted {
-        agent_id: String::new(),
-        call_id: call_id.to_owned(),
-        tool: normalize_tool(name),
-        args: record.get("rawInput").cloned().unwrap_or(Value::Null),
-        display_name: None,
-    }))
+        .map(normalize_tool)
 }
 
 /// Maps grok's tool names onto the normalized vocabulary; other names
@@ -2667,6 +2978,39 @@ mod tests {
         );
         assert!(!message.contains('\u{1b}'), "ANSI leaked: {message}");
         assert!(!killed.load(Ordering::SeqCst), "the process was killed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_auth_file_fails_a_clean_login_exit() {
+        let killed = Arc::new(AtomicBool::new(false));
+        let handle = ScriptedLoginExec {
+            chunks: VecDeque::from([(Duration::ZERO, TEST_BURST)]),
+            eof_after_script: true,
+            exit_code: 0,
+            killed: Arc::clone(&killed),
+            due: None,
+        };
+        let env = test_login_env(Arc::new(OneExecDriver {
+            handle: std::sync::Mutex::new(Some(Box::new(handle))),
+        }));
+        let profile = tempfile::tempdir().expect("a profile dir");
+        // Leftover `{}` written by a refused refresh before login runs.
+        tokio::fs::write(profile.path().join(AUTH_FILE), "{}")
+            .await
+            .expect("leftover empty auth file");
+        let mut ch = login_channels();
+        let sandbox = SandboxId::new("sb1");
+
+        let flow = login_exec(&env, &sandbox, profile.path(), &ch.sink, &ch.cancel);
+        let feeder = async {
+            let prompt = ch.prompts.recv().await.expect("a prompt");
+            assert!(prompt.url.is_some());
+        };
+        let (result, ()) = tokio::join!(flow, feeder);
+        assert!(
+            result.is_err(),
+            "empty auth.json without a scope entry must not pass login"
+        );
     }
 
     #[test]

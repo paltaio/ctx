@@ -514,6 +514,99 @@ async fn run_claude_undelivered_arms() {
     }
 }
 
+fn grok_exec_done(reply: &str) -> String {
+    lines(&[
+        r#"{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}"#.to_owned(),
+        format!(r#"{{"type":"text","data":"{reply}"}}"#),
+        r#"{"type":"end","stopReason":"end_turn","sessionId":"01a2ab20-0000-7000-8000-000000000001","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2},"total_cost_usd":0.001}"#.to_owned(),
+    ])
+}
+
+async fn run_grok_undelivered_arms() {
+    let cases = [
+        (
+            "grok exec spawn failure",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            grok_exec_done("unused"),
+            true,
+            true,
+        ),
+        (
+            "grok exec lost session on resume (api key)",
+            None,
+            lines(&[
+                r#"{"type":"error","message":"No session found with ID: 01a2ab20-0000-7000-8000-000000000001. Sessions saved to the session registry weren't searched."}"#,
+                "#exit 1",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "grok exec lost session on resume (oauth)",
+            None,
+            lines(&[
+                r#"{"type":"error","message":"No saved copy of session 01a2ab20-0000-7000-8000-000000000001 was found remotely."}"#,
+                "#exit 1",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "grok exec pre-open restore error keeps session",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            lines(&[
+                r#"{"type":"error","message":"Failed to restore session from remote: 503 Service Unavailable"}"#,
+                "#exit 1",
+            ]),
+            false,
+            true,
+        ),
+        (
+            "grok exec failure after start sends nudge",
+            Some("01a2ab20-0000-7000-8000-000000000001"),
+            lines(&[
+                r#"{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}"#,
+                r#"{"type":"error","message":"Internal error: {\"message\":\"API error (status 500 Internal Server Error): boom\",\"http_status\":500}"}"#,
+                "#exit 1",
+            ]),
+            false,
+            false,
+        ),
+    ];
+    for (name, expected_session, fail_script, fail_spawn, expect_original) in cases {
+        let world = World::new();
+        let scripts = vec![
+            grok_exec_done("ready"),
+            fail_script,
+            grok_exec_done("worked"),
+        ];
+        let engine = ScriptEngine::grok_parsed(&scripts);
+        let daemon = world.daemon(&[&engine]);
+        if fail_spawn {
+            daemon.runner.fail_spawn(2);
+        }
+        let sid = daemon.create(create_spec("set up")).await;
+        world.completed(&sid, 1).await;
+        daemon.send(&sid, WORK).await;
+        world.completed(&sid, 2).await;
+
+        let retry_prompt = &daemon.prompts()[2];
+        if expect_original {
+            assert!(
+                retry_prompt.ends_with(WORK),
+                "{name}: expected original text, got {retry_prompt:?}"
+            );
+        } else {
+            assert_eq!(retry_prompt, NUDGE, "{name}");
+        }
+        assert_eq!(
+            daemon.engine.specs()[2].engine_session.as_deref(),
+            expected_session,
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn undelivered_input_is_sent_again() {
     for cause in CAUSES {
@@ -542,6 +635,7 @@ async fn undelivered_input_is_sent_again() {
 
     run_codex_undelivered_arms().await;
     run_claude_undelivered_arms().await;
+    run_grok_undelivered_arms().await;
 }
 
 #[tokio::test]

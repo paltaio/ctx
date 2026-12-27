@@ -6,6 +6,7 @@
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly")]
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::fs;
 
@@ -44,8 +45,13 @@ use common_turn::{TurnExec, flag_value, sandbox_exec};
 const MODEL: &str = "grok-4.5";
 
 const CONFIG_TOML: &str = "\
+disable_web_search = true
+
 [cli]
 auto_update = false
+
+[models]
+session_summary = \"grok-4.5\"
 
 [features]
 remote_fetch = false
@@ -97,6 +103,7 @@ fn a_first_turn_builds_the_headless_exec() {
         "--always-approve",
         "--verbatim",
         "--disable-web-search",
+        "--no-wait-for-background",
         "--cwd",
         "/workspace",
         "-m",
@@ -126,6 +133,7 @@ fn a_first_turn_builds_the_headless_exec() {
         ("GROK_TELEMETRY_ENABLED", "0"),
         ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
         ("GROK_TURN_SUMMARY", "0"),
+        ("GROK_MAX_RETRIES", "4"),
         ("TERM", "dumb"),
         ("HTTP_PROXY", "http://127.0.0.1:18080"),
         ("HTTPS_PROXY", "http://127.0.0.1:18080"),
@@ -330,6 +338,7 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "GROK_TELEMETRY_ENABLED",
         "GROK_TELEMETRY_TRACE_UPLOAD",
         "GROK_TURN_SUMMARY",
+        "GROK_MAX_RETRIES",
         "TERM",
         "HTTP_PROXY",
         "HTTPS_PROXY",
@@ -349,7 +358,10 @@ fn the_adapter_declares_its_env_key_vocabulary() {
         "GROK_TITLE_REFRESH",
         "GROK_LOG_FILE",
         "GROK_EXIT_TIMEOUT_SECS",
+        "GROK_HEADLESS_RETRY_DEADLINE_SECS",
         "GROK_PROMPT_ACK_TIMEOUT_SECS",
+        "GROK_AGENT_HOST_BACKEND",
+        "GROK_SHARED_DAEMON",
         "GROK_TEST_PROMPT_BLACKHOLE",
         "RUST_LOG",
     ]
@@ -665,6 +677,7 @@ async fn logout_removes_the_credentials_and_the_lock() {
     let profile = profile_in(dir.path());
     let auth = dir.path().join("auth.json");
     let lock = dir.path().join("auth.json.lock");
+    let commit_lock = dir.path().join("auth.json.commit.lock");
     fs::write(
         &auth,
         scope_file(
@@ -674,6 +687,7 @@ async fn logout_removes_the_credentials_and_the_lock() {
     )
     .unwrap();
     fs::write(&lock, "12345:1700000000").unwrap();
+    fs::write(&commit_lock, "12345:1700000000").unwrap();
     assert_eq!(
         engine.auth_status(&profile).await.unwrap(),
         AuthStatus::Authenticated
@@ -682,6 +696,7 @@ async fn logout_removes_the_credentials_and_the_lock() {
     engine.logout(&profile).await.unwrap();
     assert!(!auth.exists(), "the auth file survived logout");
     assert!(!lock.exists(), "the lock file survived logout");
+    assert!(!commit_lock.exists(), "the commit lock survived logout");
     assert_eq!(
         engine.auth_status(&profile).await.unwrap(),
         AuthStatus::Unauthenticated
@@ -690,10 +705,15 @@ async fn logout_removes_the_credentials_and_the_lock() {
     // Logging out the logged-out profile stays ok.
     engine.logout(&profile).await.unwrap();
 
-    // A lock without credentials is still removed.
+    // Locks without credentials are still removed.
     fs::write(&lock, "12345:1700000000").unwrap();
+    fs::write(&commit_lock, "12345:1700000000").unwrap();
     engine.logout(&profile).await.unwrap();
     assert!(!lock.exists(), "the lone lock survived logout");
+    assert!(
+        !commit_lock.exists(),
+        "the lone commit lock survived logout"
+    );
 }
 
 /// A scripted `login --device-auth`: the captured startup burst - the
@@ -1507,14 +1527,12 @@ fn an_undiscriminated_or_unknown_stop_reason_completes_and_logs() {
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(folded(&outcome), (15, 2));
 
-    // A cancelled with neither discriminator preceding it.
+    // A cancelled with neither discriminator preceding it classifies
+    // interrupted with no warning log.
     let mut parser = GrokParser::default();
     let events = parser.feed_line(&end("cancelled"));
-    assert!(
-        matches!(events.as_slice(), [Event::Log(log)] if log.message.contains("\"cancelled\"")),
-        "{events:?}"
-    );
-    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
 
     // The discriminator is the immediately preceding line; anything
     // between it and the end clears it.
@@ -1522,11 +1540,8 @@ fn an_undiscriminated_or_unknown_stop_reason_completes_and_logs() {
     let _ = parser.feed_line(r#"{"type":"max_turns_reached"}"#);
     let _ = parser.feed_line(r#"{"type":"available_commands","tools":[],"commands":[]}"#);
     let events = parser.feed_line(&end("cancelled"));
-    assert!(
-        matches!(events.as_slice(), [Event::Log(log)] if log.message.contains("stopReason")),
-        "{events:?}"
-    );
-    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Interrupted));
 }
 
 #[test]
@@ -1695,46 +1710,475 @@ fn a_truncated_stream_leaves_the_end_unclassified() {
 }
 
 #[test]
-fn a_failed_resume_flags_lost_session_from_stderr_alone() {
+fn a_failed_resume_flags_lost_session_only_for_missing_session_errors() {
     let stored = "d3256dea-fa15-4beb-9b27-4b7048673311";
-    let stderr =
-        std::fs::read_to_string(common_turn::fixture_path("grok", "lost-session.stderr")).unwrap();
 
-    let mut parser = GrokParser::new(Some(stored.to_owned()));
-    let mut events = Vec::new();
-    for line in stderr.lines() {
-        events.extend(parser.feed_stderr_line(line));
+    for message in [
+        format!(
+            "No session found with ID: {stored}. Sessions saved to the session registry weren't searched."
+        ),
+        format!("No saved copy of session {stored} was found remotely."),
+    ] {
+        let mut parser = GrokParser::new(Some(stored.to_owned()));
+        let line = serde_json::json!({"type": "error", "message": message}).to_string();
+        let events = parser.feed_line(&line);
+        assert_matches!(
+            events.as_slice(),
+            [Event::Log(log)] if log.level == "error"
+        );
+        let outcome = Box::new(parser).finish();
+        assert!(outcome.lost_session, "{message}");
+        assert!(outcome.input_undelivered, "{message}");
+        assert_eq!(outcome.end, Some(TurnEnd::Failed));
+        assert_eq!(outcome.engine_session.as_deref(), Some(stored));
     }
-    assert_eq!(events.len(), 3, "each noise line surfaces: {events:?}");
-    let Some(Event::Log(log)) = events.last() else {
-        panic!("unexpected event shape: {events:?}");
-    };
-    assert!(
-        log.message
-            .contains("Failed to restore session from remote")
-            && log.message.contains("404 Not Found"),
-        "{}",
-        log.message
+
+    // Registry outages and other pre-open restore failures never set
+    // lost_session, while still marking input_undelivered.
+    let mut parser = GrokParser::new(Some(stored.to_owned()));
+    let _ = parser.feed_line(
+        r#"{"type":"error","message":"Failed to restore session from remote: 503 Service Unavailable"}"#,
     );
     let outcome = Box::new(parser).finish();
-    assert!(outcome.lost_session);
-    assert_eq!(outcome.end, None, "the exit code carries the failure");
-    assert_eq!(outcome.engine_session.as_deref(), Some(stored));
+    assert!(!outcome.lost_session);
+    assert!(outcome.input_undelivered);
 
-    // The same line arrives ANSI-colored in the wild.
+    // The old stderr-only line no longer sets lost_session.
+    let stderr =
+        std::fs::read_to_string(common_turn::fixture_path("grok", "lost-session.stderr")).unwrap();
     let mut parser = GrokParser::new(Some(stored.to_owned()));
-    let _ = parser.feed_stderr_line(
-        "\u{1b}[31mError: Failed to restore session from remote: boom 404 Not Found\u{1b}[0m",
-    );
-    assert!(Box::new(parser).finish().lost_session);
-
-    // The same text never counts once stdout carried an owned event.
-    let mut parser = GrokParser::new(Some(stored.to_owned()));
-    let _ = parser.feed_line(r#"{"type":"available_commands","tools":[],"commands":[]}"#);
     for line in stderr.lines() {
         let _ = parser.feed_stderr_line(line);
     }
     assert!(!Box::new(parser).finish().lost_session);
+
+    // Once the session opened on stdout, a later error never sets
+    // lost_session or input_undelivered.
+    let mut parser = GrokParser::new(Some(stored.to_owned()));
+    let _ = parser.feed_line(r#"{"type":"available_commands","tools":[],"commands":[]}"#);
+    let _ = parser.feed_line(&format!(
+        r#"{{"type":"error","message":"No session found with ID: {stored}"}}"#
+    ));
+    let outcome = Box::new(parser).finish();
+    assert!(!outcome.lost_session);
+    assert!(!outcome.input_undelivered);
+}
+
+#[test]
+fn a_max_turns_stop_at_1_0_116_uses_max_turn_requests() {
+    let (events, outcome) = parse_fixture("max-turns-1.0.116.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert!(
+        !events.iter().any(|e| matches!(
+            e, Event::Log(log) if log.message.contains("stopReason")
+        )),
+        "max_turns_reached discriminates max_turn_requests: {events:?}"
+    );
+    assert_eq!(folded(&outcome), (2000, 40));
+    assert_eq!(input_side(&outcome), (2000, Some(500)));
+    let cost = outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.002_469).abs() < 1e-12, "{cost}");
+}
+
+#[test]
+fn a_sigterm_cancelled_end_classifies_as_interrupted() {
+    let (events, outcome) = parse_fixture("interrupt-sigterm-1.0.116.jsonl");
+    assert_eq!(outcome.end, Some(TurnEnd::Interrupted));
+    assert_eq!(outcome.final_text.as_deref(), Some("w0 w1 w2 "));
+    assert_eq!(outcome.usage, None);
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::Log(log)
+                if log.message.contains("stopReason")
+                    || log.message.contains("unrecognized engine output")
+        )),
+        "a SIGTERM cancelled end degrades nothing: {events:?}"
+    );
+}
+
+#[test]
+fn an_error_line_with_usage_and_cost_settles_them() {
+    let mut parser = GrokParser::default();
+    let _ = parser.feed_line(r#"{"type":"available_commands","tools":[],"commands":[]}"#);
+    let events = parser.feed_line(
+        r#"{"type":"error","message":"a turn the agent ran after the prompt failed: API error (status 400 Bad Request): bad","cwd":"/workspace","usage":{"input_tokens":1500,"cache_read_input_tokens":500,"cache_creation_input_tokens":0,"output_tokens":40,"reasoning_tokens":10,"total_tokens":2040},"num_turns":2,"total_cost_usd":0.002469}"#,
+    );
+    assert_matches!(
+        events.as_slice(),
+        [Event::Log(log)] if log.level == "error"
+    );
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(folded(&outcome), (2000, 40));
+    assert_eq!(input_side(&outcome), (2000, Some(500)));
+    let cost = outcome.usage.unwrap().cost_usd.unwrap();
+    assert!((cost - 0.002_469).abs() < 1e-12, "{cost}");
+}
+
+#[test]
+fn multiline_stderr_provider_bodies_are_suppressed() {
+    let mut parser = GrokParser::default();
+    let mut events = Vec::new();
+    for line in [
+        "Error: API error (status 503 Service Unavailable): <html>",
+        "BODYMARKER",
+        "</html>",
+    ] {
+        events.extend(parser.feed_stderr_line(line));
+    }
+    let logs = log_messages(&events);
+    assert_eq!(
+        logs,
+        ["grok stderr: Error: API error (status 503 Service Unavailable)"]
+    );
+    assert!(
+        logs.iter().all(|m| !m.contains("BODYMARKER")),
+        "multiline html body leaked: {logs:?}"
+    );
+
+    let mut parser = GrokParser::default();
+    let mut events = Vec::new();
+    for line in [
+        "Error: Unauthorized (401) from https://user:SECRETTOKEN@api.x.ai/v1/responses: {",
+        "  \"detail\": \"BODYMARKER\"",
+        "}",
+    ] {
+        events.extend(parser.feed_stderr_line(line));
+    }
+    let logs = log_messages(&events);
+    assert_eq!(
+        logs,
+        ["grok stderr: Error: Unauthorized (401) from https://[redacted]@api.x.ai/v1/responses"]
+    );
+    assert!(
+        logs.iter()
+            .all(|m| !m.contains("BODYMARKER") && !m.contains("SECRETTOKEN")),
+        "multiline auth body leaked: {logs:?}"
+    );
+
+    // A line carrying an API error header inside an already-open body stays suppressed.
+    let mut parser = GrokParser::default();
+    let mut events = Vec::new();
+    for line in [
+        "Error: <html>",
+        "API error (status 500 Internal Server Error): BODYMARKER",
+        "</html>",
+    ] {
+        events.extend(parser.feed_stderr_line(line));
+    }
+    let logs = log_messages(&events);
+    assert_eq!(logs, ["grok stderr: Error"]);
+    assert!(
+        logs.iter()
+            .all(|m| !m.contains("BODYMARKER") && !m.contains("API error")),
+        "inner body line bypassed suppression: {logs:?}"
+    );
+}
+
+#[test]
+fn non_json_provider_bodies_starting_with_brackets_are_dropped() {
+    for body in [
+        "[Cloudflare] upstream body BODYMARKER",
+        "{unquoted: BODYMARKER}",
+    ] {
+        let mut parser = GrokParser::default();
+        let line = serde_json::json!({
+            "type": "error",
+            "message": format!(
+                "Internal error: {}",
+                serde_json::json!({
+                    "message": format!("API error (status 502 Bad Gateway): {body}"),
+                    "http_status": 503,
+                })
+            ),
+        })
+        .to_string();
+        let events = parser.feed_line(&line);
+        let logs = log_messages(&events);
+        assert_eq!(
+            logs,
+            ["grok turn failed: Internal error: API error (status 502 Bad Gateway)"],
+            "{body}"
+        );
+        let outcome = Box::new(parser).finish();
+        let detail = outcome.overload.expect("503 sets overload").detail;
+        assert_eq!(
+            detail, "Internal error: API error (status 502 Bad Gateway)",
+            "{body}"
+        );
+        assert!(!detail.contains("BODYMARKER"), "{body}: {detail}");
+
+        let mut stderr_parser = GrokParser::default();
+        let stderr_events = stderr_parser.feed_stderr_line(&format!(
+            "Error: API error (status 502 Bad Gateway): {body}"
+        ));
+        let stderr_logs = log_messages(&stderr_events);
+        assert_eq!(
+            stderr_logs,
+            ["grok stderr: Error: API error (status 502 Bad Gateway)"],
+            "{body}"
+        );
+    }
+
+    // Valid JSON error bodies still keep their error sentence.
+    let mut parser = GrokParser::default();
+    let line = serde_json::json!({
+        "type": "error",
+        "message": r#"API error (status 502 Bad Gateway): {"error":{"message":"Bad field"}}"#,
+    })
+    .to_string();
+    let events = parser.feed_line(&line);
+    assert_eq!(
+        log_messages(&events),
+        ["grok turn failed: API error (status 502 Bad Gateway): Bad field"]
+    );
+}
+
+#[test]
+fn background_commands_only_count_as_stopped_when_still_running_at_turn_end() {
+    let end_line = r#"{"type":"end","stopReason":"end_turn","sessionId":"c4651906-149e-4a51-a007-7f8db41f2ed8","usage":{"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":10},"total_cost_usd":0.001}"#;
+
+    // A background command that completes mid-turn clears before finish().
+    let mut parser = GrokParser::default();
+    for line in [
+        r#"{"type":"tool_call","toolCallId":"call-bg-1","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"sleep 1; echo BGOUT","block_until_ms":0},"content":[],"locations":[]}"#,
+        r#"{"type":"tool_call_update","toolCallId":"call-bg-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Background task task-1 started"}}],"rawOutput":{"type":"BackgroundTaskStarted","task_id":"task-1","task_type":"bash","status":"running"},"locations":[]}"#,
+        r#"{"type":"tool_call_update","toolCallId":"call-bg-1","status":null,"content":[{"type":"content","content":{"type":"text","text":"BGOUT\n"}}],"rawOutput":{"type":"Bash","exit_code":0,"command":"sleep 1; echo BGOUT"},"locations":[]}"#,
+        end_line,
+    ] {
+        let _ = parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.stopped_commands, None);
+
+    // A background command killed mid-turn by kill_command_or_subagent clears before finish().
+    let mut parser = GrokParser::default();
+    for line in [
+        r#"{"type":"tool_call","toolCallId":"call-bg-2","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"sleep 60","block_until_ms":0},"content":[],"locations":[]}"#,
+        r#"{"type":"tool_call_update","toolCallId":"call-bg-2","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Background task task-2 started"}}],"rawOutput":{"type":"BackgroundTaskStarted","task_id":"task-2","task_type":"bash","status":"running"},"locations":[]}"#,
+        r#"{"type":"tool_call","toolCallId":"call-kill-1","title":"kill_command_or_subagent","kind":"other","status":"pending","toolName":"kill_command_or_subagent","rawInput":{"task_id":"task-2"},"content":[],"locations":[]}"#,
+        r#"{"type":"tool_call_update","toolCallId":"call-kill-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Killed"}}],"rawOutput":{"type":"Text"},"locations":[]}"#,
+        end_line,
+    ] {
+        let _ = parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.stopped_commands, None);
+
+    // A background command still running at turn end counts as stopped.
+    let mut parser = GrokParser::default();
+    for line in [
+        r#"{"type":"tool_call","toolCallId":"call-bg-done","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"echo ok","block_until_ms":0},"content":[],"locations":[]}"#,
+        r#"{"type":"tool_call_update","toolCallId":"call-bg-done","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Background task task-done started"}}],"rawOutput":{"type":"BackgroundTaskStarted","task_id":"task-done","task_type":"bash","status":"running"},"locations":[]}"#,
+        r#"{"type":"tool_call_update","toolCallId":"call-bg-done","status":null,"content":[{"type":"content","content":{"type":"text","text":"ok\n"}}],"rawOutput":{"type":"Bash","exit_code":0,"command":"echo ok"},"locations":[]}"#,
+        r#"{"type":"tool_call","toolCallId":"call-bg-live","title":"run_terminal_command","kind":"execute","status":"pending","toolName":"run_terminal_command","rawInput":{"command":"sleep 60","block_until_ms":0},"content":[],"locations":[]}"#,
+        r#"{"type":"tool_call_update","toolCallId":"call-bg-live","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Background task task-live started"}}],"rawOutput":{"type":"BackgroundTaskStarted","task_id":"task-live","task_type":"bash","status":"running"},"locations":[]}"#,
+        end_line,
+    ] {
+        let _ = parser.feed_line(line);
+    }
+    let outcome = Box::new(parser).finish();
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.stopped_commands, Some(1));
+}
+
+fn write_fake_grok_wrapper(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake_grok = dir.join("fake-grok");
+    let captured_args = dir.join("captured-args");
+    let captured_base = dir.join("captured-base");
+    fs::write(
+        &fake_grok,
+        format!(
+            "#!/bin/sh\n\
+             : > '{args}'\n\
+             rm -f '{base}'\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               printf '%s\\0' \"$1\" >> '{args}'\n\
+               if [ \"$1\" = \"--system-prompt-file\" ] && [ \"$#\" -gt 1 ]; then\n\
+                 cp -- \"$2\" '{base}'\n\
+               fi\n\
+               shift\n\
+             done\n",
+            args = captured_args.display(),
+            base = captured_base.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_grok, fs::Permissions::from_mode(0o755)).unwrap();
+    (fake_grok, captured_args, captured_base)
+}
+
+fn run_base_prompt_wrapper(
+    argv: &[String],
+    fake_grok: &Path,
+    captured_args: &Path,
+    captured_base: &Path,
+    stored: &str,
+    src: &Path,
+    tmp: &Path,
+) -> (Vec<String>, Option<String>, Vec<Event>) {
+    let out = std::process::Command::new(&argv[0])
+        .arg(&argv[1])
+        .arg(&argv[2])
+        .arg(&argv[3])
+        .arg(src)
+        .arg(tmp)
+        .arg(fake_grok)
+        .args(&argv[7..])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "wrapper failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let mut parser = GrokParser::new(Some(stored.to_owned()));
+    let mut warn_events = Vec::new();
+    for line in stderr.lines() {
+        warn_events.extend(parser.feed_stderr_line(line));
+    }
+    let raw_args = fs::read(captured_args).unwrap();
+    let recorded: Vec<String> = raw_args
+        .split(|&b| b == 0)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
+        .collect();
+    let base_text = fs::read_to_string(captured_base).ok();
+    (recorded, base_text, warn_events)
+}
+
+fn assert_base_prompt_fallbacks(
+    dir: &Path,
+    run_wrapper: &impl Fn(&Path, &Path) -> (Vec<String>, Option<String>, Vec<Event>),
+) {
+    use std::os::unix::fs::symlink;
+
+    let secret = dir.join("host-secret.txt");
+    fs::write(&secret, "HOST_SECRET\n<human_rules>\nOLD\n</human_rules>\n").unwrap();
+    let link_src = dir.join("symlink_system_prompt.txt");
+    symlink(&secret, &link_src).unwrap();
+    let big_src = dir.join("big_system_prompt.txt");
+    let big = format!(
+        "{}\n<human_rules>\nOLD\n</human_rules>\n",
+        "a".repeat(1_048_577)
+    );
+    fs::write(&big_src, big).unwrap();
+    let nomarker_src = dir.join("nomarker_system_prompt.txt");
+    fs::write(&nomarker_src, "You are Grok.\nNo marker here.\n").unwrap();
+
+    for (name, src, needle) in [
+        ("missing", dir.join("missing.txt"), "base prompt"),
+        ("symlink", link_src, "symlink"),
+        ("oversized", big_src, "1048576"),
+        ("no marker", nomarker_src, "<human_rules>"),
+    ] {
+        let tmp = dir.join(format!("out-{name}.txt"));
+        let (recorded, base_text, warns) = run_wrapper(&src, &tmp);
+        assert_eq!(
+            flag_value(&recorded, "--system-prompt-file"),
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            flag_value(&recorded, "--rules"),
+            Some("NEW PROLOGUE V2\n\nAGENT EXTRA"),
+            "{name}"
+        );
+        assert_eq!(base_text, None, "{name}");
+        assert!(!tmp.exists(), "{name}: temp file must not survive");
+        assert!(
+            warns.iter().any(
+                |e| matches!(e, Event::Log(l) if l.level == "warn" && l.message.contains(needle))
+            ),
+            "{name}: expected warn containing {needle:?}, got {warns:?}"
+        );
+    }
+}
+
+#[test]
+fn grok_base_prompt_is_read_in_the_sandbox() {
+    use std::os::unix::fs::symlink;
+
+    let engine = GrokEngine::new();
+    let stored = "8f2c1b8e-6d0f-4a4e-9b1c-2f3a4b5c6d7e";
+    let resume = TurnSpec {
+        agent: "a3".to_owned(),
+        prologue: Some("NEW PROLOGUE V2".to_owned()),
+        system_prompt_extra: Some("AGENT EXTRA".to_owned()),
+        ..spec(Some(stored))
+    };
+    let TurnExec { argv, .. } = sandbox_exec(engine.turn_command(&resume));
+    assert_eq!(argv[0], "sh");
+    assert_eq!(argv[1], "-c");
+    assert_eq!(argv[3], "_");
+    assert_eq!(
+        argv[4],
+        format!("/ctx/engine/grok/sessions/%2Fworkspace/{stored}/system_prompt.txt")
+    );
+    assert_eq!(argv[5], "/tmp/ctx-grok-base-a3.txt");
+    assert_eq!(argv[6], "/ctx/engine-bin/grok/grok");
+    assert!(
+        !argv[2].contains(stored),
+        "session id interpolated into script"
+    );
+    assert!(
+        !argv[2].contains("NEW PROLOGUE V2"),
+        "rules interpolated into script"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (fake_grok, captured_args, captured_base) = write_fake_grok_wrapper(dir.path());
+    let run_wrapper = |src: &Path, tmp: &Path| {
+        run_base_prompt_wrapper(
+            &argv,
+            &fake_grok,
+            &captured_args,
+            &captured_base,
+            stored,
+            src,
+            tmp,
+        )
+    };
+
+    // Valid system_prompt.txt: cuts before <human_rules>, passes both flags,
+    // and replaces a pre-existing symlink at tmp without modifying its target.
+    let valid_src = dir.path().join("valid_system_prompt.txt");
+    fs::write(
+        &valid_src,
+        "You are Grok.\nBase instructions.\n\n<human_rules>\nOLD PROLOGUE V1\n</human_rules>\n",
+    )
+    .unwrap();
+    let tmp_out = dir.path().join("base-a3.txt");
+    let tmp_target = dir.path().join("tmp-sentinel.txt");
+    fs::write(&tmp_target, "DO NOT OVERWRITE").unwrap();
+    symlink(&tmp_target, &tmp_out).unwrap();
+
+    let (recorded, base_text, warns) = run_wrapper(&valid_src, &tmp_out);
+    assert!(warns.is_empty(), "valid file emits no warning: {warns:?}");
+    assert_eq!(
+        flag_value(&recorded, "--system-prompt-file"),
+        Some(tmp_out.to_str().unwrap())
+    );
+    assert_eq!(
+        flag_value(&recorded, "--rules"),
+        Some("NEW PROLOGUE V2\n\nAGENT EXTRA")
+    );
+    let base = base_text.expect("base prompt file passed to grok");
+    assert!(
+        base.contains("You are Grok.")
+            && !base.contains("<human_rules>")
+            && !base.contains("OLD PROLOGUE V1"),
+        "{base:?}"
+    );
+    assert_eq!(fs::read_to_string(&tmp_target).unwrap(), "DO NOT OVERWRITE");
+
+    assert_base_prompt_fallbacks(dir.path(), &run_wrapper);
 }
 
 #[test]
@@ -1976,6 +2420,7 @@ fn the_watched_env_leaves_the_subagent_tool_enabled() {
         ("GROK_TELEMETRY_ENABLED", "0"),
         ("GROK_TELEMETRY_TRACE_UPLOAD", "0"),
         ("GROK_TURN_SUMMARY", "0"),
+        ("GROK_MAX_RETRIES", "4"),
         ("TERM", "dumb"),
     ] {
         assert!(

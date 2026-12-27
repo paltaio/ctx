@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use ctx::engine::claude::ClaudeParser;
 use ctx::engine::codex::CodexEngine;
-use ctx::engine::{Engine, ProfileAuth, TurnParser};
+use ctx::engine::grok::GrokEngine;
+use ctx::engine::{Engine, ExecSpec, ProfileAuth, TurnParser};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::Store;
@@ -63,10 +64,10 @@ struct Drive {
     /// What `rest` is for a turn that fails with a text about a model whose
     /// name reads like a missing conversation.
     odd_failure: &'static str,
-    /// Case name for a rate-limit wait that stalls.
-    stalled_limit: &'static str,
-    /// Case name for an overload wait.
-    stalled_overload: &'static str,
+    /// Case name for a rate-limit wait that stalls, when the drive exposes one.
+    stalled_limit: Option<&'static str>,
+    /// Case name for an overload wait, when the drive exposes one.
+    stalled_overload: Option<&'static str>,
     /// Checks logs on a turn that recovered and completed.
     check_completed: fn(&str, &[Event]),
     /// Checks logs on proxy refusal cases.
@@ -164,6 +165,23 @@ const CLAUDE_DEATHS: &[&str] = &[
     "silent",
 ];
 
+const GROK_OVERLOADS: &[&str] = &["b_503", "b_529"];
+
+const GROK_DEATHS: &[&str] = &[
+    "err400",
+    "err401",
+    "b_402",
+    "b_403",
+    "err429",
+    "b_429_empty",
+    "b_429_openai",
+    "b_429_xai",
+    "retry_deadline",
+    "proxy403",
+    "refused",
+    "silent",
+];
+
 fn check_codex_completed(case: &str, events: &[Event]) {
     assert_eq!(logs(events, "error"), [""; 0], "codex {case}");
     let retries = logs(events, "warn");
@@ -179,6 +197,10 @@ fn check_codex_completed(case: &str, events: &[Event]) {
 
 fn check_claude_completed(case: &str, events: &[Event]) {
     assert_eq!(logs(events, "error"), [""; 0], "claude {case}");
+}
+
+fn check_grok_completed(case: &str, events: &[Event]) {
+    assert_eq!(logs(events, "error"), [""; 0], "grok {case}");
 }
 
 fn check_codex_proxy(case: &str, events: &[Event]) {
@@ -205,6 +227,16 @@ fn check_claude_proxy(case: &str, events: &[Event]) {
     assert!(
         errors[0].contains(expected),
         "claude {case}: expected {expected} in {:?}",
+        errors[0]
+    );
+}
+
+fn check_grok_proxy(case: &str, events: &[Event]) {
+    let errors = logs(events, "error");
+    assert_eq!(errors.len(), 1, "grok {case}: {errors:?}");
+    assert!(
+        errors[0].contains("headless retry deadline"),
+        "grok {case}: expected retry deadline in {:?}",
         errors[0]
     );
 }
@@ -278,6 +310,31 @@ fn check_claude_body(case: &str, events: &[Event]) {
     }
 }
 
+fn check_grok_body(case: &str, events: &[Event]) {
+    let expected = match case {
+        "b400_json" => {
+            "grok turn failed: Internal error: API error (status 400 Bad Request): Bad field, see [redacted] now"
+        }
+        "b400_html" => "grok turn failed: Internal error: API error (status 400 Bad Request)",
+        "b401_plain" => {
+            "grok turn failed: Internal error: Unauthorized (401) from https://[redacted]@api.x.ai/v1/responses"
+        }
+        "b429_html" => "grok turn failed: the provider's answer holds no error message",
+        "b429_json" => "grok turn failed: slow down, see [redacted] now",
+        "b503_plain" => {
+            "grok turn failed: Internal error: API error (status 503 Service Unavailable)"
+        }
+        "b529_html" => {
+            "grok turn failed: Internal error: API error (status 529 <unknown status code>)"
+        }
+        "b_unknown_frame" => {
+            "grok turn failed: Internal error: API error (status 500 Internal Server Error)"
+        }
+        other => panic!("no text for grok {other}"),
+    };
+    assert_eq!(logs(events, "error"), [expected], "grok {case}");
+}
+
 fn claude_engine(scripts: &[String]) -> Arc<ScriptEngine> {
     ScriptEngine::claude_parsed(200_000, scripts)
 }
@@ -301,8 +358,8 @@ const DRIVES: &[Drive] = &[
         odd_failure: r#"{"type":"error","message":"The model `thread-9` does not exist"}
 {"type":"turn.failed","error":{"message":"The model `thread-9` does not exist"}}
 #exit 1"#,
-        stalled_limit: "h429_ra_long",
-        stalled_overload: "overload503_ra",
+        stalled_limit: Some("h429_ra_long"),
+        stalled_overload: Some("overload503_ra"),
         check_completed: check_codex_completed,
         check_proxy: check_codex_proxy,
         check_body: check_codex_body,
@@ -332,8 +389,8 @@ const DRIVES: &[Drive] = &[
         answered: r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"done"}}}
 {"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#,
         odd_failure: r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"failed","error":{"message":"The model `thread-9` does not exist","codexErrorInfo":"modelNotFound"}}}}"#,
-        stalled_limit: "h429_ra_long",
-        stalled_overload: "overload503_ra",
+        stalled_limit: Some("h429_ra_long"),
+        stalled_overload: Some("overload503_ra"),
         check_completed: check_codex_completed,
         check_proxy: check_codex_proxy,
         check_body: check_codex_body,
@@ -362,8 +419,8 @@ const DRIVES: &[Drive] = &[
 {"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"done","session_id":"01a2ab20-0000-7000-8000-000000000001","total_cost_usd":0.01,"modelUsage":{"claude-haiku-4-5-20251001":{"inputTokens":10,"outputTokens":2,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"contextWindow":200000}}}"#,
         odd_failure: r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"01a2ab20-0000-7000-8000-000000000001","errors":["No conversation found with session ID: 01a2ab20-0000-7000-8000-000000000001"]}
 #exit 1"#,
-        stalled_limit: "x429_stall",
-        stalled_overload: "x529_stall",
+        stalled_limit: Some("x429_stall"),
+        stalled_overload: Some("x529_stall"),
         check_completed: check_claude_completed,
         check_proxy: check_claude_proxy,
         check_body: check_claude_body,
@@ -373,6 +430,34 @@ const DRIVES: &[Drive] = &[
             (End::Limited, CLAUDE_LIMITS),
             (End::Overloaded, CLAUDE_OVERLOADS),
             (End::Died, CLAUDE_DEATHS),
+        ],
+    },
+    Drive {
+        name: "grok exec",
+        faults: "grok/provider-faults/exec.jsonl",
+        bodies: "grok/provider-faults/exec-bodies.jsonl",
+        lookups: "grok/lookups/exec.jsonl",
+        opened: |rest| {
+            format!(
+                r#"{{"type":"available_commands","tools":["run_terminal_command"],"commands":[]}}
+{rest}
+"#
+            )
+        },
+        answered: r#"{"type":"text","data":"done"}
+{"type":"end","stopReason":"end_turn","sessionId":"01a2ab20-0000-7000-8000-000000000001","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":2},"total_cost_usd":0.001}"#,
+        odd_failure: r#"{"type":"error","message":"No session found with ID: 01a2ab20-0000-7000-8000-000000000001"}
+#exit 1"#,
+        stalled_limit: None,
+        stalled_overload: Some("b_503"),
+        check_completed: check_grok_completed,
+        check_proxy: check_grok_proxy,
+        check_body: check_grok_body,
+        engine: ScriptEngine::grok_parsed,
+        expected: &[
+            (End::Completed, &["err503_once", "reset_midstream"]),
+            (End::Overloaded, GROK_OVERLOADS),
+            (End::Died, GROK_DEATHS),
         ],
     },
 ];
@@ -523,6 +608,16 @@ async fn proxy_refusal_per_engine() {
             .content
             .contains("unbounded_connection_retries = false\n")
     );
+    // Grok caps retries so overloaded/unreachable turns hand back quickly.
+    let ExecSpec::Sandbox { env, .. } =
+        GrokEngine::new().turn_command(&common_turn::spec("grok-4.5", None))
+    else {
+        panic!("expected sandbox exec");
+    };
+    assert!(
+        env.contains(&("GROK_MAX_RETRIES".to_owned(), "4".to_owned())),
+        "grok exec must cap retries: {env:?}"
+    );
 
     for drive in DRIVES {
         let faults = faults(drive.faults);
@@ -539,10 +634,13 @@ async fn proxy_refusal_per_engine() {
 #[tokio::test]
 async fn a_wait_the_engine_was_in_does_not_outlive_its_turn() {
     for drive in DRIVES {
+        let Some(stalled_limit) = drive.stalled_limit else {
+            continue;
+        };
         let mut faults = faults(drive.faults);
         // The turn after it dies without a word.
         faults.get_mut("silent").unwrap().exit = Some(1);
-        let scripts = [drive.stalled_limit, "silent"].map(|case| faults[case].script());
+        let scripts = [stalled_limit, "silent"].map(|case| faults[case].script());
         let (rig, events) = run(drive, &scripts, None, |events| ends(events).len() == 2).await;
         assert_eq!(ends(&events), [End::Limited, End::Died], "{}", drive.name);
         assert_eq!(rig.engine.specs().len(), 2, "{}", drive.name);
@@ -560,7 +658,10 @@ async fn a_stalled_wait_under_a_spent_cap_finishes_the_agent() {
             max_turns_per_agent: Some(1),
             ..Caps::default()
         };
-        for case in [drive.stalled_limit, drive.stalled_overload] {
+        for case in [drive.stalled_limit, drive.stalled_overload]
+            .into_iter()
+            .flatten()
+        {
             let script = faults(drive.faults)[case].script();
             let finished = |events: &[Event]| {
                 events

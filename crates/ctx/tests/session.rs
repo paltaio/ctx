@@ -599,7 +599,7 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
                 unanchored: Vec::new(),
             },
         )]),
-        pins: BTreeMap::new(),
+        pins: BTreeMap::from([("grok".to_owned(), ctx::image::cache::GROK_PIN.to_owned())]),
         kit: None,
     };
     rig.store
@@ -627,20 +627,20 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
     let specs = rig.runner.specs();
     assert_eq!(specs.len(), 2);
     let (argv, stdin, interactive) = sandbox_parts(&specs[1]).unwrap();
-    assert_eq!(argv[1], "--prompt-file");
+    assert_eq!((&*argv[0], &*argv[1]), ("sh", "-c"));
+    assert_eq!(
+        (&*argv[6], &*argv[7]),
+        ("/ctx/engine-bin/grok/grok", "--prompt-file")
+    );
     assert!(
-        !argv
+        !argv[6..]
             .iter()
             .any(|a| a == "agent" || a == "stdio" || a == "-s")
     );
-    assert_eq!(flag_value(argv, "-r"), Some(stored));
-    let rules = flag_value(argv, "--rules").unwrap();
-    assert!(
-        rules.starts_with("ctx harness instructions."),
-        "the rules value is the harness prologue: {rules:?}"
-    );
-    assert_eq!(stdin, None);
-    assert!(!interactive);
+    assert_eq!(flag_value(&argv[6..], "-r"), Some(stored));
+    let rules = flag_value(&argv[6..], "--rules").unwrap();
+    assert!(rules.starts_with("ctx harness instructions."), "{rules:?}");
+    assert_eq!((stdin, interactive), (None, false));
 }
 
 #[tokio::test]

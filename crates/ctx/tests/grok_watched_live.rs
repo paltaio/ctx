@@ -240,16 +240,21 @@ fn assert_demoted(engine: &GrokEngine, spec: &TurnSpec, session: &str) {
     } else {
         &[]
     };
+    let grok_argv = if argv.first().map(String::as_str) == Some("sh") {
+        argv.get(6..).unwrap_or(&[])
+    } else {
+        argv
+    };
     assert_eq!(
-        argv.get(1).map(String::as_str),
+        grok_argv.get(1).map(String::as_str),
         Some("--prompt-file"),
         "the resume runs the exec path: {argv:?}"
     );
-    let resumed = argv
+    let resumed = grok_argv
         .array_windows()
         .any(|[flag, value]| flag == "-r" && value == session);
     assert!(resumed, "the exec resumes the stored session: {argv:?}");
-    let rules = argv
+    let rules = grok_argv
         .array_windows()
         .find_map(|[flag, value]| (flag == "--rules").then_some(value.as_str()));
     assert_eq!(

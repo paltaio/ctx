@@ -46,11 +46,11 @@ pub const OPENCODE_PIN: &str = "1.18.34";
 /// The built-in grok binary pin, bumped with ctx releases;
 /// `[engines.grok] version` overrides it, though an overridden version
 /// fails checksum verification until `GROK_SHA256` is re-pinned.
-pub const GROK_PIN: &str = "1.0.46";
+pub const GROK_PIN: &str = "1.0.116";
 
 /// The pinned grok binary's sha256, recorded beside the pin at bump
 /// time; grok's channel publishes no checksum of its own.
-const GROK_SHA256: &str = "41626a53292324140b92556b9d42ff5542e3dcd04aff85eafb8689dd4adb44fc";
+const GROK_SHA256: &str = "96b7d436d7405eb8b4da5ad5fd9f97c900b8d63175682aa41db119a5ec1c29c0";
 
 /// claude's official release channel.
 const CLAUDE_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";
