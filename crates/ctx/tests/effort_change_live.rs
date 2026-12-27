@@ -3,7 +3,8 @@
 //! same model and a new effort rebinds the agent, and the resumed turn
 //! completes at the new binding while continuing the same conversation.
 //! One `agent.model` event marks each accepted rebind, carrying the
-//! unchanged model beside the new effort.
+//! unchanged model beside the new effort. The opencode pin model takes no
+//! effort, so its arm covers the refusal and a rebind to a model that does.
 //!
 //! Run explicitly (needs claude auth, a logged-in host codex -
 //! `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and `XAI_API_KEY`
@@ -34,7 +35,7 @@ use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
 use ctx::store::{FsStore, Store};
-use ctx::wire::Event;
+use ctx::wire::{Event, SessionState};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -68,8 +69,6 @@ use common_live::{
 
 /// How long one turn may take; each is a single cheap-model turn.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
-
-const OPENCODE_MODEL: &str = "openrouter/openai/gpt-4.1-nano";
 
 const CODEWORD: &str = "ember-lantern-42";
 
@@ -347,17 +346,17 @@ async fn an_effort_only_send_resumes_the_codex_thread_at_the_new_effort() {
     killed.expect("the session sandbox should be destroyed");
 }
 
-/// The rebind rides a send carrying the pinned model and a new effort;
-/// one `agent.model` fires with the unchanged model and the new effort,
-/// and the resumed turn completes on the stored session. Effort reaches
-/// opencode as `--variant`, whose legal ids are per-model in the
-/// binary's catalog: the pin model has none, so the engine drops the
-/// value in silence and the turn runs unconfigured - no stream field
-/// and no store column reflects it. The arm proves the rebind and the
-/// completed resume, not an engine-side effect.
+/// An opencode model that takes efforts, for the one turn that needs it.
+const OPENCODE_EFFORT_MODEL: &str = "openrouter/openai/gpt-oss-120b";
+
+/// Which efforts a model takes is in the pinned binary's catalog, and the
+/// pin model takes none. A send that names one fails its turn before
+/// anything reaches the provider, with the engine's own words on the log.
+/// A send that names a model with that effort then completes on the stored
+/// session with its history.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
-async fn an_effort_only_send_resumes_the_opencode_session_at_the_new_binding() {
+async fn an_opencode_effort_fails_on_a_model_without_it_and_runs_on_one_with_it() {
     build_test_image().await;
     let engine = LiveEngine::opencode();
     let (state, _profile_dir) = seed_state(&engine).await;
@@ -367,7 +366,10 @@ async fn an_effort_only_send_resumes_the_opencode_session_at_the_new_binding() {
         .await
         .unwrap();
     let sess = ctx
-        .create_session(effort_spec(&engine, OPENCODE_MODEL, "low"))
+        .create_session(SessionSpec {
+            effort: None,
+            ..effort_spec(&engine, engine.model, "")
+        })
         .await
         .unwrap();
     let sid = sess.id().to_owned();
@@ -377,30 +379,47 @@ async fn an_effort_only_send_resumes_the_opencode_session_at_the_new_binding() {
     let outcome = AssertUnwindSafe(async {
         wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
         let session = root_engine_session(&reads, &sid, "opencode");
-        eprintln!("turn 1 done at effort low, stored session {session}");
+        eprintln!("turn 1 done with no effort, stored session {session}");
 
-        // The effort-only rebind: same model, new effort.
-        sess.send_with_model(RECALL_PROMPT, OPENCODE_MODEL, Some("high"))
+        sess.send_with_model(RECALL_PROMPT, engine.model, Some("high"))
+            .await
+            .unwrap();
+        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completions(events) >= 2
+                || events
+                    .iter()
+                    .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed))
+        })
+        .await;
+        assert_eq!(completions(&events), 1, "no turn runs at it: {events:#?}");
+        let named = events.iter().any(
+            |e| matches!(e, Event::Log(log) if log.message.contains("effort not found: high")),
+        );
+        assert!(named, "the failure names the effort: {events:#?}");
+
+        sess.send_with_model(RECALL_PROMPT, OPENCODE_EFFORT_MODEL, Some("high"))
             .await
             .unwrap();
         let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 2).await;
-
         assert_eq!(
             model_rebinds(&events),
-            vec![(OPENCODE_MODEL.to_owned(), Some("high".to_owned()))],
-            "one agent.model per accepted rebind, unchanged model, new effort"
+            vec![
+                (engine.model.to_owned(), Some("high".to_owned())),
+                (OPENCODE_EFFORT_MODEL.to_owned(), Some("high".to_owned())),
+            ],
+            "one agent.model per accepted rebind"
         );
         assert_eq!(
             root_engine_session(&reads, &sid, "opencode"),
             session,
-            "the effort rebind resumes the stored session"
+            "the stored session survives the failed turn"
         );
         let answer = last_result_text(&events);
         assert!(
             answer.contains(CODEWORD),
             "the resumed session recalls the codeword: {answer:?}"
         );
-        eprintln!("live opencode effort-change ok: rebind event carried, answer {answer:?}");
+        eprintln!("live opencode effort-change ok: answer {answer:?}");
     })
     .catch_unwind()
     .await;

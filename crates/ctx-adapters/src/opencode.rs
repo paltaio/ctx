@@ -373,8 +373,9 @@ const PROFILE_HOME: &str = "/ctx/profile/opencode";
 
 /// Everything opencode writes under its `HOME` besides the
 /// profile-owned artifacts (`auth.json`, `mcp-auth.json`, the
-/// `.config/opencode` tree, `.cache/opencode`), which live beside the
-/// symlinked entries, so `.local/share/opencode` is a real directory.
+/// `.config/opencode` tree, `.cache/opencode`, and Bun's compile cache
+/// under `.bun/install/cache`), which live beside the symlinked entries,
+/// so `.local/share/opencode` is a real directory.
 ///
 /// Every directory target must exist before the engine runs: opencode
 /// crashes at startup on a dangling directory symlink (a non-recursive

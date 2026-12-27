@@ -341,23 +341,23 @@ async fn an_env_profile_opencode_turn_authenticates_from_the_key_alone() {
     }
 
     // The engine's own state landed session-side through the shadow
-    // symlinks, and the stream's first line carried the engine session.
+    // symlinks, and the agent table stored the engine session.
     let session_dir = state.path().join("sessions").join(&sid);
     let db = session_dir.join("engine/opencode/.local/share/opencode/opencode.db");
     assert!(
         fs::metadata(&db).unwrap().len() > 0,
         "the sqlite store lands in session-owned state"
     );
-    let mut lines = Vec::new();
-    collect_json_lines(&session_dir.join("raw"), "", &mut lines);
-    let session = lines
-        .iter()
-        .find_map(|v| v.get("sessionID").and_then(Value::as_str));
-    assert!(
-        session.is_some_and(|id| !id.is_empty()),
-        "every stream event carries the engine session id"
-    );
-    eprintln!("opencode engine session: {session:?}");
+    let meta = FsStore::open(state.path())
+        .unwrap()
+        .read_meta(&sid)
+        .unwrap();
+    let session = meta.agents["a1"]
+        .engine_sessions
+        .get(engine.id)
+        .expect("the agent table holds the engine session");
+    assert!(session.starts_with("ses_"), "an opencode id: {session}");
+    eprintln!("opencode engine session: {session}");
 }
 
 /// The grok turn authenticates from `XAI_API_KEY` alone: the key

@@ -312,7 +312,7 @@ async fn the_built_image_runs_the_mounted_opencode_binary() {
         );
         assert_eq!(
             version.trim(),
-            OPENCODE_PIN,
+            format!("opencode v{OPENCODE_PIN}"),
             "the mounted binary should report the pinned version"
         );
 

@@ -141,7 +141,7 @@ impl Demo {
             model: "openrouter/openai/gpt-4.1-nano",
             effort: None,
             write_tool: "write tool",
-            shell_tool: "bash tool",
+            shell_tool: "shell tool",
             child_prompt: "First use your read tool to read /workspace/shared.txt, then use \
                 your edit tool to replace root-was-here with FIRST in that file. Then stop \
                 working. If any further message arrives later, reply with only the word \

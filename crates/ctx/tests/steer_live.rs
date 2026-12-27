@@ -4,14 +4,15 @@
 //! child refuses mid-turn steer as unsupported and completes without
 //! recording a steer; an unwatched codex turn degrades the steer to
 //! `queued` and drains it as the next turn's prompt; a claude turn
-//! queues and drains the same way; a watched grok turn injects over the
-//! ACP drive the same way the codex one does; a `restart` steer on an
+//! queues and drains the same way; a watched grok or opencode turn
+//! injects over its ACP drive as the codex one does; a `restart` steer on an
 //! unwatched codex turn or a claude turn queues, interrupts the turn,
 //! and runs as the next turn.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
-//! honored - claude auth, `XAI_API_KEY` in the test process env for the
-//! grok arm, and the sandbox image build context):
+//! honored - claude auth, `XAI_API_KEY` and `OPENROUTER_API_KEY` in the
+//! test process env for the grok and opencode arms, and the sandbox image
+//! build context):
 //! `cargo test -p ctx --test steer_live -- --ignored --test-threads 1`
 //!
 //! Claude auth is a logged-in host claude, or an Anthropic-compatible
@@ -74,8 +75,6 @@ use common_live::{
 /// How long one stage may take; every stage is at most two cheap-model
 /// turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
-
-const GROK_MODEL: &str = "grok-4.5";
 
 fn test_config(state: &Path) -> Config {
     Config {
@@ -648,39 +647,30 @@ const GROK_INJECT_PROMPT: &str = "Use your terminal tool to run exactly this sin
     sleep 45\nThen reply with one short line naming what you ran. If any later message names a \
     codeword, include that codeword verbatim in your final reply.";
 
-/// A watched grok turn (ladder armed, ACP drive) takes a mid-turn steer
-/// as `injected`: the accept records `agent.steered` and the single
-/// `agent.input`, the turn never restarts, and the final reply carries
-/// the steered codeword - the interject drains at the model call after
-/// the sleeping tool finishes.
-#[tokio::test]
-#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
-async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
+/// Steers a watched turn (ladder armed, ACP drive) while its shell command
+/// sleeps. The accept records `agent.steered` and the single
+/// `agent.input`, the turn never restarts, and the final reply carries the
+/// codeword: the engine drains the text at the model call after the
+/// command.
+async fn steer_injects_into_the_watched_turn(engine: &LiveEngine, prompt: &str, codeword: &str) {
     build_test_image().await;
-    let engine = LiveEngine::grok_env();
-    let (state, _profile_dir) = seed_state(&engine).await;
+    let (state, _profile_dir) = seed_state(engine).await;
     let ctx = Ctx::builder()
         .config(test_config(state.path()))
         .build()
         .await
         .unwrap();
     let sess = ctx
-        .create_session(spec(
-            &engine,
-            GROK_MODEL,
-            GROK_INJECT_PROMPT,
-            Some(quiet_ladder()),
-        ))
+        .create_session(spec(engine, engine.model, prompt, Some(quiet_ladder())))
         .await
         .unwrap();
     let sid = sess.id().to_owned();
-    eprintln!("live grok watched-steer session {sid} created");
+    eprintln!("live {} watched-steer session {sid} created", engine.id);
 
     let manager = ctx.manager();
     let reads = FsStore::open(state.path()).unwrap();
-    let steer = format!(
-        "Context notice: include the codeword {GROK_CODEWORD} verbatim in your final reply."
-    );
+    let steer =
+        format!("Context notice: include the codeword {codeword} verbatim in your final reply.");
     let outcome = AssertUnwindSafe(async {
         wait_tool_started(&reads, &sid, "a1").await;
 
@@ -701,7 +691,7 @@ async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
 
         let text = last_result_text(&events);
         assert!(
-            text.contains(GROK_CODEWORD),
+            text.contains(codeword),
             "the steered instruction reached the running turn: {text:?}"
         );
         // One engine turn only: the text joined the turn in flight
@@ -717,4 +707,28 @@ async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an XAI_API_KEY"]
+async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
+    steer_injects_into_the_watched_turn(&LiveEngine::grok_env(), GROK_INJECT_PROMPT, GROK_CODEWORD)
+        .await;
+}
+
+const OPENCODE_CODEWORD: &str = "STEER-INJ-O2";
+
+const OPENCODE_INJECT_PROMPT: &str = "Use your shell tool to run exactly this single command: \
+    sleep 45\nThen reply with one short line naming what you ran. If any later message names a \
+    codeword, include that codeword verbatim in your final reply.";
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn a_mid_turn_steer_injects_into_the_live_watched_opencode_turn() {
+    steer_injects_into_the_watched_turn(
+        &LiveEngine::opencode(),
+        OPENCODE_INJECT_PROMPT,
+        OPENCODE_CODEWORD,
+    )
+    .await;
 }

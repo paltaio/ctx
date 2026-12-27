@@ -92,12 +92,12 @@ const PROMPT: &str = "Ask the human operator for the secret codeword. Once you h
 /// [`PROMPT`], it names no helper command.
 const OPENCODE_PROMPT: &str = "Your instructions list helper commands with their usage. Step \
     1: find the helper whose description begins \"ask the human operator one question\" and \
-    use your bash tool to run it exactly as its usage line shows: the command name, then the \
+    use your shell tool to run it exactly as its usage line shows: the command name, then the \
     question What is the secret codeword? in double quotes as its only argument, no flags. \
     Wait for the answer it prints. The operator is not at your terminal, so `echo`, `read`, \
     and plain replies never reach them and are not that helper. Step 2: once the codeword has \
     printed, find the helper whose description begins \"submit the session's final result\" \
-    and use your bash tool to pipe into it a JSON object whose \"codeword\" field carries the \
+    and use your shell tool to pipe into it a JSON object whose \"codeword\" field carries the \
     codeword exactly as printed. Do not write a reply or end your turn before step 2 has run, \
     and submit nothing before the codeword has printed.";
 

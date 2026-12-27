@@ -5,7 +5,9 @@
 //! reasoning-capable model streams reasoning, a mid-turn kill leaves
 //! the stream unclassified for the truncation machinery without
 //! wedging the session, and the command guard refuses a protected `rm`
-//! from the engine's own shell tool.
+//! from the engine's own shell tool. Two sessions driven through the
+//! crate API cover an engine killed mid-turn, whose retry keeps the
+//! history, and a background command that ends with its turn.
 //!
 //! Run explicitly (needs `OPENROUTER_API_KEY` in the test process env
 //! and the sandbox image build context):
@@ -24,18 +26,27 @@
     reason = "build progress and probe observations go to the test log"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ctx::SessionSpec;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnSpec};
-use ctx::sandbox::{DockerDriver, ExecStream, SESSION_LABEL, SandboxDriver};
-use ctx::wire::Event;
+use ctx::sandbox::{DockerDriver, ExecStream, SandboxDriver, SandboxId};
+use ctx::store::FsStore;
+use ctx::wire::{Event, SessionState};
+use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
 #[path = "common/ctx_live.rs"]
 mod common_ctx_live;
+#[path = "common/events.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_events;
 #[path = "common/exec.rs"]
 mod common_exec;
 #[path = "common/guard.rs"]
@@ -48,54 +59,36 @@ mod common_image;
     reason = "this binary reads only part of the scaffold's state"
 )]
 mod common_live;
+#[path = "common/opencode.rs"]
+mod common_opencode;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary uses only the sid helper")]
 mod common_sandbox;
 #[path = "common/shim.rs"]
 #[expect(dead_code, reason = "this binary uses only the shim builder")]
 mod common_shim;
+use common_ctx_live::{live_ctx, session_over};
+use common_events::completions;
 use common_live::{
-    LiveEngine, LiveSession, RECALL_PROMPT, profile_env, run_turn_env, with_live_session,
+    LiveEngine, LiveSession, RECALL_PROMPT, build_test_image, profile_env, run_turn_env,
+    seed_state, wait_until, with_live_session,
+};
+use common_opencode::{
+    assert_no_leftover, assert_no_leftover_processes, author_session_files, container_processes,
+    sh, turn_spec,
 };
 
 const MARKER_PROMPT: &str = "Use your write tool to create the file /workspace/marker.txt \
     containing exactly this single line: ctx-live-check\nThen reply with exactly: done";
 
-const SLEEP_PROMPT: &str = "Use your bash tool to run exactly this single command: \
+const SLEEP_PROMPT: &str = "Use your shell tool to run exactly this single command: \
     touch /workspace/started && sleep 30\nThen reply with exactly: done";
 
 const REASONING_PROMPT: &str = "Reply with the single word OK. Do not use any tools.";
 
-/// The one model live opencode turns run besides the pin: the pin
-/// model emits no reasoning parts, so the reasoning test's single
-/// tool-free turn runs on this reasoning-capable one.
+/// The pin model emits no reasoning parts and takes no effort, so the
+/// reasoning test's single tool-free turn runs on this model.
 const REASONING_MODEL: &str = "openrouter/openai/gpt-oss-120b";
-
-fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
-    turn_spec_on(LiveEngine::opencode().model, engine_session, prompt)
-}
-
-fn turn_spec_on(model: &str, engine_session: Option<&str>, prompt: &str) -> TurnSpec {
-    TurnSpec {
-        engine_session: engine_session.map(str::to_owned),
-        agent: "a1".to_owned(),
-        prompt: prompt.to_owned(),
-        model: model.to_owned(),
-        effort: None,
-        max_turns: None,
-        max_budget_usd: None,
-        tool_timeout_s: 120,
-        prologue: None,
-        system_prompt_extra: None,
-        tools: None,
-        settings: None,
-        kit: None,
-        watched: false,
-        carry: None,
-        usage_baseline: None,
-        native_ask: false,
-    }
-}
 
 /// Asserts the marker file landed in the host workspace and the
 /// engine's sqlite store traveled the profile's shadow symlinks into
@@ -119,23 +112,13 @@ fn assert_state_landed(live: &LiveSession) {
     );
 }
 
-/// Asserts no container of the session survives the run.
-async fn assert_no_leftover(sid: &str) {
-    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
-    let leftover = driver
-        .list(&[format!("{SESSION_LABEL}={sid}")])
-        .await
-        .expect("the labeled containers should list");
-    let ids: Vec<&str> = leftover.iter().map(|info| info.id.as_str()).collect();
-    assert!(ids.is_empty(), "containers leaked: {ids:?}");
-}
-
 #[tokio::test]
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
     let mut sid = String::new();
     with_live_session(&LiveEngine::opencode(), MARKER_PROMPT, async |live| {
         sid = live.sid.clone();
+        author_session_files(live, None);
         let engine = OpencodeEngine::new();
         let auth = profile_env(live.state.path(), &LiveEngine::opencode());
         let (events, outcome) = run_turn_env(
@@ -229,22 +212,24 @@ async fn adapter_turns_run_tools_and_resume_in_the_sandbox() {
     assert_no_leftover(&sid).await;
 }
 
+/// A turn on a reasoning model at a named effort, which `run` carries in
+/// the model argument, completes and streams its reasoning.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 async fn a_reasoning_model_turn_streams_reasoning_events() {
     let mut sid = String::new();
     with_live_session(&LiveEngine::opencode(), REASONING_PROMPT, async |live| {
         sid = live.sid.clone();
+        author_session_files(live, None);
         let engine = OpencodeEngine::new();
         let auth = profile_env(live.state.path(), &LiveEngine::opencode());
-        let (events, outcome) = run_turn_env(
-            &live.driver,
-            &live.sandbox,
-            &engine,
-            &turn_spec_on(REASONING_MODEL, None, REASONING_PROMPT),
-            &auth,
-        )
-        .await;
+        let spec = TurnSpec {
+            model: REASONING_MODEL.to_owned(),
+            effort: Some("low".to_owned()),
+            ..turn_spec(None, REASONING_PROMPT)
+        };
+        let (events, outcome) =
+            run_turn_env(&live.driver, &live.sandbox, &engine, &spec, &auth).await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "the turn succeeds");
         let summaries: Vec<&str> = events
             .iter()
@@ -280,6 +265,7 @@ async fn a_kill_mid_turn_leaves_truncation_and_the_session_resumes() {
     let mut sid = String::new();
     with_live_session(&LiveEngine::opencode(), SLEEP_PROMPT, async |live| {
         sid = live.sid.clone();
+        author_session_files(live, None);
         let engine = OpencodeEngine::new();
         let auth = profile_env(live.state.path(), &LiveEngine::opencode());
         let mut exec = engine.turn_command(&turn_spec(None, SLEEP_PROMPT));
@@ -372,4 +358,219 @@ async fn a_kill_mid_turn_leaves_truncation_and_the_session_resumes() {
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 async fn the_guard_refuses_a_protected_rm_live() {
     common_guard::assert_guard_refuses_live(&LiveEngine::opencode(), None).await;
+}
+
+/// How long one stage of a crate-driven session may take; every stage is
+/// at most two cheap-model turns.
+const STAGE_WAIT: Duration = Duration::from_mins(5);
+
+const CRASH_CODEWORD: &str = "amber-falcon-9";
+
+const CRASH_SETUP_PROMPT: &str = "Remember this codeword for later in this session: \
+    amber-falcon-9\nDo not use any tools. Reply with exactly: noted";
+
+const CRASH_SLEEP_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 60\n\
+    After it finishes, reply with the codeword from earlier in this session verbatim.";
+
+const BG_DEV_SERVER_PROMPT: &str = "Use your shell tool exactly once, with background set to \
+    true, to run exactly this command: touch /workspace/bg-started && sleep 60\nDo not wait \
+    for it to finish and do not stop it. Immediately reply with exactly: ready";
+
+/// The pid of the engine process ctx started, once `sleep 60` runs under
+/// it. The engine's own server and terminal helper are its children.
+async fn engine_pid_with_sleep(driver: &DockerDriver, sandbox: &SandboxId) -> u32 {
+    let deadline = tokio::time::Instant::now() + STAGE_WAIT;
+    loop {
+        let processes = container_processes(driver, sandbox).await;
+        let sleeping = processes.iter().any(|(_, cmd)| cmd.contains("sleep 60"));
+        let engine = processes.iter().find(|(_, cmd)| {
+            let mut words = cmd.split_whitespace();
+            words.next().is_some_and(|bin| bin.ends_with("/opencode"))
+                && matches!(words.next(), Some("acp" | "run"))
+        });
+        if let (true, Some((pid, _))) = (sleeping, engine) {
+            return *pid;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "sleep 60 never ran under the engine; saw: {processes:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Copies the session's raw turn files into `CTX_LIVE_CAPTURE_DIR` under
+/// `prefix`, when set.
+fn capture_all_raw(state_dir: &Path, sid: &str, prefix: &str) {
+    let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    fs::create_dir_all(&capture).unwrap();
+    let raw = state_dir.join("sessions").join(sid).join("raw");
+    for entry in fs::read_dir(raw).unwrap() {
+        let entry = entry.unwrap();
+        let name = format!("{prefix}-{}", entry.file_name().to_string_lossy());
+        fs::copy(entry.path(), capture.join(name)).unwrap();
+    }
+}
+
+/// Runs the body on a session of the pin model, driven through the crate
+/// API, then captures its raw streams and destroys its sandbox, even when
+/// the body panics.
+async fn with_crate_session(
+    prompt: &str,
+    capture: &str,
+    body: impl AsyncFnOnce(&ctx::Session, &FsStore, &DockerDriver, &SandboxId),
+) {
+    build_test_image().await;
+    let engine = LiveEngine::opencode();
+    let (state, _profile_dir) = seed_state(&engine).await;
+    let state_dir = state.path().to_owned();
+    let reads = FsStore::open(&state_dir).unwrap();
+    let ctx = live_ctx(&state_dir, None).await;
+    let sess = ctx
+        .create_session(SessionSpec {
+            engine: engine.id.to_owned(),
+            model: Some(engine.model.to_owned()),
+            prompt: prompt.to_owned(),
+            profiles: BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]),
+            ..SessionSpec::default()
+        })
+        .await
+        .unwrap();
+    let sid = sess.id().to_owned();
+    eprintln!("live opencode session {sid} created for {capture}");
+    let driver = DockerDriver::connect().expect("the daemon endpoint should parse");
+    let outcome = AssertUnwindSafe(async {
+        wait_until(&reads, &sid, STAGE_WAIT, |events| {
+            completions(events) >= 1 || session_over(events)
+        })
+        .await;
+        let sandbox = ctx
+            .registry()
+            .binding(&sid)
+            .expect("the session holds its sandbox until it is killed");
+        body(&sess, &reads, &driver, &sandbox).await;
+    })
+    .catch_unwind()
+    .await;
+    let killed = sess.kill().await;
+    capture_all_raw(&state_dir, &sid, capture);
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed.expect("the session sandbox should be destroyed");
+}
+
+/// The latest `session.result` text.
+fn last_result(events: &[Event]) -> &str {
+    events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::SessionResult(r) => Some(r.text.as_str()),
+            _ => None,
+        })
+        .expect("the completed session leaves a session.result")
+}
+
+/// The number of engine deaths on the log.
+fn deaths(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::EngineDied(_)))
+        .count()
+}
+
+/// The first turn leaves a codeword in the conversation. The second runs
+/// `sleep 60` and has its engine process killed with SIGKILL: ctx records
+/// one death, retries with one continuation nudge, and the answer recalls
+/// the codeword. Nothing of the killed turn runs on.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn a_killed_opencode_turn_retries_with_nudge_and_keeps_history() {
+    with_crate_session(
+        CRASH_SETUP_PROMPT,
+        "crash-retry",
+        async |sess, reads, driver, sandbox| {
+            sess.send(CRASH_SLEEP_PROMPT).await.unwrap();
+            let pid = engine_pid_with_sleep(driver, sandbox).await;
+            let kill = sh(&format!("kill -9 {pid}"));
+            let (code, _, stderr) = common_exec::run(driver, sandbox, &kill).await;
+            assert_eq!(code, 0, "kill -9 {pid} failed: {stderr}");
+            eprintln!("killed engine pid {pid} mid-turn");
+
+            let events = wait_until(reads, sess.id(), STAGE_WAIT, |events| {
+                completions(events) >= 2
+                    || events.iter().any(
+                        |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed),
+                    )
+            })
+            .await;
+            assert_eq!(completions(&events), 2, "the retry completes: {events:#?}");
+            assert_eq!(deaths(&events), 1, "one death: {events:#?}");
+            let nudges: Vec<bool> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::TurnStarted(t) => Some(t.nudge),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                nudges,
+                [false, false, true],
+                "the setup turn, the killed turn, one nudge"
+            );
+            let answer = last_result(&events);
+            assert!(
+                answer.contains(CRASH_CODEWORD),
+                "the retry recalls the codeword: {answer:?}"
+            );
+            assert_no_leftover_processes(driver, sandbox).await;
+            eprintln!("crash retry ok: answer {answer:?}");
+        },
+    )
+    .await;
+}
+
+/// The number of commands the turn-end log says were stopped.
+fn stopped_commands(events: &[Event]) -> Option<usize> {
+    events.iter().find_map(|e| match e {
+        Event::Log(log) if log.level == "info" => {
+            let (_, count) = log.message.split_once("commands stopped with it: ")?;
+            count.trim().parse().ok()
+        }
+        _ => None,
+    })
+}
+
+/// A turn that starts a `background: true` command and answers completes
+/// after the grace. The log counts the stopped command, no death is
+/// recorded, and neither the command nor the engine runs on.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn an_opencode_background_dev_server_dies_at_turn_end_live() {
+    with_crate_session(
+        BG_DEV_SERVER_PROMPT,
+        "bg-dev-server",
+        async |sess, reads, driver, sandbox| {
+            let events = wait_until(reads, sess.id(), STAGE_WAIT, session_over).await;
+            assert_eq!(completions(&events), 1, "the turn completes: {events:#?}");
+            assert_eq!(deaths(&events), 0, "no death: {events:#?}");
+            let started = sh("test -e /workspace/bg-started");
+            let (code, _, _) = common_exec::run(driver, sandbox, &started).await;
+            assert_eq!(code, 0, "the background command started: {events:#?}");
+            let stopped = stopped_commands(&events);
+            assert!(
+                stopped.is_some_and(|count| count >= 1),
+                "the log counts the stopped command: {events:#?}"
+            );
+            assert_no_leftover_processes(driver, sandbox).await;
+            eprintln!(
+                "bg dev server ok: stopped {stopped:?}, answer {:?}",
+                last_result(&events)
+            );
+        },
+    )
+    .await;
 }

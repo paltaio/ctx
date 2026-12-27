@@ -6,7 +6,8 @@
 //! through the full `CODEX_HOME` shadow set, the opencode sqlite store
 //! through the nested data-root links under its `HOME`, the grok
 //! session tree through its home shadow set, resumed from a freshly
-//! created container off the same mounts.
+//! created container off the same mounts. Pairs of sessions on both of an
+//! engine's drives share one profile without crossing state.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and
@@ -55,6 +56,9 @@ mod common_image;
 #[path = "common/live.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_live;
+#[path = "common/opencode.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_opencode;
 #[path = "common/sandbox.rs"]
 #[expect(dead_code, reason = "this binary uses only the sid helper")]
 mod common_sandbox;
@@ -514,12 +518,6 @@ fn is_codex_state(name: &str) -> bool {
     name.starts_with("rollout-") || name.ends_with(".sqlite")
 }
 
-/// Whether a file name is opencode session state: the sqlite store or
-/// one of its `-wal`/`-shm` sidecars.
-fn is_opencode_state(name: &str) -> bool {
-    name.starts_with("opencode.db")
-}
-
 #[tokio::test]
 #[ignore = "requires the local docker daemon and codex credentials"]
 async fn a_codex_turn_writes_its_state_through_the_shadow_home() {
@@ -732,14 +730,14 @@ async fn create_session_pair(
         (Ok(exec_sess), Ok(app_sess)) => Ok((exec_sess, app_sess)),
         (Ok(exec_sess), Err(err)) => {
             let _ = exec_sess.kill().await;
-            Err(format!("app-server session failed to start: {err:?}"))
+            Err(format!("watched session failed to start: {err:?}"))
         }
         (Err(err), Ok(app_sess)) => {
             let _ = app_sess.kill().await;
-            Err(format!("exec session failed to start: {err:?}"))
+            Err(format!("unwatched session failed to start: {err:?}"))
         }
         (Err(exec_err), Err(app_err)) => Err(format!(
-            "both sessions failed to start: exec={exec_err:?}, app={app_err:?}"
+            "both sessions failed to start: unwatched={exec_err:?}, watched={app_err:?}"
         )),
     }
 }
@@ -848,33 +846,36 @@ async fn two_codex_sessions_share_one_profile_across_both_drives() {
     killed_app.expect("app-server sandbox should be destroyed");
 }
 
-fn opencode_turn_spec(prompt: &str) -> TurnSpec {
-    TurnSpec {
-        engine_session: None,
-        agent: "a1".to_owned(),
-        prompt: prompt.to_owned(),
-        model: LiveEngine::opencode().model.to_owned(),
-        effort: None,
-        max_turns: None,
-        max_budget_usd: None,
-        tool_timeout_s: 120,
-        prologue: None,
-        system_prompt_extra: None,
-        tools: None,
-        settings: None,
-        kit: None,
-        watched: false,
-        carry: None,
-        usage_baseline: None,
-        native_ask: false,
-    }
-}
-
 /// The opencode data root under the engine's `HOME`, the parent every
 /// shadow entry but `.local/state/opencode` nests under.
 const OPENCODE_DATA_ROOT: &str = ".local/share/opencode";
 
 const OPENCODE_PROMPT: &str = "Do not use any tools. Reply with exactly: ok";
+
+/// What opencode keeps in a profile that sessions share: its config, the
+/// helper binaries it unpacks, and its runtime's compile cache.
+const OPENCODE_PROFILE_ROOTS: [&str; 3] =
+    [".config/opencode", ".cache/opencode", ".bun/install/cache"];
+
+/// Asserts every real file in the profile is under one of
+/// [`OPENCODE_PROFILE_ROOTS`]: no session state, and no credential, which
+/// env-kind auth never writes.
+fn assert_opencode_profile_is_clean(profile_dir: &Path) {
+    let files = real_session_state(profile_dir, &|_| true);
+    let leaked: Vec<_> = files
+        .iter()
+        .filter(|path| {
+            !OPENCODE_PROFILE_ROOTS
+                .iter()
+                .any(|root| path.starts_with(profile_dir.join(root)))
+        })
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "the shared profile holds files outside {OPENCODE_PROFILE_ROOTS:?}: {leaked:?}"
+    );
+    eprintln!("opencode profile files: {files:?}");
+}
 
 /// A tool-free opencode turn writes its sqlite store into session-owned
 /// state through the nested shadow links, whose real-directory parents
@@ -885,13 +886,14 @@ const OPENCODE_PROMPT: &str = "Do not use any tools. Reply with exactly: ok";
 async fn an_opencode_turn_writes_its_state_through_the_shadow_home() {
     let live_engine = LiveEngine::opencode();
     with_live_session(&live_engine, OPENCODE_PROMPT, async |live| {
+        common_opencode::author_session_files(live, None);
         let engine = OpencodeEngine::new();
         let auth = profile_env(live.state.path(), &live_engine);
         let (_, outcome) = run_turn_env(
             &live.driver,
             &live.sandbox,
             &engine,
-            &opencode_turn_spec(OPENCODE_PROMPT),
+            &common_opencode::turn_spec(None, OPENCODE_PROMPT),
             &auth,
         )
         .await;
@@ -921,23 +923,140 @@ async fn an_opencode_turn_writes_its_state_through_the_shadow_home() {
         );
         eprintln!("session-side store {db_len} bytes");
 
-        let leaked = real_session_state(&live.profile_dir, &is_opencode_state);
-        assert!(
-            leaked.is_empty(),
-            "the profile mount should carry no session state: {leaked:?}"
-        );
-        for artifact in ["auth.json", "mcp-auth.json"] {
-            assert!(
-                !live
-                    .profile_dir
-                    .join(OPENCODE_DATA_ROOT)
-                    .join(artifact)
-                    .exists(),
-                "env-kind auth persists no {artifact} in the profile"
-            );
-        }
+        assert_opencode_profile_is_clean(&live.profile_dir);
     })
     .await;
+}
+
+/// Whether any file under the tree holds the text as bytes.
+fn tree_holds(dir: &Path, text: &str) -> bool {
+    real_session_state(dir, &|_| true).iter().any(|path| {
+        fs::read(path)
+            .unwrap()
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    })
+}
+
+/// A shell call gives each session output files of its own beside its
+/// store.
+fn opencode_pair_prompt(word: &str) -> String {
+    format!(
+        "Use your shell tool to run exactly this single command: echo {word}\n\
+         Then reply with exactly: {word}"
+    )
+}
+
+/// Two concurrent opencode sessions share one env-kind profile, one on
+/// `run` and one on `acp`. Both complete, each keeps its store and its
+/// shell output under its own session dir, every shadow link stays
+/// intact, and the profile gains only what sessions are meant to share.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
+async fn two_opencode_sessions_share_one_profile_across_both_drives() {
+    build_test_image().await;
+    let live_engine = LiveEngine::opencode();
+    let (state, profile_dir) = seed_state(&live_engine).await;
+    let state_dir = state.path().to_owned();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let words = ["run-side-ok", "acp-side-ok"];
+    let spec = |word: &str, budget: ContextBudgetPolicy| SessionSpec {
+        engine: live_engine.id.to_owned(),
+        model: Some(live_engine.model.to_owned()),
+        prompt: opencode_pair_prompt(word),
+        profiles: BTreeMap::from([(live_engine.id.to_owned(), "default".to_owned())]),
+        policies: Some(Policies {
+            context_budget: Some(budget),
+            ..Policies::default()
+        }),
+        ..SessionSpec::default()
+    };
+    // The ladder decides the drive: off runs `run`, armed runs `acp`.
+    let armed = ContextBudgetPolicy::On(ContextBudget {
+        ceiling: 1.0,
+        steps: Vec::new(),
+        kill_at: 40.0,
+    });
+    let (run_sess, acp_sess) = create_session_pair(
+        &ctx,
+        spec(words[0], ContextBudgetPolicy::Off),
+        spec(words[1], armed),
+    )
+    .await
+    .expect("both concurrent opencode sessions should start");
+    let sids = [run_sess.id().to_owned(), acp_sess.id().to_owned()];
+    eprintln!("concurrent opencode sessions created: {sids:?}");
+
+    let reads = FsStore::open(&state_dir).unwrap();
+    let wait = Duration::from_mins(5);
+    let done = |events: &[Event]| {
+        events.iter().any(|e| {
+            matches!(e, Event::SessionState(s)
+                if s.state == SessionState::Completed || s.state == SessionState::Failed)
+        })
+    };
+    let outcome = AssertUnwindSafe(async {
+        let (run_events, acp_events) = tokio::join!(
+            wait_until(&reads, &sids[0], wait, done),
+            wait_until(&reads, &sids[1], wait, done),
+        );
+        for events in [&run_events, &acp_events] {
+            let completed = events
+                .iter()
+                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed));
+            assert!(completed, "both sessions complete: {events:#?}");
+        }
+
+        let engine = OpencodeEngine::new();
+        let session_dirs = sids
+            .each_ref()
+            .map(|sid| state_dir.join("sessions").join(sid));
+        let raw = session_dirs
+            .each_ref()
+            .map(|dir| tree_holds(&dir.join("raw"), "jsonrpc"));
+        assert_eq!(raw, [false, true], "one session per drive");
+        let native = sids.each_ref().map(|sid| {
+            reads.read_meta(sid).unwrap().agents["a1"].engine_sessions["opencode"].clone()
+        });
+        assert_ne!(native[0], native[1], "engine session ids must be distinct");
+        for (own, other) in [(0, 1), (1, 0)] {
+            assert_shadow_resolves(&engine, &state_dir, &sids[own], &profile_dir);
+            let engine_dir = session_dirs[own].join("engine/opencode");
+            assert!(tree_holds(&engine_dir, &native[own]), "its own session");
+            assert!(
+                !tree_holds(&engine_dir, &native[other]) && !tree_holds(&engine_dir, words[other]),
+                "session {} holds state of the other",
+                sids[own]
+            );
+            let shell = engine_dir.join(OPENCODE_DATA_ROOT).join("shell");
+            assert!(
+                tree_holds(&shell, words[own]),
+                "the shell output lands under {}",
+                shell.display()
+            );
+        }
+        assert_opencode_profile_is_clean(&profile_dir);
+    })
+    .catch_unwind()
+    .await;
+
+    let (killed_run, killed_acp) = tokio::join!(run_sess.kill(), acp_sess.kill());
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed_run.expect("the run sandbox should be destroyed");
+    killed_acp.expect("the acp sandbox should be destroyed");
 }
 
 fn grok_turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {

@@ -375,24 +375,25 @@ async fn a_send_with_a_model_resumes_the_codex_thread_on_the_new_model() {
 }
 
 /// The second model an opencode rebind lands on; the pin is the first.
-/// Both are in the pinned binary's compiled openrouter catalog.
-const OPENCODE_SECOND_MODEL: &str = "openrouter/openai/gpt-4.1-mini";
+/// The engine refuses a model its compiled openrouter catalog lacks, and
+/// both are in the pinned binary's.
+const OPENCODE_SECOND_MODEL: &str = "openrouter/openai/gpt-oss-120b";
 
 /// The opencode data root under the session engine dir: the sqlite
 /// store and its sidecars land here through the profile's shadow links.
 const OPENCODE_DATA_ROOT: &str = "engine/opencode/.local/share/opencode";
 
 /// Whether the engine's own store records an assistant message on the
-/// model: opencode keeps each message's `modelID` in a JSON `data`
-/// column, and a message row is far smaller than a page, so its text
-/// sits contiguous in the database file or its `-wal` sidecar. Every
-/// file under the session-side data root is scanned bytewise for the
-/// serialized field.
+/// model: opencode keeps each message as JSON, an assistant message with
+/// its agent beside its model, and a message row is far smaller than a
+/// page, so its text sits contiguous in the database file or its `-wal`
+/// sidecar. Every file under the session-side data root is scanned
+/// bytewise for the two serialized fields.
 fn opencode_store_records_model(state: &Path, sid: &str, model: &str) -> bool {
     let bare = model
         .strip_prefix("openrouter/")
         .expect("opencode models are provider-prefixed slugs");
-    let needle = format!(r#""modelID":"{bare}""#);
+    let needle = format!(r#""agent":"build","model":{{"id":"{bare}","providerID":"openrouter""#);
     let root = state.join("sessions").join(sid).join(OPENCODE_DATA_ROOT);
     let mut files = Vec::new();
     collect_files(&root, &mut files);
@@ -425,10 +426,10 @@ fn collect_files(dir: &Path, into: &mut Vec<PathBuf>) {
 }
 
 /// The rebind rides the follow-up send: one `agent.model` fires with
-/// the new model, the resumed turn rides the stored session (`--session`
-/// with a new `-m`), the engine's sqlite store records assistant
-/// messages on both models, and the recalled codeword proves the same
-/// conversation continued across the switch. No stream event carries
+/// the new model, the resumed turn rides the stored session, the engine's
+/// sqlite store records assistant messages on both models, and the
+/// recalled codeword proves the same conversation continued across the
+/// switch. No stream event carries
 /// the served model, so the store is the engine-side record.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]

@@ -84,7 +84,7 @@ use common_live::{
 fn sleep_prompt(engine: &LiveEngine) -> String {
     let tool = match engine.id {
         "grok" => "terminal tool",
-        "codex" => "shell tool",
+        "codex" | "opencode" => "shell tool",
         _ => "Bash tool",
     };
     format!(
@@ -248,11 +248,12 @@ async fn start_severed_session(
             env: BTreeMap::new(),
             workspace: None,
             caps: None,
-            // An interactive app-server exits on stdin EOF the moment
-            // the severed runtime drops its exec stream; turning the
-            // ladder off runs `codex exec`, which stays alive with its
-            // sleep child until quiesce kills it.
-            policies: (engine.id == "codex").then(|| Policies {
+            // An interactive app-server or `opencode acp` exits on stdin
+            // EOF the moment the severed runtime drops its exec stream;
+            // turning the ladder off runs `codex exec` or `opencode run`,
+            // which stays alive with its sleep child until quiesce kills
+            // it.
+            policies: matches!(engine.id, "codex" | "opencode").then(|| Policies {
                 context_budget: Some(ContextBudgetPolicy::Off),
                 ..Policies::default()
             }),
