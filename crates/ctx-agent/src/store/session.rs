@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use super::credentials::{self, CredId, Credentials};
 use super::lock::{SessionLock, SupervisorLock};
 use super::record::{
-    Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, NeutralPart,
-    PendingStepNote, Prefix, ProviderRef, Queued, Record, Recovery, RecoveryKind, StateRecord,
-    StoredPart, StoredSystem, ToolResultRecord, UserRecord, item_id,
+    Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Kind, ListenerState, Meta,
+    NeutralPart, PendingStepNote, Prefix, ProviderRef, Queued, Record, Recovery, RecoveryKind,
+    StateRecord, StoredPart, StoredSystem, Told, ToolResultRecord, UserRecord, item_id,
 };
 use super::segment::{self, archive_name};
 use super::summary::{self, Summary};
@@ -514,6 +514,8 @@ pub struct Loaded {
 pub struct WorkerSession {
     w: Writer,
     context: UserRecord,
+    pub(crate) represented: Told,
+    pub(crate) listener: ListenerState,
     /// Pending inputs, by ascending `q`.
     queued: Vec<Queued>,
 }
@@ -528,6 +530,77 @@ pub enum TailRecord {
         line: Line,
     },
     Clear(Clear),
+}
+
+/// The exact lines to keep and the prompt they leave after rotation.
+pub(crate) struct PreparedTail {
+    bytes: Vec<u8>,
+    lines: Vec<Line>,
+    base: Told,
+    pub(crate) represented: Told,
+    pub(crate) listener: ListenerState,
+}
+
+struct Replay {
+    represented: Told,
+    listener: ListenerState,
+    results: HashSet<u64>,
+    rewrite: u64,
+}
+
+impl Replay {
+    fn new(represented: Told, listener: ListenerState, rewrite: u64) -> Self {
+        Self {
+            represented,
+            rewrite,
+            listener,
+            results: HashSet::new(),
+        }
+    }
+
+    fn in_tail(&mut self, id: u64) -> bool {
+        if id < self.rewrite {
+            return true;
+        }
+        if self.rewrite != 0 {
+            self.represented.finish_tail();
+            self.rewrite = 0;
+        }
+        false
+    }
+
+    fn record(&mut self, record: &Record) {
+        match record {
+            Record::User(note) if note.origin == Origin::Note => {
+                if self.in_tail(note.id) {
+                    self.represented.restore(&note.told, None);
+                } else {
+                    self.represented.apply(&note.told);
+                }
+                if let Some(state) = note.listener {
+                    self.listener = state;
+                }
+            }
+            Record::ToolResult(result) if result.ok => {
+                self.results.insert(result.id);
+                if self.in_tail(result.id) {
+                    self.represented.restore(&result.told, Some(result.id));
+                } else {
+                    self.represented.apply_read(result);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self, cleared: &HashSet<u64>) -> (Told, ListenerState) {
+        if self.rewrite != 0 {
+            self.represented.finish_tail();
+        }
+        self.represented
+            .check_windows(|id| self.results.contains(&id) && !cleared.contains(&id));
+        (self.represented, self.listener)
+    }
 }
 
 /// A rewrite's compaction item, and where the new segment holds its items.
@@ -582,7 +655,19 @@ impl WorkerSession {
             })
             .collect();
         let file = append_fd(&dir.join(TRANSCRIPT))?;
+        let header = loaded.summary.header();
+        let (base, rewrite) = match loaded.records.get(1) {
+            Some(Record::Compaction(c)) => (c.represented.rotated(&header.initial_told), c.id),
+            _ => (header.initial_told.clone(), 0),
+        };
+        let mut replay = Replay::new(base, header.initial_listener, rewrite);
+        for record in &loaded.records {
+            replay.record(record);
+        }
+        let (represented, listener) = replay.finish(&loaded.cleared);
         let mut session = Self {
+            represented,
+            listener,
             w: Writer::new(sid, dir, lock, file, loaded.summary),
             context: context.clone(),
             queued,
@@ -693,6 +778,16 @@ impl WorkerSession {
     /// it as written.
     pub fn append_item(&mut self, item: Item) -> Result<Item, StoreError> {
         let item = self.w.append_item(item)?;
+        match &item {
+            Item::User(note) if note.origin == Origin::Note => {
+                self.represented.apply(&note.told);
+                if let Some(state) = note.listener {
+                    self.listener = state;
+                }
+            }
+            Item::ToolResult(result) => self.represented.apply_read(result),
+            _ => {}
+        }
         if let Item::User(user) = &item
             && !user.q.is_empty()
         {
@@ -714,6 +809,8 @@ impl WorkerSession {
         let content = self.w.store_parts(&id.to_string(), parts)?;
         let (child, child_turn) = wake.unzip();
         self.append_item(Item::User(UserRecord {
+            told: Told::default(),
+            listener: None,
             for_step: None,
             continuation: None,
             at: String::new(),
@@ -791,6 +888,8 @@ impl WorkerSession {
             items,
         };
         self.append(&Record::Clear(clear.clone()))?;
+        let cleared: HashSet<_> = clear.items.iter().copied().collect();
+        self.represented.check_windows(|id| !cleared.contains(&id));
         Ok(clear)
     }
 
@@ -815,11 +914,76 @@ impl WorkerSession {
         compaction: NewCompaction,
         tail: Vec<TailRecord>,
     ) -> Result<Rewritten, StoreError> {
+        let prepared = self.prepare_tail(tail)?;
+        self.rewrite_prepared(compaction, prepared)
+    }
+
+    pub(crate) fn prepare_tail(
+        &mut self,
+        tail: Vec<TailRecord>,
+    ) -> Result<PreparedTail, StoreError> {
         self.w.refuse_ended()?;
+        let header = self.summary().header();
+        let base = self.represented.rotated(&header.initial_told);
+        let mut replay = Replay::new(
+            base.clone(),
+            header.initial_listener,
+            self.summary().next_item_id(),
+        );
+        self.w.guarded(|w| {
+            let active = w.dir.join(TRANSCRIPT);
+            let source = File::open(&active).map_err(io_error(&active))?;
+            let mut bytes = Vec::new();
+            let mut lines = Vec::new();
+            let mut cleared = HashSet::new();
+            for record in tail {
+                match record {
+                    TailRecord::Item { id, line } => {
+                        let start = bytes.len();
+                        lines.push(copy_line(&mut bytes, &source, &active, id, line)?);
+                        let raw = &bytes[start..];
+                        if matches!(
+                            Prefix::read(raw),
+                            Prefix::Item(Kind::User | Kind::ToolResult, _) | Prefix::Unknown
+                        ) && let Some(record) = Record::parse(raw)
+                        {
+                            replay.record(&record);
+                        }
+                    }
+                    TailRecord::Clear(clear) => {
+                        cleared.extend(clear.items.iter().copied());
+                        push_line(&mut bytes, &Record::Clear(clear))?;
+                    }
+                }
+            }
+            let (represented, listener) = replay.finish(&cleared);
+            Ok(PreparedTail {
+                bytes,
+                lines,
+                base,
+                represented,
+                listener,
+            })
+        })
+    }
+
+    pub(crate) fn rewrite_prepared(
+        &mut self,
+        compaction: NewCompaction,
+        prepared: PreparedTail,
+    ) -> Result<Rewritten, StoreError> {
+        let PreparedTail {
+            bytes,
+            mut lines,
+            base,
+            represented,
+            listener,
+        } = prepared;
         let summary = &self.w.summary;
         let id = summary.next_item_id();
         let at = now();
         let item = CompactionRecord {
+            represented: base,
             at: at.clone(),
             id,
             turn: compaction.turn,
@@ -858,22 +1022,15 @@ impl WorkerSession {
         let (context_item, queued) = (&self.context, &self.queued);
         let (context, compaction, tail) = self.w.guarded(|w| {
             let active = w.dir.join(TRANSCRIPT);
-            let source = File::open(&active).map_err(io_error(&active))?;
             let mut text = Vec::new();
             push_line(&mut text, &Record::Header(header))?;
             let context = push_line(&mut text, &Record::User(context_item.clone()))?;
             let compaction = push_line(&mut text, &Record::Compaction(item.clone()))?;
-            let mut lines = Vec::new();
-            for record in tail {
-                match record {
-                    TailRecord::Item { id, line } => {
-                        lines.push(copy_line(&mut text, &source, &active, id, line)?);
-                    }
-                    TailRecord::Clear(clear) => {
-                        push_line(&mut text, &Record::Clear(clear))?;
-                    }
-                }
+            for line in &mut lines {
+                line.at += text.len() as u64;
             }
+            text.extend_from_slice(&bytes);
+            drop(bytes);
             if let Some(state) = &last_state {
                 push_line(&mut text, state)?;
             }
@@ -888,6 +1045,8 @@ impl WorkerSession {
                 segment::fold_text(&text, &w.sid, &active).ok_or_else(|| incomplete(&w.sid))?;
             Ok((context, compaction, lines))
         })?;
+        self.represented = represented;
+        self.listener = listener;
         Ok(Rewritten {
             item,
             context,
@@ -1033,6 +1192,7 @@ fn interrupted_calls(records: &[Record], clean: bool) -> Vec<ToolResultRecord> {
                 INTERRUPTED_CALL
             };
             ToolResultRecord {
+                told: Told::default(),
                 at: String::new(),
                 id: 0,
                 turn: assistant.turn,
@@ -1046,6 +1206,25 @@ fn interrupted_calls(records: &[Record], clean: bool) -> Vec<ToolResultRecord> {
             }
         })
         .collect()
+}
+
+impl UserRecord {
+    fn context(text: String) -> Self {
+        Self {
+            told: Told::default(),
+            listener: None,
+            for_step: None,
+            continuation: None,
+            at: String::new(),
+            id: 1,
+            turn: 0,
+            origin: Origin::Context,
+            content: vec![StoredPart::Text { text }],
+            q: Vec::new(),
+            child: None,
+            child_turn: None,
+        }
+    }
 }
 
 /// A new session: everything its header holds, the context item's text
@@ -1066,6 +1245,8 @@ pub struct NewSession {
     pub tools: Vec<CallbackTool>,
     pub title: Option<String>,
     pub context: String,
+    pub initial_told: Told,
+    pub initial_listener: ListenerState,
     pub input: Option<Vec<InputPart>>,
 }
 
@@ -1194,6 +1375,8 @@ impl SupervisorLock {
             .map(summary::preview);
         let at = now();
         let header = Header {
+            initial_told: new.initial_told,
+            initial_listener: new.initial_listener,
             at: at.clone(),
             v: 1,
             session: sid.to_owned(),
@@ -1233,18 +1416,7 @@ impl SupervisorLock {
             Summary::new(header.clone()),
         );
         w.write(&Record::Header(header))?;
-        w.append_item(Item::User(UserRecord {
-            for_step: None,
-            continuation: None,
-            at: String::new(),
-            id: 1,
-            turn: 0,
-            origin: Origin::Context,
-            content: vec![StoredPart::Text { text: new.context }],
-            q: Vec::new(),
-            child: None,
-            child_turn: None,
-        }))?;
+        w.append_item(Item::User(UserRecord::context(new.context)))?;
         let queued = new
             .input
             .map(|parts| {

@@ -302,6 +302,9 @@ struct Worker {
     subagents: bool,
     /// Files read in this worker's life, for the read-before-edit check.
     ledger: Ledger,
+    config_dir: PathBuf,
+    config_path: Option<PathBuf>,
+    listener: Option<std::net::SocketAddr>,
     spill: Spill,
     /// Shell calls started; each call's output carries its number.
     shell_seq: u64,
@@ -362,6 +365,9 @@ impl Worker {
             tools,
             subagents,
             ledger: Ledger::default(),
+            config_dir: init.config_dir,
+            config_path: init.config_path,
+            listener: init.listener,
             spill,
             shell_seq: 0,
             backlog: Backlog::default(),
@@ -882,6 +888,7 @@ impl Worker {
         };
         let inputs = users.iter().map(|u| u.id).collect();
         self.announce_turn(number, cause, inputs, users);
+        self.refresh_context(number)?;
         self.bind_turn(None)
     }
 
@@ -943,6 +950,7 @@ impl Worker {
                 return Ok(());
             }
         }
+        self.refresh_context(open.turn)?;
         self.bind_turn(binding_error)
     }
 
@@ -1005,6 +1013,8 @@ impl Worker {
         let mut items = Vec::new();
         for queued in pending {
             items.push(self.append(Item::User(UserRecord {
+                told: crate::store::Told::default(),
+                listener: None,
                 for_step: None,
                 continuation: None,
                 at: String::new(),

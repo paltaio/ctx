@@ -61,6 +61,9 @@ pub fn event<P: Payload>(
 /// worker answers it once its session is loaded and repaired.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Init {
+    pub config_dir: std::path::PathBuf,
+    pub config_path: Option<std::path::PathBuf>,
+    pub listener: Option<std::net::SocketAddr>,
     pub proto: u32,
     pub session: String,
     /// The session's profile binding with its key resolved. Absent for an
@@ -326,6 +329,9 @@ mod tests {
 
     fn init(provider: Option<ResolvedProvider>, provider_error: Option<String>) -> Init {
         Init {
+            config_dir: "config".into(),
+            config_path: None,
+            listener: None,
             proto: 1,
             session: "s0192f3a1b2c3d4e5f6a7".into(),
             provider,

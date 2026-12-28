@@ -546,6 +546,8 @@ mod tests {
             let sup = SupervisorLock::acquire(state, SupervisorMode::Serve).expect("lock");
             let created = sup
                 .create_session(NewSession {
+                    initial_told: crate::store::Told::default(),
+                    initial_listener: crate::store::ListenerState::default(),
                     parent: None,
                     root: None,
                     depth: 0,
@@ -724,6 +726,8 @@ mod tests {
         let big = "a".repeat(40_000);
         let small = "b".repeat(30_000);
         let record = UserRecord {
+            told: crate::store::Told::default(),
+            listener: None,
             for_step: None,
             continuation: None,
             at: "2026-10-20T14:00:00.000Z".into(),

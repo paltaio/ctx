@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::path::Path;
 
+use super::Outcome;
 use super::args::ReadArgs;
-use super::file::{Ledger, open_nonblocking, read_some, resolve, test_pause};
+use super::file::{Ledger, open_nonblocking, read_some, resolve, test_pause, unchanged};
 
 /// Longer lines are cut to this many characters.
 const LINE_CHARS: usize = 2000;
@@ -19,7 +20,12 @@ const SCAN_BYTES: u64 = 64 << 20;
 /// A NUL byte this early marks a binary file.
 const BINARY_PROBE: u64 = 8 << 10;
 
-pub(super) fn run(args: &ReadArgs, cwd: &Path, ledger: &mut Ledger) -> Result<String, String> {
+pub(super) fn run(
+    args: &ReadArgs,
+    cwd: &Path,
+    ledger: &mut Ledger,
+    id: u64,
+) -> Result<Outcome, String> {
     let shown = args.path.as_str();
     let path = resolve(cwd, shown);
     let cannot = |e: io::Error| format!("cannot read {shown}: {e}");
@@ -35,8 +41,10 @@ pub(super) fn run(args: &ReadArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
     if !meta.is_file() {
         return Err(format!("{shown} is not a regular file; use shell"));
     }
+    let skill = path.file_name().is_some_and(|name| name == "SKILL.md");
+    let mut bytes = Vec::new();
     let scan = Scan::new(args.offset, args.limit)
-        .run(&mut file)
+        .scan(&mut file, skill.then_some(&mut bytes))
         .map_err(cannot)?;
     if scan.binary {
         return Err(format!(
@@ -48,9 +56,23 @@ pub(super) fn run(args: &ReadArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
     let closing = file.metadata().map_err(cannot)?;
     let lines = scan.coverage().filter(|_| scan.read == closing.len());
     let eof = scan.count;
-    let text = scan.render(shown)?;
-    ledger.record_read(&meta, &closing, lines, eof);
-    Ok(text)
+    let mut outcome = Outcome::ok(scan.render(shown)?);
+    ledger.record_read(&meta, &closing, lines.clone(), eof);
+    if skill
+        && let Some(lines) = lines
+        && unchanged(&meta, &closing)
+        && let Ok(canonical) = path.canonicalize()
+        && canonical.to_str().is_some()
+        && std::fs::metadata(&canonical).is_ok_and(|meta| unchanged(&closing, &meta))
+    {
+        let fingerprint = crate::prompt::fingerprint(&bytes, closing.len());
+        if let Some(windows) =
+            ledger.skill_window(&canonical, &closing, &fingerprint, lines, eof, id)
+        {
+            outcome.skill = Some((canonical, fingerprint, windows));
+        }
+    }
+    Ok(outcome)
 }
 
 /// One pass over a file: the lines of the window, formatted, and the
@@ -92,7 +114,12 @@ impl Scan {
         }
     }
 
-    fn run(mut self, file: &mut impl Read) -> io::Result<Self> {
+    #[cfg(test)]
+    fn run(self, file: &mut impl Read) -> io::Result<Self> {
+        self.scan(file, None)
+    }
+
+    fn scan(mut self, file: &mut impl Read, mut prefix: Option<&mut Vec<u8>>) -> io::Result<Self> {
         let mut buf = vec![0; 64 << 10];
         loop {
             let n = read_some(file, &mut buf)?;
@@ -100,6 +127,10 @@ impl Scan {
                 break;
             }
             let chunk = &buf[..n];
+            if let Some(bytes) = &mut prefix {
+                let room = crate::prompt::HASH_BYTES.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..room.min(n)]);
+            }
             if self.read < BINARY_PROBE {
                 let probe = usize::try_from(BINARY_PROBE - self.read)
                     .unwrap_or(n)
@@ -224,7 +255,7 @@ mod tests {
             offset,
             limit,
         };
-        run(&args, dir, &mut Ledger::default())
+        run(&args, dir, &mut Ledger::default(), 1).map(|outcome| outcome.text)
     }
 
     fn numbered(lines: std::ops::RangeInclusive<u64>) -> String {
@@ -240,6 +271,36 @@ mod tests {
             .collect::<Vec<_>>()
             .concat();
         fs::write(dir.join(name), text).expect("write");
+    }
+
+    #[test]
+    fn skill_reads_need_every_line_of_one_version() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("SKILL.md");
+        let mut ledger = Ledger::default();
+        let mut read = |offset, limit| {
+            let args = ReadArgs {
+                path: "SKILL.md".into(),
+                offset,
+                limit,
+            };
+            run(&args, dir.path(), &mut ledger, 1).expect("read").skill
+        };
+        fs::write(&path, "x".repeat(3000)).expect("long line");
+        assert!(read(1, 1).is_none());
+        fs::write(&path, "one\ntwo").expect("two lines");
+        assert!(read(1, 1).is_none());
+        let updated = "changed\ntwo";
+        fs::write(&path, updated).expect("new version");
+        assert!(read(2, 1).is_none());
+        let (name, fingerprint, _) = read(1, 1).expect("complete read");
+        assert_eq!(name, path.canonicalize().expect("path"));
+        assert_eq!(
+            fingerprint,
+            crate::prompt::fingerprint(updated.as_bytes(), updated.len() as u64)
+        );
+        assert!(read(1, 1).is_none());
+        assert!(read(1, 2).is_some());
     }
 
     #[test]
@@ -446,12 +507,12 @@ mod tests {
             offset: 1,
             limit: 1,
         };
-        run(&args, dir.path(), &mut ledger).expect("read");
+        run(&args, dir.path(), &mut ledger, 1).expect("read");
         let meta = fs::metadata(dir.path().join("a.txt")).expect("stat");
         assert_eq!(ledger.check("a.txt", &meta), Ok(()));
         let past = ReadArgs { offset: 9, ..args };
         let mut fresh = Ledger::default();
-        assert!(run(&past, dir.path(), &mut fresh).is_err());
+        assert!(run(&past, dir.path(), &mut fresh, 2).is_err());
         assert!(fresh.check("a.txt", &meta).is_err());
     }
 }

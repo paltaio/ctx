@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -104,6 +105,7 @@ pub(super) struct Hub {
     pub(super) stdio: bool,
     pub(super) lock: SupervisorLock,
     file: ConfigFile,
+    pub(super) listener: Option<SocketAddr>,
     pub(super) live: Live,
     /// The start limits, `max_store_bytes` set to the value in use.
     pub(super) limits: Limits,
@@ -212,6 +214,7 @@ impl Hub {
             stdio,
             lock,
             file: config,
+            listener: None,
             live,
             limits,
             level: log_level,
@@ -239,35 +242,36 @@ impl Hub {
             accepting: Arc::new(AtomicBool::new(true)),
         };
         hub.evict();
-        if !stdio {
-            hub.resume_at_start(boot.resume_on_start);
-        }
         hub.connect(mode, &boot, settings)?;
         Ok(hub)
     }
 
-    /// Starts the listener and the connect-out link of `serve`, or the
-    /// stdio connection.
+    /// Binds the listener before resuming workers and reports readiness
+    /// after startup recovery.
     fn connect(&mut self, mode: Mode, boot: &Start, settings: Settings) -> Result<(), ExitCode> {
         match mode {
             Mode::Serve { token, connect } => {
                 let ids = Arc::new(ConnIds::default());
+                let mut bound = None;
                 if let Some(token) = token {
                     let reserved = u32::from(connect.is_some());
+                    let limit = self.limits.max_connections.saturating_sub(reserved);
                     let listener = listen::Listener {
                         addr: boot.listen.addr,
                         token,
                         settings,
-                        limit: self.limits.max_connections.saturating_sub(reserved),
+                        limit,
                         max_outstanding: self.limits.max_outstanding_requests,
                         stack: self.stack,
                         accepting: Arc::clone(&self.accepting),
                         ids: Arc::clone(&ids),
                     };
-                    if let Err(e) = listen::start(listener, self.tx.clone()) {
+                    let addr = listen::start(listener, self.tx.clone()).map_err(|e| {
                         log::error(format_args!("cannot listen on {}: {e}", boot.listen.addr));
-                        return Err(ExitCode::FAILURE);
-                    }
+                        ExitCode::FAILURE
+                    })?;
+                    bound = Some(addr);
+                    self.listener = (limit > 0).then(|| crate::send::reachable(addr));
                 }
                 if let Some(identity) = connect {
                     let link = connect::Link {
@@ -282,6 +286,10 @@ impl Hub {
                         log::error(format_args!("cannot start the connect-out link: {e}"));
                         return Err(ExitCode::FAILURE);
                     }
+                }
+                self.resume_at_start(boot.resume_on_start);
+                if let Some(addr) = bound {
+                    log::info(format_args!("listening on {addr}"));
                 }
             }
             Mode::Stdio => {
@@ -534,6 +542,10 @@ impl Hub {
     /// instruction file.
     pub(super) fn config_dir(&self) -> &Path {
         self.file.dir()
+    }
+
+    pub(super) fn explicit_config(&self) -> Option<&Path> {
+        self.file.explicit.then(|| self.file.path())
     }
 
     pub(super) fn config_path(&self) -> &Path {

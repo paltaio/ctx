@@ -81,7 +81,12 @@ fn raise_oom_score_adj() {
 }
 
 fn send(args: &cli::Send) -> ExitCode {
-    match ctx_agent::send::run(args.config.as_deref(), &args.session, &args.text) {
+    match ctx_agent::send::run(
+        args.config.as_deref(),
+        args.listen,
+        &args.session,
+        &args.text,
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             report(&format!("ctx-agent send: {err}"));
@@ -149,7 +154,7 @@ Subcommands:
   stdio    Run the JSONL supervisor on stdin and stdout
              [--config PATH] [--state-dir DIR] [--log-level LEVEL]
   send     Give one message to a session of the running serve
-             [--config PATH] [--] <session> <text | ->
+             [--config PATH] [--listen ADDR] [--] <session> <text | ->
   update   Check or install a binary update
              [--config PATH] [--url URL] [--check | --force]
   version  Print the version and target

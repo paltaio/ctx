@@ -594,6 +594,8 @@ pub(super) mod tests {
 
     fn user(id: u64, text: &str) -> Record {
         Record::User(UserRecord {
+            told: crate::store::Told::default(),
+            listener: None,
             for_step: None,
             continuation: None,
             at: String::new(),
@@ -609,6 +611,7 @@ pub(super) mod tests {
 
     pub(in crate::worker) fn result(id: u64, bytes: usize) -> Record {
         Record::ToolResult(ToolResultRecord {
+            told: crate::store::Told::default(),
             at: String::new(),
             id,
             turn: 1,
@@ -666,6 +669,7 @@ pub(super) mod tests {
 
     fn compaction(id: u64) -> Record {
         Record::Compaction(CompactionRecord {
+            represented: crate::store::Told::default(),
             at: String::new(),
             id,
             turn: 1,
@@ -1020,6 +1024,8 @@ pub(super) mod tests {
         use crate::store::{NewProvider, NewSession, StoredSystem, StoredSystemMode};
 
         sup.create_session(NewSession {
+            initial_told: crate::store::Told::default(),
+            initial_listener: crate::store::ListenerState::default(),
             parent: None,
             root: None,
             depth: 0,

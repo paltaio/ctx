@@ -387,6 +387,8 @@ mod tests {
 
     fn user_item(content: Vec<StoredPart>) -> Item {
         Item::User(crate::store::UserRecord {
+            told: crate::store::Told::default(),
+            listener: None,
             for_step: None,
             continuation: None,
             at: String::new(),

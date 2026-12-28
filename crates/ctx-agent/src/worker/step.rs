@@ -30,7 +30,8 @@ use crate::provider::{
     ToolChoice, anthropic, chat, random_draw, request_fields, request_overhead, responses,
 };
 use crate::store::{
-    AssistantRecord, CredId, Item, NeutralPart, PendingStepNote, StoreError, StoredPart, UserRecord,
+    AssistantRecord, CredId, Item, ListenerState, NeutralPart, PendingStepNote, StoreError,
+    StoredPart, Told, UserRecord,
 };
 
 /// An attempt that receives nothing for this long fails.
@@ -1227,6 +1228,8 @@ impl Worker {
             None
         };
         let item = self.append(Item::User(UserRecord {
+            told: crate::store::Told::default(),
+            listener: None,
             at: String::new(),
             id: 0,
             turn,
@@ -1241,6 +1244,63 @@ impl Worker {
             child_turn: None,
         }))?;
         self.emit_item(item);
+        Ok(())
+    }
+
+    pub(super) fn refresh_context(&mut self, turn: u64) -> Result<(), StoreError> {
+        let notes = self.context_delta(
+            turn,
+            &self.session.represented,
+            self.session.listener,
+            self.session.summary().next_item_id(),
+        );
+        self.append_context(notes)
+    }
+
+    pub(super) fn context_delta(
+        &self,
+        turn: u64,
+        represented: &Told,
+        listener: ListenerState,
+        first_id: u64,
+    ) -> Vec<Item> {
+        let mut notes = Vec::new();
+        let mut note = |text, told, listener| {
+            notes.push(Item::User(UserRecord {
+                at: crate::store::now(),
+                id: first_id + notes.len() as u64,
+                turn,
+                origin: Origin::Note,
+                for_step: None,
+                continuation: None,
+                told,
+                listener,
+                content: vec![StoredPart::Text { text }],
+                q: Vec::new(),
+                child: None,
+                child_turn: None,
+            }));
+        };
+        let state = self.listener.into();
+        if state != listener {
+            note(prompt::listener_hint(state), Told::default(), Some(state));
+        }
+        let (text, told) = prompt::instruction_delta(
+            &self.session.summary().header().cwd,
+            &self.config_dir,
+            represented,
+        );
+        if !text.is_empty() {
+            note(text, told, None);
+        }
+        notes
+    }
+
+    pub(super) fn append_context(&mut self, notes: Vec<Item>) -> Result<(), StoreError> {
+        for note in notes {
+            let item = self.append(note)?;
+            self.emit_item(item);
+        }
         Ok(())
     }
 

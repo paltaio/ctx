@@ -234,6 +234,8 @@ mod tests {
 
     fn user(id: u64, turn: u64, q: Vec<u64>) -> Record {
         Record::User(UserRecord {
+            told: crate::store::Told::default(),
+            listener: None,
             for_step: None,
             continuation: None,
             at: String::new(),
@@ -282,6 +284,7 @@ mod tests {
 
     fn compaction(id: u64, turn: u64) -> Record {
         Record::Compaction(CompactionRecord {
+            represented: crate::store::Told::default(),
             at: String::new(),
             id,
             turn,

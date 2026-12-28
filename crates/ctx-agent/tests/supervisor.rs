@@ -3028,7 +3028,13 @@ fn the_listener_leaves_a_slot_for_the_connect_out_link() {
     dialed.peer.open(&hostname());
     let (_, _, upgraded) = ws_upgrade(&addr);
     assert_eq!(upgraded, Err(upgrade::ResponseError::Status(503)));
-    dialed.peer.ok("session.list", &json!({}));
+    let created = dialed
+        .peer
+        .ok("session.create", &json!({"cwd": env.work()}));
+    let records = env.records(created["session"].as_str().expect("session"));
+    let context = records[1]["content"][0]["text"].as_str().expect("context");
+    assert!(!context.contains("CTX_AGENT_LISTEN"));
+    assert!(!context.contains(" send -- "));
     signal(child.id(), Signal::SIGTERM);
     assert!(wait_exit(&mut child).success());
 }
@@ -4211,13 +4217,14 @@ fn assert_turn_two(env: &Env, sid: &str, inputs: usize) {
     assert!(end < last_send);
     assert_eq!(records[end]["turn"], 1);
     assert_eq!(records[end]["status"], "failed");
-    assert_eq!(
-        records
-            .iter()
-            .filter(|r| r["k"] == "user" && r["turn"] == 2)
-            .count(),
-        inputs
-    );
+    let users: Vec<_> = records
+        .iter()
+        .filter(|r| r["k"] == "user" && r["turn"] == 2)
+        .collect();
+    assert_eq!(users.len(), inputs + 1);
+    assert!(users[..inputs].iter().all(|r| r["origin"] == "client"));
+    assert_eq!(users[inputs]["origin"], "note");
+    assert!(users[inputs]["listener"]["active"].is_string());
     assert_eq!(env.last_state(sid)["turn"], 2);
     assert_eq!(env.last_state(sid)["state"], "completed");
 }
@@ -4615,4 +4622,149 @@ fn failed_completion_sync_and_rollback_keep_storage_failure_until_settlement() {
     assert_eq!(client.row(sid)["reason"], "storage");
     assert!(!client.seen.iter().any(is_state(sid, "completed")));
     assert_child_failure(&env, &mut child, &mut client, &parent, sid, "storage");
+}
+
+fn queue_restart_input(env: &Env, sid: &str) {
+    use ctx_agent::store::{InputPart, QueuedInput};
+    let (mut session, _) = WorkerSession::open(&StateDir::new(env.state()), sid).expect("session");
+    session
+        .queue_input(QueuedInput {
+            origin: ctx_agent::protocol::Origin::Client,
+            parts: vec![InputPart::Text("resume".into())],
+            provider: None,
+            model: None,
+            effort: None,
+            wake: None,
+        })
+        .expect("durable pending input");
+}
+
+fn wake_shell(env: &Env, hint: &str, id: &str) {
+    let send = hint.replace("<text>", id);
+    let command = format!(r#"{send} && printf '%s\n' "$CTX_AGENT_LISTEN" "$CTX_AGENT_CONFIG""#);
+    let args = json!({"command":command}).to_string();
+    env.fake.push(tool_reply(&[(id, "shell", &args)]));
+}
+
+fn wait_for_wake(env: &Env, sid: &str, id: &str, addr: &str, config: &Path) {
+    poll("wake delivered", || {
+        let records = env.records(sid);
+        let event = records.iter().find(|r| {
+            r["k"] == "user" && r["origin"] == "event" && r["content"][0]["text"] == id
+        })?;
+        let state = records.iter().rev().find(|r| r["k"] == "state")?;
+        (state["state"] == "completed" && state["turn"] == event["turn"]).then_some(())
+    });
+    let result = env
+        .records(sid)
+        .into_iter()
+        .find(|r| r["k"] == "tool_result" && r["call_id"] == id)
+        .expect("shell result");
+    assert_eq!(result["ok"], true);
+    let output = result["content"][0]["text"].as_str().expect("output");
+    assert!(output.contains(&format!("{addr}\n{}", config.display())));
+}
+
+#[test]
+fn send_wake_hint_config_listen_restart_and_disabled() {
+    let env = Env::with_tables("", "", "[listen]\nenabled = false");
+    let config = env.tmp.path().join("etc/worker's settings.toml");
+    fs::rename(env.tmp.path().join("etc/config.toml"), &config).expect("config");
+    env.fake.set_default(Some(Hold::None.reply()));
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctx-agent"));
+        cmd.args(["serve", "--config"])
+            .arg(&config)
+            .arg("--state-dir")
+            .arg(env.state())
+            .env("CTX_AGENT_LISTEN", "127.0.0.1:1")
+            .env("CTX_AGENT_CONFIG", "missing.toml");
+        cmd
+    };
+    let (mut first, addr, token) = serve_from(&env, command());
+    assert!(!addr.ends_with(":0"));
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    let sid = client.create(&env, None);
+    let initial = env.records(&sid)[1].clone();
+    let context = initial["content"][0]["text"].as_str().expect("environment");
+    assert!(context.contains(&addr) && context.contains("CTX_AGENT_CONFIG"));
+    let hint = context
+        .lines()
+        .find(|s| s.ends_with(r#" send -- "$CTX_AGENT_SESSION" '<text>'"#))
+        .expect("wake command");
+    assert!(hint.starts_with('\''));
+    wake_shell(&env, hint, "first");
+    let status = Command::new(env!("CARGO_BIN_EXE_ctx-agent"))
+        .args(["send", "--config"])
+        .arg(&config)
+        .args(["--listen", &addr, "--", &sid, "start"])
+        .env("CTX_AGENT_LISTEN", "127.0.0.1:1")
+        .env("CTX_AGENT_CONFIG", "missing.toml")
+        .status()
+        .expect("send");
+    assert!(status.success());
+    wait_for_wake(&env, &sid, "first", &addr, &config);
+    stop_serve(&mut first);
+    let resumed = env.fake.requests().len();
+    queue_restart_input(&env, &sid);
+    wake_shell(&env, hint, "second");
+    let reserved = TcpListener::bind(&addr).expect("reserve the previous port");
+    let (mut second, new_addr, _) = serve_from(&env, command());
+    drop(reserved);
+    assert_ne!(new_addr, addr);
+    assert!(!new_addr.ends_with(":0"));
+    wait_for_wake(&env, &sid, "second", &new_addr, &config);
+    stop_serve(&mut second);
+    let records = env.records(&sid);
+    let notes: Vec<_> = records.iter().filter(|r| r["origin"] == "note").collect();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["listener"]["active"], new_addr);
+    let update = notes[0]["content"][0]["text"]
+        .as_str()
+        .expect("updated command");
+    assert!(update.contains(&new_addr) && update.contains(hint));
+    assert_restart_notice(&env, resumed, update);
+    assert_eq!(records[1], initial);
+    let disabled_at = env.fake.requests().len();
+    queue_restart_input(&env, &sid);
+    let args = json!({"command":r#"test -z "${CTX_AGENT_LISTEN+x}" && echo disabled"#}).to_string();
+    env.fake.push(tool_reply(&[("off", "shell", &args)]));
+    let remote = Remote::plain();
+    let mut disabled = command()
+        .args(["--no-listen", "--connect"])
+        .arg(format!("ws://127.0.0.1:{}/connect", remote.port()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("serve");
+    let result = poll("disabled shell", || {
+        env.records(&sid)
+            .into_iter()
+            .find(|r| r["k"] == "tool_result" && r["call_id"] == "off")
+    });
+    stop_serve(&mut disabled);
+    assert_eq!(result["ok"], true);
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .expect("shell output")
+            .contains("disabled")
+    );
+    let records = env.records(&sid);
+    assert_eq!(records[1], initial);
+    let notes: Vec<_> = records.iter().filter(|r| r["origin"] == "note").collect();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[1]["listener"], "disabled");
+    let withdrawal = notes[1]["content"][0]["text"].as_str().expect("withdrawal");
+    assert!(withdrawal.contains("unavailable"));
+    assert_restart_notice(&env, disabled_at, withdrawal);
+}
+
+fn assert_restart_notice(env: &Env, first: usize, expected: &str) {
+    let request = env.fake.requests()[first].json();
+    let messages = request["messages"].as_array().expect("messages");
+    let notice = messages.last().expect("first request after restart");
+    assert_eq!(notice["role"], "user");
+    assert_eq!(notice["content"][0]["text"], expected);
 }

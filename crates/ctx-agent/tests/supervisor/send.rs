@@ -33,6 +33,8 @@ fn stop(mut serve: Child) {
 /// which is at most one line. Nothing goes to stdout.
 fn send_stdin(env: &Env, args: &[&str], stdin: &[u8]) -> (Option<i32>, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ctx-agent"))
+        .env_remove("CTX_AGENT_LISTEN")
+        .env_remove("CTX_AGENT_CONFIG")
         .arg("send")
         .arg("--config")
         .arg(env.tmp.path().join("etc/config.toml"))
@@ -183,6 +185,28 @@ fn without_a_serve_to_reach_send_says_what_to_do_and_starts_nothing() {
     let down = send(&env, "router", "private text");
     refused(&down, 1, &format!("cannot reach serve at {addr}"));
     assert!(!down.1.contains("private text"));
+    assert!(down.1.contains("listen.addr"));
+    let explicit = send_stdin(&env, &["--listen", &addr, "router", "x"], b"");
+    refused(&explicit, 1, "--listen");
+    assert!(explicit.1.contains("CTX_AGENT_LISTEN"));
+    assert!(!explicit.1.contains("listen.addr"));
+    let from_env = |value: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ctx-agent"))
+            .arg("send")
+            .env("CTX_AGENT_CONFIG", env.tmp.path().join("etc/config.toml"))
+            .args(["router", "x"])
+            .env("CTX_AGENT_LISTEN", value)
+            .output()
+            .expect("send");
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).expect("stderr"),
+        )
+    };
+    let overridden = from_env(&addr);
+    refused(&overridden, 1, "CTX_AGENT_LISTEN");
+    assert!(!overridden.1.contains("listen.addr"));
+    refused(&from_env("bad"), 2, ctx_agent::config::SOCKET_ADDR_EXPECTED);
     assert!(!env.state().exists());
 
     let path = env.tmp.path().join("etc/config.toml");

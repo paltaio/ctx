@@ -22,7 +22,10 @@ use crate::internal::ToolPgid;
 use crate::log;
 use crate::protocol::{Event, InflightTool, Reason, ToolFinished, ToolOutput, ToolStarted};
 use crate::provider::cut;
-use crate::store::{InputPart, Item, StoreError, StoredPart, ToolResultRecord};
+use crate::store::{
+    InputPart, Instruction, Item, Source, StoreError, StoredPart, Told, ToolResultRecord,
+    Visibility,
+};
 use crate::tools::group::LeaderExit;
 use crate::tools::{
     self, Call, Capture, Detection, LOOP_NOTE, LiveTail, Outcome, ShellArgs, Status, call_key,
@@ -254,7 +257,12 @@ impl Worker {
             Err(text) => self.finish_call(&call, Outcome::error(text), None, true),
             Ok(Call::File(file)) => {
                 let cwd = self.session.summary().header().cwd.clone();
-                let outcome = tools::run_file_call(&file, &cwd, &mut self.ledger);
+                let outcome = tools::run_file_call(
+                    &file,
+                    &cwd,
+                    &mut self.ledger,
+                    self.session.summary().next_item_id(),
+                );
                 self.finish_call(&call, outcome, None, true)
             }
             Ok(Call::Shell(args)) => {
@@ -306,7 +314,15 @@ impl Worker {
                 .env("GIT_PAGER", "cat")
                 .env("TERM", "dumb")
                 .env("NO_COLOR", "1")
-                .env("CTX_AGENT_SESSION", &self.sid);
+                .env("CTX_AGENT_SESSION", &self.sid)
+                .env_remove("CTX_AGENT_LISTEN")
+                .env_remove("CTX_AGENT_CONFIG");
+            if let Some(addr) = self.listener {
+                command.env("CTX_AGENT_LISTEN", addr.to_string());
+                if let Some(config) = &self.config_path {
+                    command.env("CTX_AGENT_CONFIG", config);
+                }
+            }
             for (var, value) in [("GIT_EDITOR", "true"), ("GIT_TERMINAL_PROMPT", "0")] {
                 if std::env::var_os(var).is_none() {
                     command.env(var, value);
@@ -474,6 +490,7 @@ impl Worker {
         let (output, spill) = shell.capture.render(&self.spill);
         let held_open = end.is_none() && !shell.eof;
         let outcome = Outcome {
+            skill: None,
             ok: status.ok(),
             text: result_text(output, held_open, status),
         };
@@ -491,7 +508,19 @@ impl Worker {
         counted: bool,
     ) -> Result<(), StoreError> {
         let parts = vec![InputPart::Text(outcome.text)];
-        self.finish_parts(call, outcome.ok, parts, spill, counted)
+        let mut told = Told::default();
+        if let Some((path, fingerprint, windows)) = outcome.skill {
+            told.admit(
+                &path,
+                Instruction {
+                    skill_read: None,
+                    source: Source::Skill(self.session.summary().next_item_id()),
+                    state: Visibility::Present(fingerprint),
+                    windows,
+                },
+            );
+        }
+        self.finish_parts(call, outcome.ok, parts, spill, counted, told)
     }
 
     /// [`Worker::finish_call`] for a result of any number of parts.
@@ -504,6 +533,7 @@ impl Worker {
         mut parts: Vec<InputPart>,
         spill: Option<String>,
         counted: bool,
+        told: Told,
     ) -> Result<(), StoreError> {
         let ran = self.calls().map_or(Duration::ZERO, |c| c.began.elapsed());
         let Some(turn) = self.turn.as_mut() else {
@@ -533,6 +563,7 @@ impl Worker {
             (None, Some(shown))
         };
         let record = ToolResultRecord {
+            told,
             at: String::new(),
             id: 0,
             turn: number,
@@ -608,6 +639,7 @@ impl Worker {
         };
         for call in rest {
             let item = self.append(Item::ToolResult(ToolResultRecord {
+                told: Told::default(),
                 at: String::new(),
                 id: 0,
                 turn: number,

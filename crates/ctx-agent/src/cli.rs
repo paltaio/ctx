@@ -34,6 +34,7 @@ pub(crate) struct Stdio {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct Send {
+    pub(crate) listen: Option<std::net::SocketAddr>,
     pub(crate) config: Option<PathBuf>,
     /// A session id or title.
     pub(crate) session: String,
@@ -217,14 +218,19 @@ fn parse_send(mut args: Args<impl Iterator<Item = String>>) -> Result<Send, Usag
         reason,
     };
     let mut config = None;
+    let mut listen: Option<String> = None;
     let session = loop {
         match args.rest.next() {
+            Some(arg) if arg == "--listen" => args.set(&mut listen, "--listen")?,
             Some(arg) if arg == "--config" => args.set(&mut config, "--config")?,
             Some(arg) if arg == "--" => {
                 break args.rest.next().ok_or_else(|| args.missing("<session>"))?;
             }
             Some(arg) if arg.starts_with("--") => {
-                return Err(refused("<session>", "only --config may come before it"));
+                return Err(refused(
+                    "<session>",
+                    "only --config and --listen may come before it",
+                ));
             }
             Some(session) => break session,
             None => return Err(args.missing("<session>")),
@@ -236,6 +242,12 @@ fn parse_send(mut args: Args<impl Iterator<Item = String>>) -> Result<Send, Usag
         return Err(refused("<text>", reason));
     }
     Ok(Send {
+        listen: listen
+            .map(|s| {
+                s.parse()
+                    .map_err(|_| refused("--listen", SOCKET_ADDR_EXPECTED))
+            })
+            .transpose()?,
         config,
         session,
         text,
@@ -382,10 +394,41 @@ mod tests {
     }
 
     #[test]
+    fn send_accepts_listener_and_config_before_the_session() {
+        let addr = "127.0.0.1:8000";
+        for args in [
+            ["--config", "file", "--listen", addr],
+            ["--listen", addr, "--config", "file"],
+        ] {
+            let mut command = vec!["send"];
+            command.extend(args);
+            command.extend(["--", "--name", "--text"]);
+            assert_eq!(
+                run(&command),
+                Ok(Command::Send(Send {
+                    listen: Some(addr.parse().expect("address")),
+                    config: Some("file".into()),
+                    session: "--name".into(),
+                    text: "--text".into(),
+                }))
+            );
+        }
+        assert!(run(&["send", "--listen", "bad", "sid", "hi"]).is_err());
+        assert!(run(&["send", "--listen", addr, "--listen", addr, "sid", "hi"]).is_err());
+        assert!(
+            run(&["send", "--unexpected"])
+                .expect_err("flag")
+                .to_string()
+                .contains("only --config and --listen may come before it")
+        );
+    }
+
+    #[test]
     fn send_takes_a_session_and_one_text_argument() {
         assert_eq!(
             run(&["send", "--config", "/etc/a.toml", "router", "--- log ---"]),
             Ok(Command::Send(Send {
+                listen: None,
                 config: Some("/etc/a.toml".into()),
                 session: "router".into(),
                 text: "--- log ---".into(),
@@ -394,6 +437,7 @@ mod tests {
         assert_eq!(
             run(&["send", "--", "--router", "--- log ---"]),
             Ok(Command::Send(Send {
+                listen: None,
                 config: None,
                 session: "--router".into(),
                 text: "--- log ---".into(),

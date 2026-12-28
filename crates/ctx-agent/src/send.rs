@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::{ConfigFile, Reader};
+use crate::config::{ConfigFile, Reader, SOCKET_ADDR_EXPECTED};
 use crate::protocol::{
     Content, ErrorCode, ErrorReason, Hello, Origin, PROTO_VERSION, Request, SessionList,
     SessionListOk, SessionRow, SessionSend, decode_data, wire_name,
@@ -71,17 +71,35 @@ fn single_line(text: &str) -> String {
 
 /// Sends `text`, or stdin when it is `-`, to the session with the id or
 /// title `session`. Returns once the session has it on disk.
-pub fn run(config: Option<&Path>, session: &str, text: &str) -> Result<(), SendError> {
+pub fn run(
+    config: Option<&Path>,
+    listen: Option<SocketAddr>,
+    session: &str,
+    text: &str,
+) -> Result<(), SendError> {
     if session.is_empty() {
         return Err(usage("the session is empty"));
     }
     let arg_text = (text != "-")
         .then(|| check_text(text.as_bytes()))
         .transpose()?;
+    let config_env = std::env::var_os("CTX_AGENT_CONFIG");
+    let config = config.or_else(|| config_env.as_deref().map(Path::new));
+    let listen = match listen {
+        Some(addr) => Some(addr),
+        None => std::env::var_os("CTX_AGENT_LISTEN")
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| usage(format!("CTX_AGENT_LISTEN: {SOCKET_ADDR_EXPECTED}")))
+            })
+            .transpose()?,
+    };
     let file = ConfigFile::locate(config, Reader::Supervisor).map_err(usage)?;
     let start = file.load().map_err(usage)?.start;
     let path = file.path().display();
-    if !start.listen.enabled {
+    if listen.is_none() && !start.listen.enabled {
         return Err(usage(format!(
             "the listener is off; set listen.enabled = true in {path} and restart serve"
         )));
@@ -96,10 +114,14 @@ pub fn run(config: Option<&Path>, session: &str, text: &str) -> Result<(), SendE
         Some(text) => text,
         None => read_stdin()?,
     };
-    let addr = reachable(start.listen.addr);
+    let addr = reachable(listen.unwrap_or(start.listen.addr));
     let max_message = start.limits.max_frame_bytes;
     let mut client =
         Client::open(addr, CONNECT_TIMEOUT, ANSWER_TIMEOUT, max_message).map_err(|e| match e {
+            DialError::Connect(e) if listen.is_some() => undelivered(format!(
+                "cannot reach serve at {addr}: {e}. Start ctx-agent serve or check the address \
+                 in --listen or CTX_AGENT_LISTEN"
+            )),
             DialError::Connect(e) => undelivered(format!(
                 "cannot reach serve at {addr}: {e}; start `ctx-agent serve`, or set listen.addr \
                  in {path} to the address it listens on"
@@ -167,7 +189,7 @@ fn check_text(bytes: &[u8]) -> Result<String, SendError> {
 }
 
 /// Where a listener bound to `addr` is reached from this device.
-fn reachable(mut addr: SocketAddr) -> SocketAddr {
+pub(crate) fn reachable(mut addr: SocketAddr) -> SocketAddr {
     match addr.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => addr.set_ip(Ipv4Addr::LOCALHOST.into()),
         IpAddr::V6(ip) if ip.is_unspecified() => addr.set_ip(Ipv6Addr::LOCALHOST.into()),

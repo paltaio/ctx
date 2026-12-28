@@ -882,6 +882,7 @@ mod tests {
     #[test]
     fn a_tool_result_record_keeps_its_call_and_outcome() {
         let result = ToolResultRecord {
+            told: crate::store::Told::default(),
             at: String::new(),
             id: 4,
             turn: 1,

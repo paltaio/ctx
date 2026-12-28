@@ -33,14 +33,13 @@ pub(super) struct Listener {
     pub(super) ids: Arc<ConnIds>,
 }
 
-/// Binds the address and starts the accept thread. The bound address is
-/// logged.
-pub(super) fn start(listener: Listener, tx: Sender<Msg>) -> io::Result<()> {
+/// Starts the accept thread and returns the address assigned by the kernel.
+pub(super) fn start(listener: Listener, tx: Sender<Msg>) -> io::Result<SocketAddr> {
     let socket = TcpListener::bind(listener.addr)?;
-    log::info(format_args!("listening on {}", socket.local_addr()?));
+    let bound = socket.local_addr()?;
     let stack = listener.stack;
     crate::spawn("ws-accept", stack, move || accept(&socket, listener, &tx))?;
-    Ok(())
+    Ok(bound)
 }
 
 fn accept(socket: &TcpListener, listener: Listener, tx: &Sender<Msg>) {

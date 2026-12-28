@@ -30,16 +30,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::protocol::{ErrorCode, ErrorReason, WireError};
 
+pub use crate::prompt::context_item;
 pub use credentials::{CredId, Credentials};
 pub(crate) use evict::available;
 pub use evict::{Activity, Eviction, RemovedArchive, SpillCaps, StoreCap, store_cap};
 pub use index::{IndexEntry, Scan, Unreadable};
 pub use lock::{SupervisorLock, SupervisorMode};
 pub use record::{
-    AssistantRecord, Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, Native,
-    NeutralPart, PendingStepNote, ProviderRef, Queued, Record, Recovery, RecoveryKind, StateRecord,
-    StoredPart, StoredSystem, StoredSystemMode, ToolResultRecord, Totals, UserRecord,
+    AssistantRecord, Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, ListenerState,
+    Meta, Native, NeutralPart, PendingStepNote, ProviderRef, Queued, Record, Recovery,
+    RecoveryKind, StateRecord, StoredPart, StoredSystem, StoredSystemMode, Told, ToolResultRecord,
+    Totals, UserRecord,
 };
+pub(crate) use record::{Fingerprint, Instruction, MAX_SKILLS, Source, Visibility};
 pub use segment::{
     Fold, HistoryInfo, TurnBody, TurnEnd, TurnEnds, Unordered, read_history, read_last_text,
     read_turn_body, read_turn_ends,

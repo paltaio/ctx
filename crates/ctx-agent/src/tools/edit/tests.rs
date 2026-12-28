@@ -30,7 +30,7 @@ impl Dir {
             offset: 1,
             limit: 1,
         };
-        let _ = read::run(&args, self.tmp.path(), &mut self.ledger);
+        let _ = read::run(&args, self.tmp.path(), &mut self.ledger, 1);
     }
 
     fn edit(&mut self, name: &str, old: &str, new: &str, all: bool) -> Result<String, String> {

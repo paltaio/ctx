@@ -17,6 +17,8 @@ use nix::fcntl::OFlag;
 use nix::sys::signal::kill;
 use nix::unistd::{Pid, geteuid};
 
+use crate::store::{Fingerprint, MAX_SKILLS};
+
 /// The largest file edit reads and the largest content write takes.
 pub(super) const MAX_FILE_BYTES: u64 = 4 << 20;
 
@@ -84,6 +86,16 @@ pub(super) fn lines(text: &str) -> Vec<&str> {
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
     files: HashMap<(u64, u64), Entry>,
+    skills: HashMap<PathBuf, SkillWindows>,
+}
+
+#[derive(Debug)]
+struct SkillWindows {
+    stamp: (i128, u64),
+    key: (u64, u64),
+    fingerprint: Fingerprint,
+    coverage: Coverage,
+    ids: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -98,12 +110,14 @@ enum Coverage {
     Unstable,
     /// Disjoint ranges of rendered lines, numbered from zero.
     Partial(Vec<Range<u64>>),
+    /// A file written here can be replaced even before all lines are read.
+    Written(Vec<Range<u64>>),
     Full,
 }
 
 impl Coverage {
     fn cover(&mut self, mut lines: Range<u64>, eof: u64) {
-        let Self::Partial(ranges) = self else {
+        let (Self::Partial(ranges) | Self::Written(ranges)) = self else {
             return;
         };
         let start = ranges.partition_point(|r| r.end < lines.start);
@@ -129,7 +143,7 @@ fn stamp(meta: &Metadata) -> (i128, u64) {
     (ns, meta.size())
 }
 
-fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+pub(super) fn unchanged(a: &Metadata, b: &Metadata) -> bool {
     key(a) == key(b) && stamp(a) == stamp(b)
 }
 
@@ -148,7 +162,7 @@ pub(super) enum State {
 impl Ledger {
     pub(super) fn record(&mut self, meta: &Metadata, full: bool) {
         let coverage = if full {
-            Coverage::Full
+            Coverage::Written(Vec::new())
         } else {
             Coverage::Partial(Vec::new())
         };
@@ -186,6 +200,65 @@ impl Ledger {
         }
     }
 
+    /// Each complete read starts a fresh set of windows. Write eligibility
+    /// lasts for the entire file version.
+    pub(super) fn skill_window(
+        &mut self,
+        path: &Path,
+        meta: &Metadata,
+        fingerprint: &Fingerprint,
+        lines: Range<u64>,
+        eof: u64,
+        id: u64,
+    ) -> Option<Vec<u64>> {
+        if lines == (0..eof) {
+            self.skills.remove(path);
+            return Some(vec![id]);
+        }
+        let version = stamp(meta);
+        let inode = key(meta);
+        if self.skills.get(path).is_some_and(|read| {
+            read.stamp != version || read.key != inode || read.fingerprint != *fingerprint
+        }) {
+            self.skills.remove(path);
+        }
+        if self.skills.len() == MAX_SKILLS
+            && !self.skills.contains_key(path)
+            && let Some((oldest, _)) = self.skills.iter().min_by_key(|(_, read)| read.ids.last())
+        {
+            let oldest = oldest.clone();
+            self.skills.remove(&oldest);
+        }
+        let read = self
+            .skills
+            .entry(path.to_owned())
+            .or_insert_with(|| SkillWindows {
+                stamp: version,
+                key: inode,
+                fingerprint: fingerprint.clone(),
+                coverage: Coverage::Partial(Vec::new()),
+                ids: Vec::new(),
+            });
+        if let Coverage::Partial(ranges) = &read.coverage
+            && ranges
+                .iter()
+                .any(|r| r.start <= lines.start && lines.end <= r.end)
+        {
+            return None;
+        }
+        read.ids.push(id);
+        read.coverage.cover(lines, eof);
+        if matches!(read.coverage, Coverage::Full) {
+            return self.skills.remove(path).map(|read| read.ids);
+        }
+        None
+    }
+
+    pub(crate) fn retain_windows(&mut self, visible: impl Fn(u64) -> bool) {
+        self.skills
+            .retain(|_, read| read.ids.iter().all(|&id| visible(id)));
+    }
+
     fn coverage(&self, meta: &Metadata) -> Option<&Coverage> {
         self.files
             .get(&key(meta))
@@ -194,12 +267,15 @@ impl Ledger {
     }
 
     pub(super) fn full(&self, meta: &Metadata) -> bool {
-        matches!(self.coverage(meta), Some(Coverage::Full))
+        matches!(
+            self.coverage(meta),
+            Some(Coverage::Full | Coverage::Written(_))
+        )
     }
 
     pub(super) fn check_write(&self, path: &str, meta: &Metadata) -> Result<(), String> {
         match self.coverage(meta) {
-            Some(Coverage::Full) => Ok(()),
+            Some(Coverage::Full | Coverage::Written(_)) => Ok(()),
             Some(Coverage::Partial(_) | Coverage::Unstable) => Err(format!(
                 "{path} was only partially read in this session. Read the full file before replacing it with write."
             )),
@@ -299,7 +375,7 @@ pub(super) fn store_stale(
     test_pause("CTX_AGENT_TEST_AFTER_RENAME").map_err(|_| stale(shown))
 }
 
-pub(super) fn test_pause(variable: &str) -> io::Result<()> {
+pub(crate) fn test_pause(variable: &str) -> io::Result<()> {
     if let Some(socket) = std::env::var_os(variable) {
         let mut gate = UnixStream::connect(socket)?;
         gate.set_read_timeout(Some(Duration::from_secs(10)))?;

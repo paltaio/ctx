@@ -47,7 +47,7 @@ pub enum Reader {
 pub struct ConfigFile {
     path: PathBuf,
     reader: Reader,
-    explicit: bool,
+    pub(crate) explicit: bool,
 }
 
 impl ConfigFile {

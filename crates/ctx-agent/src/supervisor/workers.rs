@@ -377,6 +377,9 @@ impl Hub {
             crate::store::test_crash_after("recovery_spawn");
         }
         let init = Init {
+            config_dir: self.config_dir().to_owned(),
+            config_path: self.explicit_config().map(std::path::Path::to_owned),
+            listener: self.listener,
             proto: PROTO_VERSION,
             session: sid.to_owned(),
             provider,

@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -135,10 +135,277 @@ impl From<Item> for Record {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenerState {
+    #[default]
+    Disabled,
+    Active(std::net::SocketAddr),
+}
+
+impl From<Option<std::net::SocketAddr>> for ListenerState {
+    fn from(addr: Option<std::net::SocketAddr>) -> Self {
+        addr.map_or(Self::Disabled, Self::Active)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Fingerprint {
+    pub(crate) sha256: String,
+    pub(crate) file_len: u64,
+}
+
+/// Workspace depth and the item id of the last complete skill read set
+/// eviction order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Source {
+    Skill(u64),
+    Workspace(usize),
+    Global,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Visibility {
+    Rotated,
+    Removed,
+    #[serde(untagged)]
+    Present(Fingerprint),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Instruction {
+    pub(crate) source: Source,
+    #[serde(rename = "fingerprint", deserialize_with = "read_visibility")]
+    pub(crate) state: Visibility,
+    /// The last complete read when a discovered instruction also names a skill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) skill_read: Option<u64>,
+    /// Result ids whose combined windows supplied this version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) windows: Vec<u64>,
+}
+
+// Older notes and compactions both used null. A compaction never
+// contains a removal, so replay can distinguish the two.
+fn read_visibility<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Visibility, D::Error> {
+    Ok(Option::<Visibility>::deserialize(d)?.unwrap_or(Visibility::Removed))
+}
+
+impl Instruction {
+    pub(crate) fn new(source: Source, state: Visibility) -> Self {
+        Self {
+            source,
+            state,
+            skill_read: None,
+            windows: Vec::new(),
+        }
+    }
+
+    pub(crate) fn last_read(&self) -> Option<u64> {
+        match self.source {
+            Source::Skill(id) => Some(id),
+            _ => self.skill_read,
+        }
+    }
+
+    pub(crate) fn with_read(mut self, read: Option<u64>) -> Self {
+        if !matches!(self.source, Source::Skill(_)) {
+            self.skill_read = read;
+        }
+        self
+    }
+}
+
+const MAX_TRACKED_BYTES: usize = 16 << 10;
+pub(crate) const MAX_SKILLS: usize = 32;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "BTreeMap<PathBuf, Instruction>")]
+pub struct Told(pub(crate) BTreeMap<PathBuf, Instruction>);
+
+impl TryFrom<BTreeMap<PathBuf, Instruction>> for Told {
+    type Error = &'static str;
+    fn try_from(entries: BTreeMap<PathBuf, Instruction>) -> Result<Self, Self::Error> {
+        let told = Self(entries);
+        if told.fits() {
+            Ok(told)
+        } else {
+            Err("instruction metadata exceeds the limit")
+        }
+    }
+}
+
+impl Serialize for Told {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !self.fits() {
+            return Err(serde::ser::Error::custom(
+                "instruction metadata exceeds the limit",
+            ));
+        }
+        self.0.serialize(serializer)
+    }
+}
+
+impl Told {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn fits(&self) -> bool {
+        self.0.values().filter(|v| v.last_read().is_some()).count() <= MAX_SKILLS
+            && serde_json::to_vec(&self.0).is_ok_and(|bytes| bytes.len() <= MAX_TRACKED_BYTES)
+    }
+
+    pub(crate) fn admit(&mut self, path: &Path, file: Instruction) -> bool {
+        self.admit_unpinned(path, file, &Self::default())
+    }
+
+    fn admit_unpinned(&mut self, path: &Path, file: Instruction, pinned: &Self) -> bool {
+        let mut next = self.clone();
+        next.0.insert(path.to_owned(), file);
+        let mut evicted = Vec::new();
+        while !next.fits() {
+            let Some((victim, _)) = next
+                .0
+                .iter()
+                .filter(|(key, _)| !pinned.0.contains_key(*key))
+                .min_by_key(|(_, v)| v.source)
+            else {
+                next.0.remove(path);
+                break;
+            };
+            let victim = victim.clone();
+            next.0.remove(&victim);
+            if victim == path {
+                break;
+            }
+            evicted.push(victim);
+        }
+        if !next.0.contains_key(path) {
+            crate::log::warn(format_args!(
+                "instruction tracking limit reached, skipping {}",
+                path.display()
+            ));
+            return false;
+        }
+        *self = next;
+        for victim in evicted {
+            crate::log::warn(format_args!(
+                "instruction tracking limit reached, dropping {}",
+                victim.display()
+            ));
+        }
+        true
+    }
+
+    pub(crate) fn apply(&mut self, changes: &Self) {
+        for (path, file) in &changes.0 {
+            if file.state == Visibility::Removed {
+                self.0.remove(path);
+            }
+        }
+        for (path, file) in &changes.0 {
+            if file.state != Visibility::Removed {
+                self.admit(path, file.clone());
+            }
+        }
+    }
+
+    pub(super) fn apply_read(&mut self, result: &ToolResultRecord) {
+        if !result.ok {
+            return;
+        }
+        for (path, file) in &result.told.0 {
+            let mut read = file.clone();
+            if let Some(old) = self.0.get(path)
+                && !matches!(old.source, Source::Skill(_))
+            {
+                read.source = old.source;
+                read.skill_read = Some(result.id);
+            }
+            if read.windows.is_empty() {
+                read.windows.push(result.id);
+            }
+            self.admit(path, read);
+        }
+    }
+
+    // A copied tail supplies versions for the identities selected at rotation.
+    // Reapplying its historical admissions could evict a surviving skill.
+    pub(super) fn restore(&mut self, versions: &Self, read: Option<u64>) {
+        for (path, version) in &versions.0 {
+            let Some(file) = self.0.get_mut(path) else {
+                continue;
+            };
+            if let Some(id) = read {
+                if file.last_read() != Some(id) {
+                    continue;
+                }
+                file.windows.clone_from(&version.windows);
+                if file.windows.is_empty() {
+                    file.windows.push(id);
+                }
+            } else {
+                let read = file.last_read();
+                match (version.source, read) {
+                    (Source::Skill(_), Some(id)) => file.source = Source::Skill(id),
+                    (Source::Skill(_), None) => {}
+                    (source, _) => file.source = source,
+                }
+                file.skill_read = read.filter(|_| !matches!(file.source, Source::Skill(_)));
+                file.windows.clear();
+            }
+            file.state.clone_from(&version.state);
+        }
+    }
+
+    pub(super) fn finish_tail(&mut self) {
+        self.0.retain(|_, file| file.state != Visibility::Removed);
+        if !self.fits() {
+            for (path, file) in std::mem::take(&mut self.0) {
+                self.admit(&path, file);
+            }
+        }
+    }
+
+    pub(super) fn check_windows(&mut self, visible: impl Fn(u64) -> bool) {
+        for file in self.0.values_mut() {
+            if file.windows.iter().any(|&id| !visible(id)) {
+                file.state = Visibility::Rotated;
+                file.windows.clear();
+            }
+        }
+    }
+
+    pub(super) fn rotated(&self, initial: &Self) -> Self {
+        let mut base = initial.clone();
+        for (path, file) in &self.0 {
+            if let Some(original) = initial.0.get(path) {
+                if let Some(id) = file.last_read() {
+                    base.admit_unpinned(path, original.clone().with_read(Some(id)), initial);
+                }
+            } else {
+                base.admit_unpinned(
+                    path,
+                    Instruction::new(file.source, Visibility::Rotated).with_read(file.last_read()),
+                    initial,
+                );
+            }
+        }
+        base
+    }
+}
+
 /// The first line of every segment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Header {
     pub at: String,
+    #[serde(default)]
+    pub initial_told: Told,
+    #[serde(default)]
+    pub initial_listener: ListenerState,
     pub v: u32,
     pub session: String,
     #[serde(default)]
@@ -329,6 +596,10 @@ pub struct Queued {
 pub struct UserRecord {
     pub at: String,
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Told::is_empty")]
+    pub told: Told,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener: Option<ListenerState>,
     pub turn: u64,
     pub origin: Origin,
     pub content: Vec<StoredPart>,
@@ -399,6 +670,8 @@ pub enum NeutralPart {
 pub struct ToolResultRecord {
     pub at: String,
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Told::is_empty")]
+    pub told: Told,
     pub turn: u64,
     pub call_id: String,
     pub name: String,
@@ -422,6 +695,8 @@ pub struct CompactionRecord {
     pub at: String,
     /// Also the compaction's rewrite id.
     pub id: u64,
+    #[serde(default, skip_serializing_if = "Told::is_empty")]
+    pub represented: Told,
     pub turn: u64,
     pub replaces: ItemRange,
     pub summary: String,

@@ -116,11 +116,38 @@ fn setup_with_tools(
     input: Option<&str>,
     tools: Vec<CallbackTool>,
 ) -> Setup {
-    let tmp = tempfile::tempdir().expect("temp dir");
+    setup_in(
+        tempfile::tempdir().expect("temp dir"),
+        provider,
+        model,
+        effort,
+        input,
+        tools,
+        None,
+    )
+}
+
+fn setup_in(
+    tmp: TempDir,
+    provider: NewProvider,
+    model: &str,
+    effort: Option<Effort>,
+    input: Option<&str>,
+    tools: Vec<CallbackTool>,
+    initial: Option<(String, ctx_agent::store::Told)>,
+) -> Setup {
+    let (context, initial_told) = initial.unwrap_or_else(|| {
+        (
+            "<environment>\n</environment>".into(),
+            ctx_agent::store::Told::default(),
+        )
+    });
     let state = StateDir::new(tmp.path().join("state"));
     let lock = SupervisorLock::acquire(state.clone(), SupervisorMode::Stdio).expect("state lock");
     let created = lock
         .create_session(NewSession {
+            initial_told,
+            initial_listener: ctx_agent::store::ListenerState::default(),
             parent: None,
             root: None,
             depth: 0,
@@ -136,7 +163,7 @@ fn setup_with_tools(
             subagents: true,
             tools,
             title: None,
-            context: "<environment>\n</environment>".into(),
+            context,
             input: input.map(|text| vec![InputPart::Text(text.into())]),
         })
         .expect("session is created");
@@ -232,6 +259,9 @@ fn init_frame(
     limits: Limits,
 ) -> Value {
     let init = Init {
+        config_dir: setup.tmp.path().join("config"),
+        config_path: None,
+        listener: None,
         proto: 1,
         session: setup.sid.clone(),
         provider,
@@ -435,13 +465,17 @@ impl Worker {
 
     /// The worker's threads named `provider`: its running attempts.
     fn attempt_threads(&self) -> usize {
+        self.named_threads("provider")
+    }
+
+    fn named_threads(&self, name: &str) -> usize {
         let tasks = format!("/proc/{}/task", self.child.id());
         fs::read_dir(tasks).map_or(0, |entries| {
             entries
                 .filter_map(Result::ok)
                 .filter(|task| {
                     fs::read_to_string(task.path().join("comm"))
-                        .is_ok_and(|comm| comm.trim() == "provider")
+                        .is_ok_and(|comm| comm.trim() == name)
                 })
                 .count()
         })
@@ -1200,6 +1234,8 @@ fn queue_text(setup: &Setup, text: &str) {
 
 fn user_item(turn: u64, q: Vec<u64>) -> Item {
     Item::User(UserRecord {
+        told: ctx_agent::store::Told::default(),
+        listener: None,
         for_step: None,
         continuation: None,
         at: String::new(),
@@ -2422,8 +2458,25 @@ fn notes(setup: &Setup) -> Vec<Value> {
     setup
         .records_of("user")
         .into_iter()
-        .filter(|r| r["origin"] == "note")
+        .filter(|r| r["origin"] == "note" && r.get("listener").is_none())
         .collect()
+}
+
+fn recovered_messages(setup: &Setup, body: &Value) -> Vec<Value> {
+    let mut sent = messages(body);
+    let before = sent.len();
+    for record in setup.records_of("user").iter().rev() {
+        if record["origin"] == "note"
+            && record["listener"]["active"].is_string()
+            && sent
+                .last()
+                .is_some_and(|m| message_text(m) == item_text(record))
+        {
+            assert_eq!(sent.pop().expect("listener update")["role"], "user");
+        }
+    }
+    assert!(sent.len() < before, "missing listener update");
+    sent
 }
 
 fn check_continuation_cap(reply: Reply, reason: &str, stop: &str, note: &str) {
@@ -2644,7 +2697,7 @@ fn check_recovered_note(reply: Reply, boundary: &str, note: Option<&str>, has_ca
     assert_eq!(requests.len(), 3);
     for request in &requests[1..] {
         let body = request.json();
-        let sent = messages(&body);
+        let sent = recovered_messages(&setup, &body);
         let last = sent.last().expect("resumed prompt");
         assert_eq!(last["role"], "user");
         if let Some(text) = note {
@@ -2742,8 +2795,8 @@ fn recovery_counts_a_step_note_even_when_its_continuation_regresses() {
     let requests = fake.requests();
     assert_eq!(requests.len(), 5, "only the interrupted request is retried");
     assert_eq!(
-        requests[3].json()["messages"],
-        requests[4].json()["messages"]
+        messages(&requests[3].json()),
+        recovered_messages(&setup, &requests[4].json())
     );
     assert_eq!(setup.last_state()["reason"], "empty_reply");
     assert_eq!(setup.last_state()["status"], "failed");
@@ -2790,7 +2843,7 @@ fn recovery_sends_a_repaired_result_before_a_surviving_note() {
     let requests = fake.requests();
     assert_eq!(requests.len(), 5);
     for request in &requests[3..] {
-        let sent = messages(&request.json());
+        let sent = recovered_messages(&setup, &request.json());
         let [call, result, note] = sent.last_chunk().expect("tool exchange and note");
         assert_eq!(call["role"], "assistant");
         assert_eq!(call["content"][0]["type"], "tool_use");
@@ -5387,6 +5440,7 @@ fn too_long() -> Reply {
 
 fn shell_result(turn: u64, call_id: &str, bytes: usize) -> Item {
     Item::ToolResult(ToolResultRecord {
+        told: ctx_agent::store::Told::default(),
         at: String::new(),
         id: 0,
         turn,
@@ -7738,4 +7792,635 @@ fn inflated_watermarks_cannot_strip_new_media_across_rotation() {
             .to_string();
         assert!(live.contains(PNG_BASE64) && !live.contains(OMITTED_IMAGE));
     }
+}
+
+fn instruction_setup() -> (Setup, FakeProvider) {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let config = tmp.path().join("config");
+    fs::create_dir(&config).expect("config");
+    fs::write(config.join("AGENTS.md"), "global A").expect("global");
+    fs::write(tmp.path().join("AGENTS.md"), "workspace A").expect("workspace");
+    let initial = ctx_agent::store::context_item(tmp.path(), &config, "2026-01-01", None);
+    let setup = setup_in(
+        tmp,
+        NewProvider::Profile("fake".into()),
+        "fake-model",
+        None,
+        None,
+        Vec::new(),
+        Some(initial),
+    );
+    let fake = FakeProvider::start([]);
+    fake.set_default(Some(text("done")));
+    (setup, fake)
+}
+
+fn instruction_turn(setup: &Setup, fake: &FakeProvider, input: &str) -> String {
+    queue_text(setup, input);
+    let (end, _) = run_turn(setup, &init_for(setup, fake));
+    assert_eq!(end["data"]["status"], "completed");
+    let turn = setup.last_state()["turn"].clone();
+    let notes: Vec<_> = setup
+        .records_of("user")
+        .into_iter()
+        .filter(|r| r["turn"] == turn && r["origin"] == "note")
+        .collect();
+    assert!(notes.len() <= 1);
+    let Some(note) = notes.first() else {
+        return String::new();
+    };
+    let delta = item_text(note);
+    assert!(delta.len() <= 32 << 10);
+    assert!(note["told"].to_string().len() <= 16 << 10);
+    let request = fake.requests().pop().expect("provider request").json();
+    assert!(
+        messages(&request)
+            .iter()
+            .any(|m| message_text(m).contains(&delta))
+    );
+    delta
+}
+
+fn rotate_instructions(setup: &Setup, fake: &FakeProvider, keep: u64) -> Vec<Value> {
+    let compaction = Compaction {
+        keep_recent_tokens: keep,
+        ..Compaction::default()
+    };
+    let init = init_compaction(setup, profile(&fake.base_url()), &compaction);
+    let before = setup.records();
+    let frames = compact_turn(setup, &init, None);
+    assert_eq!(data_of(&frames, "agent.compacted").len(), 1);
+    let after = setup.records();
+    assert_eq!(before[1], after[1]);
+    assert_eq!(before[0]["initial_told"], after[0]["initial_told"]);
+    assert!(after[2]["represented"].is_object());
+    assert!(after[2]["represented"].to_string().len() <= 16 << 10);
+    after
+        .into_iter()
+        .filter(|r| r["origin"] == "note")
+        .collect()
+}
+
+fn check_instruction_tail(deleted: bool) {
+    let (setup, fake) = instruction_setup();
+    let workspace = setup.tmp.path().join("AGENTS.md");
+    assert!(instruction_turn(&setup, &fake, &"old ".repeat(1500)).is_empty());
+    fs::write(&workspace, "workspace B").expect("edit");
+    let b = instruction_turn(&setup, &fake, "edit");
+    assert!(b.contains("workspace B"));
+    let gate = setup.tmp.path().join("summary");
+    let mut frames = anthropic_stream(&[Block::text(&["summary"])], "end_turn", TOKENS);
+    frames.insert(0, Frame::gate(&gate));
+    fake.push(Reply::sse(frames));
+    let notes = thread::scope(|scope| {
+        let rotation = scope.spawn(|| rotate_instructions(&setup, &fake, 500));
+        let requests = fake.wait_requests(3, WAIT);
+        if deleted {
+            fs::remove_file(&workspace).expect("delete");
+        } else {
+            fs::write(&workspace, "workspace A").expect("restore");
+        }
+        fs::write(&gate, "").expect("finish summary");
+        assert_eq!(requests.len(), 3);
+        assert!(is_summary(&requests[2].json()));
+        rotation.join().expect("compaction")
+    });
+    assert_eq!(notes.len(), 2);
+    assert_eq!(item_text(&notes[0]), b);
+    let correction = item_text(&notes[1]);
+    assert!(correction.contains(if deleted {
+        "<removed_instructions"
+    } else {
+        "workspace A"
+    }));
+    assert!(correction.contains(workspace.to_str().expect("path")));
+    assert!(notes[1]["id"].as_u64() > setup.records()[2]["id"].as_u64());
+    assert!(instruction_turn(&setup, &fake, "check").is_empty());
+}
+
+fn check_instruction_recovery() {
+    let (setup, fake) = instruction_setup();
+    let workspace = setup.tmp.path().join("AGENTS.md");
+    let global = setup.tmp.path().join("config/AGENTS.md");
+    let dir = setup.tmp.path().join("skill");
+    fs::create_dir(&dir).expect("skill directory");
+    let skill = dir.join("SKILL.md");
+    fake.push(tool_step(&[
+        (
+            "create",
+            "write",
+            r#"{"path":"skill/SKILL.md","content":"one\ntwo\n"}"#,
+        ),
+        ("partial", "read", r#"{"path":"skill/SKILL.md","limit":1}"#),
+    ]));
+    assert!(instruction_turn(&setup, &fake, "partial").is_empty());
+    let results = setup.records_of("tool_result");
+    assert_eq!(results[1]["ok"], true);
+    assert!(item_text(&results[1]).contains("[PARTIAL:"));
+    assert!(results[1].get("told").is_none());
+    fs::write(&skill, "three\nfour\n").expect("edit");
+    fake.push(tool_step(&[(
+        "full",
+        "read",
+        r#"{"path":"skill/SKILL.md"}"#,
+    )]));
+    assert!(instruction_turn(&setup, &fake, "full").is_empty());
+    assert!(setup.records_of("tool_result")[2]["told"].is_object());
+    fs::write(&skill, "changed skill").expect("change");
+    fs::write(&global, "global B").expect("edit");
+    fs::write(&workspace, "workspace B").expect("edit");
+    let edits = instruction_turn(&setup, &fake, "edits");
+    assert!(edits.contains("origin=\"global\">\nglobal B"));
+    assert!(edits.contains("origin=\"workspace\">\nworkspace B"));
+    assert!(edits.contains("origin=\"workspace\">\nchanged skill"));
+    fs::write(&global, "é".repeat(20 << 10)).expect("oversized");
+    let big = instruction_turn(&setup, &fake, "oversized");
+    assert!(big.contains(&format!(
+        "\n[truncated: {} exceeds 32 KiB instruction budget]",
+        global.display()
+    )));
+    assert!(!big.contains('\u{fffd}'));
+    assert!(instruction_turn(&setup, &fake, "unchanged").is_empty());
+    let notes = rotate_instructions(&setup, &fake, 0);
+    assert_eq!(notes.len(), 1);
+    assert_eq!(item_text(&notes[0]), big);
+    let deferred = instruction_turn(&setup, &fake, "deferred");
+    assert!(deferred.contains("workspace B"));
+    assert!(deferred.contains("changed skill"));
+    fs::write(&global, "global A").expect("return to original");
+    assert!(instruction_turn(&setup, &fake, "restored global").contains("global A"));
+    fs::set_permissions(&skill, fs::Permissions::from_mode(0o000)).expect("deny read");
+    let denied = match fs::read(&skill) {
+        Ok(_) if nix::unistd::geteuid().is_root() => false,
+        Err(e) => {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+            true
+        }
+        Ok(_) => unreachable!("mode 000 still allows reads"),
+    };
+    let notes = rotate_instructions(&setup, &fake, 0);
+    assert_eq!(notes.len(), 1);
+    assert!(item_text(&notes[0]).contains("workspace B"));
+    assert_eq!(item_text(&notes[0]).contains("SKILL.md"), !denied);
+    assert!(instruction_turn(&setup, &fake, "unchanged permissions").is_empty());
+    fs::set_permissions(&skill, fs::Permissions::from_mode(0o600)).expect("restore access");
+    let restored = instruction_turn(&setup, &fake, "readable");
+    assert_eq!(restored.contains("changed skill"), denied);
+    assert!(!restored.contains("workspace B"));
+    fs::remove_file(&skill).expect("remove");
+    if denied {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).expect("search only");
+        assert_eq!(
+            fs::read_dir(&dir).expect_err("permission denied").kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(instruction_turn(&setup, &fake, "unknown").is_empty());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("restore");
+    }
+    let removed = instruction_turn(&setup, &fake, "delete");
+    assert!(removed.contains("<removed_instructions") && removed.contains("SKILL.md"));
+    assert!(instruction_turn(&setup, &fake, "removed").is_empty());
+}
+
+fn check_long_skill_paths() {
+    let (setup, fake) = instruction_setup();
+    let mut reads = Vec::new();
+    let mut paths = Vec::new();
+    for n in 0..20 {
+        let mut dir = setup.tmp.path().join(format!("skill-{n:02}"));
+        for _ in 0..5 {
+            dir.push("d".repeat(200));
+        }
+        fs::create_dir_all(&dir).expect("skill directory");
+        let path = dir.join("SKILL.md");
+        fs::write(&path, format!("skill {n}")).expect("skill");
+        reads.push((format!("read-{n}"), json!({"path":path}).to_string()));
+        paths.push(path);
+    }
+    let calls: Vec<_> = reads
+        .iter()
+        .map(|(id, args)| (id.as_str(), "read", args.as_str()))
+        .collect();
+    fake.push(tool_step(&calls));
+    assert!(instruction_turn(&setup, &fake, "read").is_empty());
+    let results = setup.records_of("tool_result");
+    assert_eq!(results.len(), 20);
+    assert!(
+        results
+            .iter()
+            .all(|r| r["ok"] == true && r["told"].is_object())
+    );
+    fs::write(&paths[0], "evicted version").expect("oldest");
+    fs::write(&paths[19], "recent version").expect("newest");
+    let delta = instruction_turn(&setup, &fake, "recent");
+    assert!(!delta.contains("evicted version"));
+    assert!(delta.contains("recent version"));
+    rotate_instructions(&setup, &fake, 0);
+    let compaction = &setup.records_of("compaction")[0];
+    let tracked = compaction["represented"].as_object().expect("tracked");
+    assert!(tracked.len() < paths.len());
+    assert!(!tracked.contains_key(paths[0].to_str().expect("path")));
+    assert!(tracked.contains_key(paths[19].to_str().expect("path")));
+}
+
+#[test]
+fn live_instruction_updates_budget_and_degraded_io() {
+    check_instruction_tail(false);
+    check_instruction_tail(true);
+    check_instruction_recovery();
+    check_long_skill_paths();
+}
+
+#[test]
+fn compaction_budgets_the_restored_instructions_and_listener_before_client_text() {
+    use ctx_agent::provider::{Estimate, item_estimate};
+
+    let (setup, fake) = instruction_setup();
+    let task = "task ".repeat(6000);
+    let policy = "current policy ".repeat(800);
+    fs::write(setup.tmp.path().join("AGENTS.md"), &policy).expect("edit");
+    let mut init = init_for(&setup, &fake);
+    init["data"]["listener"] = "127.0.0.1:9001".into();
+    queue_text(&setup, &task);
+    assert_eq!(run_turn(&setup, &init).0["data"]["status"], "completed");
+    append_parts(&setup, vec![InputPart::Text("tail".into())]);
+    fake.push(text(&"s".repeat(60_000)));
+    let mut compact = init_compaction(
+        &setup,
+        windowed(&fake.base_url(), 32_768, 8192, true),
+        &keep_nothing(),
+    );
+    compact["data"]["listener"] = init["data"]["listener"].clone();
+    let frames = compact_turn(&setup, &compact, None);
+    let record = &setup.records_of("compaction")[0];
+    let kept = record["retained_client_messages"][0]["text"]
+        .as_str()
+        .expect("kept");
+    assert!(task.starts_with(kept) && !kept.is_empty());
+    assert!(kept.len() < usize::try_from(CEILING_32K / 2).expect("small ceiling"));
+    let users = setup.records_of("user");
+    assert_eq!(users.len(), 4);
+    assert_eq!(users[2]["listener"]["active"], init["data"]["listener"]);
+    assert!(item_text(&users[3]).contains(&policy));
+    let mut total = Estimate::default();
+    let stored = serde_json::from_value(record.clone()).expect("compaction");
+    total.add(item_estimate(
+        &setup.dir(),
+        &Item::Compaction(stored),
+        false,
+    ));
+    for user in &users {
+        total.json(user);
+    }
+    queue_text(&setup, "continue");
+    assert_eq!(run_turn(&setup, &init).0["data"]["status"], "completed");
+    let request = fake.requests().pop().expect("next request").json();
+    total.json(&request["system"][0]["text"]);
+    total.json(&request["tools"]);
+    assert_eq!(record["tokens_after"], total.tokens());
+    assert_eq!(
+        data_of(&frames, "agent.compacted")[0]["tokens_after"],
+        total.tokens()
+    );
+    assert!((CEILING_32K - 2..=CEILING_32K).contains(&total.tokens()));
+    let sent = messages(&request);
+    assert!(message_text(&sent[1]).contains(kept));
+    assert_eq!(message_text(&sent[3]), item_text(&users[2]));
+    assert_eq!(message_text(&sent[4]), item_text(&users[3]));
+    assert_eq!(sent.len(), 6);
+}
+
+#[test]
+fn an_evicted_skill_can_be_read_again_in_windows() {
+    let (setup, fake) = instruction_setup();
+    let mut reads = Vec::new();
+    for n in 0..33 {
+        let dir = setup.tmp.path().join(n.to_string());
+        fs::create_dir(&dir).expect("dir");
+        let path = dir.join("SKILL.md");
+        fs::write(&path, "one\ntwo\n").expect("skill");
+        reads.push((format!("read-{n}"), json!({"path":path}).to_string()));
+    }
+    let calls: Vec<_> = reads
+        .iter()
+        .map(|(id, args)| (id.as_str(), "read", args.as_str()))
+        .collect();
+    fake.push(tool_step(&calls));
+    fake.push(tool_step(&[
+        ("first", "read", r#"{"path":"0/SKILL.md","limit":1}"#),
+        ("second", "read", r#"{"path":"0/SKILL.md","offset":2}"#),
+    ]));
+    assert!(instruction_turn(&setup, &fake, "read").is_empty());
+    let results = setup.records_of("tool_result");
+    assert_eq!(results.len(), 35);
+    assert!(results[33].get("told").is_none());
+    let path = setup.tmp.path().join("0/SKILL.md");
+    assert_eq!(
+        results[34]["told"][path.to_str().expect("path")]["windows"],
+        json!([results[33]["id"], results[34]["id"]])
+    );
+    fs::write(&path, "read again").expect("edit");
+    fs::write(setup.tmp.path().join("1/SKILL.md"), "evicted").expect("edit");
+    let delta = instruction_turn(&setup, &fake, "check");
+    assert!(delta.contains("read again"));
+    assert!(!delta.contains("evicted"));
+}
+
+#[test]
+fn a_stalled_instruction_read_uses_bounded_readers_and_recovers() {
+    let (setup, fake) = instruction_setup();
+    fs::write(setup.tmp.path().join("config/AGENTS.md"), "pending edit").expect("edit");
+    queue_text(&setup, "start");
+    let (mut worker, listener) = gated_worker(&setup, &fake, "CTX_AGENT_TEST_INSTRUCTION_READ");
+    let mut gate = wait_for_gate(&listener);
+    worker.until_within(
+        Duration::from_secs(2),
+        "turn end",
+        is_event("turn.finished"),
+    );
+    let send = |worker: &mut Worker, id: &str| {
+        run_send(worker, id, json!({"session":setup.sid, "text":id}));
+    };
+    for id in ["again", "retry"] {
+        send(&mut worker, id);
+        assert_eq!(worker.named_threads("instructions"), 2);
+    }
+    assert!(
+        !setup
+            .records_of("user")
+            .iter()
+            .any(|r| r["origin"] == "note")
+    );
+    gate.write_all(b"1").expect("release reader");
+    assert_eq!(gate.read(&mut [0]).expect("gate closed"), 0);
+    drop(listener);
+    send(&mut worker, "restored");
+    let request = fake.requests().pop().expect("request").json();
+    assert!(
+        messages(&request)
+            .iter()
+            .any(|m| message_text(m).contains("pending edit"))
+    );
+    send(&mut worker, "unchanged");
+    assert_eq!(
+        setup
+            .records_of("user")
+            .iter()
+            .filter(|r| r["origin"] == "note")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn manual_compaction_reports_a_deleted_late_instruction_after_rotation() {
+    let setup = setup(None);
+    let fake = FakeProvider::start([]);
+    fake.set_default(Some(text("done")));
+    let file = setup.tmp.path().join("AGENTS.md");
+    fs::write(&file, "late policy").expect("policy");
+    assert!(instruction_turn(&setup, &fake, "start").contains("late policy"));
+    fs::remove_file(&file).expect("delete");
+    let frames = compact_turn(
+        &setup,
+        &init_compaction(&setup, profile(&fake.base_url()), &keep_nothing()),
+        None,
+    );
+    let added = data_of(&frames, "item.added");
+    assert_eq!(added.len(), 2);
+    assert!(added[0]["item"]["summary"].is_string());
+    let notes = setup.records_of("user");
+    let last = notes.last().expect("removal");
+    assert!(item_text(last).contains("<removed_instructions"));
+    assert!(last["id"].as_u64() > setup.records_of("compaction")[0]["id"].as_u64());
+    assert!(instruction_turn(&setup, &fake, "check").is_empty());
+}
+
+fn check_skill_replay(count: usize, depth: usize, offline: bool) {
+    let (setup, fake) = instruction_setup();
+    let mut files = Vec::new();
+    for n in 1..=count + 1 {
+        let mut dir = setup.tmp.path().join(format!("skill-{n:02}"));
+        if offline && n >= count {
+            // Backslashes count twice in the encoded tracking map.
+            for _ in 0..19 {
+                dir.push("\\".repeat(200));
+            }
+        } else {
+            for _ in 0..depth {
+                dir.push("d".repeat(200));
+            }
+        }
+        fs::create_dir_all(&dir).expect("directory");
+        let path = dir.join("SKILL.md");
+        fs::write(&path, format!("policy {n:02}")).expect("skill");
+        let link = setup.tmp.path().join(format!("link-{n}"));
+        std::os::unix::fs::symlink(dir, &link).expect("short path");
+        files.push((
+            format!("read-{n}"),
+            json!({"path":link.join("SKILL.md")}).to_string(),
+            path,
+        ));
+    }
+    let calls: Vec<_> = files
+        .iter()
+        .map(|(id, args, _)| (id.as_str(), "read", args.as_str()))
+        .collect();
+    fake.push(tool_step(&calls[..count - 1]));
+    assert!(instruction_turn(&setup, &fake, "first reads").is_empty());
+    instruction_turn(&setup, &fake, &"earlier ".repeat(8_000));
+    fake.push(tool_step(&calls[count - 1..count]));
+    assert!(instruction_turn(&setup, &fake, "last read").is_empty());
+    fs::remove_file(&files[count - 1].2).expect("remove");
+    fake.push(tool_step(&calls[count..]));
+    assert!(instruction_turn(&setup, &fake, "replacement").contains("<removed_instructions"));
+
+    let first = &files[0].2;
+    let dir = first.parent().expect("skill directory");
+    let hidden = setup.tmp.path().join("offline");
+    if offline {
+        fs::rename(dir, &hidden).expect("disconnect");
+    }
+    let notes = rotate_instructions(&setup, &fake, 12_000);
+    let results = setup.records_of("tool_result");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["call_id"], files[count - 1].0);
+    assert_eq!(results[1]["call_id"], files[count].0);
+    assert!(item_text(&notes[0]).contains("<removed_instructions"));
+    let tracked = &setup.records_of("compaction")[0]["represented"];
+    assert!(tracked[first.to_str().expect("path")].is_object());
+    assert!(tracked[files[count - 1].2.to_str().expect("path")].is_null());
+    assert_eq!(
+        notes
+            .iter()
+            .skip(1)
+            .any(|note| item_text(note).contains("policy 01")),
+        !offline
+    );
+    assert!(instruction_turn(&setup, &fake, "reopen").is_empty());
+    if offline {
+        fs::rename(hidden, dir).expect("restore");
+    }
+    fs::write(first, "edited first skill").expect("edit");
+    assert!(instruction_turn(&setup, &fake, "check").contains("edited first skill"));
+}
+
+#[test]
+fn a_removed_tail_read_cannot_evict_a_skill_at_the_count_limit() {
+    check_skill_replay(32, 0, false);
+}
+
+#[test]
+fn a_removed_tail_read_cannot_evict_a_skill_at_the_byte_limit() {
+    check_skill_replay(4, 17, false);
+    check_skill_replay(32, 0, true);
+}
+
+#[test]
+fn a_complete_skill_read_survives_workspace_alias_removal_and_reopen() {
+    let (setup, fake) = instruction_setup();
+    let alias = setup.tmp.path().join("AGENTS.md");
+    let skill = setup.tmp.path().join("SKILL.md");
+    fs::write(&skill, "shared policy").expect("skill");
+    fs::remove_file(&alias).expect("remove");
+    std::os::unix::fs::symlink(&skill, &alias).expect("alias");
+    fake.push(tool_step(&[("read", "read", r#"{"path":"SKILL.md"}"#)]));
+    assert!(instruction_turn(&setup, &fake, "read").contains("shared policy"));
+    fs::remove_file(&alias).expect("unlink");
+    let delta = instruction_turn(&setup, &fake, "unlink");
+    assert!(!delta.contains("<removed_instructions"));
+    fs::write(&skill, "edited policy").expect("edit");
+    let delta = instruction_turn(&setup, &fake, "reopen");
+    assert!(delta.contains("origin=\"workspace\">\nedited policy"));
+    assert!(instruction_turn(&setup, &fake, "unchanged").is_empty());
+}
+
+#[test]
+fn a_stalled_skill_does_not_block_healthy_instruction_updates() {
+    let setup = setup(None);
+    let fake = FakeProvider::start([tool_step(&[("read", "read", r#"{"path":"SKILL.md"}"#)])]);
+    fake.set_default(Some(text("done")));
+    let skill = setup.tmp.path().join("SKILL.md");
+    fs::write(&skill, "first").expect("skill");
+    assert!(instruction_turn(&setup, &fake, "read").is_empty());
+    fs::write(&skill, "skill edit").expect("edit");
+    queue_text(&setup, "start");
+    let (mut worker, listener) = gated_worker(&setup, &fake, "CTX_AGENT_TEST_INSTRUCTION_READ");
+    let mut gate = wait_for_gate(&listener);
+    worker.until_within(
+        Duration::from_secs(2),
+        "turn end",
+        is_event("turn.finished"),
+    );
+    let config = setup.tmp.path().join("config");
+    fs::create_dir(&config).expect("config");
+    for id in ["second", "third"] {
+        let global = format!("global {id}");
+        let local = format!("workspace {id}");
+        fs::write(config.join("AGENTS.md"), &global).expect("global");
+        fs::write(setup.tmp.path().join("AGENTS.md"), &local).expect("workspace");
+        run_send(&mut worker, id, json!({"session":setup.sid, "text":id}));
+        let body = fake.requests().pop().expect("request").json();
+        assert!(
+            messages(&body)
+                .iter()
+                .any(|m| message_text(m).contains(&global))
+        );
+        assert!(
+            messages(&body)
+                .iter()
+                .any(|m| message_text(m).contains(&local))
+        );
+        assert!(!body.to_string().contains("skill edit"));
+        assert!(worker.named_threads("instructions") <= 2);
+    }
+    gate.write_all(b"1").expect("release");
+    assert_eq!(gate.read(&mut [0]).expect("gate closed"), 0);
+    run_send(
+        &mut worker,
+        "retry",
+        json!({"session":setup.sid, "text":"retry"}),
+    );
+    assert!(
+        fake.requests()
+            .pop()
+            .expect("request")
+            .json()
+            .to_string()
+            .contains("skill edit")
+    );
+}
+
+#[test]
+fn clearing_old_output_preserves_every_active_skill_window() {
+    let setup = setup(Some("go"));
+    finished_turn(&setup, 1, &[30_000, 2_000]);
+    fs::write(
+        setup.tmp.path().join("SKILL.md"),
+        "first line\nsecond line\n",
+    )
+    .expect("skill");
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("first", "read", r#"{"path":"SKILL.md","limit":1}"#),
+            ("second", "read", r#"{"path":"SKILL.md","offset":2}"#),
+        ]),
+        shell_step("new", "echo fresh", 21_000),
+        answer("ok", 100),
+    ]);
+    let compaction = Compaction {
+        keep_tool_results: 0,
+        ..Compaction::default()
+    };
+    let provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    let (end, _) = run_turn(&setup, &init_compaction(&setup, provider, &compaction));
+    assert_eq!(end["data"]["status"], "completed");
+    assert_eq!(setup.records_of("clear")[0]["items"], json!([4, 6]));
+    let request = fake.requests().pop().expect("request").json();
+    assert_eq!(sent_result(&request, "t1c1"), CLEARED);
+    assert!(sent_result(&request, "first").contains("first line"));
+    assert!(sent_result(&request, "second").contains("second line"));
+}
+
+#[test]
+fn an_instruction_reader_retries_after_a_thread_limit_is_lifted() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let (setup, fake) = instruction_setup();
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.idle(1);
+    fs::write(setup.tmp.path().join("AGENTS.md"), "waiting policy").expect("edit");
+    let pid = worker.child.id().to_string();
+    let limit = |arg: &str| {
+        let output = Command::new("prlimit")
+            .args(["--pid", &pid, arg, "--output", "SOFT", "--noheadings"])
+            .output()
+            .expect("prlimit");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).expect("limit")
+    };
+    let original = limit("--nproc");
+    limit("--nproc=1:");
+    worker.request(
+        "limited",
+        "session.send",
+        &json!({"session":setup.sid, "text":"first", "grant":true}),
+    );
+    let (end, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "failed");
+    assert_eq!(worker.named_threads("instructions"), 0);
+    limit(&format!("--nproc={}:", original.trim()));
+    run_send(
+        &mut worker,
+        "retry",
+        json!({"session":setup.sid, "text":"second"}),
+    );
+    let request = fake.requests().pop().expect("request").json();
+    assert!(
+        messages(&request)
+            .iter()
+            .any(|m| message_text(m).contains("waiting policy"))
+    );
 }

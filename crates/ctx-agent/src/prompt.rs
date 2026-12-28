@@ -4,7 +4,8 @@
 mod context;
 mod summary;
 
-pub(crate) use context::context_item;
+pub use context::context_item;
+pub(crate) use context::{HASH_BYTES, fingerprint, instruction_delta, listener_hint};
 pub(crate) use summary::{TOO_LARGE, summary_prompt};
 
 use crate::store::{StoredSystem, StoredSystemMode};

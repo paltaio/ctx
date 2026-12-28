@@ -211,7 +211,14 @@ impl Worker {
             return Ok(());
         };
         self.resolved.insert(call.call_id.clone());
-        self.finish_parts(&call, ok, parts, None, counted)
+        self.finish_parts(
+            &call,
+            ok,
+            parts,
+            None,
+            counted,
+            crate::store::Told::default(),
+        )
     }
 
     /// A callback call has its result and the turn goes on: it asks for a

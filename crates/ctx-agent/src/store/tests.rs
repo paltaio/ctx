@@ -52,6 +52,8 @@ fn serve() -> (Scratch, SupervisorLock) {
 
 fn new_session(input: Option<&str>) -> NewSession {
     NewSession {
+        initial_told: Told::default(),
+        initial_listener: ListenerState::default(),
         parent: None,
         root: None,
         depth: 0,
@@ -155,6 +157,8 @@ fn inline(base_url: &str, key: &str) -> NewProvider {
 
 fn user(turn: u64, text: &str, q: Vec<u64>) -> Item {
     Item::User(UserRecord {
+        told: Told::default(),
+        listener: None,
         for_step: None,
         continuation: None,
         at: String::new(),
@@ -200,6 +204,7 @@ fn assistant(turn: u64, calls: &[&str]) -> Item {
 
 fn tool_result(turn: u64, call_id: &str) -> Item {
     Item::ToolResult(ToolResultRecord {
+        told: Told::default(),
         at: String::new(),
         id: 0,
         turn,
@@ -1038,6 +1043,8 @@ fn rewrite_carries_delivered_and_preview() {
         .expect("wake-up item");
     worker
         .append_item(Item::User(UserRecord {
+            told: Told::default(),
+            listener: None,
             for_step: None,
             continuation: None,
             at: String::new(),
@@ -1670,6 +1677,7 @@ fn spilled_result(worker: &mut WorkerSession, dir: &Path, spill: &str, bytes: us
     fs::write(dir.join(spill), vec![b'o'; bytes]).expect("spill file");
     worker
         .append_item(Item::ToolResult(ToolResultRecord {
+            told: Told::default(),
             spill: Some(spill.into()),
             ..match tool_result(1, "c1") {
                 Item::ToolResult(r) => r,
@@ -3554,4 +3562,229 @@ fn inflated_watermark_headers_are_bounded_by_the_rotation_id() {
     assert_eq!(loaded.stripped_through, 0);
     assert_eq!(worker.summary().header().stripped_through, 0);
     assert_eq!(worker.summary().last_item(), 5);
+}
+
+#[test]
+fn instruction_tracking_limits_count_encoded_bytes_and_recent_reads() {
+    let entry = |source| {
+        Instruction::new(
+            source,
+            Visibility::Present(crate::prompt::fingerprint(b"read", 4)),
+        )
+    };
+    let mut tracked = Told::default();
+    let skill = |n| PathBuf::from(format!("skills/{n}/SKILL.md"));
+    for n in 0..32 {
+        tracked.admit(&skill(n), entry(Source::Skill(n)));
+    }
+    tracked.admit(&skill(0), entry(Source::Skill(32)));
+    tracked.admit(&skill(32), entry(Source::Skill(33)));
+    assert_eq!(tracked.0.len(), 32);
+    assert!(tracked.0.contains_key(&skill(0)));
+    assert!(!tracked.0.contains_key(&skill(1)));
+    let global = Path::new("config/AGENTS.md");
+    tracked.admit(global, entry(Source::Global));
+    let mut cwd = PathBuf::new();
+    for depth in 1..=16 {
+        cwd.push("\"".repeat(180));
+        tracked.admit(&cwd.join("AGENTS.md"), entry(Source::Workspace(depth)));
+        assert!(serde_json::to_vec(&tracked).expect("snapshot").len() <= 16 << 10);
+    }
+    assert!(tracked.0.contains_key(global));
+    assert!(tracked.0.contains_key(&cwd.join("AGENTS.md")));
+    assert!(tracked.0.values().all(|f| f.source > Source::Workspace(1)));
+    let before = tracked.clone();
+    tracked.admit(Path::new(&"a".repeat(16 << 10)), entry(Source::Global));
+    assert_eq!(tracked, before);
+    let mut extra = Told::default();
+    extra.admit(Path::new(&"b".repeat(14 << 10)), entry(Source::Global));
+    assert_eq!(extra.rotated(&tracked), tracked);
+    tracked.0.insert(
+        PathBuf::from("a".repeat(16 << 10)),
+        entry(Source::Workspace(0)),
+    );
+    assert!(serde_json::to_vec(&tracked).is_err());
+    let oversized = serde_json::to_vec(&tracked.0).expect("raw map");
+    assert!(serde_json::from_slice::<Told>(&oversized).is_err());
+}
+
+#[test]
+fn rotation_replays_surviving_edits_and_preserves_the_listener_across_reopen() {
+    let (tmp, sup) = serve();
+    let path = tmp.path().join("AGENTS.md");
+    fs::write(&path, "first").expect("file");
+    let mut new = new_session(None);
+    new.cwd = tmp.path().to_owned();
+    let config = tmp.path().join("config");
+    let addr = "127.0.0.1:9001".parse().expect("address");
+    (new.context, new.initial_told) = context_item(&new.cwd, &config, "2026-01-01", Some(addr));
+    new.initial_listener = ListenerState::Active(addr);
+    let initial = new.initial_told.clone();
+    let sid = create_with(&sup, new);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("session");
+    let context = worker.context_item().clone();
+    worker.append_item(user(1, "task", vec![])).expect("input");
+    for text in ["second", "third"] {
+        fs::write(&path, text).expect("update");
+        let (delta, told) =
+            crate::prompt::instruction_delta(tmp.path(), &config, &worker.represented);
+        let Item::User(mut note) = user(1, &delta, vec![]) else {
+            unreachable!()
+        };
+        note.origin = Origin::Note;
+        note.told = told;
+        note.listener = Some(ListenerState::Disabled);
+        worker.append_item(Item::User(note)).expect("note");
+    }
+    let latest = worker.represented.clone();
+    let tail = vec![tail_of(&sup, &sid, 3), tail_of(&sup, &sid, 4)];
+    worker.rewrite(compaction(1, 2, 2), tail).expect("rotate");
+    assert_eq!(worker.represented, latest);
+    assert_ne!(worker.represented, initial);
+    drop(worker);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("reload");
+    assert_eq!(worker.represented, latest);
+    assert_eq!(worker.listener, ListenerState::Disabled);
+    worker
+        .rewrite(compaction(1, 3, 5), vec![])
+        .expect("rotate again");
+    assert_eq!(worker.listener, ListenerState::Active(addr));
+    drop(worker);
+    let (worker, _) = WorkerSession::open(sup.state(), &sid).expect("reload");
+    assert_eq!(worker.represented, initial);
+    assert_eq!(worker.summary().header().initial_told, initial);
+    assert_eq!(worker.context_item(), &context);
+    assert_eq!(worker.listener, ListenerState::Active(addr));
+}
+
+#[test]
+fn a_skill_needs_every_window_after_clear_rotation_and_reopen() {
+    let (tmp, sup) = serve();
+    let skill = tmp.path().join("SKILL.md");
+    let config = tmp.path().join("config");
+    for cleared in [Some(3), Some(5), None] {
+        fs::write(&skill, "one\ntwo").expect("skill");
+        let sid = create(&sup, None);
+        let open = || WorkerSession::open(sup.state(), &sid).expect("open").0;
+        let mut worker = open();
+        worker.append_item(assistant(1, &["a"])).expect("call");
+        worker
+            .append_item(tool_result(1, "a"))
+            .expect("first window");
+        worker.append_item(assistant(1, &["b"])).expect("call");
+        let Item::ToolResult(mut result) = tool_result(1, "b") else {
+            unreachable!()
+        };
+        result.told.admit(
+            &skill,
+            Instruction {
+                skill_read: None,
+                source: Source::Skill(5),
+                state: Visibility::Present(crate::prompt::fingerprint(b"one\ntwo", 7)),
+                windows: vec![3, 5],
+            },
+        );
+        worker
+            .append_item(Item::ToolResult(result))
+            .expect("last window");
+        let delta = |session: &WorkerSession| {
+            crate::prompt::instruction_delta(tmp.path(), &config, &session.represented)
+        };
+        assert!(delta(&worker).0.is_empty());
+        let mut tail = vec![tail_of(&sup, &sid, 4), tail_of(&sup, &sid, 5)];
+        if let Some(id) = cleared {
+            let clear = worker.append_clear(id, vec![id]).expect("clear");
+            assert!(delta(&worker).0.contains("one\ntwo"));
+            drop(worker);
+            worker = open();
+            assert!(delta(&worker).0.contains("one\ntwo"));
+            if id == 5 {
+                tail.push(TailRecord::Clear(clear));
+            }
+        }
+        worker.rewrite(compaction(1, 2, 3), tail).expect("rotate");
+        assert!(delta(&worker).0.contains("one\ntwo"));
+        drop(worker);
+        let mut worker = open();
+        assert!(delta(&worker).0.contains("one\ntwo"));
+        fs::remove_file(&skill).expect("delete");
+        let (text, changes) = delta(&worker);
+        assert!(text.contains("<removed_instructions"));
+        let Item::User(mut note) = user(2, &text, vec![]) else {
+            unreachable!()
+        };
+        note.origin = Origin::Note;
+        note.told = changes;
+        worker.append_item(Item::User(note)).expect("removal");
+        assert!(worker.represented.0.is_empty());
+        drop(worker);
+        assert!(open().represented.0.is_empty());
+    }
+}
+
+#[test]
+fn a_skill_alias_preserves_its_origin_until_a_tail_removal() {
+    let (tmp, sup) = serve();
+    let path = tmp.path().join("SKILL.md");
+    for source in [Source::Global, Source::Workspace(1)] {
+        let mut new = new_session(None);
+        let state = Visibility::Present(crate::prompt::fingerprint(b"one", 3));
+        new.initial_told
+            .admit(&path, Instruction::new(source, state.clone()));
+        let mut expected = new.initial_told.clone();
+        let alias = expected.0.get_mut(&path).expect("alias");
+        alias.skill_read = Some(2);
+        alias.windows.push(2);
+        let sid = create_with(&sup, new);
+        let mut worker = WorkerSession::open(sup.state(), &sid).expect("open").0;
+        let Item::ToolResult(mut result) = tool_result(1, "read") else {
+            unreachable!()
+        };
+        result
+            .told
+            .admit(&path, Instruction::new(Source::Skill(2), state));
+        worker.append_item(Item::ToolResult(result)).expect("read");
+        assert_eq!(worker.represented, expected);
+        drop(worker);
+        let mut worker = WorkerSession::open(sup.state(), &sid).expect("reload").0;
+        assert_eq!(worker.represented, expected);
+
+        let Item::User(mut note) = user(1, "removed", vec![]) else {
+            unreachable!()
+        };
+        note.origin = Origin::Note;
+        note.told.admit(
+            &path,
+            Instruction::new(Source::Skill(2), Visibility::Removed),
+        );
+        worker.append_item(Item::User(note)).expect("remove");
+        assert!(worker.represented.0.is_empty());
+        worker
+            .rewrite(compaction(1, 2, 2), vec![tail_of(&sup, &sid, 3)])
+            .expect("rotate");
+        assert!(worker.represented.0.is_empty());
+        drop(worker);
+        let worker = WorkerSession::open(sup.state(), &sid).expect("reload").0;
+        assert!(worker.represented.0.is_empty());
+    }
+}
+
+#[test]
+fn a_rejected_instruction_cannot_displace_a_smaller_skill() {
+    let mut told = Told::default();
+    told.admit(
+        Path::new(&"g".repeat(14 << 10)),
+        Instruction::new(Source::Global, Visibility::Rotated),
+    );
+    told.admit(
+        Path::new("first/SKILL.md"),
+        Instruction::new(Source::Skill(1), Visibility::Rotated),
+    );
+    let before = told.clone();
+    told.admit(
+        Path::new(&"s".repeat(3 << 10)),
+        Instruction::new(Source::Skill(2), Visibility::Rotated),
+    );
+    assert_eq!(told.0.len(), before.0.len());
+    assert_eq!(told, before);
 }

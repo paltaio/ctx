@@ -20,7 +20,8 @@ use super::turn::End;
 use crate::prompt::{TOO_LARGE, summary_prompt};
 use crate::protocol::{
     AgentCompacted, CompactionTrigger, Elision, Event, ItemRange, Log, LogLevel, RateLimitAction,
-    Reason, ResFrame, RetryReason, SessionState, TurnCause, TurnStarted, UsageReport,
+    Reason, ResFrame, RetainedClientMessage, RetryReason, SessionState, TurnCause, TurnStarted,
+    UsageReport,
 };
 use crate::provider::{
     Estimate, Failure, FailureKind, Messages, Projection, RequestInput, StepId, StepOutput,
@@ -309,7 +310,15 @@ impl Worker {
     ) -> Result<bool, StoreError> {
         let keep = self.keep_tool_results();
         let all = self.conversation.entries().len();
-        let cleared = clearable(&self.conversation, 0..all, keep);
+        let windows: HashSet<_> = self
+            .session
+            .represented
+            .0
+            .values()
+            .flat_map(|file| file.windows.iter().copied())
+            .collect();
+        let mut cleared = clearable(&self.conversation, 0..all, keep);
+        cleared.retain(|&index| !windows.contains(&self.conversation.entries()[index].id));
         if cleared.is_empty() {
             return Ok(false);
         }
@@ -331,6 +340,7 @@ impl Worker {
         let first = ids.iter().copied().min().unwrap_or_default();
         let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         let clear = self.session.append_clear(first, ids)?;
+        self.ledger.retain_windows(|id| !clear.items.contains(&id));
         self.conversation.clear(clear);
         self.accounting.set(after);
         self.send_state();
@@ -581,6 +591,41 @@ impl Worker {
         self.send_summary()
     }
 
+    fn retention(
+        &self,
+        binding: &Resolved,
+        tail: usize,
+        replaces: ItemRange,
+        summary: &str,
+        notes: &[Item],
+    ) -> (Vec<RetainedClientMessage>, u64) {
+        let mut after = request_overhead(binding.provider.dialect, &self.system(), &self.tools);
+        after.add(self.conversation.estimate(0));
+        for index in tail..self.conversation.entries().len() {
+            after.add(self.conversation.estimate(index));
+        }
+        for note in notes {
+            after.add(Estimate::record(note, false));
+        }
+        let ceiling = self.ceiling(binding);
+        let mut rendered = Estimate::default();
+        rendered.bytes(compaction_text(replaces, summary, &[]).len() as u64);
+        let remaining = ceiling.saturating_sub(after.tokens().saturating_add(rendered.tokens()));
+        let budget = self
+            .config
+            .compaction
+            .keep_user_tokens
+            .min(ceiling / 4)
+            .min(remaining);
+        let retained_client_messages = self.conversation.retain_clients(
+            tail,
+            budget,
+            self.session.summary().first_client_id(),
+        );
+        after.bytes(compaction_text(replaces, summary, &retained_client_messages).len() as u64);
+        (retained_client_messages, after.tokens())
+    }
+
     /// Rotates the transcript to a segment holding the summary and the
     /// tail, whose lines are copied from the active segment, reports the
     /// compaction and goes on.
@@ -608,28 +653,6 @@ impl Worker {
             to: ids.max().unwrap_or_default(),
         };
         let clears = self.conversation.clears_from(summarize.tail);
-        let mut after = request_overhead(binding.provider.dialect, &self.system(), &self.tools);
-        after.add(self.conversation.estimate(0));
-        for index in summarize.tail..entries.len() {
-            after.add(self.conversation.estimate(index));
-        }
-        let ceiling = self.ceiling(&binding);
-        let mut rendered = Estimate::default();
-        rendered.bytes(compaction_text(replaces, &summary, &[]).len() as u64);
-        let remaining = ceiling.saturating_sub(after.tokens().saturating_add(rendered.tokens()));
-        let budget = self
-            .config
-            .compaction
-            .keep_user_tokens
-            .min(ceiling / 4)
-            .min(remaining);
-        let retained_client_messages = self.conversation.retain_clients(
-            summarize.tail,
-            budget,
-            self.session.summary().first_client_id(),
-        );
-        after.bytes(compaction_text(replaces, &summary, &retained_client_messages).len() as u64);
-        let tokens_after = after.tokens();
         let records: Vec<TailRecord> = entries[summarize.tail..]
             .iter()
             .map(|entry| TailRecord::Item {
@@ -638,7 +661,16 @@ impl Worker {
             })
             .chain(clears.iter().cloned().map(TailRecord::Clear))
             .collect();
-        let rewritten = self.session.rewrite(
+        let prepared = self.session.prepare_tail(records)?;
+        let notes = self.context_delta(
+            number,
+            &prepared.represented,
+            prepared.listener,
+            self.session.summary().next_item_id() + 1,
+        );
+        let (retained_client_messages, tokens_after) =
+            self.retention(&binding, summarize.tail, replaces, &summary, &notes);
+        let rewritten = self.session.rewrite_prepared(
             NewCompaction {
                 turn: number,
                 replaces,
@@ -654,8 +686,13 @@ impl Worker {
                 turn_continuations: self.session.summary().turn_continuations(),
                 turn_usage,
             },
-            records,
+            prepared,
         )?;
+        let kept: HashSet<_> = entries[summarize.tail..]
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
+        self.ledger.retain_windows(|id| kept.contains(&id));
         let item = rewritten.item.clone();
         self.conversation
             .rewritten(summarize.tail, rewritten, clears);
@@ -682,6 +719,7 @@ impl Worker {
         }));
         self.emit_item(Item::Compaction(item));
         self.report_context(context);
+        self.append_context(notes)?;
         self.after_compaction(summarize.after)
     }
 
@@ -738,6 +776,8 @@ mod tests {
 
     fn user(id: u64, text: &str) -> Record {
         Record::User(UserRecord {
+            told: crate::store::Told::default(),
+            listener: None,
             for_step: None,
             continuation: None,
             at: String::new(),
@@ -997,6 +1037,7 @@ mod tests {
     #[test]
     fn a_span_of_compaction_items_alone_is_empty() {
         let compaction = Record::Compaction(CompactionRecord {
+            represented: crate::store::Told::default(),
             at: String::new(),
             id: 9,
             turn: 1,

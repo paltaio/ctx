@@ -246,12 +246,15 @@ impl Hub {
         let attach = accepted.attach;
         let has_input = accepted.input.is_some();
         let now = store::now();
-        let context = prompt::context_item(
+        let (context, initial_told) = prompt::context_item(
             &accepted.cwd,
             self.config_dir(),
             now.get(..10).unwrap_or_default(),
+            self.listener,
         );
         let new = NewSession {
+            initial_told,
+            initial_listener: self.listener.into(),
             parent: parent.as_ref().map(|p| p.sid.clone()),
             root: parent.as_ref().map(|p| p.root.clone()),
             depth: parent.as_ref().map_or(0, |p| p.depth),

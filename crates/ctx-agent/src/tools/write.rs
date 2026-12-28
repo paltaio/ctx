@@ -62,7 +62,7 @@ mod tests {
             offset: 1,
             limit: 1,
         };
-        read::run(&args, dir, ledger).expect("read");
+        read::run(&args, dir, ledger, 1).expect("read");
     }
 
     #[test]
