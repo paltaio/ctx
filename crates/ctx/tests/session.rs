@@ -688,7 +688,7 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
 }
 
 #[tokio::test]
-async fn a_create_effort_binds_the_root_agent_and_survives_a_model_rebind() {
+async fn a_create_effort_binds_the_root_agent_until_its_model_changes() {
     let rig = rig(&[
         lines(&[final_line("one"), EXIT_OK.to_owned()]),
         lines(&[final_line("two"), EXIT_OK.to_owned()]),
@@ -725,12 +725,11 @@ async fn a_create_effort_binds_the_root_agent_and_survives_a_model_rebind() {
     assert_eq!(specs[0].effort.as_deref(), Some("high"));
     assert_eq!(specs[1].model, "fake-2");
     assert_eq!(
-        specs[1].effort.as_deref(),
-        Some("high"),
-        "an effort-less model rebind keeps the bound effort"
+        specs[1].effort, None,
+        "a model rebind without an effort drops the one of the old model"
     );
     let meta = rig.store.read_meta(&sid).unwrap();
-    assert_eq!(meta.agents["a1"].effort.as_deref(), Some("high"));
+    assert_eq!(meta.agents["a1"].effort, None);
 }
 
 #[tokio::test]

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use ctx::engine::Engine;
 use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::grok::GrokEngine;
+use ctx::engine::opencode::OpencodeEngine;
 use ctx::harness::HarnessConfig;
 use ctx::profiles::{self, ProfileEnv, ProfileKind};
 use ctx::session::{ManagerConfig, SessionError};
@@ -233,6 +234,34 @@ async fn an_antigravity_profile_base_url_derives_an_egress_admission() {
     assert!(policy.check_connect("gemini-proxy.example", 443).is_ok());
     assert!(policy.check_connect("gemini-proxy.example", 8443).is_err());
     assert!(policy.check_connect("other.example", 443).is_err());
+}
+
+/// The CLI takes the base URL from the config of its turn, so each turn
+/// gets the one of the layers that also open the egress for it.
+#[tokio::test]
+async fn an_opencode_base_url_opens_the_egress_and_reaches_the_turn() {
+    const KEY: &str = "OPENROUTER_BASE_URL";
+    let env = |url: &str| BTreeMap::from([(KEY.to_owned(), url.to_owned())]);
+    let profile = "https://profile-proxy.example/openrouter/v1";
+    let session = "https://session-proxy.example/v1";
+    for (own, url, host) in [
+        (None, profile, "profile-proxy.example"),
+        (Some(session), session, "session-proxy.example"),
+    ] {
+        let keys = OpencodeEngine::new().base_url_keys();
+        let engine = ScriptEngine::new(&[lines(&[EXIT_OK])]).with_base_url_keys(keys);
+        let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+        write_env_profile(&rig, "default", env(profile));
+        let mut spec = create_spec("do it");
+        spec.env = own.map(env).unwrap_or_default();
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        wait_state(&rig.store, &sid, SessionState::Completed).await;
+        let turn = &rig.engine.specs()[0];
+        assert_eq!(turn.base_url.as_deref(), Some(url));
+        let policy = rig.manager.egress_policy(&sid).await.unwrap();
+        assert!(policy.check_connect(host, 443).is_ok(), "{host}");
+        assert!(policy.check_connect("other.example", 443).is_err());
+    }
 }
 
 /// A rig whose fake engine authors codex session files, with one

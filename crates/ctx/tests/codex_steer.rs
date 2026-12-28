@@ -216,6 +216,7 @@ fn the_per_turn_advert_follows_the_drive() {
         carry: None,
         usage_baseline: None,
         native_ask: false,
+        base_url: None,
     };
     assert_eq!(engine.turn_steer(&unwatched), SteerAdvert::default());
     let watched = TurnSpec {

@@ -2202,30 +2202,104 @@ async fn an_interrupted_wait_keeps_undelivered_input_and_a_cancelled_turn_consum
 }
 
 #[tokio::test]
-async fn a_turn_cancelled_before_its_process_exists_consumes_its_input_and_marks_nothing() {
+async fn a_turn_cancelled_before_its_process_exists_keeps_its_input_and_marks_nothing() {
+    for next_daemon in [false, true] {
+        let world = World::new();
+        let engine = ScriptEngine::new(&[done("ready"), done("never"), done("worked")]);
+        let mut daemon = world.daemon(&[&engine]);
+        let sid = daemon.create(create_spec("set up")).await;
+        world.completed(&sid, 1).await;
+        let before = wait_root_row(&world.store, &sid, |row| row.anchors.len() == 1).await;
+        daemon.runner.park_next_spawn();
+        daemon.send(&sid, WORK).await;
+        daemon.spawns(2).await;
+        assert!(world.queue(&sid).is_empty());
+        daemon.manager.interrupt(&sid, None).await.unwrap();
+        wait_state(&world.store, &sid, SessionState::WaitingInput).await;
+        let after = world.store.read_meta(&sid).unwrap().agents["a1"].clone();
+        assert_eq!(after.engine_marks, before.engine_marks);
+        assert_eq!(after.anchors, before.anchors);
+        assert_eq!(world.queue(&sid), [WORK]);
+
+        let engine = ScriptEngine::new(&[done("worked")]);
+        if next_daemon {
+            daemon = world.next_daemon(daemon, &[&engine]);
+            daemon.manager.adopt_session(&sid).await.unwrap();
+            daemon.manager.session_state(&sid).await.unwrap();
+            assert!(daemon.prompts().is_empty(), "the input starts no turn");
+        } else {
+            assert_eq!(daemon.prompts(), ["set up", WORK]);
+        }
+        daemon.send(&sid, "new plan").await;
+        let events = world.completed(&sid, 2).await;
+        let prompts = daemon.prompts();
+        assert_eq!(prompts.last().unwrap(), "do the work\n\nnew plan");
+        assert!(world.queue(&sid).is_empty());
+        let given = events
+            .iter()
+            .filter(|e| matches!(e, Event::AgentInput(i) if i.text == WORK));
+        assert_eq!(given.count(), 1, "the input is recorded once");
+    }
+}
+
+/// The user asks for a stop as the sandbox of the first turn is made, then
+/// lets the session go on without a word, or with a message that cuts in.
+#[tokio::test]
+async fn a_first_input_interrupted_before_its_process_exists_is_still_sent() {
+    for restart in [false, true] {
+        let world = World::new();
+        let engine = ScriptEngine::new(&[done("never"), done("worked")]);
+        let daemon = world.daemon(&[&engine]);
+        daemon.runner.park_next_spawn();
+        let sid = daemon.create(create_spec(WORK)).await;
+        daemon.spawns(1).await;
+        let run = async |texts: Vec<String>, restart: bool| {
+            let run = daemon
+                .manager
+                .run(&sid, None, texts, None, None, None, true, restart);
+            run.await.unwrap()
+        };
+        let sent = if restart {
+            assert!(run(vec![GO_ON.to_owned()], true).await, "the turn was cut");
+            format!("{WORK}\n\n{GO_ON}")
+        } else {
+            daemon.manager.interrupt(&sid, None).await.unwrap();
+            wait_state(&world.store, &sid, SessionState::WaitingInput).await;
+            run(Vec::new(), false).await;
+            WORK.to_owned()
+        };
+        world.completed(&sid, 1).await;
+        assert_eq!(daemon.prompts(), [WORK, &sent], "restart: {restart}");
+    }
+}
+
+/// The conversation holds the input already, and a nudge is not the user's.
+#[tokio::test]
+async fn a_nudge_interrupted_before_its_process_exists_leaves_nothing_behind() {
     let world = World::new();
-    let engine = ScriptEngine::new(&[done("ready"), done("never"), done("worked")]);
+    let dies = lines(&[
+        &session_line("es-1"),
+        &text_line("at work"),
+        &gate_line("die"),
+        EXIT_FAILED,
+    ]);
+    let engine = ScriptEngine::new(&[dies, done("never"), done("worked")]);
     let daemon = world.daemon(&[&engine]);
-    let sid = daemon.create(create_spec("set up")).await;
-    world.completed(&sid, 1).await;
-    let before = wait_root_row(&world.store, &sid, |row| row.anchors.len() == 1).await;
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_text(&world.store, &sid, "at work").await;
     daemon.runner.park_next_spawn();
-    daemon.send(&sid, WORK).await;
+    daemon.runner.open_gate("die");
     daemon.spawns(2).await;
     daemon.manager.interrupt(&sid, None).await.unwrap();
     wait_state(&world.store, &sid, SessionState::WaitingInput).await;
-    let after = world.store.read_meta(&sid).unwrap().agents["a1"].clone();
-    assert_eq!(after.engine_marks, before.engine_marks);
-    assert_eq!(after.anchors, before.anchors);
-    assert!(after.queue.is_empty());
-
+    assert!(world.queue(&sid).is_empty());
     daemon.send(&sid, "new plan").await;
-    world.completed(&sid, 2).await;
-    assert_eq!(daemon.prompts(), ["set up", WORK, "new plan"]);
+    world.completed(&sid, 1).await;
+    assert_eq!(daemon.prompts(), [WORK, NUDGE, "new plan"]);
 }
 
 #[tokio::test]
-async fn input_interrupted_before_its_process_exists_is_carried_to_another_engine() {
+async fn input_interrupted_before_its_process_exists_goes_to_another_engine() {
     for restart in [false, true] {
         let world = World::new();
         let alpha = ScriptEngine::configured("alpha", &[], &[done("never")]);
@@ -2331,21 +2405,19 @@ async fn input_back_in_the_queue_reaches_another_engine_once() {
             daemon.send(&sid, WORK).await;
         }
         wait_state(&world.store, &sid, SessionState::Failed).await;
-        assert_eq!(world.queue(&sid), [WORK]);
+        let kept: &[&str] = if interrupted {
+            &["set up", WORK]
+        } else {
+            &[WORK]
+        };
+        assert_eq!(world.queue(&sid), kept);
 
         daemon.switch(&sid, "beta", &[GO_ON]).await;
         world.completed(&sid, 1).await;
         let specs = beta.specs();
         assert_eq!(specs.len(), 1);
-        let prompt = &specs[0].prompt;
-        let sent = format!("{WORK}\n\n{GO_ON}");
-        if interrupted {
-            assert_eq!(prompt.matches("set up").count(), 1, "{prompt}");
-            assert_eq!(prompt.matches(WORK).count(), 1, "{prompt}");
-            assert!(prompt.ends_with(&format!("\n\n{sent}")), "{prompt}");
-        } else {
-            assert_eq!(*prompt, sent, "alpha holds nothing to carry");
-        }
+        let sent = format!("{}\n\n{GO_ON}", kept.join("\n\n"));
+        assert_eq!(specs[0].prompt, sent, "alpha holds nothing to carry");
     }
 }
 

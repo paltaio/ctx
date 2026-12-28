@@ -97,6 +97,7 @@ pub(crate) fn spec(model: &str, engine_session: Option<&str>) -> TurnSpec {
         carry: None,
         usage_baseline: None,
         native_ask: false,
+        base_url: None,
     }
 }
 

@@ -11,7 +11,7 @@ use ctx::engine::{SteerAdvert, SteerClass};
 use ctx::harness::HarnessConfig;
 use ctx::session::{ManagerConfig, SessionError};
 use ctx::store::Store;
-use ctx::wire::{AgentStatus, Delivery, ErrorCode, Event, SessionState};
+use ctx::wire::{AgentStatus, Caps, Delivery, ErrorCode, Event, SessionState};
 use serde_json::json;
 
 #[path = "common/fake.rs"]
@@ -20,8 +20,8 @@ mod common_fake;
 
 use common_fake::{
     EXIT_OK, ScriptEngine, create_spec, decode, final_line, held_turn, input_seq, interrupts,
-    lines, listing, rig, rig_with, root_turns, seq_log, session_line, sleep_line, wait_state,
-    wait_text, wait_until,
+    lines, listing, rig, rig_with, root_turns, seq_log, session_line, sleep_line, text_line,
+    wait_state, wait_text, wait_until,
 };
 
 fn steer_texts(events: &[Event]) -> Vec<(&str, Delivery, &str)> {
@@ -543,4 +543,74 @@ async fn a_restart_steer_on_an_idle_agent_queues_without_an_interrupt() {
     );
     assert_eq!(err.wire_code(), ErrorCode::Invalid);
     assert_eq!(rig.engine.specs().len(), 2, "no turn started");
+}
+
+/// The turn is cut with the session, so nothing tells whether the engine
+/// had looked at the text by then.
+#[tokio::test]
+async fn a_steer_into_a_turn_that_a_rejected_result_ends_goes_to_the_next_turn() {
+    let first = lines(&[text_line("at work"), sleep_line(30_000), EXIT_OK.to_owned()]);
+    let second = lines(&[sleep_line(300), EXIT_OK.to_owned()]);
+    let engine = ScriptEngine::new(&[first, second]).with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    });
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let mut spec = create_spec("long haul");
+    spec.result_schema = Some(json!({"type": "object"}));
+    spec.caps = Some(Caps {
+        max_result_retries: 1,
+        ..Caps::default()
+    });
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_text(&rig.store, &sid, "at work").await;
+    for text in ["mind the tests", "and the docs"] {
+        let steer = rig.manager.steer(&sid, None, text, false).await.unwrap();
+        assert_eq!(steer.delivery, Delivery::Injected);
+    }
+    let rejected = rig.manager.submit_result(&sid, "a1", json!("no")).await;
+    rejected.unwrap_err();
+    wait_state(&rig.store, &sid, SessionState::Failed).await;
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    let kept: Vec<&str> = row.queue.iter().map(|entry| entry.text.as_str()).collect();
+    assert_eq!(kept, ["mind the tests", "and the docs"]);
+    assert_eq!(rig.engine.specs().len(), 1, "a failed session rests");
+
+    rig.manager
+        .send(&sid, None, "go on", None, None, None, true, false)
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    let result = rig.manager.submit_result(&sid, "a1", json!({})).await;
+    result.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].prompt, "mind the tests\n\nand the docs\n\ngo on");
+    assert_eq!(inputs(&events, "mind the tests"), ["a1"], "recorded once");
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert!(row.queue.is_empty());
+}
+
+#[tokio::test]
+async fn a_kill_drops_the_texts_sent_into_the_turn() {
+    let script = lines(&[text_line("at work"), sleep_line(30_000), EXIT_OK.to_owned()]);
+    let engine = ScriptEngine::new(&[script]).with_steer_advert(SteerAdvert {
+        main: Some(SteerClass::Injected),
+        native: None,
+    });
+    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+    let sid = rig
+        .manager
+        .create_session(create_spec("long haul"))
+        .await
+        .unwrap();
+    wait_text(&rig.store, &sid, "at work").await;
+    rig.manager
+        .steer(&sid, None, "mind the tests", false)
+        .await
+        .unwrap();
+    rig.manager.kill(&sid).await.unwrap();
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert!(row.queue.is_empty());
 }

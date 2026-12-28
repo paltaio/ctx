@@ -1165,16 +1165,20 @@ fn app_server_command(t: &TurnSpec) -> ExecSpec {
     // stays off - the ctx sandbox is the containment, exactly as on the
     // exec path's bypass flag.
     let thread = match t.engine_session.as_deref() {
-        Some(session) => frame(
-            Some(THREAD_REQ_ID),
-            "thread/resume",
-            Some(json!({
+        Some(session) => {
+            let mut params = json!({
                 "threadId": session,
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
                 "excludeTurns": true,
-            })),
-        ),
+            });
+            // The thread keeps the effort of its last turn, and `turn/start`
+            // cannot clear it. Naming the model resets it to the default.
+            if t.effort.is_none() {
+                params["model"] = json!(t.model);
+            }
+            frame(Some(THREAD_REQ_ID), "thread/resume", Some(params))
+        }
         None => frame(
             Some(THREAD_REQ_ID),
             "thread/start",
@@ -5257,6 +5261,7 @@ mod tests {
             carry: None,
             usage_baseline: None,
             native_ask: false,
+            base_url: None,
         });
         parser.exec.now = Some(NOW);
         parser

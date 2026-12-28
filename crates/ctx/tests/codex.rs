@@ -3219,6 +3219,33 @@ fn a_watched_resume_pipelines_thread_resume() {
     assert_eq!(resume["params"]["excludeTurns"], true);
 }
 
+/// A resumed thread runs at the effort of its last turn unless the resume
+/// names the model.
+#[test]
+fn a_watched_resume_without_an_effort_drops_the_threads_own() {
+    for (effort, model) in [(None, json!("gpt-5.1-codex")), (Some("low"), json!(null))] {
+        let watched = TurnSpec {
+            watched: true,
+            effort: effort.map(str::to_owned),
+            ..spec(Some("th-9"))
+        };
+        let stdin = sandbox_exec(CodexEngine::new().turn_command(&watched)).stdin;
+        let stdin = stdin.unwrap();
+        let resume: serde_json::Value =
+            serde_json::from_str(stdin.lines().nth(2).unwrap()).unwrap();
+        assert_eq!(resume["params"]["model"], model, "{effort:?}");
+        let mut parser = CodexEngine::new().turn_parser(&watched);
+        parser.feed_line(r#"{"id":2,"result":{"thread":{"id":"th-9"},"reasoningEffort":"high"}}"#);
+        let frames = parser.take_stdin();
+        let start: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(start["method"], "turn/start");
+        assert_eq!(
+            start["params"].get("effort"),
+            effort.map(|e| json!(e)).as_ref()
+        );
+    }
+}
+
 #[test]
 fn the_watched_parser_is_the_app_server_drive() {
     let engine = CodexEngine::new();

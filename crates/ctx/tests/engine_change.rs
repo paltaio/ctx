@@ -1980,7 +1980,7 @@ async fn differently_bound_sends_queued_behind_a_turn_run_in_order() {
         .await
         .unwrap();
     // Naming the agent's own engine behind the queued switch is itself a
-    // switch from the tail, carrying the agent's current effort.
+    // switch from the tail. The agent's effort was given for another model.
     rig.manager
         .send(
             &sid,
@@ -2018,7 +2018,7 @@ async fn differently_bound_sends_queued_behind_a_turn_run_in_order() {
                 "a1".to_owned(),
                 "alpha".to_owned(),
                 "fake-3".to_owned(),
-                Some("high".to_owned()),
+                None,
             ),
         ],
         "each binding applies at its own drain, in accept order"
@@ -2034,7 +2034,7 @@ async fn differently_bound_sends_queued_behind_a_turn_run_in_order() {
     let a_specs = alpha.specs();
     assert_eq!(a_specs.len(), 2);
     assert_eq!(a_specs[1].model, "fake-3");
-    assert_eq!(a_specs[1].effort.as_deref(), Some("high"));
+    assert_eq!(a_specs[1].effort, None);
     assert_eq!(
         a_specs[1].engine_session.as_deref(),
         Some("alpha-s1"),
@@ -2530,4 +2530,42 @@ async fn a_rebind_expires_an_async_question_with_no_notice() {
         .await
         .unwrap_err();
     assert!(matches!(err, AnswerError::Stale { .. }), "got {err:?}");
+}
+
+/// The switch to beta is still queued, so alpha is the engine the agent
+/// runs on, not the one the send would change from.
+#[tokio::test]
+async fn a_send_back_to_the_running_engine_keeps_the_effort_only_on_its_model() {
+    for (model, effort, expected) in [
+        (None, None, Some("high")),
+        (Some("fake-9"), None, None),
+        (Some("fake-9"), Some("low"), Some("low")),
+        (None, Some(""), None),
+    ] {
+        let (_alpha, _beta, rig) = long_alpha_rig(1);
+        let mut spec = two_engine_spec("run long on alpha", "beta");
+        spec.effort = Some("high".to_owned());
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        wait_until(&rig.store, &sid, |events| {
+            usage_windows(events).contains(&(100, ALPHA_WINDOW))
+        })
+        .await;
+        for (text, model, effort, engine) in [
+            ("over", Some("fake-2"), None, "beta"),
+            ("back", model, effort, "alpha"),
+        ] {
+            rig.manager
+                .send(&sid, None, text, model, effort, Some(engine), false, false)
+                .await
+                .unwrap();
+        }
+        let queue = &rig.store.read_meta(&sid).unwrap().agents["a1"].queue;
+        let bound = Binding {
+            engine: "alpha".to_owned(),
+            model: model.unwrap_or("fake-1").to_owned(),
+            effort: expected.map(str::to_owned),
+        };
+        assert_eq!(queue[1].binding, Some(bound), "{model:?} {effort:?}");
+        rig.manager.kill(&sid).await.unwrap();
+    }
 }

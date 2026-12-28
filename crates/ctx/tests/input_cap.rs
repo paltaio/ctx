@@ -1305,6 +1305,94 @@ async fn an_interrupted_wait_holds_the_rest_of_a_split_batch() {
             "{arrived} {bound} {restart}"
         );
     }
+    for case in 0..4 {
+        let [bound, restart] = [1, 2].map(|bit| case & bit != 0);
+        interrupted_before_the_process(&first, &second, bound, restart).await;
+    }
+}
+
+/// The part of [`an_interrupted_wait_holds_the_rest_of_a_split_batch`] where
+/// the interrupt comes while the sandbox of the first turn is made.
+async fn interrupted_before_the_process(first: &str, second: &str, bound: bool, restart: bool) {
+    let alpha = fake("alpha", &[done("alpha-1")]).with_input_cap(InputCap::Bytes(LIMIT));
+    let beta = fake("beta", &[]);
+    let mut rig = pair(&alpha, &beta);
+    let spec = two_engine_spec("start", "beta");
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.runner.park_next_spawn();
+    let to = bound.then_some(("alpha", "fake-1"));
+    queue(&rig, &sid, &[first, second], to).await;
+    until("the second spawn", || rig.runner.specs().len() == 2).await;
+
+    interrupted(&rig, &sid, &[first, second]).await;
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert_eq!(row.held, 2, "{bound} {restart}");
+    if restart {
+        rig = next_daemon(rig, [&alpha, &beta], &sid).await;
+        interrupted(&rig, &sid, &[first, second]).await;
+    }
+    queue(&rig, &sid, &["next"], None).await;
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    let expected = [
+        first.to_owned(),
+        first.to_owned(),
+        format!("{second}\n\nnext"),
+    ];
+    assert!(prompts(&alpha)[1..] == expected, "{bound} {restart}");
+    let row = rig.store.read_meta(&sid).unwrap().agents["a1"].clone();
+    assert!(row.queue.is_empty() && row.held == 0, "{bound} {restart}");
+}
+
+/// The engine has the first part, so only the rest is held.
+#[tokio::test]
+async fn a_nudge_interrupted_before_its_process_exists_holds_the_rest_of_a_split_batch() {
+    let cap = InputCap::Bytes(LIMIT);
+    let [first, second] = [sized(cap, "first", 3000), sized(cap, "second", 3000)];
+    let dies = lines(&[
+        &session_line("es-1"),
+        &text_line("first up"),
+        &gate_line("die"),
+        EXIT_FAILED,
+    ]);
+    let engine = ScriptEngine::new(&[done("es-1"), dies]).with_input_cap(cap);
+    let rig = single(engine);
+    let spec = create_spec("start");
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    queue(&rig, &sid, &[&first, &second], None).await;
+    wait_text(&rig.store, &sid, "first up").await;
+    rig.runner.park_next_spawn();
+    rig.runner.open_gate("die");
+    until("the nudge", || rig.runner.specs().len() == 3).await;
+
+    interrupted(&rig, &sid, &[&second]).await;
+    queue(&rig, &sid, &["next"], None).await;
+    wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    assert!(prompts(&rig.engine)[3..] == [format!("{second}\n\nnext")]);
+}
+
+/// A run without a message asks for what is queued, so nothing is held.
+#[tokio::test]
+async fn an_empty_run_that_cuts_a_turn_before_its_process_exists_sends_the_whole_batch() {
+    let cap = InputCap::Bytes(LIMIT);
+    let [first, second] = [sized(cap, "first", 3000), sized(cap, "second", 3000)];
+    for texts in [vec![first.clone()], vec![first, second]] {
+        let rig = single(ScriptEngine::new(&[done("es-1")]).with_input_cap(cap));
+        let spec = create_spec("start");
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        wait_state(&rig.store, &sid, SessionState::Completed).await;
+        rig.runner.park_next_spawn();
+        let batch: Vec<&str> = texts.iter().map(String::as_str).collect();
+        queue(&rig, &sid, &batch, None).await;
+        until("the second spawn", || rig.runner.specs().len() == 2).await;
+        let run = rig
+            .manager
+            .run(&sid, None, Vec::new(), None, None, None, true, true);
+        assert!(run.await.unwrap(), "the turn was cut");
+        wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+        assert!(prompts(&rig.engine)[2..] == texts);
+    }
 }
 
 #[tokio::test]

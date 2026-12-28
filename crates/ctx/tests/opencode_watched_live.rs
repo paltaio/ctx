@@ -14,6 +14,7 @@
 //! build context):
 //! `OPENROUTER_API_KEY=... \
 //!  cargo test -p ctx --test opencode_watched_live -- --ignored --test-threads 1`
+//! With `OPENROUTER_BASE_URL` set as well, opencode turns go to that URL.
 //!
 //! `--nocapture` also shows each turn's start time and peak memory.
 //! The stdout of the watched ACP turns is copied into

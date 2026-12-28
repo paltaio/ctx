@@ -2187,6 +2187,50 @@ fn grok_base_prompt_is_read_in_the_sandbox() {
     assert_base_prompt_fallbacks(dir.path(), &run_wrapper);
 }
 
+/// The CLI takes the effort of a resumed session from its `summary.json`,
+/// where a title can quote the key.
+#[test]
+fn a_resume_without_an_effort_drops_the_sessions_own() {
+    let title = r#""generated_title": "set \"reasoning_effort\": \"low\" here""#;
+    let stored = format!("{{\n  {title},\n  \"reasoning_effort\": \"low\"\n}}\n");
+    let session = "8f2c1b8e-6d0f-4a4e-9b1c-2f3a4b5c6d7e";
+    for effort in [None, Some("high")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake_grok, args, base) = write_fake_grok_wrapper(dir.path());
+        let src = dir.path().join("system_prompt.txt");
+        fs::write(&src, "You are Grok.\n<human_rules>\nOLD\n</human_rules>\n").unwrap();
+        let summary = dir.path().join("summary.json");
+        let run = || {
+            let resume = TurnSpec {
+                prologue: Some("RULES".to_owned()),
+                effort: effort.map(str::to_owned),
+                ..spec(Some(session))
+            };
+            let TurnExec { argv, .. } = sandbox_exec(GrokEngine::new().turn_command(&resume));
+            let tmp = dir.path().join("base.txt");
+            run_base_prompt_wrapper(&argv, &fake_grok, &args, &base, session, &src, &tmp)
+        };
+        let (_, _, warnings) = run();
+        assert_eq!(warnings, [], "no summary to change");
+        fs::write(&summary, &stored).unwrap();
+        let (recorded, _, warnings) = run();
+        assert_eq!(warnings, []);
+        assert_eq!(flag_value(&recorded, "--effort"), effort);
+        let left: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&summary).unwrap()).unwrap();
+        let kept = if effort.is_some() {
+            serde_json::json!("low")
+        } else {
+            serde_json::Value::Null
+        };
+        assert_eq!(left["reasoning_effort"], kept, "{effort:?}");
+        assert_eq!(
+            left["generated_title"],
+            r#"set "reasoning_effort": "low" here"#
+        );
+    }
+}
+
 #[test]
 fn a_prologue_rules_turn_normalizes_like_any_other() {
     let (_, outcome) = parse_fixture("prologue-rules.jsonl");

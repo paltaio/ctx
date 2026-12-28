@@ -15,6 +15,7 @@
 //! and the sandbox image build context):
 //! `OPENROUTER_API_KEY=... \
 //!  cargo test -p ctx --test opencode_live -- --ignored --test-threads 1`
+//! With `OPENROUTER_BASE_URL` set as well, opencode turns go to that URL.
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
 //! creates only containers labeled with its own random session id plus a

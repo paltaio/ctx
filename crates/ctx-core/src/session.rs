@@ -1151,6 +1151,7 @@ impl SessionManager {
             return Err(SessionError::EmptyPrompt);
         }
         validate_policies(&spec)?;
+        spec.effort = task::stated_effort(spec.effort);
         // The resolved output policy is stored with the session: a stored
         // config without one reads as `none`.
         spec.policies
@@ -1285,6 +1286,7 @@ impl SessionManager {
             profiles,
             owner,
         } = seed;
+        let effort = task::stated_effort(effort);
         let boundary = anchor.seq;
         let adapter = self
             .engine(&engine)
@@ -2086,10 +2088,11 @@ impl SessionManager {
     /// other than the tail's, the send's model, else the agent's current
     /// model when it names the engine the agent runs now, else the
     /// engine's default, and the send's effort when given, as the switch
-    /// resets effort otherwise. With `reopen`, a send to the root agent
-    /// reopens a completed or failed session; reopening belongs to wire
-    /// callers, so harness sends pass false and are refused on a
-    /// finished root agent. With `restart`, once the message is queued
+    /// resets effort otherwise. A change of the model resets it too, and a
+    /// blank effort stands for the engine's default. With `reopen`, a send
+    /// to the root agent reopens a completed or failed session; reopening
+    /// belongs to wire callers, so harness sends pass false and are refused
+    /// on a finished root agent. With `restart`, once the message is queued
     /// the agent's running turn or pending retry is interrupted as by
     /// [`Self::interrupt`] naming it, and the queue drains once the turn
     /// settles; the message keeps its place behind anything already
@@ -2372,7 +2375,7 @@ impl SessionManager {
             .ok_or(SessionError::EngineUnnamed)?;
         let resolved = ResolvedSpawn {
             model: spec.model.or(def.model),
-            effort: spec.effort.or(def.effort),
+            effort: task::stated_effort(spec.effort.or(def.effort)),
             prompt: spec.prompt,
             definition: name,
             tools: def.tools,

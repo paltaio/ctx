@@ -819,11 +819,8 @@ struct Agent {
     /// their turn never reached the engine: the next retry sends as many of
     /// them as fit in place of a nudge. Projected with the pending retry.
     undelivered: usize,
-    /// How many entries at the head of the queue an interrupted wait left
-    /// there, what a split batch left behind them included. They start no
-    /// turn of their own, and go out ahead of the next input or with an
-    /// empty batch. Projected into the meta.
-    held: usize,
+    /// What an interrupt keeps from starting a turn.
+    held: Held,
     /// The nudge that never reached the engine, which the next retry
     /// repeats. Projected with the pending retry.
     repeat: Option<Nudge>,
@@ -892,7 +889,10 @@ impl Agent {
     /// binding entries, join tombstones, and what an interrupt left there,
     /// which never hold an agent open.
     fn queued_work(&self) -> bool {
-        self.queue.iter().skip(self.held).any(QueuedInput::is_work)
+        self.queue
+            .iter()
+            .skip(self.held.len)
+            .any(QueuedInput::is_work)
     }
 
     /// Whether the agent goes on by itself although no turn of it runs: it
@@ -956,15 +956,22 @@ impl Agent {
         }
     }
 
-    /// Holds the input an interrupted wait leaves at the head of the queue:
+    /// Holds the input an interrupt leaves at the head of the queue:
     /// what never reached the engine, and what a split batch left behind it.
     /// A notice that a join took out of that batch does not end it.
     fn hold_batch(&mut self) {
         let undelivered = std::mem::take(&mut self.undelivered);
+        let unbound = std::mem::take(&mut self.held.left_behind);
+        self.held.len = undelivered + unbound.max(self.rest_len(undelivered));
+    }
+
+    /// How many entries from `at` on a split batch left in the queue.
+    fn rest_len(&self, at: usize) -> usize {
         let joined = |entry: &QueuedInput| !entry.is_work() && entry.binding.is_none();
-        let behind = self.queue.iter().skip(undelivered);
-        let left = behind.take_while(|entry| entry.rest || joined(entry));
-        self.held = undelivered + left.count();
+        let behind = self.queue.iter().skip(at);
+        behind
+            .take_while(|entry| entry.rest || joined(entry))
+            .count()
     }
 
     /// Whether applying `binding` escapes the pending retry: an engine
@@ -1100,7 +1107,7 @@ impl Agent {
             entries,
         });
         self.undelivered = 0;
-        self.held = 0;
+        self.held = Held::default();
         self.repeat = None;
     }
 
@@ -1129,9 +1136,11 @@ impl Agent {
     /// turn stops being current, so everything still in flight from
     /// it, end report included, drops at the loop head; it stamps no
     /// mark, so the inputs its start consumed stay bridgeable should
-    /// the agent revive, unless the turn showed output. A replay the turn never delivered also drops
-    /// the engine session the turn opened, returned for the caller to
-    /// report: that conversation holds no history.
+    /// the agent revive, unless the turn showed output. The texts sent into
+    /// the turn go back to the queue of an agent that failed. A replay the
+    /// turn never delivered also drops the engine session the turn opened,
+    /// returned for the caller to report: that conversation holds no
+    /// history.
     fn abandon_turn(&mut self) -> Option<String> {
         let token = self.running.take()?;
         token.cancel();
@@ -1139,7 +1148,14 @@ impl Agent {
         self.stall_hold = None;
         self.turn_steer = None;
         self.turn = None;
-        self.injected.clear();
+        self.held.left_behind = 0;
+        self.held.runs_on = false;
+        let injected = std::mem::take(&mut self.injected);
+        if self.finished == Some(AgentStatus::Failed) {
+            for sent in injected {
+                self.requeue(sent);
+            }
+        }
         self.carry_dirty = true;
         self.drop_undelivered_replay()
     }
@@ -1158,6 +1174,12 @@ impl Agent {
     }
 }
 
+/// An effort as a caller gave it; a blank one stands for the engine's
+/// default.
+pub(crate) fn stated_effort(effort: Option<String>) -> Option<String> {
+    effort.filter(|effort| !effort.trim().is_empty())
+}
+
 /// Puts a map entry back to what it was.
 fn restore<T>(map: &mut BTreeMap<String, T>, key: &str, value: Option<T>) {
     match value {
@@ -1168,6 +1190,23 @@ fn restore<T>(map: &mut BTreeMap<String, T>, key: &str, value: Option<T>) {
             map.remove(key);
         }
     }
+}
+
+/// What an interrupt keeps from starting a turn.
+#[derive(Default)]
+struct Held {
+    /// How many entries at the head of the queue an interrupt left there,
+    /// what a split batch left behind them included. They start no
+    /// turn of their own, and go out ahead of the next input or with an
+    /// empty batch. Projected into the meta.
+    len: usize,
+    /// How many entries at the head of the queue a split batch left behind
+    /// the running turn, counted as an interrupt unbinds them. They are held
+    /// with the turn's input when its process never started.
+    left_behind: usize,
+    /// Whether a request to run the queue came in after the running turn was
+    /// interrupted, so that nothing is held when the turn ends.
+    runs_on: bool,
 }
 
 /// What an agent's row held for its engine as a turn started.
@@ -3386,7 +3425,7 @@ impl SessionTask {
             overload_backoff: 0,
             retry: None,
             undelivered: 0,
-            held: 0,
+            held: Held::default(),
             repeat: None,
             input_turn: None,
             injected: Vec::new(),
@@ -3580,7 +3619,10 @@ impl SessionTask {
                     overload_backoff,
                     retry,
                     undelivered,
-                    held,
+                    held: Held {
+                        len: held,
+                        ..Held::default()
+                    },
                     repeat,
                     input_turn: stored.input_turn.clone().map(|meta| InputTurn {
                         meta,
@@ -4161,7 +4203,8 @@ impl SessionTask {
         // An empty batch runs what is queued, an interrupted wait's input
         // included.
         if runs_queue && let Some(entry) = self.agents.get_mut(target) {
-            entry.held = 0;
+            entry.held.len = 0;
+            entry.held.runs_on = entry.running.is_some();
             self.kick.push(target.to_owned());
         }
         self.pump().await;
@@ -4437,7 +4480,9 @@ impl SessionTask {
     /// engine-opaque, the agent's current ones carry only when the send
     /// names the engine the agent runs now. Otherwise the model is the
     /// send's, else the engine's default, else the send is refused, and
-    /// the effort is the send's or none.
+    /// the effort is the send's or none. An effort carries only onto the
+    /// model it was given for, since another one can refuse it, and a send
+    /// with a blank effort carries none.
     fn resolve_binding(
         &self,
         agent: &Agent,
@@ -4445,16 +4490,21 @@ impl SessionTask {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<Binding, SessionError> {
+        let named = effort.is_some();
+        let effort = stated_effort(effort);
+        let rebind = |from: Binding, model: Option<String>, effort: Option<String>| {
+            let model = model.unwrap_or_else(|| from.model.clone());
+            let kept = from.effort.filter(|_| !named && model == from.model);
+            Binding {
+                engine: from.engine,
+                model,
+                effort: effort.or(kept),
+            }
+        };
         let tail = agent.tail_binding();
         let engine = match engine {
             Some(engine) if engine != tail.engine => engine,
-            _ => {
-                return Ok(Binding {
-                    engine: tail.engine,
-                    model: model.unwrap_or(tail.model),
-                    effort: effort.or(tail.effort),
-                });
-            }
+            _ => return Ok(rebind(tail, model, effort)),
         };
         if !self.meta.config.profiles.contains_key(&engine) {
             return Err(SessionError::RebindInvalid {
@@ -4468,10 +4518,10 @@ impl SessionTask {
         };
         input::check_extra(adapter.as_ref(), agent.system_prompt_extra.as_deref())
             .map_err(|detail| SessionError::RebindInvalid { detail })?;
-        let current = agent.engine_name == engine;
-        let model = model
-            .or_else(|| current.then(|| agent.model.clone()))
-            .or_else(|| self.manager.default_models.get(&engine).cloned());
+        if agent.engine_name == engine {
+            return Ok(rebind(agent.binding(), model, effort));
+        }
+        let model = model.or_else(|| self.manager.default_models.get(&engine).cloned());
         let Some(model) = model else {
             return Err(SessionError::RebindInvalid {
                 detail: format!(
@@ -4479,7 +4529,6 @@ impl SessionTask {
                 ),
             });
         };
-        let effort = effort.or_else(|| current.then(|| agent.effort.clone()).flatten());
         Ok(Binding {
             engine,
             model,
@@ -4741,7 +4790,7 @@ impl SessionTask {
             overload_backoff: 0,
             retry: None,
             undelivered: 0,
-            held: 0,
+            held: Held::default(),
             repeat: None,
             input_turn: None,
             injected: Vec::new(),
@@ -4971,7 +5020,7 @@ impl SessionTask {
                 overload_backoff: 0,
                 retry: None,
                 undelivered: 0,
-                held: 0,
+                held: Held::default(),
                 repeat: None,
                 input_turn: None,
                 injected: Vec::new(),
@@ -5124,12 +5173,13 @@ impl SessionTask {
     /// branch of [`Self::on_turn_ended`], which neither finishes the
     /// agent nor arms the backstop; the queue, sandbox binding, helper
     /// token, and engine session all survive, so the next message resumes
-    /// the same conversation. A cancelled turn's input stays consumed. The
-    /// input a pending retry was to send is still queued: it stays at the
-    /// head and goes out with that message. For a target with nothing
-    /// running or pending it is a no-op that still returns ok, except that
-    /// the rest of a split batch, which a restart leaves with an idle live
-    /// agent, loses its binding.
+    /// the same conversation. The input of a turn cancelled once its process
+    /// started stays consumed. That of a turn whose process never started
+    /// goes back to the head of the queue, where the input a pending retry
+    /// was to send still is, and goes out with that message. For a target
+    /// with nothing running or pending it is a no-op that still returns ok,
+    /// except that the rest of a split batch, which a restart leaves with an
+    /// idle live agent, loses its binding.
     async fn handle_interrupt(&mut self, agent: Option<&str>) -> Result<(), SessionError> {
         self.guard_killed()?;
         if let Some(target) = agent {
@@ -5172,8 +5222,9 @@ impl SessionTask {
     /// kind's counter (the operator cut the wait short) and the interrupt
     /// lands as it would for a running turn - nothing auto-resumes, the
     /// rest of a split batch included. The rest a live agent holds loses its
-    /// binding either way, so a switch takes it along. Returns whether this
-    /// call cancelled a turn or a retry; a turn whose cancel was already
+    /// binding either way, so a switch takes it along. Behind a turn whose
+    /// process never started it is held once that turn ends. Returns whether
+    /// this call cancelled a turn or a retry; a turn whose cancel was already
     /// requested does not count.
     async fn interrupt_agent(&mut self, id: &str) -> bool {
         let Some(agent) = self.agents.get_mut(id) else {
@@ -5184,8 +5235,12 @@ impl SessionTask {
             agent.hold_batch();
             agent.repeat = None;
         }
+        agent.held.runs_on = false;
         let split = agent.holds_rest();
         if split {
+            if agent.running.is_some() {
+                agent.held.left_behind = agent.rest_len(0);
+            }
             agent.release_rest();
         }
         if retried || split {
@@ -6663,7 +6718,8 @@ impl SessionTask {
         } else {
             agent.queue.remove(at);
             agent.undelivered -= usize::from(at < agent.undelivered);
-            agent.held -= usize::from(at < agent.held);
+            agent.held.len -= usize::from(at < agent.held.len);
+            agent.held.left_behind -= usize::from(at < agent.held.left_behind);
         }
         true
     }
@@ -7634,10 +7690,17 @@ impl SessionTask {
                 self.nudged = false;
                 self.lost_nudges += u32::from(lost);
             }
-            // An interrupted turn's input stays consumed, whether it
-            // arrived or not.
-            if backstop || !interrupt_requested {
-                self.return_undelivered(id, nudge, lost).await;
+            // Once its process started, an interrupted turn's input stays
+            // consumed, whether it arrived or not. A nudge is not repeated.
+            let unstarted = matches!(ended, TurnEnded::NotRun { .. });
+            let interrupted = interrupt_requested && !backstop;
+            let runs_on = self.agents.get(id).is_some_and(|agent| agent.held.runs_on);
+            let hold = interrupted && unstarted && !runs_on;
+            if !interrupted || (unstarted && nudge.is_none()) {
+                self.return_undelivered(id, nudge, lost, hold).await;
+            } else if hold && let Some(agent) = self.agents.get_mut(id) {
+                agent.hold_batch();
+                self.sync_meta().await;
             }
             if let Some(session) = gone {
                 self.log_lost_session(id, &session).await;
@@ -7647,6 +7710,8 @@ impl SessionTask {
         }
         if let Some(agent) = self.agents.get_mut(id) {
             agent.injected.clear();
+            agent.held.left_behind = 0;
+            agent.held.runs_on = false;
         }
         match ended {
             TurnEnded::Cancelled => {
@@ -7849,8 +7914,10 @@ impl SessionTask {
     /// holds that input, and the retry repeats the nudge, as it does with
     /// no input to send. A `lost` conversation holds nothing, so the input
     /// goes back in any case. What was sent into the turn meanwhile goes
-    /// back in accept order.
-    async fn return_undelivered(&mut self, id: &str, nudge: Option<Nudge>, lost: bool) {
+    /// back in accept order. With `hold`, for a turn that was interrupted,
+    /// the input starts no turn of its own, and neither does the rest of its
+    /// split batch.
+    async fn return_undelivered(&mut self, id: &str, nudge: Option<Nudge>, lost: bool, hold: bool) {
         let Some(agent) = self.agents.get(id) else {
             return;
         };
@@ -7870,6 +7937,9 @@ impl SessionTask {
         agent.repeat = nudge.filter(|_| entries.is_empty());
         for entry in entries.into_iter().rev() {
             agent.queue.push_front(entry);
+        }
+        if hold {
+            agent.hold_batch();
         }
         self.sync_meta().await;
     }
@@ -8933,7 +9003,7 @@ impl SessionTask {
             match input {
                 TurnInput::Queued { len, .. } => {
                     agent.undelivered = *len;
-                    agent.held = 0;
+                    agent.held.len = 0;
                 }
                 TurnInput::Nudge(nudge) => agent.repeat = Some(*nudge),
             }
@@ -9449,6 +9519,7 @@ impl SessionTask {
         prologue: String,
     ) -> Option<PreparedTurn> {
         let tool_timeout_s = self.tool_timeout_s();
+        let base_url = self.base_url(id);
         let agent = self.agents.get_mut(id)?;
         let armed = agent
             .ladder
@@ -9487,6 +9558,7 @@ impl SessionTask {
             carry,
             usage_baseline,
             native_ask: agent.permission_hook.is_some(),
+            base_url,
         };
         agent.before_turn = BeforeTurn {
             session: spec.engine_session.clone(),
@@ -9585,6 +9657,16 @@ impl SessionTask {
             kind: stored.kind,
             env,
         }
+    }
+
+    /// The provider base URL an agent's turn goes to: the first of its
+    /// engine's base-URL keys with a value in the env [`Self::profile_auth`]
+    /// gives.
+    fn base_url(&self, id: &str) -> Option<String> {
+        let agent = self.agents.get(id)?;
+        let mut env = self.profile_auth(&agent.engine_name).env;
+        let mut keys = agent.engine.base_url_keys().iter();
+        keys.find_map(|key| env.remove(*key).filter(|url| !url.is_empty()))
     }
 
     /// Opens a turn's raw log through the blocking store.
@@ -9967,7 +10049,7 @@ impl SessionTask {
                         spent_usd: a.spent_usd,
                         native: a.native.clone(),
                         anchors: a.anchors.clone(),
-                        held: a.held,
+                        held: a.held.len,
                         unanchored: a.unanchored.clone(),
                         queue: a.queue.iter().cloned().collect(),
                         retry: a.retry.as_ref().map(|r| r.record(a.undelivered, a.repeat)),

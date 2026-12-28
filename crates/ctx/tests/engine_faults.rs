@@ -147,6 +147,7 @@ const CODEX_DEATHS: &[&str] = &[
     "overload503_ra_long",
     "proxy403",
     "refused",
+    "nodns",
     "compact_503",
 ];
 
@@ -162,6 +163,7 @@ const CLAUDE_DEATHS: &[&str] = &[
     "prompt_long",
     "proxy403",
     "refused",
+    "nodns",
     "r429_then_500",
     "silent",
 ];
@@ -180,6 +182,7 @@ const GROK_DEATHS: &[&str] = &[
     "retry_deadline",
     "proxy403",
     "refused",
+    "nodns",
     "silent",
 ];
 
@@ -207,6 +210,7 @@ const GROK_ACP_DEATHS: &[&str] = &[
     "r503_then_400",
     "proxy403",
     "refused",
+    "nodns",
     "silent",
 ];
 
@@ -236,6 +240,7 @@ const ANTIGRAVITY_LIMITS: &[&str] = &["x429", "x429_quota", "x429_quota_noreset"
 const ANTIGRAVITY_DEATHS: &[&str] = &[
     "proxy403",
     "refused",
+    "nodns",
     "reset",
     "reset_mid",
     "safety",
@@ -258,6 +263,7 @@ const OPENCODE_RUN_DEATHS: &[&str] = &[
     "r429_then_progress_stall",
     "proxy403",
     "refused",
+    "nodns",
     "silent",
 ];
 
@@ -308,6 +314,7 @@ fn check_claude_proxy(case: &str, events: &[Event]) {
     let expected = match case {
         "proxy403" => "ERR_PROXY_TUNNEL",
         "refused" => "ECONNREFUSED",
+        "nodns" => "check your internet or DNS (EAI_AGAIN)",
         other => panic!("unexpected proxy case {other}"),
     };
     let errors = logs(events, "error");
@@ -333,6 +340,8 @@ fn check_grok_acp_proxy(case: &str, events: &[Event]) {
     let expected = match case {
         "proxy403" => "proxy tunnel failed with status 403",
         "refused" => "Connection refused",
+        // Only the retries before it name the lookup.
+        "nodns" => "error sending request for url",
         other => panic!("unexpected grok ACP proxy case {other}"),
     };
     let errors = logs(events, "error");
@@ -344,7 +353,23 @@ fn check_grok_acp_proxy(case: &str, events: &[Event]) {
     );
 }
 
+/// The CLI tries again for as long as the turn lasts, so no error ends it.
+fn check_opencode_lookup(events: &[Event]) {
+    assert_eq!(logs(events, "error"), [""; 0]);
+    let retries = logs(events, "warn");
+    assert_eq!(retries.len(), 3, "{retries:?}");
+    for retry in retries {
+        assert!(
+            retry.starts_with("opencode retry: provider.transport (attempt "),
+            "{retry}"
+        );
+    }
+}
+
 fn check_opencode_run_proxy(case: &str, events: &[Event]) {
+    if case == "nodns" {
+        return check_opencode_lookup(events);
+    }
     let expected = match case {
         "proxy403" => "Proxy tunnel failed with status 403",
         "refused" => "ECONNREFUSED",
@@ -369,6 +394,9 @@ fn check_opencode_acp_completed(case: &str, events: &[Event]) {
 }
 
 fn check_opencode_acp_proxy(case: &str, events: &[Event]) {
+    if case == "nodns" {
+        return check_opencode_lookup(events);
+    }
     let expected = match case {
         "proxy403" => "Proxy tunnel failed with status 403",
         "refused" => "ECONNREFUSED",
@@ -608,7 +636,7 @@ fn check_antigravity_completed(case: &str, events: &[Event]) {
 fn check_antigravity_proxy(case: &str, events: &[Event]) {
     let expected = match case {
         "proxy403" => "Forbidden",
-        "refused" => "There was a network issue connecting to the server",
+        "refused" | "nodns" => "There was a network issue connecting to the server",
         other => panic!("unexpected antigravity proxy case {other}"),
     };
     let errors = logs(events, "error");
@@ -1080,7 +1108,7 @@ async fn proxy_refusal_per_engine() {
 
     for drive in DRIVES {
         let faults = faults(drive.faults);
-        for case in ["proxy403", "refused"] {
+        for case in ["proxy403", "refused", "nodns"] {
             let script = faults[case].script();
             let (_rig, events) =
                 run(drive, &[script], None, |events| !ends(events).is_empty()).await;
@@ -1088,6 +1116,46 @@ async fn proxy_refusal_per_engine() {
             (drive.check_proxy)(case, &events);
         }
     }
+
+    // Without a name lookup opencode never stops trying, and each try is
+    // output, so the limit on silence does not end the turn.
+    let endless = DRIVES
+        .iter()
+        .map(|drive| (drive, faults(drive.faults).remove("nodns").unwrap()))
+        .filter(|(_, fault)| fault.exit.is_none());
+    let ended = join_all(endless.map(async |(drive, fault)| {
+        let mut script = String::new();
+        for line in &fault.stream {
+            writeln!(script, "{line}").unwrap();
+        }
+        for _ in 0..60 {
+            writeln!(script, "#sleep 1000\n{}", fault.stream.last().unwrap()).unwrap();
+        }
+        let rig = rig_with(
+            (drive.engine)(&[script]),
+            ManagerConfig {
+                stall_timeout: STALL,
+                ..ManagerConfig::default()
+            },
+            HarnessConfig::default(),
+        );
+        let mut spec = create_spec("work");
+        spec.policies = Some(Policies {
+            turn_max_s: STALL.as_secs() * 2,
+            ..policies()
+        });
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        let events = wait_until(&rig.store, &sid, |events| !ends(events).is_empty()).await;
+        assert_eq!(ends(&events), [End::Died], "{}", drive.name);
+        let death = events.iter().find_map(|event| match event {
+            Event::EngineDied(death) => Some(death.detail.as_str()),
+            _ => None,
+        });
+        assert_eq!(death, Some("turn ran past 6s"), "{}", drive.name);
+        drive.name
+    }))
+    .await;
+    assert_eq!(ended, ["opencode run", "opencode acp"]);
 }
 
 #[tokio::test]

@@ -499,3 +499,73 @@ async fn an_effort_send_during_a_running_turn_lands_at_the_boundary() {
         "the rebind takes effect at the next turn"
     );
 }
+
+/// Another model can refuse the effort the last one took, so only a send
+/// that stays on the model keeps it.
+#[tokio::test]
+async fn an_effort_stays_with_the_model_it_was_given_for() {
+    let cases = [
+        (Some("fake-2"), None, None),
+        (Some("fake-2"), Some("low"), Some("low")),
+        (Some("fake-2"), Some(""), None),
+        (Some("fake-1"), None, Some("high")),
+        (None, None, Some("high")),
+        (None, Some(""), None),
+        (None, Some(" \t"), None),
+    ];
+    for (model, effort, expected) in cases {
+        let script = lines(&[occupancy_line(100), EXIT_OK.to_owned()]);
+        let rig = rig(ScriptEngine::windowed_by_model(
+            &[("fake-1", W1), ("fake-2", W2)],
+            false,
+            &[script.clone(), script],
+        ));
+        let mut spec = create_spec("start on fake-1");
+        spec.effort = Some("high".to_owned());
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        wait_state(&rig.store, &sid, SessionState::Completed).await;
+        rig.manager
+            .send(&sid, None, "go on", model, effort, None, true, false)
+            .await
+            .unwrap();
+        let events = wait_until(&rig.store, &sid, |events| {
+            let completed = |e: &&Event| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed);
+            events.iter().filter(completed).count() == 2
+        })
+        .await;
+
+        let case = format!("model {model:?}, effort {effort:?}");
+        let expected = expected.map(str::to_owned);
+        let specs = rig.engine.specs();
+        assert_eq!(specs[0].effort.as_deref(), Some("high"), "{case}");
+        assert_eq!(specs[1].effort, expected, "{case}");
+        let runs_on = model.unwrap_or("fake-1");
+        assert_eq!(specs[1].model, runs_on, "{case}");
+        let changed = runs_on != "fake-1" || expected.as_deref() != Some("high");
+        let rebinds = changed.then(|| (runs_on.to_owned(), expected.clone()));
+        assert_eq!(model_rebinds(&events), Vec::from_iter(rebinds), "{case}");
+        let row = &rig.store.read_meta(&sid).unwrap().agents["a1"];
+        assert_eq!(row.effort, expected, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn a_blank_effort_at_create_and_spawn_is_the_engines_default() {
+    let done = lines(&[EXIT_OK]);
+    let waits = lines(&[sleep_line(1000), EXIT_OK.to_owned()]);
+    let rig = rig(ScriptEngine::new(&[waits, done.clone(), done]));
+    let mut spec = create_spec("start");
+    spec.effort = Some(String::new());
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let mut child = common_fake::spawn_spec("help");
+    child.effort = Some(" ".to_owned());
+    rig.manager.spawn_agent(&sid, "a1", child).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+
+    let started = events.iter().filter_map(|e| match e {
+        Event::AgentStarted(a) => Some(a.effort.as_deref()),
+        _ => None,
+    });
+    assert_eq!(started.collect::<Vec<_>>(), [None, None]);
+    assert!(rig.engine.specs().iter().all(|spec| spec.effort.is_none()));
+}

@@ -255,6 +255,14 @@ printf 'ctx:grok-base-prompt: %s\\n' \"$reason\" >&2
 exec \"$bin\" \"$@\"
 ";
 
+/// Goes ahead of [`RESUME_PROLOGUE_SCRIPT`] on a resume without an effort.
+/// A session keeps the effort of its last turn in the `summary.json` beside
+/// `system_prompt.txt`, and no flag value stands for the model's default. A
+/// quote inside a JSON string is escaped, so only the key itself matches.
+const CLEAR_EFFORT_SCRIPT: &str = "\
+sed -i 's/\"reasoning_effort\": *\"[^\"]*\"/\"reasoning_effort\": null/' \"${1%/*}/summary.json\" 2>/dev/null
+";
+
 /// Stderr marker emitted by [`RESUME_PROLOGUE_SCRIPT`] when falling
 /// back to `--rules` alone.
 const BASE_PROMPT_STDERR_PREFIX: &str = "ctx:grok-base-prompt: ";
@@ -468,10 +476,15 @@ impl Engine for GrokEngine {
             let src =
                 format!("{ENGINE_STATE_MOUNT}/sessions/%2Fworkspace/{session}/system_prompt.txt");
             let tmp = format!("/tmp/ctx-grok-base-{}.txt", t.agent);
+            let clear = if t.effort.is_none() {
+                CLEAR_EFFORT_SCRIPT
+            } else {
+                ""
+            };
             let mut wrapped = vec![
                 "sh".to_owned(),
                 "-c".to_owned(),
-                RESUME_PROLOGUE_SCRIPT.to_owned(),
+                format!("{clear}{RESUME_PROLOGUE_SCRIPT}"),
                 "_".to_owned(),
                 src,
                 tmp,

@@ -1803,7 +1803,9 @@ impl Session {
 
     /// Like [`Session::send`], with a model override: the queued message
     /// runs on `model` - and on `effort` when given - applied when the
-    /// turn draining it starts.
+    /// turn draining it starts. Another model than before starts at its
+    /// default effort otherwise, and a blank `effort` asks for the default
+    /// too.
     ///
     /// # Errors
     ///
@@ -1836,8 +1838,8 @@ impl Session {
     /// starts, with `model` when given. Without one, naming the engine
     /// of the root's tail binding keeps that binding's model, naming the
     /// engine the root runs now keeps its current model, and any other
-    /// engine runs its default model. A switch resets the engine-opaque
-    /// effort unless `effort` supplies one.
+    /// engine runs its default model. A switch of the engine or the model
+    /// resets the engine-opaque effort unless `effort` supplies one.
     ///
     /// # Errors
     ///

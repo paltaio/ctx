@@ -369,6 +369,54 @@ fn antigravity_prologue_is_whole() {
     assert!(files.iter().all(|file| !file.content.contains("rule")));
 }
 
+/// The CLI reads the workspace's `AGENTS.md` by itself and cuts a long one.
+/// The prologue goes another way, so the length of that file takes nothing
+/// from it, and no turn writes to the file.
+#[test]
+fn a_full_workspace_agents_file_takes_nothing_from_the_prologue() {
+    let workspace = tempfile::tempdir().unwrap();
+    let agents = workspace.path().join("AGENTS.md");
+    let own = format!("WORKSPACE{}WORKSPACE", "workspace line\n".repeat(20_000));
+    fs::write(&agents, &own).unwrap();
+    let engine = AntigravityEngine::new();
+    let prologue = |mark: &str| format!("{mark}{}{mark}", "rule \u{e9}\n".repeat(50_000));
+    let (first, second) = (prologue("one"), prologue("two"));
+    for (session, current, before) in [(None, &first, &second), (Some(SID), &second, &first)] {
+        let turn = TurnSpec {
+            prologue: Some(current.clone()),
+            ..spec(session)
+        };
+        let common_turn::TurnExec { argv, env, .. } =
+            common_turn::sandbox_exec(engine.turn_command(&turn));
+        let named = argv.iter().chain(env.iter().map(|(_, value)| value));
+        assert!(named.clone().all(|text| !text.contains("AGENTS.md")));
+        assert_eq!(engine.turn_files(&turn), []);
+        let files = engine.session_files(Some(current), None, &ProfileAuth::default());
+        for file in &files {
+            assert!(!file.name.contains("AGENTS.md"), "{}", file.name);
+            assert!(!file.content.contains(&current[..40]), "{}", file.name);
+        }
+
+        let mut parser = AntigravityAcpParser::new(&turn);
+        feed(&mut parser, [initialized()]);
+        if session.is_none() {
+            assert_eq!(written(&mut parser)[0]["method"], "session/new");
+            feed(&mut parser, [opened()]);
+        }
+        let frames = written(&mut parser);
+        let [resume] = frames.as_slice() else {
+            panic!("{session:?}: {} frames", frames.len());
+        };
+        assert_eq!(resume["method"], "session/resume");
+        assert_eq!(resume["params"]["cwd"], "/workspace");
+        let append = &resume["params"]["_meta"]["antigravity"]["systemPrompt"]["append"];
+        assert!(append == current, "{session:?}: not the current prologue");
+        assert!(append != before);
+        assert!(!resume.to_string().contains("workspace line"));
+        assert_eq!(fs::read_to_string(&agents).unwrap(), own);
+    }
+}
+
 #[test]
 fn the_handshake_sets_model_and_effort_and_escapes_the_prompt() {
     let mut parser = AntigravityAcpParser::new(&TurnSpec {

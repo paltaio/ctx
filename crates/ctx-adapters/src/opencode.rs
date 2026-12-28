@@ -131,6 +131,9 @@ const ACP_PRE_HOLD_ID: u64 = 5;
 const ACP_PROMPT_ID: u64 = 6;
 const ACP_DYNAMIC_ID_BASE: u64 = 100;
 
+/// The value of the `effort` option that leaves the effort to the model.
+const ACP_DEFAULT_EFFORT: &str = "default";
+
 /// Plugin command name proving the embedded turn plugin loaded and
 /// serving as the read-only hold query.
 const PLUGIN_HOLD_COMMAND: &str = "ctx-turn-hold";
@@ -417,8 +420,8 @@ const PINNED_ENV: [(&str, &str); 6] = [
 /// independently relocates one opencode root out of the profile, and
 /// the `OPENCODE_*` levers reroute config, auth, passwords, flags,
 /// models, home, the sqlite store, or permissions out from under the
-/// session. `OPENROUTER_API_KEY` stays unreserved as the auth surface
-/// env-kind profiles set.
+/// session. `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL` stay unreserved
+/// as the auth surface env-kind profiles set.
 const RESERVED_ENV_EXTRA: [&str; 16] = [
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -518,13 +521,12 @@ impl Engine for OpencodeEngine {
         if use_acp(t) {
             return ExecSpec::Sandbox {
                 argv: vec![BIN.to_owned(), "acp".to_owned()],
-                env: opencode_env(
-                    &t.model,
-                    t.prologue.is_some(),
+                env: opencode_env(config_content(
+                    t,
                     &self.settings,
                     false,
                     &acp_plugin_options(),
-                ),
+                )),
                 cwd: Some("/workspace".to_owned()),
                 stdin: Some(format!("{}\n", acp_initialize_frame())),
                 interactive: true,
@@ -562,13 +564,12 @@ impl Engine for OpencodeEngine {
         };
         ExecSpec::Sandbox {
             argv,
-            env: opencode_env(
-                &t.model,
-                t.prologue.is_some(),
+            env: opencode_env(config_content(
+                t,
                 &self.settings,
                 true,
                 &run_plugin_options(),
-            ),
+            )),
             cwd: Some("/workspace".to_owned()),
             stdin: Some(effective_prompt(t)),
             interactive: false,
@@ -644,9 +645,8 @@ impl Engine for OpencodeEngine {
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
-        // The model, prologue, settings, and plugin arguments shape only
-        // values; the key set is fixed.
-        opencode_env("", false, &self.settings, true, &run_plugin_options())
+        // The key set is the same for every config.
+        opencode_env(String::new())
             .into_iter()
             .map(|(key, _)| key)
             .chain(RESERVED_ENV_EXTRA.map(str::to_owned))
@@ -655,6 +655,10 @@ impl Engine for OpencodeEngine {
 
     fn required_auth_keys(&self) -> &'static [&'static str] {
         &["OPENROUTER_API_KEY"]
+    }
+
+    fn base_url_keys(&self) -> &'static [&'static str] {
+        &["OPENROUTER_BASE_URL"]
     }
 
     fn supported_profile_kinds(&self) -> &'static [ProfileKind] {
@@ -731,6 +735,18 @@ fn use_acp(t: &TurnSpec) -> bool {
     !composed.trim_start().starts_with('/') && composed.len() <= ACP_PROMPT_MAX_BYTES
 }
 
+/// Whether the options in a `session/set_config_option` answer hold an
+/// effort other than the model's default. A model without efforts has no
+/// such option.
+fn holds_effort(record: &Map<String, Value>) -> bool {
+    let options = record.get("result").and_then(|r| r.get("configOptions"));
+    let mut options = options.and_then(Value::as_array).into_iter().flatten();
+    options
+        .find(|option| option["id"] == "effort")
+        .and_then(|option| option["currentValue"].as_str())
+        .is_some_and(|value| value != ACP_DEFAULT_EFFORT)
+}
+
 /// The initial `initialize` JSON-RPC frame written on `opencode acp`
 /// stdin at spawn.
 fn acp_initialize_frame() -> String {
@@ -751,19 +767,10 @@ fn acp_initialize_frame() -> String {
 
 /// The env every opencode exec gets: the profile as `HOME`, the inline
 /// config, the pinned disable set, and the loopback proxy bridge.
-fn opencode_env(
-    model: &str,
-    prologue: bool,
-    settings: &OpencodeSettings,
-    deny_question: bool,
-    plugin_options: &Value,
-) -> Vec<(String, String)> {
+fn opencode_env(config: String) -> Vec<(String, String)> {
     let mut env = vec![
         ("HOME".to_owned(), PROFILE_HOME.to_owned()),
-        (
-            "OPENCODE_CONFIG_CONTENT".to_owned(),
-            config_content(model, prologue, settings, deny_question, plugin_options),
-        ),
+        ("OPENCODE_CONFIG_CONTENT".to_owned(), config),
     ];
     env.extend(PINNED_ENV.map(|(k, v)| (k.to_owned(), v.to_owned())));
     env.extend(proxy_env());
@@ -773,12 +780,12 @@ fn opencode_env(
 /// The inline config `OPENCODE_CONFIG_CONTENT` carries: share and
 /// autoupdate pinned off, `small_model` pinned to the turn's model,
 /// `plugins` pointing at the embedded turn plugin, `instructions`
-/// naming the prologue file when the session authored one, and the
-/// `[engines.opencode.settings]` surface's keys (plus the always-denied
-/// tools).
+/// naming the prologue file when the session authored one, the provider's
+/// base URL when the turn has one, since the CLI does not read
+/// `OPENROUTER_BASE_URL`, and the `[engines.opencode.settings]` surface's
+/// keys (plus the always-denied tools).
 fn config_content(
-    model: &str,
-    prologue: bool,
+    t: &TurnSpec,
     settings: &OpencodeSettings,
     deny_question: bool,
     plugin_options: &Value,
@@ -786,7 +793,7 @@ fn config_content(
     let mut config = json!({
         "share": "disabled",
         "autoupdate": false,
-        "small_model": model,
+        "small_model": t.model,
         "plugins": [
             {
                 "package": PLUGIN_CONTAINER_DIR,
@@ -794,8 +801,14 @@ fn config_content(
             }
         ],
     });
-    if prologue {
+    if t.prologue.is_some() {
         config["instructions"] = json!([PROLOGUE_CONTAINER]);
+    }
+    if let Some(url) = &t.base_url {
+        // The CLI expands `{env:NAME}` and `{file:path}` in this text before
+        // it parses the JSON, so a raw brace could add config keys.
+        let url = url.replace('{', "%7B").replace('}', "%7D");
+        config["provider"] = json!({"openrouter": {"options": {"baseURL": url}}});
     }
     settings.render(&mut config, deny_question);
     config.to_string()
@@ -2830,7 +2843,9 @@ impl OpencodeAcpParser {
                 parsed.summary
             ));
         }
-        if let Some(effort) = self.effort.clone()
+        // A session keeps the effort of its last turn.
+        let stale = holds_effort(record).then(|| ACP_DEFAULT_EFFORT.to_owned());
+        if let Some(effort) = self.effort.clone().or(stale)
             && let Some(sid) = self.outcome.engine_session.clone()
         {
             self.pending_stdin.push(frame(

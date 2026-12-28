@@ -139,11 +139,17 @@ fn claude_proxy_env() -> Option<(String, String)> {
     Some((token, base_url.trim_end_matches('/').to_owned()))
 }
 
+/// The proxy opencode live turns go through: `OPENROUTER_BASE_URL` of the
+/// test process, when it is set.
+pub(crate) fn openrouter_base_url() -> Option<String> {
+    let url = std::env::var("OPENROUTER_BASE_URL").ok()?;
+    (!url.is_empty()).then_some(url)
+}
+
 /// The egress allow entry admitting a base URL's host: the bare host on
 /// the default TLS port, `host:port` otherwise.
 fn allow_entry(base_url: &str) -> String {
-    let admission = admission_from_url(base_url)
-        .expect("CTX_LIVE_CLAUDE_BASE_URL should be an http or https URL");
+    let admission = admission_from_url(base_url).expect("a base URL should be http or https");
     match admission {
         EnvAdmission::Connect { host, port } if port != 443 => format!("{host}:{port}"),
         EnvAdmission::Connect { host, .. } | EnvAdmission::Forward { host } => host,
@@ -283,15 +289,22 @@ impl LiveEngine {
     }
 
     /// The opencode live descriptor: env-kind auth only, no credential
-    /// file exists on any opencode path.
+    /// file exists on any opencode path. With `OPENROUTER_BASE_URL` set the
+    /// profile carries it, and its host joins the egress allowlist.
     pub(crate) fn opencode() -> Self {
+        let mut domains = OpencodeEngine::new().provider_domains();
+        let mut keys: &[&str] = &["OPENROUTER_API_KEY"];
+        if let Some(url) = openrouter_base_url() {
+            domains.push(allow_entry(&url));
+            keys = &["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"];
+        }
         Self {
             id: "opencode",
             model: "openrouter/openai/gpt-4.1-nano",
-            domains: OpencodeEngine::new().provider_domains(),
+            domains,
             shadow: OpencodeEngine::new().shadow_entries(),
             pin: OPENCODE_PIN,
-            login: LiveLogin::Env(&["OPENROUTER_API_KEY"]),
+            login: LiveLogin::Env(keys),
         }
     }
 

@@ -16,6 +16,7 @@
 //! `CTX_LIVE_PROXY_ORIGIN=https://proxy.example CTX_LIVE_PROXY_KEY=... \
 //!  OPENROUTER_API_KEY=... XAI_API_KEY=... \
 //!  cargo test -p ctx --test env_profile_live -- --ignored --test-threads 1`
+//! With `OPENROUTER_BASE_URL` set as well, opencode turns go to that URL.
 //!
 //! `CTX_LIVE_PROXY_ORIGIN` is the proxy's origin with no path: the
 //! claude profile takes it verbatim as `ANTHROPIC_BASE_URL`, the codex
@@ -67,7 +68,7 @@ mod common_shim;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_wire;
 use common_image::seed_engine_cache;
-use common_live::{LiveEngine, build_test_image};
+use common_live::{LiveEngine, build_test_image, openrouter_base_url};
 use common_rig::{
     Client, collect_json_lines, hello, request, result_text, spawn_daemon, teardown, wait_completed,
 };
@@ -330,7 +331,8 @@ async fn an_env_profile_codex_turn_authenticates_and_completes_through_the_proxy
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 async fn an_env_profile_opencode_turn_authenticates_from_the_key_alone() {
     let engine = LiveEngine::opencode();
-    let env = BTreeMap::from([("OPENROUTER_API_KEY".to_owned(), openrouter_key())]);
+    let mut env = BTreeMap::from([("OPENROUTER_API_KEY".to_owned(), openrouter_key())]);
+    env.extend(openrouter_base_url().map(|url| ("OPENROUTER_BASE_URL".to_owned(), url)));
     let (state, sid) = env_profile_turn(&engine, None, env).await;
 
     for artifact in ["auth.json", "mcp-auth.json"] {

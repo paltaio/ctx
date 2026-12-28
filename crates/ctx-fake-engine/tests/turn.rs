@@ -35,6 +35,7 @@ fn turn(engine_session: Option<&str>) -> TurnSpec {
         carry: None,
         usage_baseline: None,
         native_ask: false,
+        base_url: None,
     }
 }
 

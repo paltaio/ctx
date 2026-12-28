@@ -180,9 +180,16 @@ async fn background_wait_holds_only_the_stall_timer() {
     assert!(restarts.0.death.unwrap().contains("no output for"));
     assert!(restarts.1 >= STALL * 3, "took {:?}", restarts.1);
 
-    // Codex app-server arm: parent answer followed by child wait longer than
-    // STALL survives and completes via the nudge; silence without background
-    // work stalls; turn ceiling during wait completes with parent's answer.
+    Box::pin(codex_app_server_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(claude_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(grok_acp_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(opencode_run_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(opencode_acp_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(antigravity_background_wait_holds_only_the_stall_timer()).await;
+    Box::pin(a_silent_antigravity_turn_stalls_behind_a_steer()).await;
+}
+
+fn codex_app_server_bg_wait_scripts() -> [String; 4] {
     let app_survives = lines(&[
         r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
         r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
@@ -217,19 +224,51 @@ async fn background_wait_holds_only_the_stall_timer() {
         r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
         sleep_line(30_000),
     ]);
+    let app_signal = lines(&[
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
+        "#await turn/start 3".to_owned(),
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/started","params":{"item":{"type":"subAgentActivity","id":"s0","kind":"started","agentThreadId":"ch-1","agentPath":"/root/kid","model":"gpt-6-luna"},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"exec-1","command":"/bin/bash -lc 'sleep 60'","cwd":"/workspace","source":"unifiedExecStartup","status":"inProgress","aggregatedOutput":null,"exitCode":null},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"exec-1","command":"/bin/bash -lc 'sleep 60'","cwd":"/workspace","source":"unifiedExecStartup","status":"failed","aggregatedOutput":null,"exitCode":137},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-1","text":"waiting"},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+        sleep_line(ms(STALL * 3)),
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#.to_owned(),
+        "#await turn/start 2000001".to_owned(),
+        r#"{"id":2000001,"result":{"turn":{"id":"tu-2","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m-2","text":"survived signal"},"threadId":"th-1","turnId":"tu-2"}}"#.to_owned(),
+        r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-2","status":"completed"}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]);
+    [app_survives, app_signal, app_silent, app_ceiling]
+}
+
+async fn codex_app_server_background_wait_holds_only_the_stall_timer() {
+    // Codex app-server arm: parent answer followed by child wait longer than
+    // STALL survives and completes via the nudge, also when a command was
+    // killed by a signal meanwhile; silence without background work stalls; turn ceiling during wait completes with parent's answer.
+    let [app_survives, app_signal, app_silent, app_ceiling] = codex_app_server_bg_wait_scripts();
     let run_app = |script: String, turn_max_s: u64| async move {
         let rig = rig_of(ScriptEngine::app_server(&[script]), STALL);
         let sid = start(&rig, turn_max_s).await;
         end(&rig, &sid).await
     };
-    let (app_survives, app_silent, app_ceiling) = tokio::join!(
+    let (app_survives, app_signal, app_silent, app_ceiling) = tokio::join!(
         run_app(app_survives, 60),
+        run_app(app_signal, 60),
         run_app(app_silent, 60),
         run_app(app_ceiling, 2),
     );
     assert_eq!(app_survives.status, AgentStatus::Completed);
     assert_eq!(app_survives.result.as_deref(), Some("after child"));
     assert_eq!(app_survives.death, None);
+    assert_eq!(app_signal.status, AgentStatus::Completed);
+    assert_eq!(app_signal.result.as_deref(), Some("survived signal"));
+    assert_eq!(app_signal.death, None);
     assert!(
         app_silent
             .death
@@ -240,13 +279,6 @@ async fn background_wait_holds_only_the_stall_timer() {
     assert_eq!(app_ceiling.status, AgentStatus::Completed);
     assert_eq!(app_ceiling.result.as_deref(), Some("initial answer"));
     assert_eq!(app_ceiling.death, None);
-
-    Box::pin(claude_background_wait_holds_only_the_stall_timer()).await;
-    Box::pin(grok_acp_background_wait_holds_only_the_stall_timer()).await;
-    Box::pin(opencode_run_background_wait_holds_only_the_stall_timer()).await;
-    Box::pin(opencode_acp_background_wait_holds_only_the_stall_timer()).await;
-    Box::pin(antigravity_background_wait_holds_only_the_stall_timer()).await;
-    Box::pin(a_silent_antigravity_turn_stalls_behind_a_steer()).await;
 }
 
 async fn antigravity_background_wait_holds_only_the_stall_timer() {
@@ -364,7 +396,7 @@ fn opencode_acp_handshake(sid: &str) -> Vec<String> {
     ]
 }
 
-fn opencode_acp_bg_wait_scripts() -> [String; 7] {
+fn opencode_acp_bg_wait_scripts() -> [String; 8] {
     let sid = "ses_oc_acp_bg";
     let hs = opencode_acp_handshake(sid);
     let settle_done = [
@@ -386,6 +418,19 @@ fn opencode_acp_bg_wait_scripts() -> [String; 7] {
         format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":150,"size":1047576,"cost":{{"amount":0.02,"currency":"USD"}}}}}}}}"#),
     ]);
     child_survives.extend(settle_done.clone());
+
+    let mut signal = hs.clone();
+    signal.extend([
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid0","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"running"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call","toolCallId":"c1","name":"shell","status":"pending","rawInput":{{}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress","rawInput":{{"command":"sleep 60"}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"completed","content":[{{"type":"content","content":{{"type":"text","text":"Exit code: 137 (SIGKILL)"}}}}],"rawOutput":{{"metadata":{{"status":"completed","truncated":false,"signal":"SIGKILL"}}}}}}}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"waiting for kid"}}}}}}}}"#),
+        sleep_line(ms(STALL * 3)),
+        format!(r#"{{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{{"rootSessionId":"{sid}","childSessionId":"ses_kid0","parentSessionId":"{sid}","depth":1,"title":"kid","type":"status","status":"completed"}}}}"#),
+        format!(r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{{"type":"text","text":"survived signal"}}}}}}}}"#),
+    ]);
+    signal.extend(settle_done.clone());
 
     let mut shell_survives = hs.clone();
     shell_survives.extend([
@@ -449,6 +494,7 @@ fn opencode_acp_bg_wait_scripts() -> [String; 7] {
 
     [
         lines(&child_survives),
+        lines(&signal),
         lines(&shell_survives),
         lines(&silent),
         lines(&ceiling_with_usage),
@@ -721,6 +767,7 @@ async fn an_opencode_acp_answer_survives_a_hold_query_that_hangs() {
 async fn opencode_acp_background_wait_holds_only_the_stall_timer() {
     let [
         child_survives,
+        signal,
         shell_survives,
         silent,
         ceiling_with_usage,
@@ -730,6 +777,7 @@ async fn opencode_acp_background_wait_holds_only_the_stall_timer() {
     ] = opencode_acp_bg_wait_scripts();
     let (
         (child_survives, _, _, _),
+        (signal, _, _, _),
         (shell_survives, _, _, _),
         (silent, _, _, _),
         (ceil_usage, ceil_usage_events, ceil_usage_finals, _),
@@ -739,6 +787,7 @@ async fn opencode_acp_background_wait_holds_only_the_stall_timer() {
         (),
     ) = tokio::join!(
         run_opencode_acp_clock_case(child_survives, 60),
+        run_opencode_acp_clock_case(signal, 60),
         run_opencode_acp_clock_case(shell_survives, 60),
         run_opencode_acp_clock_case(silent, 60),
         run_opencode_acp_clock_case(ceiling_with_usage, 1),
@@ -750,6 +799,9 @@ async fn opencode_acp_background_wait_holds_only_the_stall_timer() {
     assert_eq!(child_survives.status, AgentStatus::Completed);
     assert_eq!(child_survives.result.as_deref(), Some("after kid"));
     assert_eq!(child_survives.death, None);
+    assert_eq!(signal.status, AgentStatus::Completed);
+    assert_eq!(signal.result.as_deref(), Some("survived signal"));
+    assert_eq!(signal.death, None);
     assert_eq!(shell_survives.status, AgentStatus::Completed);
     assert_eq!(shell_survives.result.as_deref(), Some("shell done"));
     assert_eq!(shell_survives.death, None);
@@ -828,13 +880,34 @@ async fn opencode_run_background_wait_holds_only_the_stall_timer() {
         r#"{"type":"background_wait","timestamp":4,"sessionID":"ses_oc_bg","jobs":[{"id":"sh_1","kind":"shell","title":"sleep 300"}]}"#.to_owned(),
         sleep_line(30_000),
     ]);
+    let signal = lines(&[
+        r#"{"type":"step_start","timestamp":1,"sessionID":"ses_oc_bg","part":{"id":"prt_1","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"tool_use","timestamp":2,"sessionID":"ses_oc_bg","part":{"id":"call_1","type":"tool","tool":"subagent","state":{"status":"completed","input":{"agent":"general","description":"kid","prompt":"hi"},"output":"launched","metadata":{"metadata":{"status":"running"}}}}}"#.to_owned(),
+        r#"{"type":"tool_use","timestamp":3,"sessionID":"ses_oc_bg","part":{"id":"call_2","type":"tool","tool":"shell","state":{"status":"completed","input":{"command":"sleep 60"},"output":"(no output)","metadata":{"metadata":{"status":"completed","truncated":false,"signal":"SIGKILL"}}}}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":4,"sessionID":"ses_oc_bg","part":{"id":"prt_2","type":"step-finish","reason":"tool-calls","cost":0.0001,"tokens":{"input":100,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+        r#"{"type":"step_start","timestamp":5,"sessionID":"ses_oc_bg","part":{"id":"prt_3","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"text","timestamp":6,"sessionID":"ses_oc_bg","part":{"id":"prt_4","type":"text","text":"waiting"}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":7,"sessionID":"ses_oc_bg","part":{"id":"prt_5","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":120,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+        r#"{"type":"background_wait","timestamp":8,"sessionID":"ses_oc_bg","jobs":[{"id":"ses_kid","kind":"subagent","title":"kid"}]}"#.to_owned(),
+        sleep_line(ms(STALL * 3)),
+        r#"{"type":"step_start","timestamp":9,"sessionID":"ses_oc_bg","part":{"id":"prt_6","type":"step-start"}}"#.to_owned(),
+        r#"{"type":"text","timestamp":10,"sessionID":"ses_oc_bg","part":{"id":"prt_7","type":"text","text":"survived signal"}}"#.to_owned(),
+        r#"{"type":"step_finish","timestamp":11,"sessionID":"ses_oc_bg","part":{"id":"prt_8","type":"step-finish","reason":"stop","cost":0.0001,"tokens":{"input":140,"output":5,"reasoning":0,"cache":{"read":0,"write":0}}}}"#.to_owned(),
+    ]);
     let run_oc = |script: String, turn_max_s: u64| async move {
         let rig = rig_of(ScriptEngine::opencode_parsed(&[script]), STALL);
         let sid = start(&rig, turn_max_s).await;
         end(&rig, &sid).await
     };
-    let (survives, silent, ceiling) =
-        tokio::join!(run_oc(survives, 60), run_oc(silent, 60), run_oc(ceiling, 2));
+    let (survives, signal, silent, ceiling) = tokio::join!(
+        run_oc(survives, 60),
+        run_oc(signal, 60),
+        run_oc(silent, 60),
+        run_oc(ceiling, 2)
+    );
+    assert_eq!(signal.status, AgentStatus::Completed);
+    assert_eq!(signal.result.as_deref(), Some("survived signal"));
+    assert_eq!(signal.death, None);
     assert_eq!(survives.status, AgentStatus::Completed);
     assert_eq!(survives.result.as_deref(), Some("after child"));
     assert_eq!(survives.death, None);

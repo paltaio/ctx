@@ -612,6 +612,11 @@ pub struct TurnSpec {
     /// [`PermissionHook`] in the agent's settings file instead of
     /// denying them.
     pub native_ask: bool,
+    /// The provider base URL the profile or session env sets under one of
+    /// [`Engine::base_url_keys`], for an engine that takes it from its
+    /// config and not from the env. The key reaches the exec env in any
+    /// case.
+    pub base_url: Option<String>,
 }
 
 /// The permission hook an agent's settings file registers under

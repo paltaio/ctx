@@ -231,8 +231,9 @@ pub struct SessionSend {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The engine-opaque reasoning effort the queued input runs on.
-    /// Omitting it keeps the tail binding's effort, except across an
-    /// engine switch, which resets it.
+    /// Omitting it keeps the tail binding's effort, except with a change
+    /// of the engine or the model, which resets it. A blank one resets it
+    /// to the engine's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// The engine the queued input runs on, with the send's model, the
@@ -286,8 +287,9 @@ pub struct SessionRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The engine-opaque reasoning effort the queued input runs on.
-    /// Omitting it keeps the tail binding's effort, except across an
-    /// engine switch, which resets it.
+    /// Omitting it keeps the tail binding's effort, except with a change
+    /// of the engine or the model, which resets it. A blank one resets it
+    /// to the engine's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// The engine the queued input runs on, resolved as on

@@ -10,7 +10,7 @@ use ctx::engine::{Engine, ExecSpec, ProfileAuth, TurnSpec};
 use ctx::sandbox::{DockerDriver, SESSION_LABEL, SandboxDriver, SandboxId};
 
 use crate::common_exec::run;
-use crate::common_live::{LiveEngine, LiveSession};
+use crate::common_live::{LiveEngine, LiveSession, openrouter_base_url};
 
 pub(crate) fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
@@ -31,6 +31,7 @@ pub(crate) fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec 
         carry: None,
         usage_baseline: None,
         native_ask: false,
+        base_url: openrouter_base_url(),
     }
 }
 

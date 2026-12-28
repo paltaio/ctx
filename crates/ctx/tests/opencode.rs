@@ -618,14 +618,61 @@ fn the_adapter_declares_its_env_key_vocabulary() {
     .to_vec();
     expected.sort();
     assert_eq!(reserved, expected);
-    assert!(
-        !reserved.iter().any(|key| key == "OPENROUTER_API_KEY"),
-        "the auth key env-kind profiles exist to set must stay unreserved"
-    );
+    for key in ["OPENROUTER_API_KEY", "OPENROUTER_BASE_URL"] {
+        assert!(
+            !reserved.iter().any(|reserved| reserved == key),
+            "{key}: what env-kind profiles exist to set must stay unreserved"
+        );
+    }
 
     assert_eq!(engine.required_auth_keys(), ["OPENROUTER_API_KEY"]);
-    assert!(engine.base_url_keys().is_empty());
+    assert_eq!(engine.base_url_keys(), ["OPENROUTER_BASE_URL"]);
     assert_eq!(engine.provider_domains(), ["openrouter.ai"]);
+}
+
+/// The CLI reads no base URL from its env, so the config names it.
+#[test]
+fn a_base_url_reaches_the_config_of_both_drives() {
+    let engine = OpencodeEngine::new();
+    let url = "https://proxy.example/openrouter/v1";
+    for base in [spec(None), watched_spec(None), watched_spec(Some("ses_1"))] {
+        let plain = config_of(&sandbox_exec(engine.turn_command(&base)).env);
+        assert!(plain.get("provider").is_none(), "{plain}");
+        let routed = TurnSpec {
+            base_url: Some(url.to_owned()),
+            ..base
+        };
+        let mut config = config_of(&sandbox_exec(engine.turn_command(&routed)).env);
+        let provider = config.as_object_mut().unwrap().remove("provider");
+        let expected = json!({"openrouter": {"options": {"baseURL": url}}});
+        assert_eq!(provider, Some(expected));
+        assert_eq!(config, plain, "nothing else changes");
+    }
+}
+
+/// The CLI expands `{env:NAME}` and `{file:path}` in the config text before
+/// it parses it, so the value of a variable could close the string.
+#[test]
+fn a_base_url_brings_no_expansion_into_the_config() {
+    let engine = OpencodeEngine::new();
+    let url = "https://proxy.example/{env:FOO}?q={file:/etc/passwd}#{env:BAR}";
+    for base in [spec(None), watched_spec(None)] {
+        let routed = TurnSpec {
+            base_url: Some(url.to_owned()),
+            ..base
+        };
+        let env = sandbox_exec(engine.turn_command(&routed)).env;
+        let (_, content) = env
+            .iter()
+            .find(|(key, _)| key == "OPENCODE_CONFIG_CONTENT")
+            .unwrap();
+        assert!(!content.contains("{env:"), "{content}");
+        assert!(!content.contains("{file:"), "{content}");
+        assert_eq!(
+            config_of(&env)["provider"]["openrouter"]["options"]["baseURL"],
+            "https://proxy.example/%7Benv:FOO%7D?q=%7Bfile:/etc/passwd%7D#%7Benv:BAR%7D"
+        );
+    }
 }
 
 #[test]
@@ -2911,6 +2958,50 @@ fn acp_pre_prompt_eof_and_undrained_prompt_mark_input_undelivered() {
         !outcome.input_undelivered,
         "eof after take_stdin drained session/prompt must not set input_undelivered"
     );
+}
+
+/// A session keeps the effort of its last turn, also onto another model. A
+/// model without efforts answers with no such option.
+#[test]
+fn an_acp_turn_without_an_effort_resets_the_sessions_own() {
+    let holds = |value: &str| {
+        json!([
+            {"id": "model", "type": "select", "currentValue": MODEL, "options": []},
+            {"id": "effort", "type": "select", "currentValue": value,
+             "options": [{"value": "high"}, {"value": "default"}]},
+        ])
+    };
+    for (effort, options, sent) in [
+        (None, holds("high"), Some("default")),
+        (None, holds("default"), None),
+        (None, json!([]), None),
+        (Some("low"), holds("high"), Some("low")),
+    ] {
+        let case = format!("{effort:?} on {options}");
+        let mut turn = watched_spec(Some("ses_e1"));
+        turn.effort = effort.map(str::to_owned);
+        let mut parser = OpencodeAcpParser::new(&turn);
+        let model = json!({"jsonrpc": "2.0", "id": 3, "result": {"configOptions": options}});
+        for line in [
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}),
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "ses_e1"}}),
+        ] {
+            let _ = parser.feed_line(&line.to_string());
+            let _ = parser.take_stdin();
+        }
+        let _ = parser.feed_line(&model.to_string());
+        let frames: Vec<Value> = parser
+            .take_stdin()
+            .iter()
+            .map(|frame| serde_json::from_str(frame).unwrap())
+            .collect();
+        let efforts: Vec<&str> = frames
+            .iter()
+            .filter(|frame| frame["params"]["configId"] == "effort")
+            .map(|frame| frame["params"]["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, Vec::from_iter(sent), "{case}");
+    }
 }
 
 fn acp_parser_prompting(sid: &str) -> OpencodeAcpParser {

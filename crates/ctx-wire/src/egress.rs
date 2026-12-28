@@ -114,8 +114,12 @@ pub enum EnvAdmission {
 /// # Errors
 ///
 /// Returns a message naming why the value can admit nothing: not a
-/// URL, no host, or a scheme other than http and https.
+/// URL, a raw brace, no host, or a scheme other than http and https.
 pub fn admission_from_url(value: &str) -> Result<EnvAdmission, String> {
+    // Not URL characters, and a config file can give them a meaning.
+    if value.contains(['{', '}']) {
+        return Err("url holds a brace; percent-encode it as %7B or %7D".to_owned());
+    }
     let url = url::Url::parse(value.trim()).map_err(|e| format!("not a valid url: {e}"))?;
     let Some(host) = url.host_str() else {
         return Err("url has no host".to_owned());
@@ -684,9 +688,17 @@ mod tests {
                 host: "plain.example".to_owned(),
             })
         );
-        for value in ["not a url", "ftp://files.example", "https://"] {
+        for value in [
+            "not a url",
+            "ftp://files.example",
+            "https://",
+            "https://proxy.example/{env:FOO}",
+            "https://proxy.example/v1?q={file:/etc/passwd}",
+            "https://proxy.example/v1#}",
+        ] {
             assert!(admission_from_url(value).is_err(), "{value:?}");
         }
+        assert!(admission_from_url("https://proxy.example/%7Bteam%7D").is_ok());
     }
 
     #[test]

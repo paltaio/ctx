@@ -2056,10 +2056,13 @@ async fn a_cancel_during_provisioning_records_no_carry_and_the_retry_bridges_fro
     let (bridge, rest) = a[2].prompt.split_once(BRIDGE_END).unwrap();
     assert!(bridge.contains("beta interim work"), "got {bridge}");
     assert!(
-        bridge.contains("back to alpha"),
-        "the cancelled turn's consumed send renders in the retry's bridge: {bridge}"
+        !bridge.contains("back to alpha"),
+        "the cancelled turn's send is not history: {bridge}"
     );
-    assert!(rest.ends_with("try again"), "got {rest}");
+    assert!(
+        rest.ends_with("back to alpha\n\ntry again"),
+        "the cancelled turn's send goes out with the next one: {rest}"
+    );
     let carried = carries(&events);
     assert_eq!(
         carried.len(),

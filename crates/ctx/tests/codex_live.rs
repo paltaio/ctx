@@ -92,6 +92,7 @@ fn turn_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
         carry: None,
         usage_baseline: None,
         native_ask: false,
+        base_url: None,
     }
 }
 
