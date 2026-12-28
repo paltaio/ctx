@@ -5146,7 +5146,7 @@ fn a_32k_window_summarizes_when_clearing_falls_short() {
     let sent = messages(&step);
     assert_eq!(
         message_text(&sent[1]),
-        "[Summary of earlier work in this session; items 2-4 were compacted.]\n\nSUMMARY"
+        "[Summary of earlier work in this session; items 2-4 were compacted.]\n\nSUMMARY\n\n[Client message 2]\nx"
     );
 
     let at = frames
@@ -5355,6 +5355,7 @@ fn a_crash_after_the_first_rename_resumes_from_the_compacted_segment() {
     assert_eq!(finished["data"]["status"], "completed");
     let records = setup.records();
     assert_eq!(records[0]["segment"], 2);
+    assert_eq!(records[0]["first_client_id"], 2);
     let compaction = &setup.records_of("compaction")[0];
     assert_eq!(compaction["replaces"], json!({"from": 2, "to": 4}));
     assert_eq!(compaction["turn_step"], 1);
@@ -5411,6 +5412,552 @@ fn keep_nothing() -> Compaction {
         keep_recent_tokens: 0,
         ..Compaction::default()
     }
+}
+
+#[test]
+fn compaction_cache_prompt_and_cut_retry_fails_closed() {
+    {
+        let setup = setup(None);
+        finished_turn(&setup, 1, &[110_000]);
+        let fake = FakeProvider::start([text("summary")]);
+        let provider = windowed(&fake.base_url(), 32_768, 8192, true);
+        let config = Compaction {
+            keep_tool_results: 0,
+            ..keep_nothing()
+        };
+        compact_turn(&setup, &init_compaction(&setup, provider, &config), None);
+        let request = fake.requests()[0].json();
+        assert_eq!(sent_result(&request, "t1c1"), CLEARED);
+        assert_eq!(message_text(&messages(&request)[1]), "x");
+        assert!(!request.to_string().contains("oldest part"));
+    }
+    for (twice, thinking_only) in [(false, false), (true, false), (true, true)] {
+        let setup = setup(None);
+        finished_turn(&setup, 1, &[2000]);
+        let original = setup.records();
+        let cut = || {
+            if thinking_only {
+                length(&[Block::thinking(&["plan"], "sig")])
+            } else {
+                length(&[Block::text(&["unfinished"])])
+            }
+        };
+        let fake = FakeProvider::start([cut(), if twice { cut() } else { text("short") }]);
+        let init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+        let frames = compact_turn(&setup, &init, Some("Keep paths."));
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(data_of(&frames, "usage").len(), 2);
+        assert!(retry_events(&frames).is_empty());
+        let retry = messages(&requests[1].json());
+        let prompt = message_text(retry.last().expect("prompt"));
+        assert!(prompt.contains("shorter"));
+        assert!(prompt.ends_with("Keep paths."));
+        assert!(
+            prompt.len()
+                <= message_text(
+                    messages(&requests[0].json())
+                        .last()
+                        .expect("original prompt")
+                )
+                .len()
+        );
+        assert_eq!(
+            &retry[..retry.len() - 1],
+            &messages(&requests[0].json())[..retry.len() - 1]
+        );
+        if twice {
+            let end = data_of(&frames, "turn.finished")[0];
+            assert_eq!(end["error"]["kind"], "compaction_failed");
+            assert!(data_of(&frames, "agent.compacted").is_empty());
+            assert!(setup.records().starts_with(&original));
+            assert!(setup.records_of("compaction").is_empty());
+        } else {
+            assert_eq!(setup.records_of("compaction")[0]["summary"], "short");
+        }
+    }
+
+    check_empty_summary_overflow();
+    let setup = setup(Some("keep this exact request\n  including spaces"));
+    finished_turn(&setup, 1, &[2000]);
+    let fake = FakeProvider::start([
+        shell_step("open", "echo fresh", 21_000),
+        too_long(),
+        too_long(),
+        text("summary"),
+        text("done"),
+    ]);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, true);
+    let config = Compaction {
+        keep_tool_results: 0,
+        ..keep_nothing()
+    };
+    let (end, _) = run_turn(&setup, &init_compaction(&setup, provider, &config));
+    assert_eq!(end["data"]["status"], "completed");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 5);
+    let first = requests[1].json();
+    let live = messages(&requests[0].json());
+    assert_eq!(
+        message_text(live.last().expect("client")),
+        "keep this exact request\n  including spaces"
+    );
+    assert_eq!(&messages(&first)[..live.len()], live);
+    assert_eq!(sent_result(&first, "t1c1"), "a".repeat(2000));
+    assert!(sent_result(&first, "open").contains("fresh"));
+    let prompt = message_text(messages(&first).last().expect("prompt"));
+    assert!(prompt.starts_with(SUMMARY_OPENING));
+    assert!(!prompt.contains("except the most recent messages"));
+    let cleared = requests[2].json();
+    assert_eq!(sent_result(&cleared, "t1c1"), CLEARED);
+    assert_eq!(messages(&cleared).len(), messages(&first).len());
+    assert!(messages(&requests[3].json()).len() < messages(&cleared).len());
+}
+
+fn check_empty_summary_overflow() {
+    let setup = setup(None);
+    finished_turn(&setup, 1, &[2000]);
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(&[], "max_tokens", usage_of(30, 0))),
+        text("summary"),
+    ]);
+    let config = Compaction {
+        keep_tool_results: 0,
+        ..keep_nothing()
+    };
+    let init = init_compaction(&setup, profile(&fake.base_url()), &config);
+    let frames = compact_turn(&setup, &init, None);
+    let retries = data_of(&frames, "provider.retrying");
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["reason"], "context_overflow");
+    assert_eq!(data_of(&frames, "usage").len(), 1);
+    assert_eq!(data_of(&frames, "turn.finished")[0]["usage"], step_usage());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    let first = requests[0].json();
+    let retry = requests[1].json();
+    assert_eq!(sent_result(&first, "t1c1"), "a".repeat(2000));
+    assert_eq!(sent_result(&retry, "t1c1"), CLEARED);
+    assert_eq!(messages(&first).last(), messages(&retry).last());
+    assert!(!message_text(messages(&retry).last().expect("prompt")).contains("shorter"));
+}
+
+fn check_summary_prefix(binding: bool, keep_tool_results: u32) {
+    let setup = setup(None);
+    let fake = FakeProvider::start([too_long(), rejection(404, "summary rejected"), text("done")]);
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session");
+    session.append_item(user_item(1, vec![])).expect("input");
+    for (step, id) in [(1, "first"), (2, "second")] {
+        let Item::Assistant(mut call) =
+            assistant_item(1, step, vec![shell_call(id)], Stop::ToolUse)
+        else {
+            unreachable!()
+        };
+        call.base_url = fake.base_url();
+        call.dialect = Dialect::Anthropic;
+        call.native = Native {
+            dialect: Dialect::Anthropic,
+            json: json!([
+                {"type":"thinking","thinking":"plan","signature":id},
+                {"type":"redacted_thinking","data":id},
+                {"type":"tool_use","id":id,"name":"shell","input":{"command":"ls"}}
+            ]),
+        };
+        session.append_item(Item::Assistant(call)).expect("call");
+        session
+            .append_item(shell_result(1, id, 200))
+            .expect("result");
+    }
+    session
+        .append_item(assistant_item(1, 3, vec![text_part("done")], Stop::End))
+        .expect("answer");
+    drop(session);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, binding);
+    let config = Compaction {
+        keep_tool_results,
+        ..keep_nothing()
+    };
+    let mut worker = spawn(&setup);
+    worker.init(&init_compaction(&setup, provider, &config));
+    worker.idle(1);
+    worker.request(
+        "w1",
+        "session.compact",
+        &json!({"session":setup.sid,"grant":true}),
+    );
+    worker.ok("w1");
+    let (end, _) = worker.until("compact turn", is_event("turn.finished"));
+    assert_eq!(end["data"]["error"]["kind"], "compaction_failed");
+    run_send(
+        &mut worker,
+        "w2",
+        json!({"session":setup.sid,"text":"continue"}),
+    );
+    assert!(setup.records_of("stripped").is_empty());
+    assert!(setup.records_of("compaction").is_empty());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    let first = requests[0].json();
+    let retry = requests[1].json();
+    let live = requests[2].json();
+    assert!(is_summary(&first) && is_summary(&retry) && !is_summary(&live));
+    let check = |body: &Value, expected: &[&str]| {
+        let redacted: Vec<_> = messages(body)
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .filter(|b| b["type"] == "redacted_thinking")
+            .map(|b| b["data"].clone())
+            .collect();
+        assert_eq!(signatures(body), expected);
+        assert_eq!(redacted, expected);
+    };
+    check(&first, &["first", "second"]);
+    check(&live, &["first", "second"]);
+    assert_eq!(sent_result(&first, "first"), "a".repeat(200));
+    assert_eq!(sent_result(&live, "first"), "a".repeat(200));
+    assert!(results_follow_their_calls(&retry));
+    if keep_tool_results == 0 {
+        assert_eq!(sent_result(&retry, "first"), CLEARED);
+        assert_eq!(sent_result(&retry, "second"), CLEARED);
+        check(
+            &retry,
+            if binding {
+                &["first"]
+            } else {
+                &["first", "second"]
+            },
+        );
+    } else {
+        assert!(sent_result(&retry, "first").is_empty());
+        assert_eq!(sent_result(&retry, "second"), "a".repeat(200));
+        check(&retry, if binding { &[] } else { &["second"] });
+    }
+}
+
+#[test]
+fn clearing_summary_results_invalidates_only_later_bound_thinking() {
+    check_summary_prefix(false, 0);
+    check_summary_prefix(true, 0);
+}
+
+#[test]
+fn dropping_summary_groups_invalidates_all_remaining_bound_thinking() {
+    check_summary_prefix(false, 2);
+    check_summary_prefix(true, 2);
+}
+
+#[test]
+fn retained_clients_survive_session_rotation() {
+    use ctx_agent::protocol::{CompactionTrigger, ItemRange, RetainedClientMessage};
+    use ctx_agent::store::{NewCompaction, Record};
+
+    let setup = setup(None);
+    let id = append_parts(&setup, vec![InputPart::Text("first".into())]);
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("open");
+    let new = NewCompaction {
+        turn: 1,
+        replaces: ItemRange { from: id, to: id },
+        summary: "finished".into(),
+        retained_client_messages: vec![RetainedClientMessage {
+            id,
+            text: "first".into(),
+        }],
+        trigger: CompactionTrigger::Manual,
+        tokens_before: 900,
+        tokens_after: 100,
+        provider: "fake".into(),
+        model: "fake-model".into(),
+        turn_continuations: 0,
+        turn_stop: None,
+        turn_step: 0,
+        turn_usage: Usage::default(),
+    };
+    let saved = session.rewrite(new, vec![]).expect("rewrite").item;
+    assert_eq!(saved.retained_client_messages[0].text, "first");
+    drop(session);
+    let (_, loaded) = WorkerSession::open(&setup.state, &setup.sid).expect("reload");
+    assert_eq!(loaded.records[1], Record::Compaction(saved));
+}
+
+#[test]
+fn a_dropped_first_client_leaves_later_clients_in_newest_first_priority() {
+    let setup = setup(None);
+    let fake = FakeProvider::start([text("first summary"), text("second summary")]);
+    let compact = |keep_user_tokens| {
+        let provider = windowed(&fake.base_url(), 32_768, 8192, true);
+        let config = Compaction {
+            keep_user_tokens,
+            ..keep_nothing()
+        };
+        compact_turn(&setup, &init_compaction(&setup, provider, &config), None);
+    };
+    append_parts(&setup, vec![InputPart::Text("original".into())]);
+    append_item(
+        &setup,
+        assistant_item(1, 1, vec![text_part("done")], Stop::End),
+    );
+    let earlier = append_parts(&setup, vec![InputPart::Text("earlier".into())]);
+    compact(0);
+    let first = &setup.records_of("compaction")[0];
+    assert!(first.get("retained_client_messages").is_none());
+    assert_eq!(setup.records_of("user")[1]["id"], earlier);
+
+    let stop = append_parts(&setup, vec![InputPart::Text("stop".into())]);
+    append_item(
+        &setup,
+        assistant_item(2, 1, vec![text_part("done")], Stop::End),
+    );
+    compact(7);
+    assert_eq!(
+        setup.records_of("compaction")[0]["retained_client_messages"],
+        json!([{"id": stop, "text": "stop"}])
+    );
+}
+
+fn check_retained_rotations() {
+    use ctx_agent::provider::{Estimate, item_estimate};
+
+    let setup = setup(None);
+    let first = append_parts(
+        &setup,
+        vec![
+            InputPart::Text("first\n  task".into()),
+            input_image(),
+            escaped_attachment(),
+            InputPart::Text(" ending".into()),
+        ],
+    );
+    let first_text = "first\n  task[attachment: image/png][attachment: lines.txt] ending";
+    append_parts(&setup, vec![InputPart::Text("middle".repeat(100))]);
+    let recent = append_parts(&setup, vec![InputPart::Text("recent".into())]);
+    append_item(
+        &setup,
+        assistant_item(1, 1, vec![text_part("done")], Stop::End),
+    );
+    let tail = append_parts(&setup, vec![InputPart::Text("tail one".into())]);
+    let fake = FakeProvider::start([
+        text("first summary"),
+        text("reply"),
+        text("second summary"),
+        text("end"),
+    ]);
+    let mut provider = windowed(&fake.base_url(), 32_768, 8192, true);
+    provider
+        .provider
+        .capabilities
+        .as_mut()
+        .expect("caps")
+        .image_input = Some(true);
+    let config = Compaction {
+        keep_user_tokens: 48,
+        ..keep_nothing()
+    };
+    let init = init_compaction(&setup, provider, &config);
+    let first_frames = compact_turn(&setup, &init, None);
+    let first_record = &setup.records_of("compaction")[0];
+    let first_messages = json!([{"id":first, "text":first_text}, {"id":recent, "text":"recent"}]);
+    assert_eq!(first_record["retained_client_messages"], first_messages);
+    assert_eq!(
+        data_of(&first_frames, "item.added")[0]["item"]["retained_client_messages"],
+        first_messages
+    );
+
+    queue_text(&setup, "next task");
+    assert_eq!(run_turn(&setup, &init).0["data"]["status"], "completed");
+    let last = append_parts(&setup, vec![InputPart::Text("tail two".into())]);
+    let frames = compact_turn(&setup, &init, None);
+    let record = &setup.records_of("compaction")[0];
+    let retained = &record["retained_client_messages"];
+    assert_eq!(
+        retained,
+        &json!([
+            {"id":first,"text":first_text}, {"id":recent,"text":"recent"},
+            {"id":tail,"text":"tail one"}, {"id":tail + 2,"text":"next task"}
+        ])
+    );
+    assert_eq!(setup.records_of("user").last().expect("tail")["id"], last);
+    let stored = serde_json::from_value(record.clone()).expect("compaction");
+    let cost = item_estimate(&setup.dir(), &Item::Compaction(stored), false);
+    let requests = fake.requests();
+    let live = requests[1].json();
+    let summary = requests[2].json();
+    assert_eq!(
+        &messages(&summary)[..messages(&live).len()],
+        messages(&live)
+    );
+    assert!(message_text(&messages(&live)[1]).contains(first_text));
+    let mut total = Estimate::default();
+    total.json(&summary["system"][0]["text"]);
+    total.json(&summary["tools"]);
+    for user in setup.records_of("user") {
+        total.json(&user);
+    }
+    total.add(cost);
+    assert_eq!(record["tokens_after"], total.tokens());
+    assert_eq!(
+        data_of(&frames, "agent.compacted")[0]["tokens_after"],
+        total.tokens()
+    );
+    queue_text(&setup, "continue");
+    assert_eq!(run_turn(&setup, &init).0["data"]["status"], "completed");
+    let sent = messages(&fake.requests()[3].json());
+    let rendered = message_text(&sent[1]);
+    assert_eq!(cost.tokens(), (rendered.len() as u64).div_ceil(4));
+    let mut rest = rendered.as_str();
+    for needle in [
+        "second summary",
+        first_text,
+        "recent",
+        "tail one",
+        "next task",
+    ] {
+        assert_eq!(rendered.matches(needle).count(), 1);
+        rest = rest.split_once(needle).expect("chronological").1;
+    }
+    assert!(!rendered.contains("tail two"));
+    assert_eq!(message_text(&sent[2]), "tail two");
+}
+
+fn check_retention_limits() {
+    for summary_bytes in [10, 70_000, 90_000] {
+        let setup = setup(None);
+        let task = "\u{754c}".repeat(10_000);
+        append_parts(&setup, vec![InputPart::Text(task.clone())]);
+        append_item(
+            &setup,
+            assistant_item(1, 1, vec![text_part("done")], Stop::End),
+        );
+        let fake = FakeProvider::start([text(&"s".repeat(summary_bytes))]);
+        let provider = windowed(&fake.base_url(), 32_768, 8192, true);
+        compact_turn(
+            &setup,
+            &init_compaction(&setup, provider, &keep_nothing()),
+            None,
+        );
+        let record = &setup.records_of("compaction")[0];
+        let after = record["tokens_after"].as_u64().expect("tokens");
+        if summary_bytes == 90_000 {
+            assert!(after > CEILING_32K);
+            assert!(record.get("retained_client_messages").is_none());
+        } else {
+            let kept = record["retained_client_messages"][0]["text"]
+                .as_str()
+                .expect("task");
+            assert!(task.starts_with(kept));
+            let bytes = (kept.len() + "\n\n[Client message 2]\n".len()) as u64;
+            assert!(bytes <= CEILING_32K);
+            assert!(after <= CEILING_32K);
+            if summary_bytes == 10 {
+                assert!(bytes + 3 > CEILING_32K);
+            } else {
+                assert!(bytes < CEILING_32K);
+                assert!(after + 2 >= CEILING_32K);
+            }
+        }
+    }
+
+    let setup = setup(Some(&"t".repeat(90_000)));
+    finished_turn(&setup, 1, &[]);
+    let fake = FakeProvider::start([text("small"), too_long(), too_long()]);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, true);
+    let (end, frames) = run_turn(&setup, &init_compaction(&setup, provider, &keep_nothing()));
+    assert_eq!(end["data"]["error"]["kind"], "context_overflow");
+    assert_eq!(data_of(&frames, "agent.compacted").len(), 1);
+    let record = &setup.records_of("compaction")[0];
+    assert!(record["tokens_after"].as_u64() > Some(CEILING_32K));
+    assert!(record.get("retained_client_messages").is_none());
+    assert_eq!(
+        fake.requests()
+            .iter()
+            .map(|r| is_summary(&r.json()))
+            .collect::<Vec<_>>(),
+        [true, false, false]
+    );
+}
+
+fn check_compaction_frames() {
+    const MAX: usize = 1 << 20;
+    const LIMIT: usize = MAX - 65_536;
+    const MARKER: &str = "\n[summary truncated to fit frame limit]";
+    let mut setup = setup(None);
+    finished_turn(&setup, 1, &[]);
+    drop(setup.lock.take());
+    let summary = "\"\n\u{754c}".repeat(160_000);
+    assert!(summary.len() <= LIMIT);
+    let fake = FakeProvider::start([text(&summary), text("done")]);
+    let config = setup.tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "[limits]\nmax_frame_bytes = {MAX}\n[compaction]\nkeep_recent_tokens = 0\n\
+         [providers.fake]\ndialect = \"anthropic\"\nbase_url = \"{}\"\n\
+         default_model = \"fake-model\"\ncapabilities.window = 1000000\n",
+            fake.base_url()
+        ),
+    )
+    .expect("config");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("private config");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ctx-agent"));
+    command
+        .arg("stdio")
+        .arg("--config")
+        .arg(config)
+        .arg("--state-dir")
+        .arg(setup.state.path())
+        .env("HOME", setup.tmp.path());
+    let mut client = piped(command);
+    client.request("h", "hello", &json!({"proto":[1]}));
+    client.ok("h");
+    client.request("a", "session.attach", &json!({"session":setup.sid}));
+    client.ok("a");
+    client.request("c", "session.compact", &json!({"session":setup.sid}));
+    client.ok("c");
+    let (end, frames) = client.until("compacted", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "completed");
+    let event = frames
+        .iter()
+        .find(|f| is_event("item.added")(f))
+        .expect("item.added");
+    assert!(event.to_string().len() <= MAX);
+    let item = &event["data"]["item"];
+    assert_eq!(item["kind"], "compaction");
+    assert!(item.to_string().len() <= LIMIT);
+    let wire = item["summary"].as_str().expect("summary");
+    let prefix = wire.strip_suffix(MARKER).expect("truncation marker");
+    assert!(summary.starts_with(prefix) && !prefix.is_empty());
+    assert!(item.get("retained_client_messages").is_none());
+    let mut full = item.clone();
+    full["summary"] = json!(summary);
+    assert!(full.to_string().len() > LIMIT);
+    let stored = &setup.records_of("compaction")[0];
+    assert!(stored["summary"] == summary);
+    assert!(stored["retained_client_messages"].is_array());
+    client.request(
+        "p",
+        "session.history",
+        &json!({"session":setup.sid,"after":3,"limit_bytes":LIMIT}),
+    );
+    let (page, _) = client.until("history", is_res("p"));
+    assert_eq!(page["ok"], true);
+    assert!(page.to_string().len() <= MAX);
+    assert!(&page["data"]["items"][0] == item);
+    client.request(
+        "s",
+        "session.send",
+        &json!({"session":setup.sid,"text":"continue"}),
+    );
+    client.ok("s");
+    client.until("next turn", is_event("turn.finished"));
+    assert!(message_text(&messages(&fake.requests()[1].json())[1]).contains(&summary));
+    drop(client.stdin.take());
+    assert!(client.wait_exit().success());
+}
+
+#[test]
+fn compaction_verbatim_client_messages_budget_and_dedup() {
+    check_retained_rotations();
+    check_retention_limits();
+    check_compaction_frames();
 }
 
 #[test]

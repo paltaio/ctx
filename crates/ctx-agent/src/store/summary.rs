@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use super::credentials::CredId;
 use super::record::{
     Header, NeutralPart, ProviderRef, Record, Recovery, RecoveryKind, ScanLine, StateRecord,
-    StoredPart, Totals, first_text,
+    StoredPart, Totals, UserRecord, first_text,
 };
 use crate::protocol::{
     AgentModel, Effort, Origin, ProviderSpec, Reason, SessionSend, SessionState, Snapshot, count,
@@ -69,6 +69,7 @@ pub struct Summary {
     last_item: u64,
     updated: String,
     preview: Option<String>,
+    first_client_id: Option<u64>,
     max_q: u64,
     max_cred: u64,
     delivered: BTreeMap<String, u64>,
@@ -97,6 +98,7 @@ impl Summary {
             last_item: 0,
             updated: header.at.clone(),
             preview: header.preview.clone(),
+            first_client_id: header.first_client_id,
             max_q: header.q,
             max_cred: header.provider.cred().map_or(0, CredId::get),
             delivered: header.delivered.clone(),
@@ -177,24 +179,7 @@ impl Summary {
                     });
                 }
             }
-            Record::User(r) => {
-                // Tail items copied after a compaction predate its counters.
-                if r.id > self.last_item && r.turn == self.turn() {
-                    if let Some(count) = r.continuation {
-                        self.turn_continuations = count;
-                    }
-                    if matches!(self.pending_outcome.as_deref(), Some(Record::StepOutcome { step, .. }) if r.for_step == Some(*step))
-                    {
-                        self.pending_outcome = None;
-                    }
-                }
-                self.item(r.id, &r.at);
-                if let Some(&max) = r.q.iter().max() {
-                    self.max_q = self.max_q.max(max);
-                    self.pending.retain(|p| !r.q.contains(&p.q));
-                }
-                self.input(r.origin, r.child.as_deref().zip(r.child_turn), &r.content);
-            }
+            Record::User(r) => self.user(r),
             Record::Assistant(r) => {
                 let has_calls = r
                     .parts
@@ -244,6 +229,28 @@ impl Summary {
             ScanLine::Clear => self.at(at),
         }
         true
+    }
+
+    fn user(&mut self, r: &UserRecord) {
+        if r.origin == Origin::Client {
+            self.first_client_id.get_or_insert(r.id);
+        }
+        // Tail items copied after a compaction predate its counters.
+        if r.id > self.last_item && r.turn == self.turn() {
+            if let Some(count) = r.continuation {
+                self.turn_continuations = count;
+            }
+            if matches!(self.pending_outcome.as_deref(), Some(Record::StepOutcome { step, .. }) if r.for_step == Some(*step))
+            {
+                self.pending_outcome = None;
+            }
+        }
+        self.item(r.id, &r.at);
+        if let Some(&max) = r.q.iter().max() {
+            self.max_q = self.max_q.max(max);
+            self.pending.retain(|p| !r.q.contains(&p.q));
+        }
+        self.input(r.origin, r.child.as_deref().zip(r.child_turn), &r.content);
     }
 
     fn assistant(&mut self, id: u64, at: &str, turn: u64, cred: Option<CredId>, has_calls: bool) {
@@ -418,6 +425,10 @@ impl Summary {
 
     pub fn preview(&self) -> Option<&str> {
         self.preview.as_deref()
+    }
+
+    pub(crate) fn first_client_id(&self) -> Option<u64> {
+        self.first_client_id
     }
 
     /// The highest `q` assigned in the session.

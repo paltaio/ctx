@@ -117,16 +117,62 @@ pub(crate) fn fit(
                 at: r.at,
                 replaces: r.replaces,
                 summary: r.summary,
+                retained_client_messages: r.retained_client_messages,
                 trigger: r.trigger,
                 tokens_before: r.tokens_before,
                 tokens_after: r.tokens_after,
             });
-            Fitted {
-                len: counted(&item),
-                item,
-                reads: Vec::new(),
+            fit_compaction(item, limit)
+        }
+    }
+}
+
+const SUMMARY_TRUNCATED: &str = "\n[summary truncated to fit frame limit]";
+
+fn fit_compaction(mut item: HistoryItem, limit: u64) -> Fitted {
+    let mut len = counted(&item);
+    if len > limit
+        && let HistoryItem::Compaction(c) = &mut item
+    {
+        // Removing a trailing entry also removes its preceding comma.
+        while len > limit && c.retained_client_messages.len() > 1 {
+            if let Some(message) = c.retained_client_messages.pop() {
+                len -= counted(&message) + 1;
             }
         }
+        if len > limit && !c.retained_client_messages.is_empty() {
+            c.retained_client_messages.clear();
+            len = counted(&item);
+        }
+    }
+    if len > limit
+        && let HistoryItem::Compaction(c) = &mut item
+    {
+        // The fixed fields and the marker fit even in the smallest frame.
+        let fixed = len - counted(&c.summary) + counted(&SUMMARY_TRUNCATED);
+        let mut available = limit.saturating_sub(fixed);
+        let mut low = 0;
+        let mut high = c.summary.len();
+        // Count only the untested slice, excluding its two JSON quotes.
+        while low < high {
+            let mid = c.summary.ceil_char_boundary(low + (high - low).div_ceil(2));
+            let chunk = &c.summary[low..mid];
+            let bytes = counted(&chunk) - 2;
+            if bytes <= available {
+                low = mid;
+                available -= bytes;
+            } else {
+                high = c.summary.floor_char_boundary(mid - 1);
+            }
+        }
+        c.summary.truncate(low);
+        c.summary.push_str(SUMMARY_TRUNCATED);
+        len = counted(&item);
+    }
+    Fitted {
+        item,
+        len,
+        reads: Vec::new(),
     }
 }
 
@@ -576,6 +622,54 @@ mod tests {
                 HistoryItem::Unknown => 0,
             })
             .collect()
+    }
+
+    #[test]
+    fn compaction_fits_the_serialized_item_before_cutting_the_summary() {
+        use crate::protocol::{CompactionTrigger, ItemRange, RetainedClientMessage};
+
+        let record = CompactionItem {
+            id: 9,
+            turn: 3,
+            at: "2026-10-20T14:00:00.000Z".into(),
+            replaces: ItemRange { from: 2, to: 8 },
+            summary: "a\"\n\u{754c}\u{1}".repeat(50),
+            retained_client_messages: (2..5)
+                .map(|id| RetainedClientMessage {
+                    id,
+                    text: format!("message \"{id}\""),
+                })
+                .collect(),
+            trigger: CompactionTrigger::Auto,
+            tokens_before: 1234,
+            tokens_after: 500,
+        };
+        let item = HistoryItem::Compaction(record.clone());
+        for keep in 0..=3 {
+            let mut expected = record.clone();
+            expected.retained_client_messages.truncate(keep);
+            let expected = HistoryItem::Compaction(expected);
+            let limit = counted(&expected);
+            let (wire, bytes) = fit_compaction(item.clone(), limit).load();
+            assert_eq!(wire, expected);
+            assert_eq!(bytes, limit);
+        }
+        let mut bare = record.clone();
+        bare.retained_client_messages.clear();
+        let limit = counted(&HistoryItem::Compaction(bare)) - 1;
+        assert!(counted(&record.summary) < limit);
+        let (wire, bytes) = fit_compaction(item, limit).load();
+        assert_eq!(bytes, counted(&wire));
+        assert!(bytes <= limit);
+        let HistoryItem::Compaction(wire) = wire else {
+            unreachable!()
+        };
+        assert!(wire.retained_client_messages.is_empty());
+        let prefix = wire
+            .summary
+            .strip_suffix(SUMMARY_TRUNCATED)
+            .expect("marker");
+        assert!(record.summary.starts_with(prefix));
     }
 
     #[test]

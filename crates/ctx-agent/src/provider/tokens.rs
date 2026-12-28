@@ -64,6 +64,10 @@ impl Estimate {
         self.fixed = self.fixed.saturating_add(other.fixed);
     }
 
+    pub(crate) fn byte_budget(tokens: u64) -> usize {
+        usize::try_from(tokens.saturating_mul(BYTES_PER_TOKEN)).unwrap_or(usize::MAX)
+    }
+
     pub fn tokens(&self) -> u64 {
         self.bytes
             .div_ceil(BYTES_PER_TOKEN)
@@ -96,7 +100,10 @@ impl Estimate {
         let mut estimate = Self::default();
         match item {
             Item::Compaction(r) => {
-                estimate.bytes(compaction_text(r.replaces, &r.summary).len() as u64);
+                estimate.bytes(
+                    compaction_text(r.replaces, &r.summary, &r.retained_client_messages).len()
+                        as u64,
+                );
             }
             Item::ToolResult(r) if cleared => {
                 let mut r = r.clone();
@@ -338,6 +345,22 @@ mod tests {
 
     use super::*;
     use crate::protocol::Thinking;
+
+    #[test]
+    fn compaction_counts_rendered_client_messages() {
+        let record = serde_json::from_value(json!({
+            "id": 8, "turn": 3, "at": "", "replaces": {"from": 2, "to": 7},
+            "summary": "finished", "trigger": "auto", "provider": "p", "model": "m",
+            "tokens_before": 123, "tokens_after": 45,
+            "retained_client_messages": [{"id": 2, "text": "keep \"this\"\nline"}]
+        }))
+        .expect("compaction");
+        let item = Item::Compaction(record);
+        let expected = "[Summary of earlier work in this session; items 2-7 were compacted.]\n\nfinished\n\n[Client message 2]\nkeep \"this\"\nline";
+        let mut estimate = Estimate::default();
+        estimate.bytes(expected.len() as u64);
+        assert_eq!(item_estimate(Path::new(""), &item, false), estimate);
+    }
 
     #[test]
     fn estimates_count_a_token_per_four_bytes_and_attachments_by_kind() {

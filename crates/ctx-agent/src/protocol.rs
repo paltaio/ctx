@@ -81,7 +81,7 @@ pub use event::{
 pub(crate) use field::MAX_SAFE_INTEGER;
 pub use history::{
     AssistantItem, AssistantPart, CompactionItem, CompactionTrigger, HistoryItem, ItemPart,
-    ItemRange, Origin, Stop, ToolResultItem, UserItem,
+    ItemRange, Origin, RetainedClientMessage, Stop, ToolResultItem, UserItem,
 };
 pub(crate) use provider::header_names;
 pub use provider::{

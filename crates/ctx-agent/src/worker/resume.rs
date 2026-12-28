@@ -287,6 +287,7 @@ mod tests {
             turn,
             replaces: ItemRange { from: 2, to: 3 },
             summary: "s".into(),
+            retained_client_messages: Vec::new(),
             trigger: CompactionTrigger::Manual,
             tokens_before: 10,
             tokens_after: 5,

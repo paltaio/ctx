@@ -310,7 +310,13 @@ pub struct Compaction {
     /// 1 to 100.
     pub percent: u32,
     pub keep_recent_tokens: u64,
+    #[serde(default = "default_keep_user_tokens")]
+    pub keep_user_tokens: u64,
     pub keep_tool_results: u32,
+}
+
+fn default_keep_user_tokens() -> u64 {
+    20_000
 }
 
 impl Default for Compaction {
@@ -318,6 +324,7 @@ impl Default for Compaction {
         Self {
             percent: 85,
             keep_recent_tokens: 20_000,
+            keep_user_tokens: default_keep_user_tokens(),
             keep_tool_results: 5,
         }
     }

@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::fmt::Write;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -20,7 +21,7 @@ use super::capability::CapabilitySet;
 use super::tokens::Estimate;
 use crate::config::CacheTtl;
 use crate::hex::push_hex;
-use crate::protocol::{Dialect, InlineProvider, ItemRange, Stop, Usage};
+use crate::protocol::{Dialect, InlineProvider, ItemRange, RetainedClientMessage, Stop, Usage};
 use crate::store::{
     AssistantRecord, CredId, Native, NeutralPart, StoredPart, ToolResultRecord, UserRecord,
 };
@@ -163,6 +164,13 @@ impl<'a> Messages<'a> {
     /// Each message and whether its history is reduced. Summary groups use
     /// the original conversation indices, even when earlier groups are skipped.
     pub(super) fn projected(self) -> impl Iterator<Item = (Sent<'a>, bool)> + Clone + 'a {
+        self.projected_with_binding(false)
+    }
+
+    pub(super) fn projected_with_binding(
+        self,
+        binding: bool,
+    ) -> impl Iterator<Item = (Sent<'a>, bool)> + Clone + 'a {
         let all = self.all;
         let (head, groups) = match self.summary {
             None => (all.len(), &[][..]),
@@ -172,14 +180,20 @@ impl<'a> Messages<'a> {
         let last = self
             .summary
             .map(|summary| (Sent::User(summary.last), false));
+        // A gap or a cleared result changes the prefix for later signatures
+        // in this request only.
+        let mut changed = false;
         (0..head)
             .chain(groups.iter().flat_map(Range::clone))
-            .map(move |index| {
+            .enumerate()
+            .map(move |(position, index)| {
+                changed |= position != index;
                 let message = match &all[index] {
                     Message::User(parts) => Sent::User(parts),
                     Message::Assistant(assistant) => Sent::Assistant(assistant),
                     Message::ToolResult(result) => {
                         let content = if cleared.is_some_and(|cleared| cleared.contains(&index)) {
+                            changed = true;
                             cleared_content()
                         } else {
                             &result.content
@@ -187,7 +201,9 @@ impl<'a> Messages<'a> {
                         Sent::ToolResult(result, content)
                     }
                 };
-                (message, self.stripped.get(index).copied().unwrap_or(false))
+                let stripped = self.stripped.get(index).copied().unwrap_or(false)
+                    || (binding && changed && matches!(message, Sent::Assistant(_)));
+                (message, stripped)
             })
             .chain(last)
     }
@@ -271,12 +287,37 @@ const ERROR_PREFIX: &str = "Error: ";
 pub const CLEARED_RESULT: &str =
     "[output cleared by ctx-agent to save context; run the tool again if you need it]";
 
+impl RetainedClientMessage {
+    const PREFIX: &str = "\n\n[Client message ";
+    const SUFFIX: &str = "]\n";
+
+    pub(crate) fn heading_len(id: u64) -> usize {
+        Self::PREFIX.len() + id.max(1).ilog10() as usize + 1 + Self::SUFFIX.len()
+    }
+
+    pub(crate) fn append_to(&self, out: &mut String) -> Range<usize> {
+        write!(out, "{}{}{}", Self::PREFIX, self.id, Self::SUFFIX)
+            .expect("writing to a String is infallible");
+        let start = out.len();
+        out.push_str(&self.text);
+        start..out.len()
+    }
+}
+
 /// A compaction item as requests send it, as the text of a user message.
-pub fn compaction_text(replaces: ItemRange, summary: &str) -> String {
-    format!(
+pub fn compaction_text(
+    replaces: ItemRange,
+    summary: &str,
+    retained: &[RetainedClientMessage],
+) -> String {
+    let mut text = format!(
         "[Summary of earlier work in this session; items {}-{} were compacted.]\n\n{}",
         replaces.from, replaces.to, summary
-    )
+    );
+    for message in retained {
+        message.append_to(&mut text);
+    }
+    text
 }
 
 /// What the model reads ahead of an event.

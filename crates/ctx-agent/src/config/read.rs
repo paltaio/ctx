@@ -174,6 +174,7 @@ fn compaction(key: &str, value: Value) -> Result<Compaction> {
         match name.as_str() {
             "percent" => c.percent = integer(&path, &value, 1, 100)?,
             "keep_recent_tokens" => c.keep_recent_tokens = u64_from(&path, &value, 0)?,
+            "keep_user_tokens" => c.keep_user_tokens = u64_from(&path, &value, 0)?,
             "keep_tool_results" => c.keep_tool_results = u32_from(&path, &value, 0)?,
             _ => return Err(unknown(&path)),
         }
@@ -424,6 +425,22 @@ fn capability_fields() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_retention_accepts_zero_and_defaults_to_twenty_thousand_tokens() {
+        let read =
+            |s: &str| config(s.parse().expect("table")).map(|c| c.live.compaction.keep_user_tokens);
+        assert_eq!(read("").expect("default"), 20_000);
+        assert_eq!(
+            read("compaction.keep_user_tokens = 0").expect("disabled"),
+            0
+        );
+        assert_eq!(
+            read("compaction.keep_user_tokens = 125").expect("custom"),
+            125
+        );
+        assert!(read("compaction.keep_user_tokens = -1").is_err());
+    }
 
     #[test]
     fn capability_fields_come_from_the_type() {

@@ -86,6 +86,12 @@ pub struct ToolResultItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedClientMessage {
+    pub id: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionItem {
     pub id: u64,
     pub turn: u64,
@@ -93,6 +99,8 @@ pub struct CompactionItem {
     /// The item ids the summary replaces.
     pub replaces: ItemRange,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_client_messages: Vec<RetainedClientMessage>,
     pub trigger: CompactionTrigger,
     pub tokens_before: u64,
     pub tokens_after: u64,

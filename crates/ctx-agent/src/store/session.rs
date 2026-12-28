@@ -26,7 +26,7 @@ use super::{
 };
 use crate::protocol::{
     CallbackTool, CompactionTrigger, Effort, InlineProvider, ItemRange, Origin, Reason,
-    SessionState, Stop, TurnStatus, Usage,
+    RetainedClientMessage, SessionState, Stop, TurnStatus, Usage,
 };
 
 /// A binding as a request gives it.
@@ -548,6 +548,7 @@ pub struct NewCompaction {
     pub turn: u64,
     pub replaces: ItemRange,
     pub summary: String,
+    pub retained_client_messages: Vec<RetainedClientMessage>,
     pub trigger: CompactionTrigger,
     pub tokens_before: u64,
     pub tokens_after: u64,
@@ -824,6 +825,7 @@ impl WorkerSession {
             turn: compaction.turn,
             replaces: compaction.replaces,
             summary: compaction.summary,
+            retained_client_messages: compaction.retained_client_messages,
             trigger: compaction.trigger,
             tokens_before: compaction.tokens_before,
             tokens_after: compaction.tokens_after,
@@ -844,6 +846,7 @@ impl WorkerSession {
             compaction: summary.compaction(),
             segment: old.segment + 1,
             preview: summary.preview().map(str::to_owned),
+            first_client_id: summary.first_client_id(),
             q: summary.max_q(),
             delivered: summary.delivered().clone(),
             recovery: summary.recovery(),
@@ -1209,6 +1212,7 @@ impl SupervisorLock {
             title: new.title,
             segment: 1,
             preview,
+            first_client_id: None,
             q: 0,
             delivered: BTreeMap::new(),
             recovery: None,

@@ -1,7 +1,11 @@
 //! The last user message of a summary request.
 
-const OPENING: &str = "This session is being compacted to free context. Write a summary that will replace the conversation above, except the most recent messages, which are kept after your summary. You or another model will continue from it with no other record of what came before.";
+const OPENING: &str = "This session is being compacted to free context. Write a summary that will replace the conversation above";
+const TAIL: &str = ", except the most recent messages, which are kept after your summary";
+const CONTINUE: &str =
+    ". You or another model will continue from it with no other record of what came before.";
 
+const SHORTER: &str = ". The previous summary was cut off. Write a shorter summary.";
 const DROPPED: &str = "The oldest part of the session was too long to include here; it began before the first message shown.";
 
 const SECTIONS: &str = "\
@@ -21,8 +25,18 @@ pub(crate) const TOO_LARGE: &str =
 /// The prompt that asks for the summary. `dropped`: the oldest summarized
 /// items were left out of the request. `instructions` come from the
 /// client's `session.compact`.
-pub(crate) fn summary_prompt(dropped: bool, instructions: Option<&str>) -> String {
+pub(crate) fn summary_prompt(
+    dropped: bool,
+    has_tail: bool,
+    shorter: bool,
+    instructions: Option<&str>,
+) -> String {
     let mut prompt = OPENING.to_owned();
+    if has_tail {
+        prompt.push_str(TAIL);
+    }
+    // The retry must fit in the same space as the first request.
+    prompt.push_str(if shorter { SHORTER } else { CONTINUE });
     if dropped {
         prompt.push('\n');
         prompt.push_str(DROPPED);
@@ -41,13 +55,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_summary_of_the_entire_exchange_promises_no_tail() {
+        for dropped in [false, true] {
+            let prompt = summary_prompt(dropped, false, false, None);
+            assert!(prompt.contains("conversation above. You"));
+            assert!(!prompt.contains(TAIL));
+            assert!(summary_prompt(dropped, true, false, None).contains(TAIL));
+        }
+    }
+
+    #[test]
     fn the_dropped_line_and_the_instructions_appear_only_when_given() {
-        let plain = summary_prompt(false, None);
+        let plain = summary_prompt(false, true, false, None);
         assert!(plain.starts_with("This session is being compacted"));
         assert!(plain.contains("before.\n\nWrite plain text in these sections:\n1. Task"));
         assert!(!plain.contains("too long to include"));
         assert!(plain.ends_with("Reply with the summary only."));
-        let full = summary_prompt(true, Some("Keep the error messages."));
+        let full = summary_prompt(true, true, false, Some("Keep the error messages."));
         assert!(full.contains(
             "before.\nThe oldest part of the session was too long to include here; it began \
              before the first message shown.\n\nWrite plain text"

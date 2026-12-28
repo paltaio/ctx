@@ -1,20 +1,24 @@
 //! The session's items as the next request renders them, kept in memory
 //! for the worker's life: one message per item, with the `clear` records
 //! that apply to them, and per item a fixed-size entry that says where its
-//! line is and what it costs. Content lives only in the messages.
+//! line is and what it costs. Prior compactions index client text by id.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::protocol::{Dialect, Origin};
+use crate::protocol::{Dialect, Origin, RetainedClientMessage};
 use crate::provider::{CLEARED_RESULT, Estimate, Message, compaction_text, event_text};
 use crate::store::{Clear, Item, Line, Loaded, NeutralPart, Record, Rewritten, StoredPart};
 
 /// The kind of an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
-    User,
+    User {
+        client: bool,
+        /// A result moved ahead of this input. Compaction keeps both together.
+        crossed: bool,
+    },
     Assistant,
     ToolResult,
     Compaction,
@@ -26,8 +30,6 @@ pub(super) struct Entry {
     pub(super) id: u64,
     pub(super) kind: Kind,
     pub(super) turn: u64,
-    /// A result moved ahead of this input. Compaction keeps both together.
-    crossed: bool,
     /// Where the item's line is in the active segment.
     pub(super) line: Line,
     /// The record before the binding determines attachment costs.
@@ -46,6 +48,7 @@ pub(super) struct Conversation {
     entries: Vec<Entry>,
     /// Each item as requests render it.
     messages: Vec<Message>,
+    retained: HashMap<u64, Vec<RetainedRange>>,
     stripped_through: u64,
     /// The dialect for PDF input, or None for the inline text fallback.
     pdf: Option<Dialect>,
@@ -64,7 +67,118 @@ fn placeholder() -> Vec<StoredPart> {
     }]
 }
 
+#[derive(Debug)]
+struct RetainedRange {
+    id: u64,
+    /// The client text within the rendered compaction message.
+    bytes: Range<usize>,
+}
+
+enum ClientText<'a> {
+    Retained(&'a str),
+    Parts(&'a [StoredPart]),
+}
+
+impl<'a> ClientText<'a> {
+    fn chunks(self) -> impl Iterator<Item = &'a str> + Clone {
+        let (prior, parts) = match self {
+            Self::Retained(text) => (Some(text), &[][..]),
+            Self::Parts(parts) => (None, parts),
+        };
+        prior.into_iter().chain(parts.iter().flat_map(|part| {
+            let label = match part {
+                StoredPart::Text { text } => return [text.as_str(), "", ""],
+                StoredPart::File { name, .. } if !name.is_empty() => name,
+                StoredPart::Image { media_type, .. } | StoredPart::File { media_type, .. } => {
+                    media_type
+                }
+            };
+            [
+                "[attachment: ",
+                &label[..label.floor_char_boundary(128)],
+                "]",
+            ]
+        }))
+    }
+
+    fn fit(self, id: u64, remaining: &mut usize, truncate: bool) -> Option<RetainedClientMessage> {
+        let heading = RetainedClientMessage::heading_len(id);
+        if *remaining <= heading {
+            return None;
+        }
+        let room = *remaining - heading;
+        let chunks = self.chunks();
+        let len = chunks.clone().map(str::len).sum::<usize>();
+        if len > room && !truncate {
+            return None;
+        }
+        let mut text = String::with_capacity(len.min(room));
+        for chunk in chunks {
+            let left = room - text.len();
+            if chunk.len() > left {
+                text.push_str(&chunk[..chunk.floor_char_boundary(left)]);
+                break;
+            }
+            text.push_str(chunk);
+        }
+        if len > 0 && text.is_empty() {
+            return None;
+        }
+        *remaining -= heading + text.len();
+        Some(RetainedClientMessage { id, text })
+    }
+}
+
 impl Conversation {
+    /// Only the replaced prefix contributes optional client messages.
+    pub(super) fn retain_clients(
+        &self,
+        tail: usize,
+        tokens: u64,
+        first_client_id: Option<u64>,
+    ) -> Vec<RetainedClientMessage> {
+        if tokens == 0 {
+            return Vec::new();
+        }
+        let mut candidates = BTreeMap::new();
+        for (entry, message) in self.entries[1..tail].iter().zip(&self.messages[1..tail]) {
+            let Message::User(parts) = message else {
+                continue;
+            };
+            match entry.kind {
+                Kind::User { client: true, .. } => {
+                    candidates.insert(entry.id, ClientText::Parts(parts));
+                }
+                Kind::Compaction => {
+                    let [StoredPart::Text { text }] = parts.as_slice() else {
+                        continue;
+                    };
+                    for prior in self.retained.get(&entry.id).into_iter().flatten() {
+                        candidates
+                            .insert(prior.id, ClientText::Retained(&text[prior.bytes.clone()]));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut remaining = Estimate::byte_budget(tokens);
+        let first =
+            first_client_id.and_then(|id| candidates.remove(&id)?.fit(id, &mut remaining, true));
+        let mut selected = Vec::new();
+        for (id, text) in candidates.into_iter().rev() {
+            if remaining <= RetainedClientMessage::heading_len(0) {
+                break;
+            }
+            if let Some(message) = text.fit(id, &mut remaining, false) {
+                selected.push(message);
+            }
+        }
+        selected.extend(first);
+        selected.reverse();
+        selected
+    }
+
     /// The items of a session as its worker loaded them, each record moved
     /// into its message. The tool results `loaded.cleared` lists render as
     /// the placeholder.
@@ -79,6 +193,7 @@ impl Conversation {
             dir: dir.to_owned(),
             entries: Vec::new(),
             messages: Vec::new(),
+            retained: HashMap::new(),
             stripped_through: loaded.stripped_through,
             pdf: None,
             cleared,
@@ -118,7 +233,7 @@ impl Conversation {
         }
         self.pdf = pdf;
         for (entry, message) in self.entries.iter_mut().zip(&self.messages) {
-            if matches!(entry.kind, Kind::User | Kind::ToolResult) {
+            if matches!(entry.kind, Kind::User { .. } | Kind::ToolResult) {
                 entry.estimate = message.estimate(
                     &self.dir,
                     entry.record,
@@ -250,7 +365,14 @@ impl Conversation {
         let cleared = self.cleared.contains(&id);
         let record = Estimate::record(&item, cleared);
         let (kind, turn, cleared_estimate) = match &item {
-            Item::User(r) => (Kind::User, r.turn, record),
+            Item::User(r) => (
+                Kind::User {
+                    client: r.origin == Origin::Client,
+                    crossed: false,
+                },
+                r.turn,
+                record,
+            ),
             Item::Assistant(r) => (Kind::Assistant, r.turn, record),
             Item::ToolResult(r) if cleared => (Kind::ToolResult, r.turn, record),
             Item::ToolResult(r) => (Kind::ToolResult, r.turn, Estimate::record(&item, true)),
@@ -260,9 +382,19 @@ impl Conversation {
             Item::User(r) => Message::from(r),
             Item::Assistant(r) => Message::from(r),
             Item::ToolResult(r) => Message::from(r),
-            Item::Compaction(r) => Message::User(vec![StoredPart::Text {
-                text: compaction_text(r.replaces, &r.summary),
-            }]),
+            Item::Compaction(r) => {
+                let mut text = compaction_text(r.replaces, &r.summary, &[]);
+                let ranges = r
+                    .retained_client_messages
+                    .iter()
+                    .map(|prior| RetainedRange {
+                        id: prior.id,
+                        bytes: prior.append_to(&mut text),
+                    })
+                    .collect();
+                self.retained.insert(r.id, ranges);
+                Message::User(vec![StoredPart::Text { text }])
+            }
         };
         if cleared && let Message::ToolResult(result) = &mut message {
             result.content = placeholder();
@@ -277,7 +409,6 @@ impl Conversation {
             record,
             kind,
             turn,
-            crossed: false,
             line,
             estimate,
             cleared: cleared_estimate,
@@ -291,7 +422,7 @@ impl Conversation {
     /// the other results from the same assistant in the request.
     fn result_position(&mut self, turn: u64, id: &str, name: &str) -> usize {
         let end = self.entries.len();
-        if !self.entries.last().is_some_and(|e| e.kind == Kind::User) {
+        if !matches!(self.entries.last().map(|e| e.kind), Some(Kind::User { .. })) {
             return end;
         }
         let Some(call) = self.last_assistant() else {
@@ -309,9 +440,11 @@ impl Conversation {
             return end;
         }
         let mut index = end;
-        while index > call + 1 && self.entries[index - 1].kind == Kind::User {
+        while index > call + 1
+            && let Kind::User { crossed, .. } = &mut self.entries[index - 1].kind
+        {
             index -= 1;
-            self.entries[index].crossed = true;
+            *crossed = true;
         }
         index
     }
@@ -358,6 +491,8 @@ impl Conversation {
         } = rewritten;
         let entries = self.entries.split_off(tail);
         let messages = self.messages.split_off(tail);
+        self.retained
+            .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
         self.entries.truncate(1);
         self.messages.truncate(1);
         if let Some(context) = self.entries.first_mut() {
@@ -383,10 +518,10 @@ impl Conversation {
         // show which inputs were written before the repair.
         let mut last_result = 0;
         for (entry, message) in self.entries.iter_mut().zip(&mut self.messages) {
-            match entry.kind {
+            match &mut entry.kind {
                 Kind::Assistant | Kind::Compaction => last_result = 0,
                 Kind::ToolResult => last_result = entry.id,
-                Kind::User => entry.crossed |= entry.id < last_result,
+                Kind::User { crossed, .. } => *crossed |= entry.id < last_result,
             }
             if let Message::Assistant(assistant) = message {
                 assistant.drop_thinking = self
@@ -402,8 +537,10 @@ impl Conversation {
     pub(super) fn groups(&self) -> Vec<Range<usize>> {
         let mut groups: Vec<Range<usize>> = Vec::new();
         for (index, entry) in self.entries.iter().enumerate().skip(1) {
-            if (entry.kind == Kind::ToolResult || entry.crossed)
-                && let Some(group) = groups.last_mut()
+            if matches!(
+                entry.kind,
+                Kind::ToolResult | Kind::User { crossed: true, .. }
+            ) && let Some(group) = groups.last_mut()
                 && self.entries[group.start].kind == Kind::Assistant
             {
                 group.end = index + 1;
@@ -534,6 +671,7 @@ pub(super) mod tests {
             turn: 1,
             replaces: ItemRange { from: 2, to: 4 },
             summary: "did things".into(),
+            retained_client_messages: Vec::new(),
             trigger: CompactionTrigger::Auto,
             tokens_before: 10,
             tokens_after: 2,
@@ -565,6 +703,111 @@ pub(super) mod tests {
             skipped: Vec::new(),
         };
         Conversation::from_loaded(Path::new("/nonexistent"), loaded)
+    }
+
+    #[test]
+    fn client_retention_reserves_the_first_id_then_fills_from_the_end() {
+        let Record::Compaction(mut prior) = compaction(7) else {
+            unreachable!()
+        };
+        let first = RetainedClientMessage {
+            id: 2,
+            text: "first".into(),
+        };
+        prior.retained_client_messages = vec![first.clone(), first.clone()];
+        let Record::User(mut event) = user(8, "external") else {
+            unreachable!()
+        };
+        event.origin = Origin::Event;
+        let records = [
+            user(1, "context"),
+            Record::Compaction(prior),
+            Record::User(event),
+            user(9, "older"),
+            user(10, "newer"),
+            user(11, "tail"),
+        ];
+        let history = conversation(&records);
+        assert!(history.retain_clients(5, 0, Some(2)).is_empty());
+        let newest = RetainedClientMessage {
+            id: 10,
+            text: "newer".into(),
+        };
+        assert_eq!(
+            history.retain_clients(5, 14, Some(2)),
+            [first.clone(), newest.clone()]
+        );
+        let narrow = conversation(&[
+            user(1, "context"),
+            user(2, "first"),
+            user(9, "x"),
+            user(10, "y"),
+        ]);
+        assert_eq!(
+            narrow.retain_clients(4, 12, Some(2)),
+            [
+                first.clone(),
+                RetainedClientMessage {
+                    id: 9,
+                    text: "x".into()
+                }
+            ]
+        );
+        assert_eq!(
+            history.retain_clients(5, 500, Some(2)),
+            [
+                first,
+                RetainedClientMessage {
+                    id: 9,
+                    text: "older".into()
+                },
+                newest,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_first_character_that_does_not_fit_leaves_later_clients_whole() {
+        let history = conversation(&[user(1, "context"), user(2, "\u{10000}"), user(3, "stop")]);
+        assert_eq!(history.retain_clients(3, 6, Some(2)), []);
+    }
+
+    #[test]
+    fn without_the_first_client_only_whole_messages_return_in_order() {
+        let history = conversation(&[
+            user(1, "context"),
+            compaction(5),
+            user(6, "earlier"),
+            user(7, "stop"),
+        ]);
+        assert_eq!(history.retain_clients(4, 6, Some(2)), []);
+        let kept = history.retain_clients(4, 14, Some(2));
+        assert_eq!(kept.iter().map(|m| m.id).collect::<Vec<_>>(), [6, 7]);
+    }
+
+    #[test]
+    fn multipart_retention_truncates_only_the_first_client_at_a_character_boundary() {
+        let mut history = conversation(&[user(1, "context")]);
+        for id in 2..10 {
+            let Record::User(mut input) = user(id, "ab") else {
+                unreachable!()
+            };
+            input.content.push(StoredPart::Image {
+                media_type: "image/png".into(),
+                file: "image.png".into(),
+            });
+            input.content.push(StoredPart::Text {
+                text: format!("x\u{754c}{}", "y".repeat(2 << 20)),
+            });
+            history.add(Item::User(input), Line::default());
+        }
+        assert_eq!(
+            history.retain_clients(history.entries().len(), 12, Some(2)),
+            [RetainedClientMessage {
+                id: 2,
+                text: "ab[attachment: image/png]x".into()
+            }]
+        );
     }
 
     #[test]
@@ -858,6 +1101,7 @@ pub(super) mod tests {
                     turn: 1,
                     replaces: ItemRange { from: 2, to: 5 },
                     summary: "did things".into(),
+                    retained_client_messages: Vec::new(),
                     trigger: CompactionTrigger::Auto,
                     tokens_before: 10,
                     tokens_after: 2,

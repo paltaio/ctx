@@ -15,8 +15,8 @@ use serde_json::Value;
 use super::credentials::CredId;
 use super::summary::Summary;
 use crate::protocol::{
-    CallbackTool, CompactionTrigger, Dialect, Effort, ItemRange, Origin, Reason, SessionState,
-    Stop, TurnStatus, Usage,
+    CallbackTool, CompactionTrigger, Dialect, Effort, ItemRange, Origin, Reason,
+    RetainedClientMessage, SessionState, Stop, TurnStatus, Usage,
 };
 
 /// One transcript line.
@@ -161,6 +161,8 @@ pub struct Header {
     pub segment: u64,
     #[serde(default)]
     pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_client_id: Option<u64>,
     /// The highest `q` assigned in the session when the segment was
     /// written.
     #[serde(default)]
@@ -423,6 +425,8 @@ pub struct CompactionRecord {
     pub turn: u64,
     pub replaces: ItemRange,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_client_messages: Vec<RetainedClientMessage>,
     pub trigger: CompactionTrigger,
     pub tokens_before: u64,
     pub tokens_after: u64,

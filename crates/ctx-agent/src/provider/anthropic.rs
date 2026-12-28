@@ -118,7 +118,7 @@ impl Serialize for Conversation<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_seq(None)?;
         let mut run: Vec<(&ToolResultMessage, &[StoredPart])> = Vec::new();
-        for (message, stripped) in self.messages.projected() {
+        for (message, stripped) in self.messages.projected_with_binding(self.binding) {
             if !run.is_empty() && !matches!(message, Sent::ToolResult(..)) {
                 out.serialize_element(&self.results(&run))?;
                 run.clear();

@@ -365,7 +365,8 @@ mod tests {
 
     #[test]
     fn init_carries_the_resolved_profile_limits_and_config() {
-        let sent = init(Some(resolved()), None);
+        let mut sent = init(Some(resolved()), None);
+        sent.config.compaction.keep_user_tokens = 123;
         let frame = request("w1", &sent).expect("init encodes");
         let wire = serde_json::to_value(Frame::Req(frame.clone())).expect("frame encodes");
         assert_eq!(wire["type"], "internal.init");
@@ -382,6 +383,7 @@ mod tests {
             serde_json::to_value(&sent.limits).expect("limits encode")
         );
         assert_eq!(data["config"]["cache_ttl"], "1h");
+        assert_eq!(data["config"]["compaction"]["keep_user_tokens"], 123);
         assert_eq!(
             data["config"]["retry"],
             serde_json::to_value(&sent.config.retry).expect("retry encodes")

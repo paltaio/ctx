@@ -233,6 +233,7 @@ fn compaction(turn: u64, from: u64, to: u64) -> NewCompaction {
         turn,
         replaces: ItemRange { from, to },
         summary: "1. Task: fix the build.".into(),
+        retained_client_messages: Vec::new(),
         trigger: CompactionTrigger::Manual,
         tokens_before: 900,
         tokens_after: 100,
@@ -834,12 +835,26 @@ fn interrupted_tool_calls_get_failed_results() {
 }
 
 #[test]
+fn older_compactions_default_to_no_retained_clients() {
+    let legacy = json!({
+        "at": "", "id": 3, "turn": 1, "replaces": {"from": 2, "to": 2},
+        "summary": "finished", "trigger": "manual", "provider": "p", "model": "m",
+        "tokens_before": 900, "tokens_after": 100, "turn_step": 0,
+        "turn_continuations": 0, "turn_usage": Usage::default()
+    });
+    let old: CompactionRecord = serde_json::from_value(legacy.clone()).expect("older record");
+    assert!(old.retained_client_messages.is_empty());
+    assert_eq!(serde_json::to_value(old).expect("serialize"), legacy);
+}
+
+#[test]
 fn item_ids_and_q_survive_reload_and_rewrite() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, Some("first"));
     let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
     let second = queued_text(Origin::Client, "second");
     assert_eq!(worker.queue_input(second.clone()).expect("q2").q, 2);
+    assert_eq!(worker.summary().first_client_id(), None);
     let consumed = worker
         .append_item(user(1, "first second", vec![1, 2]))
         .expect("user");
@@ -862,6 +877,7 @@ fn item_ids_and_q_survive_reload_and_rewrite() {
     drop(worker);
 
     let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("reload after rewrite");
+    assert_eq!(worker.summary().first_client_id(), Some(2));
     assert_eq!(worker.summary().next_item_id(), 5);
     assert_eq!(worker.queue_input(second).expect("q4").q, 4);
 }
@@ -1041,6 +1057,7 @@ fn rewrite_carries_delivered_and_preview() {
 
     let header = &lines(&d.join(TRANSCRIPT))[0];
     assert_eq!(header["preview"], preview.as_str());
+    assert_eq!(header["first_client_id"], 3);
     assert_eq!(
         header["delivered"],
         json!({"s019a0000000000000001": 3, "s019a0000000000000002": 1})

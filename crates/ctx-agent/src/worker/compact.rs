@@ -62,6 +62,7 @@ pub(super) struct Summarize {
     /// What the request is planned from.
     cost: SpanCost,
     halvings: u32,
+    shorter: bool,
     tool_choice: ToolChoice,
     pub(super) attempts: Attempts,
     after: After,
@@ -73,10 +74,36 @@ impl Summarize {
         self.span.get(self.dropped..).unwrap_or_default()
     }
 
+    fn clear_results(&mut self, conversation: &Conversation, keep: usize) -> bool {
+        if !self.cost.cleared.is_empty() {
+            return false;
+        }
+        let cleared = clearable(conversation, 1..self.tail, keep);
+        if cleared.is_empty() {
+            return false;
+        }
+        self.cost.cleared.extend(cleared);
+        self.recount(conversation, self.attempts.reduced());
+        true
+    }
+
+    fn prompt(&self, dropped: bool, has_tail: bool) -> String {
+        summary_prompt(
+            dropped,
+            has_tail,
+            self.shorter,
+            self.instructions.as_deref(),
+        )
+    }
+
     /// Recount only the groups still in the summary request.
     pub(super) fn reduce(&mut self, conversation: &Conversation) {
+        self.recount(conversation, true);
+    }
+
+    fn recount(&mut self, conversation: &Conversation, reduced: bool) {
         let costs = sums(self.sent(), |group| {
-            conversation.group_estimate(group.clone(), &self.cost.cleared, true)
+            conversation.group_estimate(group.clone(), &self.cost.cleared, reduced)
         });
         self.cost.from[self.dropped..].copy_from_slice(&costs);
     }
@@ -103,11 +130,7 @@ struct Rest {
 }
 
 impl SpanCost {
-    /// The span's cleared results, every tool result the model has read
-    /// but the newest `keep`, and its groups each estimated once.
-    fn new(conversation: &Conversation, span: &[Range<usize>], keep: usize) -> Self {
-        let range = span.first().map_or(0, |g| g.start)..span.last().map_or(0, |g| g.end);
-        let cleared: HashSet<usize> = clearable(conversation, range, keep).into_iter().collect();
+    fn new(conversation: &Conversation, span: &[Range<usize>], cleared: HashSet<usize>) -> Self {
         let from = sums(span, |group| {
             conversation.group_estimate(group.clone(), &cleared, false)
         });
@@ -129,21 +152,6 @@ impl SpanCost {
             let tokens = estimate.tokens();
             (tokens <= limit).then_some((left_out, tokens))
         })
-    }
-
-    /// The summary request that leaves out the fewest groups, at least
-    /// `dropped`, for its estimate to be `limit` tokens or less: the groups
-    /// left out and its estimate.
-    fn request(
-        &self,
-        conversation: &Conversation,
-        dropped: usize,
-        overhead: Estimate,
-        instructions: Option<&str>,
-        limit: u64,
-    ) -> Option<(usize, u64)> {
-        let rest = rest_estimate(conversation, overhead, instructions);
-        self.fit(dropped, limit, rest)
     }
 }
 
@@ -175,26 +183,18 @@ fn clearable(conversation: &Conversation, range: Range<usize>, keep: usize) -> V
 fn rest_estimate(
     conversation: &Conversation,
     overhead: Estimate,
-    instructions: Option<&str>,
+    prompt: impl Fn(bool) -> String,
 ) -> Rest {
     let estimate = |dropped| {
         let mut estimate = overhead;
         estimate.add(conversation.estimate(0));
-        estimate.bytes(summary_prompt(dropped, instructions).len() as u64);
+        estimate.bytes(prompt(dropped).len() as u64);
         estimate
     };
     Rest {
         whole: estimate(false),
         partial: estimate(true),
     }
-}
-
-/// The summary prompt as the content of the summary request's last
-/// message.
-fn prompt_content(dropped: usize, instructions: Option<&str>) -> [StoredPart; 1] {
-    [StoredPart::Text {
-        text: summary_prompt(dropped > 0, instructions),
-    }]
 }
 
 /// The groups the summary replaces and where the tail starts; `None` when
@@ -212,7 +212,7 @@ fn plan(
     let groups = conversation.groups();
     let starts_with = |g: &Range<usize>, assistant: bool| match entries[g.start].kind {
         Kind::Assistant => assistant,
-        Kind::User => !assistant,
+        Kind::User { .. } => !assistant,
         Kind::ToolResult | Kind::Compaction => false,
     };
     let last_assistant = groups.iter().rposition(|g| starts_with(g, true));
@@ -377,7 +377,7 @@ impl Worker {
             }));
             return self.after_compaction(after);
         };
-        let cost = SpanCost::new(&self.conversation, &span, self.keep_tool_results());
+        let cost = SpanCost::new(&self.conversation, &span, HashSet::new());
         if let Some(turn) = &mut self.turn {
             turn.compaction = Some(Box::new(Summarize {
                 trigger,
@@ -388,6 +388,7 @@ impl Worker {
                 dropped: 0,
                 cost,
                 halvings: 0,
+                shorter: false,
                 tool_choice: ToolChoice::Auto,
                 attempts: Attempts::new(),
                 after,
@@ -413,20 +414,26 @@ impl Worker {
         let limit = caps.window.saturating_sub(SUMMARY_RESERVE);
         let system = self.system();
         let overhead = request_overhead(binding.provider.dialect, &system, &self.tools);
+        let keep = self.keep_tool_results();
         let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_deref_mut()) else {
             return Ok(());
         };
-        let Some((dropped, tokens)) = summarize.cost.request(
-            &self.conversation,
-            summarize.dropped,
-            overhead,
-            summarize.instructions.as_deref(),
-            limit,
-        ) else {
+        let has_tail = summarize.tail < self.conversation.entries().len();
+        let rest = rest_estimate(&self.conversation, overhead, |dropped| {
+            summarize.prompt(dropped, has_tail)
+        });
+        let mut whole = rest.whole;
+        whole.add(summarize.cost.from[0]);
+        if summarize.dropped == 0 && whole.tokens() > limit {
+            summarize.clear_results(&self.conversation, keep);
+        }
+        let Some((dropped, tokens)) = summarize.cost.fit(summarize.dropped, limit, rest) else {
             return self.complete_summary(TOO_LARGE.to_owned());
         };
         summarize.dropped = dropped;
-        let prompt = prompt_content(dropped, summarize.instructions.as_deref());
+        let prompt = [StoredPart::Text {
+            text: summarize.prompt(dropped > 0, has_tail),
+        }];
         let messages = Messages::summary(
             self.conversation.messages(),
             summarize.sent(),
@@ -453,10 +460,7 @@ impl Worker {
         self.launch(http, binding.provider.dialect, step, tokens)
     }
 
-    /// A summary response completed. Its text is the summary; with no text,
-    /// or a refusal or error stop, it is asked for once more with tool
-    /// calls turned off. Output that ends at the length limit with nothing
-    /// in it is an overflow.
+    /// A cut summary gets one shorter retry before the turn fails.
     pub(super) fn summary_done(
         &mut self,
         output: StepOutput,
@@ -481,15 +485,27 @@ impl Worker {
         }));
         let text = output.text();
         match output.stop {
+            StepStop::Length { .. } => {
+                let Some(summary) = self.turn.as_mut().and_then(|turn| turn.compaction.as_mut())
+                else {
+                    return Ok(());
+                };
+                if summary.shorter {
+                    return self.end_with(&End::failed(
+                        Reason::CompactionFailed,
+                        "the summary reached the output limit twice".to_owned(),
+                    ));
+                }
+                summary.shorter = true;
+                self.send_summary()
+            }
             StepStop::Refusal { message } | StepStop::Error { message } => {
                 self.summary_refused(message, None)
             }
             _ if text.is_empty() => {
                 self.summary_refused("the summary response has no text".to_owned(), None)
             }
-            StepStop::End | StepStop::ToolUse | StepStop::Length { .. } => {
-                self.complete_summary(text)
-            }
+            StepStop::End | StepStop::ToolUse => self.complete_summary(text),
         }
     }
 
@@ -511,8 +527,8 @@ impl Worker {
     }
 
     /// A summary request attempt failed. Retryable failures are retried
-    /// with the request's own budget; an overflow sends it again with half
-    /// of the remaining span left out.
+    /// with the request's own budget. Overflow clears old results first,
+    /// then halves the remaining span.
     pub(super) fn summary_failed(&mut self, failure: &Failure) -> Result<(), StoreError> {
         let failed = End::Failed {
             kind: Reason::CompactionFailed,
@@ -540,16 +556,19 @@ impl Worker {
     }
 
     fn summary_overflow(&mut self, failure: &Failure, failed: &End) -> Result<(), StoreError> {
+        let keep = self.keep_tool_results();
         let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_mut()) else {
             return Ok(());
         };
-        if summarize.halvings >= MAX_HALVINGS {
-            return self.end_with(failed);
-        }
-        summarize.halvings += 1;
-        summarize.dropped += summarize.sent().len().div_ceil(2);
-        if summarize.sent().is_empty() {
-            return self.complete_summary(TOO_LARGE.to_owned());
+        if !summarize.clear_results(&self.conversation, keep) {
+            if summarize.halvings >= MAX_HALVINGS {
+                return self.end_with(failed);
+            }
+            summarize.halvings += 1;
+            summarize.dropped += summarize.sent().len().div_ceil(2);
+            if summarize.sent().is_empty() {
+                return self.complete_summary(TOO_LARGE.to_owned());
+            }
         }
         let attempt = summarize.attempts.attempt + 1;
         self.emit_retrying(
@@ -594,7 +613,22 @@ impl Worker {
         for index in summarize.tail..entries.len() {
             after.add(self.conversation.estimate(index));
         }
-        after.bytes(compaction_text(replaces, &summary).len() as u64);
+        let ceiling = self.ceiling(&binding);
+        let mut rendered = Estimate::default();
+        rendered.bytes(compaction_text(replaces, &summary, &[]).len() as u64);
+        let remaining = ceiling.saturating_sub(after.tokens().saturating_add(rendered.tokens()));
+        let budget = self
+            .config
+            .compaction
+            .keep_user_tokens
+            .min(ceiling / 4)
+            .min(remaining);
+        let retained_client_messages = self.conversation.retain_clients(
+            summarize.tail,
+            budget,
+            self.session.summary().first_client_id(),
+        );
+        after.bytes(compaction_text(replaces, &summary, &retained_client_messages).len() as u64);
         let tokens_after = after.tokens();
         let records: Vec<TailRecord> = entries[summarize.tail..]
             .iter()
@@ -609,6 +643,7 @@ impl Worker {
                 turn: number,
                 replaces,
                 summary,
+                retained_client_messages,
                 trigger: summarize.trigger,
                 tokens_before: summarize.tokens_before,
                 tokens_after,
@@ -815,7 +850,7 @@ mod tests {
                 }
                 messages.push(message);
             }
-            let prompt = summary_prompt(dropped > 0, instructions);
+            let prompt = summary_prompt(dropped > 0, true, false, instructions);
             estimate.bytes(prompt.len() as u64);
             messages.push(Message::User(vec![StoredPart::Text { text: prompt }]));
             if estimate.tokens() <= limit {
@@ -873,7 +908,11 @@ mod tests {
             let span = &all[..groups];
             let keep = groups % 3;
             let instructions = groups.is_multiple_of(2).then_some("Keep the file names.");
-            let cost = SpanCost::new(&conversation, span, keep);
+            let cleared = clearable(&conversation, 1..span[groups - 1].end, keep);
+            let cost = SpanCost::new(&conversation, span, cleared.into_iter().collect());
+            let rest = rest_estimate(&conversation, overhead, |dropped| {
+                summary_prompt(dropped, true, false, instructions)
+            });
             let from_scratch = |dropped, limit| {
                 rebuilt(
                     &conversation,
@@ -892,7 +931,7 @@ mod tests {
             for limit in limits {
                 for start in [0, groups / 2, groups] {
                     let rebuilt = from_scratch(start, limit);
-                    let planned = cost.request(&conversation, start, overhead, instructions, limit);
+                    let planned = cost.fit(start, limit, rest);
                     let what = format!("{groups} groups from {start}, limit {limit}");
                     assert_eq!(
                         planned,
@@ -904,7 +943,9 @@ mod tests {
                     let Some((dropped, expected, _)) = rebuilt else {
                         continue;
                     };
-                    let prompt = prompt_content(dropped, instructions);
+                    let prompt = [StoredPart::Text {
+                        text: summary_prompt(dropped > 0, true, false, instructions),
+                    }];
                     let messages = Messages::summary(
                         conversation.messages(),
                         &span[dropped..],
@@ -961,6 +1002,7 @@ mod tests {
             turn: 1,
             replaces: ItemRange { from: 2, to: 8 },
             summary: "s".into(),
+            retained_client_messages: Vec::new(),
             trigger: CompactionTrigger::Auto,
             tokens_before: 1,
             tokens_after: 1,
