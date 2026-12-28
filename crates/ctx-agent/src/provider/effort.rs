@@ -35,12 +35,9 @@ pub fn request_fields(
     effort: Option<Effort>,
     show_reasoning: bool,
 ) -> Result<RequestFields, BindingError> {
-    if let Some(effort) = effort {
-        caps.check_effort(dialect, model, effort)?;
-    }
+    let max_tokens = caps.checked_max_tokens(dialect, model, effort)?;
     let mut fields = Map::new();
     let mut effort_ignored = false;
-    let max_tokens = sent_max_tokens(dialect, caps, effort);
     match dialect {
         Dialect::Anthropic => {
             effort_ignored = caps.thinking == Thinking::None && effort.is_some();
@@ -90,24 +87,37 @@ pub fn request_fields(
     })
 }
 
-/// The output cap a request sends: the capability's `max_tokens`, raised
-/// on Anthropic budget models to the effort's thinking budget plus
-/// `BUDGET_HEADROOM`. `None` when no cap is sent.
+/// The output cap a request sends, or `None` when it sends no cap.
+///
+/// # Errors
+/// Returns a binding error if the provider cannot fit the thinking
+/// budget and the space reserved for the answer.
 pub fn sent_max_tokens(
     dialect: Dialect,
     caps: &CapabilitySet,
     effort: Option<Effort>,
-) -> Option<u64> {
-    let budget = (dialect == Dialect::Anthropic && caps.thinking == Thinking::Budget)
-        .then(|| effort.and_then(thinking_budget))
-        .flatten();
-    match budget {
-        Some(budget) => {
-            let floor = budget + BUDGET_HEADROOM;
-            Some(caps.max_tokens.map_or(floor, |cap| cap.max(floor)))
+) -> Result<Option<u64>, BindingError> {
+    let mut tokens = caps.max_tokens;
+    if dialect == Dialect::Anthropic
+        && caps.thinking == Thinking::Budget
+        && let Some(budget) = effort.and_then(thinking_budget)
+    {
+        let minimum = budget + BUDGET_HEADROOM;
+        if let Some(max_output) = caps.max_output
+            && max_output < minimum
+        {
+            return Err(BindingError::ThinkingBudget {
+                budget,
+                minimum,
+                max_output,
+            });
         }
-        None => caps.max_tokens,
+        tokens = Some(tokens.unwrap_or(0).max(minimum));
     }
+    if let Some(limit) = caps.max_output {
+        tokens = tokens.map(|cap| cap.min(limit));
+    }
+    Ok(tokens)
 }
 
 /// The `thinking` and `output_config` fields. Effort `none` with
@@ -219,20 +229,20 @@ mod tests {
             |effort, show| fields(Dialect::Anthropic, ANTHROPIC, "claude-opus-5", effort, show);
         assert_eq!(
             opus(None, true),
-            json!({"thinking": {"type": "adaptive", "display": "summarized"}, "max_tokens": 32000})
+            json!({"thinking": {"type": "adaptive", "display": "summarized"}, "max_tokens": 64000})
         );
-        assert_eq!(opus(None, false), json!({"max_tokens": 32000}));
+        assert_eq!(opus(None, false), json!({"max_tokens": 64000}));
         assert_eq!(
             opus(Some(Effort::High), false),
             json!({
                 "output_config": {"effort": "high"},
                 "thinking": {"type": "adaptive", "display": "omitted"},
-                "max_tokens": 32000
+                "max_tokens": 64000
             })
         );
         assert_eq!(
             opus(Some(Effort::None), true),
-            json!({"thinking": {"type": "disabled"}, "max_tokens": 32000})
+            json!({"thinking": {"type": "disabled"}, "max_tokens": 64000})
         );
         let minimal = opus(Some(Effort::Minimal), true);
         assert_eq!(minimal["output_config"], json!({"effort": "low"}));
@@ -283,7 +293,7 @@ mod tests {
         );
         assert_eq!(
             disabled,
-            json!({"thinking": {"type": "disabled"}, "max_tokens": 32000})
+            json!({"thinking": {"type": "disabled"}, "max_tokens": 64000})
         );
         let between = fields(
             Dialect::Anthropic,
@@ -360,15 +370,69 @@ mod tests {
     fn budget_models_raise_the_sent_output_cap() {
         let mut caps = caps(Dialect::Anthropic, ANTHROPIC, "claude-sonnet-4-5");
         caps.max_tokens = Some(8192);
-        assert_eq!(sent_max_tokens(Dialect::Anthropic, &caps, None), Some(8192));
+        assert_eq!(
+            sent_max_tokens(Dialect::Anthropic, &caps, None),
+            Ok(Some(8192))
+        );
         assert_eq!(
             sent_max_tokens(Dialect::Anthropic, &caps, Some(Effort::Max)),
-            Some(31_744 + 4096)
+            Ok(Some(31_744 + 4096))
         );
         assert_eq!(
             sent_max_tokens(Dialect::Chat, &caps, Some(Effort::Max)),
-            Some(8192)
+            Ok(Some(8192))
         );
+    }
+
+    #[test]
+    fn binding_and_request_require_the_same_thinking_headroom() {
+        let dialect = Dialect::Anthropic;
+        let model = "claude-sonnet-4-5";
+        let mut caps = caps(dialect, ANTHROPIC, model);
+        let effort = Some(Effort::Max);
+        for max_output in [31_743, 31_744, 35_839] {
+            caps.max_output = Some(max_output);
+            let error = BindingError::ThinkingBudget {
+                budget: 31_744,
+                minimum: 35_840,
+                max_output,
+            };
+            assert_eq!(caps.check(dialect, model, effort), Err(error.clone()));
+            assert_eq!(
+                request_fields(dialect, model, &caps, effort, true),
+                Err(error)
+            );
+        }
+        caps.max_output = Some(35_840);
+        assert_eq!(caps.check(dialect, model, effort), Ok(()));
+        let request = request_fields(dialect, model, &caps, effort, true).expect("exact fit");
+        assert_eq!(request.fields["max_tokens"], 35_840);
+        assert_eq!(request.fields["thinking"]["budget_tokens"], 31_744);
+
+        caps.window = 35_840 + crate::provider::WINDOW_MARGIN;
+        let error = caps.check(dialect, model, effort).expect_err("no room");
+        assert_eq!(
+            request_fields(dialect, model, &caps, effort, true),
+            Err(error)
+        );
+    }
+
+    #[test]
+    fn output_limits_only_clamp_caps_that_would_be_sent() {
+        let mut caps = caps(Dialect::Anthropic, ANTHROPIC, "claude-sonnet-4-5");
+        caps.max_output = Some(4096);
+        let effort = Some(Effort::High);
+        for dialect in [Dialect::Chat, Dialect::Responses] {
+            assert_eq!(sent_max_tokens(dialect, &caps, effort), Ok(Some(4096)));
+        }
+        for off in [None, Some(Effort::None)] {
+            assert_eq!(
+                sent_max_tokens(Dialect::Anthropic, &caps, off),
+                Ok(Some(4096))
+            );
+        }
+        caps.max_tokens = None;
+        assert_eq!(sent_max_tokens(Dialect::Chat, &caps, effort), Ok(None));
     }
 
     #[test]
@@ -377,19 +441,19 @@ mod tests {
         let luna = |effort, show| fields(Dialect::Responses, openai, "gpt-6-luna", effort, show);
         assert_eq!(
             luna(Some(Effort::Low), true),
-            json!({"max_output_tokens": 32000, "reasoning": {"effort": "low", "summary": "auto"}})
+            json!({"max_output_tokens": 64000, "reasoning": {"effort": "low", "summary": "auto"}})
         );
         assert_eq!(
             luna(Some(Effort::Low), false),
-            json!({"max_output_tokens": 32000, "reasoning": {"effort": "low"}})
+            json!({"max_output_tokens": 64000, "reasoning": {"effort": "low"}})
         );
         assert_eq!(
             luna(Some(Effort::None), true),
-            json!({"max_output_tokens": 32000, "reasoning": {"effort": "none"}})
+            json!({"max_output_tokens": 64000, "reasoning": {"effort": "none"}})
         );
         assert_eq!(
             luna(None, true),
-            json!({"max_output_tokens": 32000, "reasoning": {"summary": "auto"}})
+            json!({"max_output_tokens": 64000, "reasoning": {"summary": "auto"}})
         );
         let xai = |effort| {
             fields(
@@ -420,7 +484,7 @@ mod tests {
             .expect("high is accepted");
         assert_eq!(
             Value::Object(sent.fields),
-            json!({"max_completion_tokens": 32000, "reasoning_effort": "none"})
+            json!({"max_completion_tokens": 64000, "reasoning_effort": "none"})
         );
         assert!(sent.effort_ignored);
         for effort in [None, Some(Effort::None)] {
@@ -441,7 +505,7 @@ mod tests {
         .expect("low is accepted");
         assert_eq!(
             Value::Object(sent.fields),
-            json!({"max_tokens": 32000, "reasoning_effort": "low"})
+            json!({"max_tokens": 64000, "reasoning_effort": "low"})
         );
         assert!(!sent.effort_ignored);
         let deepseek = |effort| {
@@ -467,7 +531,7 @@ mod tests {
         );
         assert_eq!(
             routed,
-            json!({"max_tokens": 32000, "reasoning_effort": "xhigh"})
+            json!({"max_tokens": 64000, "reasoning_effort": "xhigh"})
         );
     }
 }

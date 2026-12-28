@@ -628,7 +628,7 @@ fn the_request_carries_auth_cache_breakpoints_and_the_conversation() {
     let body = sent_json(&sent);
     assert_eq!(body["model"], model);
     assert_eq!(body["stream"], true);
-    assert_eq!(body["max_tokens"], 32_000);
+    assert_eq!(body["max_tokens"], 64_000);
     assert_eq!(
         body["system"],
         json!([{"type": "text", "text": "be brief",

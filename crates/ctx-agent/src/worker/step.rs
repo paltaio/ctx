@@ -5,6 +5,7 @@
 //! Everything here runs on the worker's main thread, between frames taken
 //! off its queue; nothing blocks on a provider socket.
 
+use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -18,11 +19,11 @@ use crate::prompt;
 use crate::protocol::{
     AgentReasoning, AgentText, CompactionTrigger, ContextUsage, ContextUsageReport, Dialect,
     Effort, Event, Inflight, InlineProvider, ItemAdded, Log, LogLevel, Origin, ProviderRetrying,
-    RateLimitAction, RateLimited, Reason, RetryReason, Usage, UsageReport,
+    RateLimitAction, RateLimited, Reason, RetryReason, Thinking, Usage, UsageReport,
 };
 use crate::provider::http::{self, Attempt, AttemptEvent, HttpRequest};
 use crate::provider::{
-    CapabilitySet, Emit, Estimate, Failure, FailureKind, Messages, Projection, Reach,
+    CapabilitySet, Emit, Endpoint, Estimate, Failure, FailureKind, Messages, Projection, Reach,
     RequestFields, RequestInput, Response, Retries, StepId, StepOutput, StepStop, ThinkingFix,
     ToolChoice, anthropic, chat, random_draw, request_fields, request_overhead, responses,
 };
@@ -60,24 +61,101 @@ pub(super) struct Resolved {
 /// What a binding's requests are rendered and counted for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BindingKey {
-    name: String,
-    cred: Option<CredId>,
-    dialect: Dialect,
-    base_url: String,
-    model: String,
+    endpoint: Endpoint,
     effort: Option<Effort>,
 }
 
 impl Resolved {
-    pub(super) fn key(&self) -> BindingKey {
-        BindingKey {
-            name: self.name.clone(),
+    fn profile_name(&self) -> Option<&str> {
+        self.cred.is_none().then_some(&self.name)
+    }
+
+    fn base_caps(&self) -> CapabilitySet {
+        CapabilitySet::resolve((&self.provider).into(), &self.model)
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            provider: self.name.clone(),
             cred: self.cred,
             dialect: self.provider.dialect,
             base_url: self.provider.base_url.clone(),
             model: self.model.clone(),
+        }
+    }
+
+    pub(super) fn key(&self) -> BindingKey {
+        BindingKey {
+            endpoint: self.endpoint(),
             effort: self.effort,
         }
+    }
+}
+
+/// Inline credential IDs change on each switch. Only named profiles
+/// contribute a name to the endpoint's identity here.
+struct ThinkingCorrection {
+    profile: Option<String>,
+    dialect: Dialect,
+    base_url: String,
+    model: String,
+    base: CapabilitySet,
+    mode: Thinking,
+    bound: bool,
+}
+
+impl ThinkingCorrection {
+    fn matches(&self, binding: &Resolved) -> bool {
+        self.profile.as_deref() == binding.profile_name()
+            && self.dialect == binding.provider.dialect
+            && self.base_url == binding.provider.base_url
+            && self.model == binding.model
+    }
+}
+
+/// The oldest correction can be learned again after eviction.
+#[derive(Default)]
+pub(super) struct ThinkingCache {
+    entries: VecDeque<ThinkingCorrection>,
+}
+
+impl ThinkingCache {
+    const LIMIT: usize = 64;
+
+    fn caps(&self, binding: &Resolved) -> CapabilitySet {
+        let mut caps = binding.base_caps();
+        if let Some(entry) = self.entries.iter().find(|entry| entry.matches(binding))
+            && entry.base == caps
+        {
+            caps.thinking = entry.mode;
+            caps.binding = entry.bound;
+        }
+        caps
+    }
+
+    fn learn(&mut self, binding: &Resolved, fix: ThinkingFix) {
+        let base = binding.base_caps();
+        let previous = self.entries.iter().position(|entry| entry.matches(binding));
+        let mut entry = previous
+            .and_then(|i| self.entries.remove(i))
+            .filter(|entry| entry.base == base)
+            .unwrap_or_else(|| ThinkingCorrection {
+                profile: binding.profile_name().map(str::to_owned),
+                dialect: binding.provider.dialect,
+                base_url: binding.provider.base_url.clone(),
+                model: binding.model.clone(),
+                mode: base.thinking,
+                bound: base.binding,
+                base,
+            });
+        match fix {
+            ThinkingFix::Mode(mode) => entry.mode = mode,
+            ThinkingFix::Bound => entry.bound = true,
+        }
+        if self.entries.len() == Self::LIMIT {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(entry);
     }
 }
 
@@ -436,18 +514,9 @@ impl Worker {
         })
     }
 
-    /// The capability set of the turn's model, with the changes to its
-    /// thinking a provider asked for applied.
+    /// The turn's capabilities with any corrections from the provider.
     pub(super) fn caps(&self, binding: &Resolved) -> CapabilitySet {
-        let mut caps = CapabilitySet::resolve((&binding.provider).into(), &binding.model);
-        for (model, fix) in &self.thinking {
-            match fix {
-                _ if *model != binding.model => {}
-                ThinkingFix::Mode(mode) => caps.thinking = *mode,
-                ThinkingFix::Bound => caps.binding = true,
-            }
-        }
-        caps
+        self.thinking.caps(binding)
     }
 
     /// Ends the turn and asks for a slot when inputs wait.
@@ -766,9 +835,6 @@ impl Worker {
         failure: &Failure,
         discard: bool,
     ) -> Result<bool, StoreError> {
-        let Some(model) = self.binding().map(|b| b.model.clone()) else {
-            return Ok(true);
-        };
         let Some(attempts) = self.attempts_mut() else {
             return Ok(true);
         };
@@ -777,9 +843,14 @@ impl Worker {
         }
         attempts.thinking_tried.push(fix);
         let attempt = attempts.attempt + 1;
-        let known = (model, fix);
-        self.thinking.retain(|k| *k != known);
-        self.thinking.push(known);
+        let Some(binding) = self.turn.as_ref().and_then(|turn| turn.binding.as_ref()) else {
+            return Ok(true);
+        };
+        self.thinking.learn(binding, fix);
+        if let Err(message) = self.check_binding(binding) {
+            self.end_with(&End::failed(Reason::ProviderUnavailable, message))?;
+            return Ok(true);
+        }
         self.emit_retrying(
             attempt,
             Duration::ZERO,
@@ -835,7 +906,10 @@ impl Worker {
             return false;
         };
         self.turn.as_ref().is_some_and(|turn| turn.resumed)
-            || self.counted.as_ref().is_some_and(|k| k.base_url == *url)
+            || self
+                .counted
+                .as_ref()
+                .is_some_and(|k| k.endpoint.base_url == *url)
             || self.conversation.answered_by(url)
     }
 
@@ -1096,6 +1170,37 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::test_support;
+
+    #[test]
+    fn thinking_cache_reuses_inline_entries_and_evicts_the_oldest_correction() {
+        let mut cache = ThinkingCache::default();
+        let mut binding = Resolved {
+            name: "inline".into(),
+            cred: Some(CredId::new(1)),
+            provider: test_support::provider(Dialect::Anthropic, "https://example.com"),
+            model: "m".into(),
+            effort: None,
+        };
+        for id in 1..=256 {
+            binding.cred = Some(CredId::new(id));
+            cache.learn(&binding, ThinkingFix::Mode(Thinking::Budget));
+            cache.learn(&binding, ThinkingFix::Bound);
+        }
+        assert_eq!(cache.entries.len(), 1);
+        let caps = cache.caps(&binding);
+        assert_eq!(caps.thinking, Thinking::Budget);
+        assert!(caps.binding);
+
+        let mut other = binding.clone();
+        for i in 0..ThinkingCache::LIMIT {
+            other.model = format!("model-{i}");
+            cache.learn(&other, ThinkingFix::Bound);
+        }
+        assert_eq!(cache.entries.len(), ThinkingCache::LIMIT);
+        assert_eq!(cache.caps(&binding), binding.base_caps());
+        assert!(cache.caps(&other).binding);
+    }
 
     #[test]
     fn inflight_text_keeps_the_last_64_kib_at_a_character_boundary() {

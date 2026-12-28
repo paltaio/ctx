@@ -235,17 +235,21 @@ impl Projection {
 /// The projected size above which a session compacts: the lower of
 /// `percent` of the window and `caps.compact_at` (when set), and at most
 /// the window less the output cap the request sends for `effort` and
-/// `CEILING_RESERVE`. No output cap counts as 0.
+/// `CEILING_RESERVE`. No output cap counts as 0. An incompatible thinking
+/// budget leaves no room for a request.
 pub fn ceiling(
     dialect: Dialect,
     caps: &CapabilitySet,
     effort: Option<Effort>,
     percent: u32,
 ) -> u64 {
+    let Ok(max_tokens) = sent_max_tokens(dialect, caps, effort) else {
+        return 0;
+    };
     let share = caps.window.saturating_mul(u64::from(percent)) / 100;
     let room = caps
         .window
-        .saturating_sub(sent_max_tokens(dialect, caps, effort).unwrap_or(0))
+        .saturating_sub(max_tokens.unwrap_or(0))
         .saturating_sub(CEILING_RESERVE);
     let limit = match caps.compact_at {
         Some(at) if at > 0 => share.min(at),
@@ -561,6 +565,12 @@ mod tests {
             anthropic(&budget, Some(Effort::Low), 100),
             40_000 - 8192 - 4096
         );
+        budget.max_output = Some(6144);
+        assert_eq!(
+            anthropic(&budget, Some(Effort::Low), 100),
+            40_000 - 6144 - 4096
+        );
+        assert_eq!(anthropic(&budget, Some(Effort::High), 100), 0);
         let mut chat = CapabilitySet::defaults(Dialect::Chat);
         chat.window = 32_768;
         assert_eq!(ceiling(Dialect::Chat, &chat, None, 100), 32_768 - 4096);

@@ -147,6 +147,7 @@ impl CapabilitySet {
     /// The set for `model` on the provider.
     pub fn resolve(source: CapabilitySource<'_>, model: &str) -> Self {
         let mut set = Self::defaults(source.dialect);
+        let dialect_cap = set.max_tokens.take();
         let address = address(source.base_url);
         if let Some(row) = address
             .as_ref()
@@ -158,7 +159,8 @@ impl CapabilitySet {
             .as_ref()
             .is_some_and(|(host, _)| host == OPENAI_HOST);
         let suffix = model.rsplit_once('/').map_or(model, |(_, name)| name);
-        if let Some(row) = model_row(suffix) {
+        let row = model_row(suffix);
+        if let Some(row) = row {
             set.apply(&row.capabilities(openai));
         }
         if let Some(caps) = source.capabilities {
@@ -172,6 +174,14 @@ impl CapabilitySet {
         // glob first in that order.
         if let Some(caps) = longest_match(globs, model) {
             set.apply(caps);
+        }
+        if set.max_tokens.is_none() {
+            set.max_tokens = match (row, set.max_output) {
+                (None, _) => dialect_cap,
+                (Some(_), Some(128_000..)) => Some(64_000),
+                (Some(_), Some(limit)) if limit < 32_000 => Some(limit),
+                (Some(_), _) => Some(32_000),
+            };
         }
         set
     }
@@ -219,6 +229,15 @@ impl CapabilitySet {
         model: &str,
         effort: Option<Effort>,
     ) -> Result<(), BindingError> {
+        self.checked_max_tokens(dialect, model, effort).map(|_| ())
+    }
+
+    pub(super) fn checked_max_tokens(
+        &self,
+        dialect: Dialect,
+        model: &str,
+        effort: Option<Effort>,
+    ) -> Result<Option<u64>, BindingError> {
         if dialect == Dialect::Chat && self.chat_tools == ChatTools::No {
             return Err(BindingError::NoChatTools {
                 model: model.to_owned(),
@@ -227,7 +246,8 @@ impl CapabilitySet {
         if let Some(effort) = effort {
             self.check_effort(dialect, model, effort)?;
         }
-        let max_tokens = sent_max_tokens(dialect, self, effort).unwrap_or(0);
+        let cap = sent_max_tokens(dialect, self, effort)?;
+        let max_tokens = cap.unwrap_or(0);
         if self.window <= max_tokens.saturating_add(WINDOW_MARGIN) {
             return Err(BindingError::Window {
                 model: model.to_owned(),
@@ -235,10 +255,10 @@ impl CapabilitySet {
                 max_tokens,
             });
         }
-        Ok(())
+        Ok(cap)
     }
 
-    pub(super) fn check_effort(
+    fn check_effort(
         &self,
         dialect: Dialect,
         model: &str,
@@ -289,6 +309,11 @@ pub enum BindingError {
     ThinkingAlwaysOn {
         model: String,
     },
+    ThinkingBudget {
+        budget: u64,
+        minimum: u64,
+        max_output: u64,
+    },
     Window {
         model: String,
         window: u64,
@@ -323,6 +348,15 @@ impl fmt::Display for BindingError {
             Self::ThinkingAlwaysOn { model } => write!(
                 f,
                 "model {model} cannot turn thinking off, so effort none is not accepted"
+            ),
+            Self::ThinkingBudget {
+                budget,
+                minimum,
+                max_output,
+            } => write!(
+                f,
+                "thinking budget {budget} requires at least {minimum} output tokens, \
+                 but max_output is {max_output}. Lower the effort or raise max_output"
             ),
             Self::Window {
                 model,
@@ -386,8 +420,7 @@ fn host_row(dialect: Dialect, host: &str, port: Option<u16>) -> Option<Capabilit
     Some(caps)
 }
 
-/// The values a built-in model row sets. Every row also sets
-/// `max_tokens` to `ROW_MAX_TOKENS` and turns image and PDF input on.
+/// Every built-in model row also enables image and PDF input.
 struct ModelRow {
     globs: &'static [&'static str],
     window: Option<u64>,
@@ -399,7 +432,6 @@ struct ModelRow {
     chat_tools: Option<ChatTools>,
 }
 
-const ROW_MAX_TOKENS: u64 = 32_000;
 const CLAUDE_1M_COMPACT_AT: u64 = 370_000;
 const HAIKU_5_5_COMPACT_AT: u64 = 90_000;
 const GPT_6_COMPACT_AT: u64 = 250_000;
@@ -559,7 +591,6 @@ impl ModelRow {
             window: self.window,
             compact_at: self.compact_at,
             max_output: self.max_output,
-            max_tokens: Some(ROW_MAX_TOKENS),
             thinking,
             thinking_off,
             binding,
@@ -911,7 +942,7 @@ mod tests {
         );
         assert_eq!(set.window, 400_000, "the longest full-id glob wins");
         assert_eq!(set.efforts, [Effort::High]);
-        assert_eq!(set.max_tokens, Some(32_000), "one models entry applies");
+        assert_eq!(set.max_tokens, Some(64_000), "one models entry applies");
         assert_eq!(set.cache, CacheMode::None, "capabilities beat the host row");
         assert_eq!(set.thinking_off, ThinkingOff::BetweenTools);
         let opus = CapabilitySet::resolve(
@@ -924,6 +955,61 @@ mod tests {
             "anthropic/claude-opus-5-5",
         );
         assert_eq!((opus.window, opus.max_tokens), (500_000, Some(16_000)));
+    }
+
+    #[test]
+    fn built_in_caps_use_the_final_output_limit() {
+        let provider = Capabilities {
+            max_output: Some(127_999),
+            ..Capabilities::default()
+        };
+        let models = BTreeMap::from([
+            (
+                "gpt-5.*".to_owned(),
+                Capabilities {
+                    max_output: Some(128_000),
+                    ..Capabilities::default()
+                },
+            ),
+            (
+                "claude-*".to_owned(),
+                Capabilities {
+                    max_output: Some(31_999),
+                    ..Capabilities::default()
+                },
+            ),
+        ]);
+        let source = source(Dialect::Responses, "", Some(&provider), &models);
+        let cap = |model| CapabilitySet::resolve(source, model).max_tokens;
+        assert_eq!(cap("gpt-6-astra"), Some(32_000));
+        assert_eq!(cap("gpt-5.5-mini"), Some(64_000));
+        assert_eq!(cap("claude-sonnet-5-5"), Some(31_999));
+        assert_eq!(cap("unknown"), Some(8192));
+    }
+
+    #[test]
+    fn explicit_caps_survive_resolution_even_above_the_output_limit() {
+        let provider = Capabilities {
+            max_tokens: Some(8192),
+            ..Capabilities::default()
+        };
+        let models = BTreeMap::from([(
+            "claude-sonnet-*".to_owned(),
+            Capabilities {
+                max_output: Some(24_000),
+                max_tokens: Some(48_000),
+                ..Capabilities::default()
+            },
+        )]);
+        let source = source(Dialect::Anthropic, "", Some(&provider), &models);
+        let opus = CapabilitySet::resolve(source, "claude-opus-5");
+        assert_eq!(opus.max_tokens, Some(8192));
+        let sonnet = CapabilitySet::resolve(source, "claude-sonnet-5-5");
+        assert_eq!(sonnet.max_tokens, Some(48_000));
+        assert_eq!(
+            sent_max_tokens(source.dialect, &sonnet, None),
+            Ok(Some(24_000))
+        );
     }
 
     #[test]

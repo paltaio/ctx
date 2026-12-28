@@ -697,7 +697,7 @@ fn the_request_sends_its_keys_in_order_with_the_conversation() {
     for piece in [
         r#"{"model":"gpt-6-luna","messages":["#,
         r#"],"tools":["#,
-        r#"],"tool_choice":"auto","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":32000,"reasoning_effort":"none","prompt_cache_key":"s1"}"#,
+        r#"],"tool_choice":"auto","stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":64000,"reasoning_effort":"none","prompt_cache_key":"s1"}"#,
     ] {
         let at = body[from..].find(piece).map(|at| from + at);
         assert!(at.is_some(), "{piece} after byte {from} in {body}");

@@ -923,7 +923,7 @@ fn the_request_sends_its_keys_in_order_with_the_conversation() {
         r#"{"description":"Read a file.","name":"read","parameters":{"properties":{"path":{"type":"string"}},"type":"object"},"strict":false,"type":"function"},"#,
         r#"{"description":"Run a command.","name":"shell","parameters":{"type":"object"},"strict":false,"type":"function"}"#,
         r#"],"tool_choice":"auto","store":false,"stream":true,"include":["reasoning.encrypted_content"],"#,
-        r#""reasoning":{"effort":"low","summary":"auto"},"max_output_tokens":32000,"prompt_cache_key":"s1"}"#,
+        r#""reasoning":{"effort":"low","summary":"auto"},"max_output_tokens":64000,"prompt_cache_key":"s1"}"#,
     ]
     .concat();
     assert_eq!(String::from_utf8(sent.body).expect("UTF-8"), expected);

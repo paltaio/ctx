@@ -1928,6 +1928,294 @@ fn a_refused_step_still_reports_its_usage() {
 }
 
 #[test]
+fn output_cap_resolution_and_overrides() {
+    const WINDOW: u64 = 80_000;
+    let budget_model = "claude-sonnet-4-5";
+    let adaptive_model = "claude-sonnet-5-5";
+    for (model, max_output, max_tokens, expected) in [
+        (adaptive_model, None, None, 64_000),
+        (budget_model, None, None, 32_000),
+        ("gpt-5.5-mini", None, None, 32_000),
+        ("unknown", Some(128_000), None, 8192),
+        (adaptive_model, Some(64_000), None, 32_000),
+        (adaptive_model, None, Some(48_000), 48_000),
+        (budget_model, Some(20_480), None, 20_480),
+        (budget_model, Some(20_480), Some(8192), 20_480),
+        (budget_model, Some(24_000), Some(96_000), 24_000),
+    ] {
+        let setup = setup_at(model, Some(Effort::High), Some("go"));
+        let fake = FakeProvider::start([text("ok")]);
+        let mut provider = profile(&fake.base_url());
+        provider.provider.capabilities = Some(Capabilities {
+            window: Some(WINDOW),
+            max_output,
+            max_tokens,
+            ..Capabilities::default()
+        });
+        let (finished, frames) =
+            run_turn(&setup, &init_frame(&setup, Some(provider), None, limits()));
+        assert_eq!(finished["data"]["status"], "completed", "{finished}");
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].json();
+        assert_eq!(body["max_tokens"], expected, "{model}");
+        if model == budget_model {
+            assert_eq!(body["thinking"]["budget_tokens"], 16_384);
+        }
+        let usage = data_of(&frames, "context.usage");
+        assert_eq!(usage[0]["ceiling"], WINDOW - expected - 4096, "{model}");
+    }
+
+    for (model, max_output) in [
+        (budget_model, 16_383),
+        (budget_model, 16_384),
+        (budget_model, 20_479),
+        (adaptive_model, 20_479),
+    ] {
+        let setup = setup_at(model, Some(Effort::High), Some("go"));
+        let fake = FakeProvider::start([reject_adaptive(), text("ok")]);
+        let mut provider = profile(&fake.base_url());
+        provider.provider.capabilities = Some(Capabilities {
+            max_output: Some(max_output),
+            ..Capabilities::default()
+        });
+        let mut worker = spawn(&setup);
+        worker.init(&init_frame(&setup, Some(provider), None, limits()));
+        let (finished, frames) = worker.until("turn end", is_event("turn.finished"));
+        assert_eq!(finished["data"]["status"], "failed", "{finished}");
+        assert!(!has_type(&frames, "provider.retrying"));
+        let error = &finished["data"]["error"];
+        assert_eq!(error["kind"], "provider_unavailable");
+        let message = error["message"].as_str().expect("binding error");
+        assert!(
+            message.contains(&format!("max_output is {max_output}")),
+            "{message}"
+        );
+        assert!(message.contains("20480"), "{message}");
+        let requests = fake.requests();
+        if model == adaptive_model {
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].json()["thinking"]["type"], "adaptive");
+            worker.request(
+                "w1",
+                "session.compact",
+                &json!({"session": setup.sid, "grant": true}),
+            );
+            let (compact, _) = worker.until("compact turn end", is_event("turn.finished"));
+            assert_eq!(compact["data"]["error"], *error);
+            worker.request(
+                "w2",
+                "session.send",
+                &json!({"session": setup.sid, "text": "again", "effort": "low", "grant": true}),
+            );
+            let (next, _) = worker.until("next turn end", is_event("turn.finished"));
+            assert_eq!(next["data"]["status"], "completed", "{next}");
+            let requests = fake.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1].json()["thinking"]["budget_tokens"], 2048);
+        } else {
+            assert!(requests.is_empty());
+        }
+    }
+}
+
+fn reject_adaptive() -> Reply {
+    Reply::json(
+        400,
+        &anthropic_error(
+            "invalid_request_error",
+            "adaptive thinking is not supported on this model",
+        ),
+    )
+}
+
+#[test]
+fn a_reloaded_profile_can_disable_thinking_after_a_rejected_budget() {
+    let model = "claude-sonnet-5-5";
+    let setup = setup_at(model, Some(Effort::High), Some("go"));
+    let fake = FakeProvider::start([reject_adaptive(), text("ok")]);
+    let mut provider = profile(&fake.base_url());
+    provider.provider.capabilities = Some(Capabilities {
+        max_output: Some(20_479),
+        ..Capabilities::default()
+    });
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, Some(provider.clone()), None, limits()));
+    let (finished, frames) = worker.until("turn end", is_event("turn.finished"));
+    let error = &finished["data"]["error"];
+    assert_eq!(error["kind"], "provider_unavailable");
+    let message = error["message"].as_str().expect("budget error");
+    assert!(message.contains("20480"), "{message}");
+    assert!(!has_type(&frames, "provider.retrying"));
+    assert_eq!(fake.requests()[0].json()["thinking"]["type"], "adaptive");
+
+    let caps = provider.provider.capabilities.as_mut().expect("caps");
+    caps.thinking = Some(Thinking::None);
+    run_send(
+        &mut worker,
+        "w1",
+        json!({"session": setup.sid, "text": "again", "model": model,
+               "provider": "fake", "resolved": provider}),
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].json().get("thinking").is_none());
+}
+
+#[test]
+fn a_queued_profile_reload_keeps_the_running_turn_on_its_corrected_mode() {
+    let model = "claude-sonnet-5-5";
+    let setup = setup_at(model, Some(Effort::High), Some("go"));
+    let gate = setup.tmp.path().join("continue");
+    let call = Block::call("c1", "read", &[r#"{"path":"continue"}"#]);
+    let mut frames = anthropic_stream(&[call], "tool_use", TOKENS);
+    frames.insert(0, Frame::gate(&gate));
+    let fake = FakeProvider::start([
+        reject_adaptive(),
+        Reply::sse(frames),
+        text("first"),
+        text("second"),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    assert_eq!(fake.wait_requests(2, WAIT).len(), 2);
+    let mut provider = profile(&fake.base_url());
+    provider.provider.capabilities = Some(Capabilities {
+        thinking: Some(Thinking::None),
+        ..Capabilities::default()
+    });
+    worker.request(
+        "w1",
+        "session.send",
+        &json!({"session": setup.sid, "text": "again", "model": model,
+                "provider": "fake", "resolved": provider}),
+    );
+    assert_eq!(worker.ok("w1")["queued"], true);
+    fs::write(gate, "ok").expect("release the tool call");
+    let (first, _) = worker.until("first turn end", is_event("turn.finished"));
+    assert_eq!(first["data"]["status"], "completed");
+    worker.grant_slot();
+    let (second, _) = worker.until("second turn end", is_event("turn.finished"));
+    assert_eq!(second["data"]["status"], "completed");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[2].json()["thinking"]["budget_tokens"], 16_384);
+    assert!(requests[3].json().get("thinking").is_none());
+}
+
+#[test]
+fn thinking_corrections_stay_with_the_provider_for_the_same_model() {
+    let model = "claude-sonnet-5-5";
+    let first = FakeProvider::start([reject_adaptive(), text("ok")]);
+    let second = FakeProvider::start([text("ok")]);
+    let setup = setup_on(
+        NewProvider::Inline(Box::new(profile(&first.base_url()).provider)),
+        model,
+        Some(Effort::High),
+        Some("go"),
+    );
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, None, None, limits()));
+    let (finished, frames) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let retries = data_of(&frames, "provider.retrying");
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["reason"], "thinking_mode");
+    let requests = first.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].json()["thinking"]["type"], "adaptive");
+    assert_eq!(requests[1].json()["thinking"]["budget_tokens"], 16_384);
+
+    let frames = run_send(
+        &mut worker,
+        "w1",
+        json!({"session": setup.sid, "text": "again", "model": model, "effort": "high",
+            "provider": {"dialect": "anthropic", "base_url": second.base_url(),
+                "capabilities": {"thinking": "adaptive", "max_output": 16_384}}}),
+    );
+    assert!(!has_type(&frames, "provider.retrying"));
+    let requests = second.requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].json();
+    assert_eq!(body["model"], model);
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    assert_eq!(body["max_tokens"], 16_384);
+
+    for i in 0..4 {
+        let target = if i % 2 == 0 { &first } else { &second };
+        target.push(text("ok"));
+        run_send(
+            &mut worker,
+            &format!("switch{i}"),
+            json!({"session": setup.sid, "text": "again", "model": model,
+                   "provider": profile(&target.base_url()).provider}),
+        );
+        let requests = target.requests();
+        let body = requests.last().expect("request").json();
+        if i % 2 == 0 {
+            assert_eq!(body["thinking"]["budget_tokens"], 16_384);
+        } else {
+            assert_eq!(body["thinking"]["type"], "adaptive");
+        }
+    }
+}
+
+#[test]
+fn thinking_corrections_must_leave_room_in_the_window_for_steps_and_summaries() {
+    for summary in [false, true] {
+        let setup = setup_at(
+            "claude-sonnet-5-5",
+            Some(Effort::Xhigh),
+            (!summary).then_some("go"),
+        );
+        if summary {
+            answered_turns(&setup, 2);
+        }
+        let fake = FakeProvider::start([reject_adaptive(), text("ok")]);
+        let mut provider = profile(&fake.base_url());
+        provider.provider.capabilities = Some(Capabilities {
+            window: Some(32_768),
+            max_tokens: Some(8192),
+            max_output: Some(32_768),
+            ..Capabilities::default()
+        });
+        let mut worker = spawn(&setup);
+        worker.init(&init_compaction(&setup, provider, &keep_nothing()));
+        if summary {
+            worker.idle(1);
+            worker.request(
+                "w1",
+                "session.compact",
+                &json!({"session": setup.sid, "grant": true}),
+            );
+        }
+        let (finished, frames) = worker.until("turn end", is_event("turn.finished"));
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        let body = requests[0].json();
+        assert_eq!(is_summary(&body), summary);
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["max_tokens"], 8192);
+        assert!(!has_type(&frames, "provider.retrying"));
+        assert_eq!(finished["data"]["status"], "failed");
+        let error = &finished["data"]["error"];
+        assert_eq!(error["kind"], "provider_unavailable");
+        let message = error["message"].as_str().expect("window error");
+        assert!(message.contains("window 32768"), "{message}");
+        assert!(message.contains("max_tokens 28672"), "{message}");
+
+        run_send(
+            &mut worker,
+            "w2",
+            json!({"session": setup.sid, "text": "again", "effort": "low"}),
+        );
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].json()["thinking"]["budget_tokens"], 2048);
+    }
+}
+
+#[test]
 fn a_thinking_mode_error_is_sent_again_once_with_the_mode_it_names() {
     let setup = setup(Some("go"));
     let enabled = anthropic_error(

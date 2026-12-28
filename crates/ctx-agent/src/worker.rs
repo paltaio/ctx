@@ -42,9 +42,8 @@ use crate::protocol::{
     SessionState, SessionStateChanged, SessionTarget, SessionUpdate, Snapshot, Stop, TurnCause,
     TurnFinished, TurnInterrupted, TurnStarted, Usage, WireError,
 };
-use crate::provider::ToolDef;
 use crate::provider::http::AttemptEvent;
-use crate::provider::{Accounting, ThinkingFix, check_binding};
+use crate::provider::{Accounting, ToolDef};
 use crate::store::{
     ConfigRecord, InputPart, Item, Meta, NewProvider, ProviderRef, Queued, QueuedInput, SpillCaps,
     StateDir, StateRecord, StoreError, UserRecord, WorkerSession,
@@ -55,7 +54,7 @@ use compact::Summarize;
 use conversation::Conversation;
 use link::{Msg, Output};
 use resume::OpenTurn;
-use step::{BindingKey, Resolved, Step};
+use step::{BindingKey, Resolved, Step, ThinkingCache};
 use turn::{Binding, End};
 
 /// Stack size of the stdin thread, which starts before `internal.init`
@@ -270,9 +269,7 @@ struct Worker {
     attempts: u64,
     /// Provider events that arrived while a cancel waited in the queue.
     deferred: VecDeque<(u64, AttemptEvent)>,
-    /// The changes to a model's thinking that providers asked for, the
-    /// latest last.
-    thinking: Vec<(String, ThinkingFix)>,
+    thinking: ThinkingCache,
     accounting: Accounting,
     /// The binding of the last step counted in `accounting`.
     counted: Option<BindingKey>,
@@ -347,7 +344,7 @@ impl Worker {
             conversation,
             attempts: 0,
             deferred: VecDeque::new(),
-            thinking: Vec::new(),
+            thinking: ThinkingCache::default(),
             accounting: Accounting::default(),
             counted: None,
             context: None,
@@ -1069,15 +1066,21 @@ impl Worker {
                 }
             }
         };
-        check_binding(provider.into(), summary.model(), summary.effort())
-            .map_err(|e| e.to_string())?;
-        Ok(Resolved {
+        let binding = Resolved {
             name: summary.provider().name().to_owned(),
             cred: summary.provider().cred(),
             provider: provider.clone(),
             model: summary.model().to_owned(),
             effort: summary.effort(),
-        })
+        };
+        self.check_binding(&binding)?;
+        Ok(binding)
+    }
+
+    fn check_binding(&self, binding: &Resolved) -> Result<(), String> {
+        self.caps(binding)
+            .check(binding.provider.dialect, &binding.model, binding.effort)
+            .map_err(|e| e.to_string())
     }
 
     /// Stops the turn's attempt, gives the step's remaining tool calls
