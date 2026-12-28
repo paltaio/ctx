@@ -575,7 +575,10 @@ impl Hub {
             Ok(parts) => parts,
             Err(e) => return self.fail(conn, id, e),
         };
-        if let Err(e) = self.settle_owed(sid) {
+        if let Err(e) = self
+            .prepare_recovery(sid, false)
+            .and_then(|_| self.settle_owed(sid))
+        {
             return self.fail(conn, id, WireError::from(&e));
         }
         self.append_wakes(sid);
@@ -605,12 +608,11 @@ impl Hub {
                 .rows
                 .get(sid)
                 .is_some_and(|row| !row.in_backoff());
-        let started = tried && {
+        let start = tried.then(|| {
             let reply = json!({ "queued": false });
-            self.start_worker(sid, Some((conn, id.clone(), reply))) == Start::Started
-        };
-        if !started {
-            self.schedule(sid);
+            self.start_worker(sid, Some((conn, id.clone(), reply)))
+        });
+        if start != Some(Start::Started) {
             self.reply(
                 conn,
                 id,
@@ -619,9 +621,15 @@ impl Hub {
                     position: Some(at.position),
                 },
             );
-            if tried {
+        }
+        match start {
+            Some(Start::Started | Start::Rejected) => {}
+            Some(Start::Retry | Start::Owed | Start::Failed) => {
+                self.schedule(sid);
                 self.retry_start();
-            } else {
+            }
+            None => {
+                self.schedule(sid);
                 self.pump();
             }
         }
@@ -716,7 +724,12 @@ impl Hub {
             row.held_compact = Some(HeldCompact { conn, id, compact });
         }
         let tried = self.can_start_now();
-        let started = tried && self.start_worker(&sid, None) == Start::Started;
+        let started = tried
+            && match self.start_worker(&sid, None) {
+                Start::Rejected => return,
+                Start::Started => true,
+                Start::Retry | Start::Owed | Start::Failed => false,
+            };
         if !started {
             self.schedule(&sid);
             if tried {

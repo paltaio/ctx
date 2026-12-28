@@ -1387,6 +1387,7 @@ fn a_resumed_turn_counts_the_usage_of_steps_stored_before() {
     append_item(
         &setup,
         Item::Assistant(AssistantRecord {
+            boot_id: None,
             at: String::new(),
             id: 0,
             turn: 1,
@@ -4084,6 +4085,7 @@ fn polling_a_build_whose_output_changes_does_not_end_the_turn() {
 #[expect(clippy::similar_names, reason = "step and stop name the record fields")]
 fn assistant_item(turn: u64, step: u64, parts: Vec<NeutralPart>, stop: Stop) -> Item {
     Item::Assistant(AssistantRecord {
+        boot_id: None,
         at: String::new(),
         id: 0,
         turn,
@@ -4211,7 +4213,11 @@ fn calls_left_by_a_killed_turn_get_their_results_after_its_end_record() {
         result_texts(&setup),
         [
             ("c1".into(), false, INTERRUPTED_CALL.into()),
-            ("c2".into(), false, INTERRUPTED_CALL.into()),
+            (
+                "c2".into(),
+                false,
+                ctx_agent::store::NOT_STARTED_CALL.into()
+            ),
         ]
     );
 }

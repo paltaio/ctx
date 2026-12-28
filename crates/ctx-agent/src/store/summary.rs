@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use super::credentials::CredId;
 use super::record::{
-    Header, ProviderRef, Record, ScanLine, StateRecord, StoredPart, Totals, first_text,
+    Header, ProviderRef, Record, Recovery, RecoveryKind, ScanLine, StateRecord, StoredPart, Totals,
+    first_text,
 };
 use crate::protocol::{
     AgentModel, Effort, Origin, ProviderSpec, Reason, SessionSend, SessionState, Snapshot, count,
@@ -61,8 +62,8 @@ pub struct Summary {
     title: Option<String>,
     compaction: bool,
     last_state: Option<StateRecord>,
+    recovery: Option<Recovery>,
     last_item: u64,
-    context_item: bool,
     updated: String,
     preview: Option<String>,
     max_q: u64,
@@ -86,8 +87,8 @@ impl Summary {
             title: header.title.clone(),
             compaction: header.compaction,
             last_state: None,
+            recovery: header.recovery,
             last_item: 0,
-            context_item: false,
             updated: header.at.clone(),
             preview: header.preview.clone(),
             max_q: header.q,
@@ -122,6 +123,9 @@ impl Summary {
                 if r.state == SessionState::Killed {
                     self.pending.clear();
                 }
+                if !r.state.in_turn() || self.recovery.is_some_and(|rec| rec.turn != r.turn) {
+                    self.recovery = None;
+                }
                 self.last_state = Some(r.clone());
             }
             Record::Queued(r) => {
@@ -146,7 +150,6 @@ impl Summary {
             }
             Record::User(r) => {
                 self.item(r.id, &r.at);
-                self.context_item |= r.id == 1;
                 if let Some(&max) = r.q.iter().max() {
                     self.max_q = self.max_q.max(max);
                     self.pending.retain(|p| !r.q.contains(&p.q));
@@ -160,6 +163,13 @@ impl Summary {
             Record::ToolResult(r) => self.item(r.id, &r.at),
             Record::Compaction(r) => self.item(r.id, &r.at),
             Record::Clear(r) => self.at(&r.at),
+            Record::TailRepaired { at, .. } => self.at(at),
+            Record::Recovery { at, turn, kind } => {
+                self.at(at);
+                if self.state().in_turn() && self.turn() == *turn {
+                    self.recovery = Some(self.next_recovery(*kind));
+                }
+            }
         }
     }
 
@@ -274,6 +284,20 @@ impl Summary {
         self.last_state.as_ref().map_or(0, |s| s.turn)
     }
 
+    pub fn recovery(&self) -> Option<Recovery> {
+        self.recovery
+            .filter(|r| self.state().in_turn() && self.turn() == r.turn)
+    }
+
+    pub(super) fn next_recovery(&self, kind: RecoveryKind) -> Recovery {
+        let attempts = self.recovery().map_or(0, |r| r.attempts);
+        Recovery {
+            turn: self.turn(),
+            attempts: attempts.saturating_add(u32::from(kind == RecoveryKind::Attempt)),
+            latest: kind,
+        }
+    }
+
     pub fn totals(&self) -> Totals {
         self.last_state
             .as_ref()
@@ -291,10 +315,6 @@ impl Summary {
 
     pub fn next_item_id(&self) -> u64 {
         self.last_item + 1
-    }
-
-    pub(super) fn has_context_item(&self) -> bool {
-        self.context_item
     }
 
     /// The greatest `at` of any record, or the time set by

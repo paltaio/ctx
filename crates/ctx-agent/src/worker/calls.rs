@@ -54,6 +54,7 @@ pub(super) struct Calls {
     list: VecDeque<PendingCall>,
     /// The calls started so far.
     started: usize,
+    synced: bool,
     /// When the last of them started.
     began: Instant,
     /// Length cut a call: the note follows the last result.
@@ -70,6 +71,7 @@ impl Calls {
             step,
             list: calls.into(),
             started: 0,
+            synced: false,
             began: Instant::now(),
             cut_call,
             shell: None,
@@ -212,12 +214,33 @@ impl Worker {
     /// Starts the step's next call. A file call runs to its result in this
     /// pass; a shell call or a callback call is started and left running.
     pub(super) fn run_next_call(&mut self) -> Result<(), StoreError> {
-        let Some(calls) = self.calls_mut() else {
+        let Some(turn) = &mut self.turn else {
             return Ok(());
         };
-        let Some(call) = calls.list.pop_front() else {
+        let Some(calls) = turn.step.as_mut().and_then(|step| step.calls.as_mut()) else {
+            return Ok(());
+        };
+        let Some(call) = calls.list.front() else {
             return self.calls_done();
         };
+        let callbacks = &self.session.summary().header().tools;
+        let prepared = tools::prepare(&call.name, &call.args, &self.tools, callbacks);
+        let effect = match &prepared {
+            Err(_) | Ok(Call::File(tools::FileCall::Read(_))) => false,
+            Ok(_) => true,
+        };
+        if effect && !calls.synced {
+            self.session.sync_before_effect(&call.name)?;
+            calls.synced = true;
+        }
+        // The stdin reader can receive a cancellation while sync blocks.
+        if self.cancel.load(Ordering::SeqCst) > 0 || Instant::now() >= turn.deadline {
+            return Ok(());
+        }
+        let call = calls
+            .list
+            .pop_front()
+            .expect("the pending call is still at the front");
         calls.started += 1;
         calls.began = Instant::now();
         let (turn, step, number) = (calls.turn, calls.step, calls.started);
@@ -227,8 +250,7 @@ impl Worker {
             tool: call.name.clone(),
             args: call_args(&call.args),
         }));
-        let callbacks = &self.session.summary().header().tools;
-        match tools::prepare(&call.name, &call.args, &self.tools, callbacks) {
+        match prepared {
             Err(text) => self.finish_call(&call, Outcome::error(text), None, true),
             Ok(Call::File(file)) => {
                 let cwd = self.session.summary().header().cwd.clone();

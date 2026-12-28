@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -485,15 +485,8 @@ fn serve(env: &Env, hold: Hold) -> (Child, String, String) {
 }
 
 /// Like [`serve`], from a `serve` command built by [`Env::command`].
-fn serve_from(env: &Env, mut command: Command) -> (Child, String, String) {
-    let mut child = command
-        .args(["--listen", "127.0.0.1:0"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("serve starts");
-    let lines = log_lines(&mut child);
+fn serve_from(env: &Env, command: Command) -> (Child, String, String) {
+    let (child, lines) = logged_serve(command);
     let line = log_line(&lines, " listening on ");
     let (_, addr) = line
         .split_once(" listening on ")
@@ -2313,6 +2306,7 @@ fn a_fourth_crash_within_ten_minutes_fails_the_session() {
     signal(worker, Signal::SIGKILL);
     let (died, _) = client.until("the fourth engine.died", is_event(&sid, "engine.died"));
     assert_eq!(died["data"]["attempt"], 4);
+    assert_eq!(attempts(&env, &sid), 3);
     let (finished, _) = client.until("the failed turn", is_event(&sid, "turn.finished"));
     assert_eq!(finished["data"]["status"], "failed");
     assert_eq!(finished["data"]["turn"], 1);
@@ -2380,10 +2374,12 @@ fn serve_resumes_running_turns_and_pending_input_after_a_kill() {
 /// Kills a `stdio` supervisor while a turn of a new session holds, and
 /// returns the session, its turn left open on disk with no worker.
 fn leave_open_turn(env: &Env) -> String {
+    let next = env.fake.requests().len() + 1;
     let (mut first, mut client) = stdio(env, Hold::Long);
     let sid = client.create(env, Some("go"));
     client.until("turn start", is_event(&sid, "turn.started"));
     let worker = worker_pid(first.id(), &sid, None);
+    assert_eq!(env.fake.wait_requests(next, WAIT).len(), next);
     first.kill().expect("kill the supervisor");
     let _ = first.wait();
     wait_gone(worker);
@@ -2581,6 +2577,60 @@ fn a_crash_loop_record_that_cannot_be_written_is_owed_until_the_next_write() {
     assert_eq!(records[owed]["status"], "failed");
     client.close_stdin();
     assert!(wait_exit(&mut child).success());
+}
+
+fn shared_store_backoff(action: &str, expected: Option<&str>) {
+    let mut env = Env::new("max_live_workers = 1");
+    env.backoff_ms = "500";
+    let (mut first, mut a) = stdio(&env, Hold::Long);
+    let sid = a.create(&env, Some("go"));
+    a.all_started(&[&sid]);
+    let holder = a.create(&env, Some("hold"));
+    let (mut second, mut b) = stdio(&env, Hold::Long);
+    signal(worker_pid(first.id(), &sid, None), Signal::SIGKILL);
+    a.until("crash", is_event(&sid, "engine.died"));
+    b.ok(action, &json!({"session":sid}));
+    a.all_started(&[&holder]);
+    poll("restart queued behind the live worker", || {
+        (a.row(&sid)["scheduled"] == true).then_some(())
+    });
+    a.ok("session.interrupt", &json!({"session":holder}));
+    poll("restart processed", || {
+        let rows = a.list();
+        let row = rows.iter().find(|row| row["session"] == sid);
+        match (row, expected) {
+            (None, None) => Some(()),
+            (Some(row), Some(state)) if row["state"] == state && row["scheduled"] == false => {
+                Some(())
+            }
+            _ => None,
+        }
+    });
+    assert!(!has_worker(first.id(), &sid));
+    env.fake.set_default(Some(Hold::None.reply()));
+    let other = a.create(&env, Some("next"));
+    let finished = a.since(0, "unrelated turn", is_event(&other, "turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert!(!a.seen.iter().any(is_event(&sid, "engine.resumed")));
+    a.close_stdin();
+    b.close_stdin();
+    assert!(wait_exit(&mut first).success());
+    assert!(wait_exit(&mut second).success());
+}
+
+#[test]
+fn shared_store_backoff_skips_an_ended_session() {
+    shared_store_backoff("session.end", Some("killed"));
+}
+
+#[test]
+fn shared_store_backoff_drops_a_deleted_session() {
+    shared_store_backoff("session.delete", None);
+}
+
+#[test]
+fn shared_store_backoff_skips_an_interrupted_turn_without_input() {
+    shared_store_backoff("session.interrupt", Some("completed"));
 }
 
 #[test]
@@ -3392,4 +3442,1171 @@ fn a_history_read_left_five_seconds_into_a_shutdown_is_answered_internal() {
     assert_eq!(answer["error"]["code"], "internal", "{answer}");
     assert_eq!(answer["error"]["message"], "the supervisor is stopping");
     assert_eq!(frames.iter().filter(|f| is_res(&history)(f)).count(), 1);
+}
+
+const SYNC_EIO: &str = "CTX_AGENT_TEST_SYNC_EIO";
+const BOOT_ID: &str = "CTX_AGENT_TEST_BOOT_ID";
+const CRASH_AFTER: &str = "CTX_AGENT_TEST_CRASH_AFTER";
+
+fn tool_reply(calls: &[(&str, &str, &str)]) -> Reply {
+    let blocks: Vec<_> = calls
+        .iter()
+        .map(|(id, name, args)| Block::call(id, name, &[args]))
+        .collect();
+    Reply::sse(anthropic_stream(&blocks, "tool_use", Tokens::default()))
+}
+
+fn stop_serve(child: &mut Child) {
+    signal(child.id(), Signal::SIGTERM);
+    assert!(wait_exit(child).success());
+}
+
+fn logged_serve(mut command: Command) -> (Child, Receiver<String>) {
+    let mut child = command
+        .args(["--listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("serve starts");
+    let lines = log_lines(&mut child);
+    (child, lines)
+}
+
+fn crash_at_start(env: &Env, boundary: &str) {
+    use std::os::unix::process::ExitStatusExt;
+    let mut command = env.command("serve", Hold::None);
+    command.env(CRASH_AFTER, boundary);
+    let requests = env.fake.requests().len();
+    let (mut child, lines) = logged_serve(command);
+    assert_eq!(wait_exit(&mut child).signal(), Some(9));
+    let log: Vec<_> = lines.iter().collect();
+    assert!(
+        log.iter()
+            .any(|l| l.contains(&format!("test crash after {boundary}")))
+    );
+    assert!(!log.iter().any(|l| l.contains("started worker")));
+    assert_eq!(
+        log.iter().any(|l| l.contains("spawning worker")),
+        boundary == "recovery_spawn"
+    );
+    assert_eq!(env.fake.requests().len(), requests);
+}
+
+fn stopped_turn(env: &Env) -> String {
+    let (mut child, addr, token) = serve(env, Hold::Long);
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    let sid = client.create(env, Some("go"));
+    client.all_started(&[&sid]);
+    assert_eq!(env.fake.wait_requests(1, WAIT).len(), 1);
+    stop_serve(&mut child);
+    assert_eq!(
+        env.records(&sid).last().expect("stop")["kind"],
+        "graceful_stop"
+    );
+    sid
+}
+
+fn refused_start(env: &Env, sid: &str, command: Command) -> Vec<String> {
+    let requests = env.fake.requests().len();
+    let (mut child, lines) = logged_serve(command);
+    let mut log = Vec::new();
+    loop {
+        let line = lines.recv_timeout(WAIT).expect("startup");
+        if line.contains(" listening on ") {
+            break;
+        }
+        log.push(line);
+    }
+    assert!(!has_worker(child.id(), sid));
+    stop_serve(&mut child);
+    log.extend(lines);
+    assert!(!log.iter().any(|l| l.contains("spawning worker")));
+    assert_eq!(env.fake.requests().len(), requests);
+    log
+}
+
+fn blocked_recovery(env: &Env, sid: &str, boundary: &str) {
+    let mut command = env.command("serve", Hold::Long);
+    command.env(SYNC_EIO, boundary);
+    let log = refused_start(env, sid, command);
+    assert!(
+        log.iter()
+            .any(|l| l.contains(&format!("injecting transcript sync EIO before {boundary}")))
+    );
+    assert!(
+        log.iter()
+            .any(|l| l.contains("cannot record recovery") && l.contains("os error 5"))
+    );
+    assert!(!env.records(sid).iter().any(|r| r["kind"] == boundary));
+    assert_eq!(env.last_state(sid)["state"], "running");
+}
+
+#[test]
+fn pre_effect_sync_failure_blocks_effects_and_spawn() {
+    for (name, args) in [
+        ("shell", r#"{"command":"touch ran"}"#),
+        ("write", r#"{"path":"ran","content":"new"}"#),
+        (
+            "edit",
+            r#"{"path":"file","old_string":"old","new_string":"changed"}"#,
+        ),
+        ("pick", "{}"),
+        ("agent_spawn", r#"{"prompt":"go"}"#),
+    ] {
+        let env = Env::with_config("subagents = true", "");
+        let file = Path::new(&env.work()).join("file");
+        fs::write(&file, "old").expect("file");
+        if name == "edit" {
+            env.fake
+                .push(tool_reply(&[("read", "read", r#"{"path":"file"}"#)]));
+        }
+        env.fake.push(tool_reply(&[("effect", name, args)]));
+        let mut command = env.command("stdio", Hold::None);
+        command.env(SYNC_EIO, name).stderr(Stdio::piped());
+        let (mut child, mut client) = stdio_from(command);
+        let lines = log_lines(&mut child);
+        client.hello(None);
+        let created = client.ok("session.create", &json!({
+            "cwd": env.work(), "input":"go", "tools": [{
+                "name":"pick", "description":"Pick a file.", "input_schema":{"type":"object"}, "timeout_s":1
+            }]
+        }));
+        let sid = created["session"].as_str().expect("session");
+        let finished = client.since(0, "storage failure", is_event(sid, "turn.finished"));
+        assert_eq!(finished["data"]["error"]["kind"], "storage", "{name}");
+        assert!(
+            finished["data"]["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("os error 5"))
+        );
+        log_line(
+            &lines,
+            &format!("injecting transcript sync EIO before {name}"),
+        );
+        assert_eq!(client.list().len(), 1);
+        client.close_stdin();
+        assert!(wait_exit(&mut child).success());
+        let rest = client.drain();
+        assert!(!client.seen.iter().chain(&rest).any(|f| {
+            f["type"] == "tool.callback"
+                || f["type"] == "child.started"
+                || (f["type"] == "tool.started" && f["data"]["call_id"] == "effect")
+        }));
+        assert!(!Path::new(&env.work()).join("ran").exists());
+        assert_eq!(fs::read_to_string(file).expect("original"), "old");
+        let records = env.records(sid);
+        assert!(
+            records
+                .iter()
+                .any(|r| r["k"] == "assistant" && r["parts"][0]["name"] == name)
+        );
+        assert!(
+            !records
+                .iter()
+                .any(|r| r["k"] == "tool_result" && r["call_id"] == "effect")
+        );
+        assert_eq!(
+            records
+                .iter()
+                .any(|r| r["k"] == "tool_result" && r["ok"] == true),
+            name == "edit"
+        );
+    }
+    let env = Env::new("");
+    let sid = leave_open_turn(&env);
+    for _ in 0..6 {
+        blocked_recovery(&env, &sid, "attempt");
+    }
+    resume_once(&env, &sid, 1);
+    let env = Env::new("");
+    let sid = stopped_turn(&env);
+    blocked_recovery(&env, &sid, "graceful_resume");
+    resume_once(&env, &sid, 0);
+}
+
+fn kill_during_calls(env: &Env, finish_first: bool) -> String {
+    let wait = r#"{"command":"touch running; exec sleep 60"}"#;
+    let later = r#"{"command":"touch later"}"#;
+    let (first, second) = if finish_first {
+        (r#"{"command":"true"}"#, wait)
+    } else {
+        (wait, later)
+    };
+    env.fake.push(tool_reply(&[
+        ("a", "shell", first),
+        ("b", "shell", second),
+        ("c", "shell", later),
+    ]));
+    let mut command = env.command("stdio", Hold::Long);
+    command.env(BACKOFF_VAR, "60000");
+    let (mut child, mut client) = stdio_from(command);
+    client.hello(None);
+    let sid = client.create(env, Some("go"));
+    let started = client.since(0, "first shell", is_event(&sid, "tool.started"));
+    assert_eq!(started["data"]["call_id"], "a");
+    let running = Path::new(&env.work()).join("running");
+    poll("shell effect", || running.exists().then_some(()));
+    signal(worker_pid(child.id(), &sid, None), Signal::SIGKILL);
+    client.until("worker exit", is_event(&sid, "engine.died"));
+    child.kill().expect("kill before restart");
+    wait_exit(&mut child);
+    let records = env.records(&sid);
+    let assistant = records
+        .iter()
+        .find(|r| r["k"] == "assistant")
+        .expect("step");
+    let last = records.last().expect("tail");
+    if finish_first {
+        assert_eq!(last["k"], "tool_result");
+        assert_eq!(last["call_id"], "a");
+        assert_eq!(last["ok"], true);
+    } else {
+        assert_eq!(last, assistant);
+    }
+    assert_eq!(assistant["parts"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        assistant["boot_id"],
+        fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .expect("boot ID")
+            .trim()
+    );
+    sid
+}
+
+fn damage_result(env: &Env, sid: &str, case: &str) -> Option<u64> {
+    let path = env.transcript(sid);
+    let text = fs::read_to_string(&path).expect("active transcript");
+    let (prefix, last) = text.trim_end().rsplit_once('\n').expect("last line");
+    let mut record: Value = serde_json::from_str(last).expect("last record");
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("active file");
+    file.set_len(prefix.len() as u64 + 1)
+        .expect("remove last line");
+    match case {
+        "malformed" | "missing" => {
+            let field = if case == "missing" { "boot_id" } else { "ok" };
+            assert!(
+                record
+                    .as_object_mut()
+                    .expect("record")
+                    .remove(field)
+                    .is_some()
+            );
+            writeln!(file, "{record}").expect("incomplete record");
+        }
+        "middle" | "torn" | "second kill" => {
+            let (torn, _) = last.split_once(",\"content\":").expect("result content");
+            write!(file, "{torn}").expect("torn result");
+            if case == "middle" {
+                writeln!(file, "\n{{\"k\":\"meta\",\"at\":\"x\"}}").expect("later record");
+                return None;
+            }
+            if case == "second kill" {
+                crash_at_start(env, "repair");
+                let records = env.records(sid);
+                assert_eq!(records.last().expect("repair")["k"], "tail_repaired");
+                assert!(
+                    !records
+                        .iter()
+                        .any(|r| r["k"] == "recovery" || r["k"] == "tool_result")
+                );
+            }
+            return Some(torn.len() as u64);
+        }
+        _ => unreachable!(),
+    }
+    None
+}
+
+fn recover_calls(case: &str) {
+    use ctx_agent::store::{INTERRUPTED_CALL, NOT_STARTED_CALL};
+    let env = Env::new("");
+    let corrupt_result = matches!(case, "malformed" | "middle" | "torn" | "second kill");
+    let sid = kill_during_calls(&env, corrupt_result);
+    let path = env.transcript(&sid);
+    let discarded = if corrupt_result || case == "missing" {
+        damage_result(&env, &sid, case)
+    } else {
+        None
+    };
+    let mut command = env.command("serve", Hold::None);
+    if case == "changed" {
+        command.env(BOOT_ID, "another-boot");
+    } else if case == "unreadable" {
+        command.env(BOOT_ID, "");
+    }
+    let (mut child, addr, token) = serve_from(&env, command);
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    poll("completed turn", || {
+        (client.row(&sid)["state"] == "completed").then_some(())
+    });
+    stop_serve(&mut child);
+    let state = StateDir::new(env.state());
+    let before = fs::read(&path).expect("recovered transcript");
+    let (_, loaded) = WorkerSession::open(&state, &sid).expect("read recovery");
+    assert_eq!(before, fs::read(&path).expect("no repairs on reopen"));
+    assert_eq!(
+        loaded.skipped.len(),
+        usize::from(matches!(case, "malformed" | "middle")),
+        "{case}"
+    );
+    let repairs: Vec<_> = loaded
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            Record::TailRepaired {
+                discarded_bytes, ..
+            } => Some(*discarded_bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(repairs, discarded.as_slice());
+    let results: Vec<_> = loaded
+        .records
+        .iter()
+        .filter_map(|r| match r {
+            Record::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 3);
+    for (id, result) in ["a", "b", "c"].into_iter().zip(results) {
+        assert_eq!(result.call_id, id);
+        assert!(!result.ok);
+        let expected = if case == "clean" && id != "a" {
+            NOT_STARTED_CALL
+        } else {
+            INTERRUPTED_CALL
+        };
+        assert_eq!(
+            result.content,
+            [ctx_agent::store::StoredPart::Text {
+                text: expected.into()
+            }],
+            "{case}: {id}"
+        );
+    }
+    assert!(!Path::new(&env.work()).join("later").exists());
+}
+
+#[test]
+fn boot_id_and_corrupt_prefix_recovery_classification() {
+    for case in [
+        "clean",
+        "changed",
+        "unreadable",
+        "missing",
+        "malformed",
+        "torn",
+        "second kill",
+        "middle",
+    ] {
+        recover_calls(case);
+    }
+}
+
+fn attempts(env: &Env, sid: &str) -> u64 {
+    let records = env.records(sid);
+    let folded = records[0]["recovery"]["attempts"].as_u64().unwrap_or(0);
+    folded
+        + records
+            .iter()
+            .filter(|r| r["k"] == "recovery" && r["kind"] == "attempt")
+            .count() as u64
+}
+
+fn rewrite_open_turn(env: &Env, sid: &str) {
+    let state = StateDir::new(env.state());
+    let (mut session, loaded) = WorkerSession::open(&state, sid).expect("open turn");
+    assert!(
+        loaded
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::ToolResult(t) if t.call_id == "done" && t.ok))
+    );
+    assert!(loaded.records.iter().any(|r| matches!(r, Record::ToolResult(t) if t.call_id == "running"
+        && t.content == [ctx_agent::store::StoredPart::Text { text: ctx_agent::store::INTERRUPTED_CALL.into() }])));
+    session
+        .rewrite(
+            NewCompaction {
+                turn: 1,
+                replaces: ItemRange {
+                    from: 2,
+                    to: session.summary().last_item(),
+                },
+                summary: "A command finished and another was interrupted.".into(),
+                trigger: CompactionTrigger::Manual,
+                tokens_before: 100,
+                tokens_after: 10,
+                provider: "fake".into(),
+                model: "fake-model".into(),
+                turn_step: 2,
+                turn_usage: Usage::default(),
+            },
+            vec![],
+        )
+        .expect("rewrite");
+    let header = &env.records(sid)[0];
+    assert_eq!(header["segment"], 2);
+    assert_eq!(
+        header["recovery"],
+        json!({"turn":1,"attempts":2,"latest":"attempt"})
+    );
+}
+
+fn crash_across_rewrites(env: &Env, sid: &str) {
+    env.fake
+        .push(tool_reply(&[("done", "shell", r#"{"command":"true"}"#)]));
+    env.fake.push(tool_reply(&[(
+        "running",
+        "shell",
+        r#"{"command":"touch running; exec sleep 60"}"#,
+    )]));
+    for attempt in 1..=5 {
+        let requests = env.fake.requests().len();
+        let (mut child, _, _) = serve(env, Hold::Long);
+        let worker = worker_pid(child.id(), sid, None);
+        if attempt == 1 {
+            let running = Path::new(&env.work()).join("running");
+            poll("second shell", || running.exists().then_some(()));
+        } else {
+            assert_eq!(
+                env.fake.wait_requests(requests + 1, WAIT).len(),
+                requests + 1
+            );
+        }
+        child.kill().expect("kill supervisor");
+        wait_exit(&mut child);
+        wait_gone(worker);
+        assert_eq!(attempts(env, sid), attempt);
+        assert_eq!(env.last_state(sid)["state"], "running");
+        if attempt == 2 {
+            rewrite_open_turn(env, sid);
+        }
+    }
+    let log = refused_start(env, sid, env.command("serve", Hold::Long));
+    assert!(
+        log.iter()
+            .any(|l| l.contains("limit of 5 crash recoveries"))
+    );
+    assert_eq!(attempts(env, sid), 5);
+    let last = env.last_state(sid);
+    assert_eq!(last["state"], "failed");
+    assert_eq!(last["status"], "failed");
+    assert_eq!(last["turn"], 1);
+    assert_eq!(last["reason"], "crash_loop");
+}
+
+#[test]
+fn durable_crash_resume_cap_and_graceful_stop() {
+    let env = Env::new("");
+    let sid = stopped_turn(&env);
+    for n in 1..=6 {
+        let (mut child, _, _) = serve(&env, Hold::Long);
+        assert_eq!(env.fake.wait_requests(n + 1, WAIT).len(), n + 1);
+        stop_serve(&mut child);
+        let records = env.records(&sid);
+        let markers: Vec<_> = records.iter().filter(|r| r["k"] == "recovery").collect();
+        assert_eq!(markers.len(), 1 + 2 * n);
+        assert_eq!(markers[2 * n - 1]["kind"], "graceful_resume");
+        assert_eq!(markers[2 * n]["kind"], "graceful_stop");
+        assert_eq!(attempts(&env, &sid), 0);
+        assert_eq!(env.last_state(&sid)["turn"], 1);
+    }
+    crash_at_start(&env, "recovery_spawn");
+    assert_eq!(
+        env.records(&sid).last().expect("marker")["kind"],
+        "graceful_resume"
+    );
+    assert_eq!(attempts(&env, &sid), 0);
+    crash_across_rewrites(&env, &sid);
+    a_fourth_crash_within_ten_minutes_fails_the_session();
+}
+
+#[test]
+fn retrying_a_failed_spawn_charges_only_one_recovery() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let env = Env::new("");
+    let (mut child, mut client) = stdio_unready(&env, Hold::Long, Stdio::piped());
+    let lines = log_lines(&mut child);
+    client.hello(None);
+    let sid = client.create(&env, Some("go"));
+    client.all_started(&[&sid]);
+    let worker = worker_pid(child.id(), &sid, None);
+    stepping(worker);
+    let limit = set_nproc(child.id(), "1");
+    signal(worker, Signal::SIGKILL);
+    log_line(&lines, "cannot start a worker");
+    assert_eq!(attempts(&env, &sid), 1);
+    set_nproc(child.id(), &limit);
+    client.until("restart", is_event(&sid, "engine.resumed"));
+    assert_eq!(attempts(&env, &sid), 1);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn only_the_first_effect_of_each_step_needs_a_sync() {
+    let env = Env::new("");
+    env.fake.push(tool_reply(&[
+        ("one", "shell", r#"{"command":"true"}"#),
+        ("two", "write", r#"{"path":"first","content":"ok"}"#),
+    ]));
+    env.fake.push(tool_reply(&[
+        ("three", "read", r#"{"path":"first"}"#),
+        ("four", "write", r#"{"path":"second","content":"blocked"}"#),
+    ]));
+    let mut command = env.command("stdio", Hold::None);
+    command.env(SYNC_EIO, "write");
+    let (mut child, mut client) = stdio_from(command);
+    client.hello(None);
+    let sid = client.create(&env, Some("go"));
+    let finished = client.since(0, "storage failure", is_event(&sid, "turn.finished"));
+    assert_eq!(finished["data"]["error"]["kind"], "storage");
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    let records = env.records(&sid);
+    let results: Vec<_> = records
+        .iter()
+        .filter(|r| r["k"] == "tool_result" && r["ok"] == true)
+        .map(|r| r["call_id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(results, ["one", "two", "three"]);
+    assert_eq!(
+        fs::read_to_string(Path::new(&env.work()).join("first")).expect("written"),
+        "ok"
+    );
+    assert!(!Path::new(&env.work()).join("second").exists());
+}
+
+fn resume_once(env: &Env, sid: &str, expected: u64) {
+    let count = env.fake.requests().len() + 1;
+    let (mut child, _, _) = serve(env, Hold::Long);
+    assert_eq!(env.fake.wait_requests(count, WAIT).len(), count);
+    stop_serve(&mut child);
+    assert_eq!(attempts(env, sid), expected);
+    assert_eq!(env.last_state(sid)["turn"], 1);
+}
+
+#[test]
+fn interrupt_during_sync_leaves_the_call_for_turn_close() {
+    let env = Env::new("");
+    let pause = env.tmp.path().join("pause");
+    fs::write(&pause, "").expect("pause");
+    env.fake.push(tool_reply(&[(
+        "effect",
+        "write",
+        r#"{"path":"ran","content":"new"}"#,
+    )]));
+    let mut command = env.command("stdio", Hold::None);
+    command
+        .env("CTX_AGENT_TEST_SYNC_PAUSE", &pause)
+        .stderr(Stdio::piped());
+    let (mut child, mut client) = stdio_from(command);
+    let lines = log_lines(&mut child);
+    client.hello(None);
+    let sid = client.create(&env, Some("go"));
+    log_line(&lines, "waiting at write sync");
+    let id = client.request("session.interrupt", &json!({"session":sid}));
+    log_line(&lines, "worker received session.interrupt");
+    fs::remove_file(pause).expect("release sync");
+    let (response, _) = client.until("interrupt", is_res(&id));
+    assert_eq!(response["ok"], true);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    let rest = client.drain();
+    assert!(
+        !client
+            .seen
+            .iter()
+            .chain(&rest)
+            .any(is_event(&sid, "tool.started"))
+    );
+    assert!(!Path::new(&env.work()).join("ran").exists());
+    let records = env.records(&sid);
+    let results: Vec<_> = records.iter().filter(|r| r["k"] == "tool_result").collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["call_id"], "effect");
+    assert_eq!(
+        results[0]["content"][0]["text"],
+        "[not run: the turn was interrupted]"
+    );
+    assert_eq!(env.last_state(&sid)["reason"], "interrupted");
+}
+
+fn append_bytes(env: &Env, sid: &str, bytes: &[u8]) {
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(env.transcript(sid))
+        .expect("open");
+    file.write_all(bytes).expect("append");
+    file.sync_all().expect("sync");
+}
+
+#[test]
+fn a_renamed_repair_needs_directory_sync_on_reopen() {
+    let env = Env::new("");
+    let sid = leave_open_turn(&env);
+    append_bytes(&env, &sid, b"{");
+    let path = env.transcript(&sid);
+    let original = fs::read(&path).expect("torn segment");
+    let mut command = env.command("serve", Hold::None);
+    command.env(SYNC_EIO, "repair");
+    let log = refused_start(&env, &sid, command);
+    assert!(log.iter().any(|l| l.contains("os error 5")));
+    assert!(!path.with_file_name("transcript.jsonl.repair.tmp").exists());
+    assert_eq!(fs::read(&path).expect("original segment"), original);
+    crash_at_start(&env, "repair_rename");
+    let repaired = env.records(&sid);
+    assert_eq!(repaired.last().expect("repair")["k"], "tail_repaired");
+    env.fake.push(tool_reply(&[(
+        "effect",
+        "write",
+        r#"{"path":"ran","content":"yes"}"#,
+    )]));
+    let mut command = env.command("serve", Hold::None);
+    command.env(SYNC_EIO, "directory");
+    let log = refused_start(&env, &sid, command);
+    assert!(log.iter().any(|l| l.contains("os error 5")));
+    assert_eq!(env.records(&sid), repaired);
+    let effect = Path::new(&env.work()).join("ran");
+    assert!(!effect.exists());
+    let (mut child, _, _) = serve(&env, Hold::None);
+    poll("resumed effect", || effect.exists().then_some(()));
+    stop_serve(&mut child);
+    assert_eq!(fs::read_to_string(effect).expect("effect"), "yes");
+    assert_eq!(attempts(&env, &sid), 1);
+}
+
+#[test]
+fn default_store_cap_measures_free_space_after_repair_cleanup() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let idle = client.create(&env, None);
+    let other = client.create(&env, None);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    let active = env.transcript(&other);
+    let copy = active.with_file_name("transcript.jsonl.repair.tmp");
+    fs::copy(&active, &copy).expect("abandoned repair");
+    crash_at_start(&env, "store_statvfs");
+    assert!(!copy.exists());
+    fs::copy(&active, &copy).expect("abandoned repair");
+    let (mut child, addr, token) = serve(&env, Hold::None);
+    let mut client = connected(&addr, &token);
+    assert_eq!(client.row(&idle)["state"], "created");
+    assert!(!copy.exists());
+    stop_serve(&mut child);
+}
+
+#[test]
+fn abandoned_repair_is_discarded_before_store_eviction() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let idle = client.create(&env, None);
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+    let sid = leave_open_turn(&env);
+    append_bytes(&env, &sid, b"{");
+    let state = StateDir::new(env.state());
+    let cap = state.session_size(&sid).expect("size") + state.session_size(&idle).expect("size");
+    crash_at_start(&env, "repair_copy");
+    let copy = env
+        .transcript(&sid)
+        .with_file_name("transcript.jsonl.repair.tmp");
+    let copied = copy.metadata().expect("repair copy").len();
+    assert!(copied > 0 && copied < env.transcript(&sid).metadata().expect("active").len());
+    assert!(
+        state.session_size(&sid).expect("size") + state.session_size(&idle).expect("size") > cap
+    );
+    let config = env.tmp.path().join("etc/config.toml");
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(config)
+        .expect("config");
+    writeln!(file, "max_store_bytes = {cap}").expect("cap");
+    let mut command = env.command("serve", Hold::None);
+    command.env(SYNC_EIO, "repair");
+    let (mut child, addr, token) = serve_from(&env, command);
+    let mut client = connected(&addr, &token);
+    assert_eq!(client.row(&idle)["state"], "created");
+    assert!(!copy.exists());
+    assert!(env.transcript(&idle).exists());
+    stop_serve(&mut child);
+}
+
+#[test]
+fn graceful_stop_sync_error_ends_the_turn_across_restart() {
+    let env = Env::new("");
+    let mut command = env.command("serve", Hold::Long);
+    command.env(SYNC_EIO, "graceful_stop");
+    let (mut child, addr, token) = serve_from(&env, command);
+    let mut client = Client::ws(&addr);
+    client.hello(Some(&token));
+    let sid = client.create(&env, Some("go"));
+    client.all_started(&[&sid]);
+    assert_eq!(env.fake.wait_requests(1, WAIT).len(), 1);
+    stop_serve(&mut child);
+    let frames = client.drain();
+    let finished: Vec<_> = frames
+        .iter()
+        .filter(|f| is_event(&sid, "turn.finished")(f))
+        .collect();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["data"]["error"]["kind"], "storage");
+    let failed: Vec<_> = frames
+        .iter()
+        .filter(|f| is_state(&sid, "failed")(f))
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["data"]["reason"], "storage");
+    assert_eq!(env.last_state(&sid)["reason"], "storage");
+    refused_start(&env, &sid, env.command("serve", Hold::None));
+    assert!(!env.records(&sid).iter().any(|r| r["k"] == "recovery"));
+    assert_eq!(env.fake.requests().len(), 1);
+}
+
+fn seed_attempts(env: &Env, sid: &str, count: u64) {
+    let record =
+        json!({"k":"recovery", "turn":1, "at":env.last_state(sid)["at"], "kind":"attempt"});
+    append_bytes(
+        env,
+        sid,
+        format!("{record}\n")
+            .repeat(usize::try_from(count).expect("count"))
+            .as_bytes(),
+    );
+    assert_eq!(attempts(env, sid), count);
+}
+
+fn connected(addr: &str, token: &str) -> Client {
+    let mut client = Client::ws(addr);
+    client.hello(Some(token));
+    client
+}
+
+fn assert_turn_two(env: &Env, sid: &str, inputs: usize) {
+    let records = env.records(sid);
+    let end = records
+        .iter()
+        .position(|r| r["reason"] == "crash_loop")
+        .expect("crash loop");
+    let last_send = records
+        .iter()
+        .rposition(|r| r["k"] == "queued")
+        .expect("queued");
+    assert!(end < last_send);
+    assert_eq!(records[end]["turn"], 1);
+    assert_eq!(records[end]["status"], "failed");
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["k"] == "user" && r["turn"] == 2)
+            .count(),
+        inputs
+    );
+    assert_eq!(env.last_state(sid)["turn"], 2);
+    assert_eq!(env.last_state(sid)["state"], "completed");
+}
+
+#[test]
+fn send_settles_a_capped_resume_before_accepting_input() {
+    let env = Env::new("");
+    let sid = leave_open_turn(&env);
+    seed_attempts(&env, &sid, 5);
+    let lock = env.hold_lock(&sid);
+    let (mut child, addr, token) = serve(&env, Hold::None);
+    let mut client = connected(&addr, &token);
+    assert_eq!(client.row(&sid)["state"], "running");
+    drop(lock);
+    client.ok("session.send", &json!({"session":sid,"text":"next"}));
+    assert_eq!(env.fake.wait_requests(2, WAIT).len(), 2);
+    poll("turn two", || {
+        (client.row(&sid)["state"] == "completed").then_some(())
+    });
+    stop_serve(&mut child);
+    assert_turn_two(&env, &sid, 1);
+}
+
+#[test]
+fn startup_crash_loop_leaves_queued_input_for_the_next_send() {
+    let env = Env::new("");
+    let sid = leave_open_turn(&env);
+    seed_attempts(&env, &sid, 5);
+    let mut queued = env
+        .records(&sid)
+        .into_iter()
+        .find(|r| r["k"] == "queued")
+        .expect("input");
+    queued["q"] = json!(2);
+    append_bytes(&env, &sid, format!("{queued}\n").as_bytes());
+    let (mut child, addr, token) = serve(&env, Hold::None);
+    let mut client = connected(&addr, &token);
+    let row = client.row(&sid);
+    assert_eq!(row["state"], "failed");
+    assert_eq!(row["scheduled"], false);
+    assert_eq!(row["queued"], 1);
+    assert!(!has_worker(child.id(), &sid));
+    assert_eq!(env.fake.requests().len(), 1);
+    client.ok("session.attach", &json!({"session":sid}));
+    client.ok("session.send", &json!({"session":sid,"text":"next"}));
+    client.since(0, "turn two", is_event(&sid, "turn.finished"));
+    stop_serve(&mut child);
+    assert_turn_two(&env, &sid, 2);
+}
+
+fn gated_sync(env: &Env, command: &mut Command, boundary: &str, rollback_fails: bool) -> PathBuf {
+    let gate = env.tmp.path().join("eio");
+    fs::write(&gate, "").expect("enable fault");
+    command
+        .env(SYNC_EIO, boundary)
+        .env("CTX_AGENT_TEST_SYNC_EIO_GATE", &gate);
+    if rollback_fails {
+        command.env("CTX_AGENT_TEST_TRUNCATE_READ_ONLY", "1");
+    }
+    gate
+}
+
+#[test]
+fn standalone_open_turn_retries_sync_without_client_input() {
+    for rollback_fails in [false, true] {
+        let env = Env::new("");
+        let sid = leave_open_turn(&env);
+        let row = start_scan_row(&env, &sid);
+        assert_eq!(row["state"], "running");
+        assert_eq!(row["queued"], 0);
+        let mut command = env.command("serve", Hold::None);
+        let gate = gated_sync(&env, &mut command, "attempt", rollback_fails);
+        let (mut child, lines) = logged_serve(command);
+        log_line(&lines, "cannot record recovery");
+        log_line(&lines, " listening on ");
+        log_line(&lines, "cannot record recovery");
+        assert!(
+            !env.transcript(&sid)
+                .with_file_name("transcript.jsonl.repair.tmp")
+                .exists()
+        );
+        assert!(!has_worker(child.id(), &sid));
+        assert_eq!(env.fake.requests().len(), 1);
+        assert_eq!(attempts(&env, &sid), u64::from(rollback_fails));
+        fs::remove_file(gate).expect("restore sync");
+        poll("resumed turn", || {
+            (env.last_state(&sid)["state"] == "completed").then_some(())
+        });
+        stop_serve(&mut child);
+        assert_eq!(env.fake.requests().len(), 2);
+        assert_eq!(attempts(&env, &sid), 1);
+        assert_eq!(env.last_state(&sid)["turn"], 1);
+    }
+}
+
+fn retry_committed_send(boundary: &str, rollback_fails: bool) {
+    let env = Env::new("");
+    let sid = if boundary == "attempt" {
+        leave_open_turn(&env)
+    } else {
+        stopped_turn(&env)
+    };
+    let counted = u64::from(boundary == "attempt");
+    let mut command = env.command("serve", Hold::None);
+    let gate = gated_sync(&env, &mut command, boundary, rollback_fails);
+    let (mut child, addr, token) = serve_from(&env, command);
+    let mut client = connected(&addr, &token);
+    client.ok("session.attach", &json!({"session":sid}));
+    let sent = client.ok(
+        "session.send",
+        &json!({"session":sid,"text":"next","model":"other"}),
+    );
+    assert_eq!(sent, json!({"queued":true,"position":1}));
+    let switch = client.since(0, "model switch", is_event(&sid, "agent.model"));
+    assert_eq!(switch["data"]["model"], "other");
+    assert_eq!(client.row(&sid)["queued"], 1);
+    assert_eq!(
+        env.records(&sid)
+            .iter()
+            .filter(|r| r["kind"] == boundary)
+            .count(),
+        usize::from(rollback_fails)
+    );
+    assert!(!has_worker(child.id(), &sid));
+    let path = env.transcript(&sid);
+    let before = fs::read(&path).expect("queued input");
+    let inode = path.metadata().expect("original").ino();
+    fs::remove_file(gate).expect("restore sync");
+    client.since(0, "second turn", |f| {
+        is_event(&sid, "turn.finished")(f) && f["data"]["turn"] == 2
+    });
+    stop_serve(&mut child);
+    assert_eq!(attempts(&env, &sid), counted);
+    assert!(fs::read(&path).expect("resumed").starts_with(&before));
+    if rollback_fails {
+        assert_ne!(path.metadata().expect("replacement").ino(), inode);
+    }
+    let records = env.records(&sid);
+    assert_eq!(records.iter().filter(|r| r["kind"] == boundary).count(), 1);
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["k"] == "queued" && r["model"] == "other")
+            .count(),
+        1
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| r["k"] == "user" && r["turn"] == 2)
+            .count(),
+        1
+    );
+    assert_eq!(env.fake.requests().len(), 3);
+}
+
+#[test]
+fn recovery_sync_failure_preserves_the_send_and_model_switch() {
+    retry_committed_send("attempt", false);
+    retry_committed_send("attempt", true);
+    retry_committed_send("graceful_resume", true);
+}
+
+fn leave_child_one_attempt_from_cap(env: &Env) -> (String, String) {
+    let (mut first, mut client) = stdio(env, Hold::Long);
+    let parent = client.create(env, None);
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd":env.work(),"parent":parent,"input":"go"}),
+    );
+    let sid = created["session"].as_str().expect("child");
+    client.all_started(&[sid]);
+    let worker = worker_pid(first.id(), sid, None);
+    assert_eq!(env.fake.wait_requests(1, WAIT).len(), 1);
+    first.kill().expect("kill supervisor");
+    wait_exit(&mut first);
+    wait_gone(worker);
+    seed_attempts(env, sid, 4);
+    (parent, sid.to_owned())
+}
+
+#[derive(Clone, Copy)]
+enum EndFault {
+    None,
+    ReadOnly,
+    Sync { rollback_fails: bool },
+}
+
+fn capped_child(fault: EndFault) {
+    let env = Env::new("");
+    let (parent, child_id) = leave_child_one_attempt_from_cap(&env);
+    let sid = child_id.as_str();
+    let mut command = env.command("serve", Hold::Long);
+    let gate = match fault {
+        EndFault::Sync { rollback_fails } => {
+            Some(gated_sync(&env, &mut command, "state", rollback_fails))
+        }
+        _ => None,
+    };
+    let (mut child, addr, token) = serve_from(&env, command);
+    let mut client = connected(&addr, &token);
+    client.ok("session.attach", &json!({"session":parent}));
+    client.ok("session.attach", &json!({"session":sid}));
+    assert_eq!(env.fake.wait_requests(2, WAIT).len(), 2);
+    assert_eq!(attempts(&env, sid), 5);
+    let path = env.transcript(sid);
+    if matches!(fault, EndFault::ReadOnly) {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).expect("read only");
+    }
+    signal(worker_pid(child.id(), sid, None), Signal::SIGKILL);
+    let (finished, _) = client.until("capped turn", is_event(sid, "turn.finished"));
+    assert_eq!(finished["data"]["turn"], 1);
+    assert_eq!(finished["data"]["error"]["kind"], "crash_loop");
+    let (failed, _) = client.until("failed state", is_state(sid, "failed"));
+    assert_eq!(failed["data"]["reason"], "crash_loop");
+    assert_eq!(client.row(sid)["state"], "failed");
+    assert!(!has_worker(child.id(), sid));
+    if !matches!(fault, EndFault::None) {
+        let retained = matches!(
+            fault,
+            EndFault::Sync {
+                rollback_fails: true
+            }
+        );
+        let inode = path.metadata().expect("original").ino();
+        let before = fs::read(&path).expect("after failure");
+        let update = json!({"session":sid,"title":"after"});
+        if retained {
+            client.ok("session.send", &json!({"session":parent,"text":"check"}));
+            client.all_started(&[&parent]);
+        }
+        let error = client.error("session.update", &update);
+        assert_eq!(error["code"], "internal");
+        assert!(!client.seen.iter().any(is_event(&parent, "child.finished")));
+        if let Some(gate) = gate {
+            fs::remove_file(gate).expect("restore sync");
+        } else {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore write");
+        }
+        assert_eq!(fs::read(&path).expect("still blocked"), before);
+        assert_eq!(
+            env.last_state(sid)["state"],
+            if retained { "failed" } else { "running" }
+        );
+        client.ok("session.update", &update);
+        if retained {
+            assert_ne!(path.metadata().expect("replacement").ino(), inode);
+            assert!(fs::read(&path).expect("settled").starts_with(&before));
+        }
+        let records = env.records(sid);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|r| r["reason"] == "crash_loop")
+                .count(),
+            1
+        );
+        assert_eq!(records[records.len() - 2]["reason"], "crash_loop");
+        assert_eq!(records.last().expect("update")["k"], "meta");
+    }
+    assert_child_failure(&env, &mut child, &mut client, &parent, sid, "crash_loop");
+}
+
+fn assert_child_failure(
+    env: &Env,
+    child: &mut Child,
+    client: &mut Client,
+    parent: &str,
+    sid: &str,
+    reason: &str,
+) {
+    let wake = client.since(0, "parent wake", is_event(parent, "child.finished"));
+    assert_eq!(wake["data"]["child"], sid);
+    assert_eq!(wake["data"]["child_turn"], 1);
+    assert_eq!(wake["data"]["status"], "failed");
+    assert_eq!(env.last_state(sid)["reason"], reason);
+    stop_serve(child);
+    let rest = client.drain();
+    assert_eq!(
+        client
+            .seen
+            .iter()
+            .chain(&rest)
+            .filter(|f| is_event(parent, "child.finished")(f))
+            .count(),
+        1
+    );
+    let records = env.records(parent);
+    let mut queued = records
+        .iter()
+        .filter(|r| r["k"] == "queued" && r["child"] == sid);
+    let wake = queued.next().expect("queued wake");
+    assert_eq!(wake["child_turn"], 1);
+    let text = wake["content"][0]["text"].as_str().expect("wake text");
+    assert!(
+        text.contains(&format!("finished: failed: {reason}")),
+        "{text}"
+    );
+    assert!(queued.next().is_none());
+}
+
+#[test]
+fn durable_crash_loop_wakes_the_parent() {
+    capped_child(EndFault::None);
+}
+
+#[test]
+fn durable_crash_loop_is_owed_on_a_read_only_transcript() {
+    if !nix::unistd::geteuid().is_root() {
+        capped_child(EndFault::ReadOnly);
+    }
+}
+
+#[test]
+fn durable_crash_loop_settles_after_state_sync_failure() {
+    for rollback_fails in [false, true] {
+        capped_child(EndFault::Sync { rollback_fails });
+    }
+}
+
+#[test]
+fn crash_loop_wakes_the_parent_when_the_settled_transcript_cannot_be_read() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let env = Env::new("");
+    let (parent, sid) = leave_child_one_attempt_from_cap(&env);
+    let mut command = env.command("serve", Hold::Long);
+    let gate = gated_sync(&env, &mut command, "state", true);
+    let pause = env.tmp.path().join("pause");
+    command.env("CTX_AGENT_TEST_SYNC_PAUSE", &pause);
+    let (mut child, addr, token) = serve_from(&env, command);
+    let mut client = connected(&addr, &token);
+    client.ok("session.attach", &json!({"session":parent}));
+    client.ok("session.attach", &json!({"session":sid}));
+    assert_eq!(env.fake.wait_requests(2, WAIT).len(), 2);
+    signal(worker_pid(child.id(), &sid, None), Signal::SIGKILL);
+    client.since(0, "failed turn", is_state(&sid, "failed"));
+    assert_eq!(env.last_state(&sid)["reason"], "crash_loop");
+    assert!(!client.seen.iter().any(is_event(&parent, "child.finished")));
+
+    fs::remove_file(gate).expect("restore sync");
+    fs::write(&pause, "").expect("pause replacement");
+    let update = json!({"session":sid,"title":"after"});
+    let id = client.request("session.update", &update);
+    let path = env.transcript(&sid);
+    let tmp = path.with_file_name("transcript.jsonl.repair.tmp");
+    poll("replacement opened for sync", || tmp.exists().then_some(()));
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o200)).expect("deny reads");
+    fs::remove_file(pause).expect("allow sync and rename");
+    let (reply, _) = client.until("update refused", is_res(&id));
+    assert_eq!(reply["error"]["code"], "internal");
+    let error = fs::File::open(&path).expect_err("write-only replacement");
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore reads");
+    assert!(client.seen.iter().any(is_event(&parent, "child.finished")));
+    client.ok("session.update", &update);
+    assert_child_failure(&env, &mut child, &mut client, &parent, &sid, "crash_loop");
+}
+
+#[test]
+fn failed_completion_sync_and_rollback_keep_storage_failure_until_settlement() {
+    let env = Env::new("");
+    let mut command = env.command("serve", Hold::None);
+    let gate = gated_sync(&env, &mut command, "state", true);
+    let (mut child, addr, token) = serve_from(&env, command);
+    let mut client = connected(&addr, &token);
+    let parent = client.create(&env, None);
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd":env.work(),"parent":parent,"input":"go"}),
+    );
+    let sid = created["session"].as_str().expect("child");
+    let finished = client.since(0, "storage failure", is_event(sid, "turn.finished"));
+    assert_eq!(finished["data"]["error"]["kind"], "storage");
+    client.since(0, "failed state", is_state(sid, "failed"));
+    poll("worker exit", || {
+        (!has_worker(child.id(), sid)).then_some(())
+    });
+    let row = client.row(sid);
+    assert_eq!(row["state"], "failed");
+    assert_eq!(row["reason"], "storage");
+    let update = json!({"session":sid,"title":"after"});
+    assert_eq!(client.error("session.update", &update)["code"], "internal");
+    assert_eq!(client.row(sid)["reason"], "storage");
+    assert!(!client.seen.iter().any(is_event(&parent, "child.finished")));
+    let records = env.records(sid);
+    assert!(records.iter().any(|r| r["state"] == "completed"));
+    let path = env.transcript(sid);
+    assert_eq!(env.last_state(sid)["reason"], "storage");
+    let inode = path.metadata().expect("unsynced transcript").ino();
+    fs::remove_file(gate).expect("restore sync");
+    client.ok("session.update", &update);
+    assert_ne!(path.metadata().expect("settled transcript").ino(), inode);
+    assert_eq!(client.row(sid)["reason"], "storage");
+    assert!(!client.seen.iter().any(is_state(sid, "completed")));
+    assert_child_failure(&env, &mut child, &mut client, &parent, sid, "storage");
 }

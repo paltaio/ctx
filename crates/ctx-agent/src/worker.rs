@@ -756,9 +756,11 @@ impl Worker {
         };
         match shutdown.reason {
             ShutdownReason::Interrupt if self.turn.is_some() => self.end_turn(&End::Interrupted)?,
-            ShutdownReason::Interrupt | ShutdownReason::Idle | ShutdownReason::Stop => {
+            ShutdownReason::Stop => {
                 self.stop_groups(true);
+                self.session.graceful_stop()?;
             }
+            ShutdownReason::Interrupt | ShutdownReason::Idle => self.stop_groups(true),
         }
         self.reply(ResFrame::ok(id, None));
         Ok(Flow::Exit(ExitCode::SUCCESS))

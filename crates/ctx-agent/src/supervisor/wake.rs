@@ -158,8 +158,8 @@ impl Hub {
     /// gets the wake-up, unless the turn compacted the child, was ended by
     /// the parent's `agent_cancel`, or the parent takes no wake-ups. The
     /// record and the answer are read backward from the end of the child's
-    /// active segment; `reported` stands in, with no body, when a rotation
-    /// already took the record away.
+    /// active segment. If the read fails or a rotation removed the record,
+    /// `reported` supplies the outcome without a body.
     pub(super) fn child_turn_ended(
         &mut self,
         child: &str,
@@ -475,8 +475,9 @@ impl Hub {
                     first - 1
                 ));
             }
+            let owed = self.sessions.rows.get(&child).and_then(|row| row.owed);
             for (end, body) in &turns.ends {
-                if end.compact || !end.wake {
+                if end.compact || !end.wake || owed.is_some_and(|owed| owed.turn() == end.turn) {
                     continue;
                 }
                 let wake = build_wake(&child, end, None, body.as_deref());

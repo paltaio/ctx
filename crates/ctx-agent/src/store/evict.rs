@@ -66,6 +66,7 @@ pub fn store_cap(state: &StateDir, configured: Option<u64>) -> Result<StoreCap, 
         bytes
     } else {
         let vfs = statvfs(path).map_err(errno)?;
+        super::test_crash_after("store_statvfs");
         let cap = (32 * MIB).min(available(&vfs) / 2);
         if tmpfs { cap.min(8 * MIB) } else { cap }
     };

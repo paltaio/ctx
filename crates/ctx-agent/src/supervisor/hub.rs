@@ -175,6 +175,7 @@ impl Hub {
             }
         };
         let lock = SupervisorLock::acquire(StateDir::new(state_dir), lock_mode).map_err(fatal)?;
+        let scan = lock.scan().map_err(fatal)?;
         let cap = store_cap(lock.state(), boot.limits.max_store_bytes).map_err(fatal)?;
         if cap.tmpfs && !stdio {
             log::warn(format_args!(
@@ -182,7 +183,6 @@ impl Hub {
                 lock.state().path().display()
             ));
         }
-        let scan = lock.scan().map_err(fatal)?;
         for line in &scan.skipped {
             log::warn(line);
         }

@@ -184,6 +184,7 @@ mod tests {
 
     fn assistant(id: u64, turn: u64, step: u64, output_tokens: u64) -> Record {
         Record::Assistant(AssistantRecord {
+            boot_id: None,
             at: String::new(),
             id,
             turn,

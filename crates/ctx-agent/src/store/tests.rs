@@ -168,6 +168,7 @@ fn user(turn: u64, text: &str, q: Vec<u64>) -> Item {
 
 fn assistant(turn: u64, calls: &[&str]) -> Item {
     Item::Assistant(AssistantRecord {
+        boot_id: None,
         at: String::new(),
         id: 0,
         turn,
@@ -336,20 +337,34 @@ fn failed_create_removes_the_session_directory() {
 }
 
 #[test]
-fn truncated_last_line_is_cut_before_the_next_write() {
+fn a_torn_tail_is_replaced_with_a_repair_record_before_the_next_write() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, None);
     let path = transcript(&sup, &sid);
-    append_raw(
-        &path,
-        r#"{"k":"state","at":"2026-10-20T14:00:00.000Z","sta"#,
-    );
+    let torn = r#"{"k":"state","at":"2026-10-20T14:00:00.000Z","sta"#;
+    append_raw(&path, torn);
+    let original = fs::File::open(&path).expect("old reader");
+    let before = fs::read(&path).expect("torn segment");
     let (worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker opens");
     drop(worker);
     assert!(loaded.skipped.is_empty());
     let text = fs::read_to_string(&path).expect("transcript");
     assert!(text.ends_with("}\n"), "{text}");
-    assert_eq!(lines(&path).len(), 2);
+    let records = lines(&path);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[2]["k"], "tail_repaired");
+    assert_eq!(records[2]["discarded_bytes"], torn.len());
+    assert_eq!(
+        io::read_to_string(original)
+            .expect("old segment")
+            .as_bytes(),
+        before
+    );
+    assert!(
+        text.as_bytes()
+            .starts_with(&before[..before.len() - torn.len()])
+    );
+    assert!(!dir(&sup, &sid).join(TRANSCRIPT_TMP).exists());
 
     append_raw(&path, "{\"k\":\"sta\n");
     let mut session = sup.open_session(&sid, None).expect("supervisor opens");
@@ -358,9 +373,33 @@ fn truncated_last_line_is_cut_before_the_next_write() {
         .expect("meta");
     drop(session);
     let lines = lines(&path);
-    assert_eq!(lines.len(), 3);
-    assert_eq!(lines[2]["k"], "meta");
-    assert_eq!(lines[2]["title"], "Build fix");
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[3]["k"], "tail_repaired");
+    assert_eq!(lines[3]["discarded_bytes"], "{\"k\":\"sta\n".len());
+    assert_eq!(lines[4]["k"], "meta");
+    assert_eq!(lines[4]["title"], "Build fix");
+}
+
+#[test]
+fn startup_only_removes_abandoned_repair_copies() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let d = dir(&sup, &sid);
+    let active = d.join(TRANSCRIPT);
+    let repair = d.join(segment::REPAIR_TMP);
+    let held = SessionLock::try_acquire(sup.state(), &sid).expect("repair lock");
+    let bytes = sup.state().session_size(&sid).expect("size");
+    fs::copy(&active, &repair).expect("copy");
+    sup.scan().expect("scan during copy");
+    assert!(repair.exists());
+    drop(held);
+    assert_eq!(sup.scan().expect("scan after exit").entries[0].size, bytes);
+    assert!(!repair.exists());
+
+    fs::rename(&active, &repair).expect("only a repair copy remains");
+    let scan = sup.scan().expect("scan without active segment");
+    assert!(scan.entries.is_empty());
+    assert_eq!(scan.removed, [sid]);
 }
 
 #[test]
@@ -1118,8 +1157,9 @@ fn scan_removes_an_incomplete_session_directory() {
     let header_only = "s019a00000000aaaaaaaa";
     let empty = "s019a00000000bbbbbbbb";
     let locked = "s019a00000000cccccccc";
+    let torn = "s019a00000000dddddddd";
     let first_line = header_line(&sup, &kept);
-    for sid in [header_only, empty, locked] {
+    for sid in [header_only, empty, locked, torn] {
         fs::create_dir(sup.state().sessions().join(sid)).expect("dir");
     }
     fs::write(
@@ -1127,13 +1167,20 @@ fn scan_removes_an_incomplete_session_directory() {
         format!("{first_line}\n"),
     )
     .expect("header");
+    fs::write(
+        dir(&sup, torn).join(TRANSCRIPT),
+        format!("{first_line}\n{{\"k\":\"user\""),
+    )
+    .expect("torn context");
     fs::create_dir(dir(&sup, empty).join("files")).expect("files dir");
     let _held = SessionLock::try_acquire(sup.state(), locked).expect("lock");
 
     let scan = sup.scan().expect("scan");
     let mut removed = scan.removed.clone();
     removed.sort();
-    assert_eq!(removed, [header_only, empty]);
+    assert_eq!(removed, [header_only, empty, torn]);
+    assert!(scan.unreadable.is_empty());
+    assert!(!dir(&sup, torn).exists());
     assert_eq!(scan.locked, [locked]);
     assert!(!dir(&sup, header_only).exists());
     assert!(!dir(&sup, empty).exists());
@@ -1144,6 +1191,51 @@ fn scan_removes_an_incomplete_session_directory() {
         scan.entries[0].size,
         sup.state().session_size(&kept).expect("size")
     );
+}
+
+#[test]
+fn a_misplaced_context_leaves_a_torn_tool_result_untouched() {
+    for mode in [SupervisorMode::Serve, SupervisorMode::Stdio] {
+        let (_tmp, sup) = supervisor(mode);
+        let sid = create(&sup, Some("go"));
+        let path = transcript(&sup, &sid);
+        let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("open");
+        worker.append_item(user(1, "go", vec![1])).expect("input");
+        worker
+            .append_item(assistant(1, &["a", "b"]))
+            .expect("calls");
+        drop(worker);
+        let row = start_row(&sup, &sid);
+        let text = fs::read_to_string(&path).expect("segment");
+        let original: Vec<_> = text.lines().collect();
+        let mut misplaced = original.clone();
+        misplaced.swap(1, 2);
+        let wrong_origin = original.join("\n").replacen("\"context\"", "\"client\"", 1);
+        for invalid in [misplaced.join("\n"), wrong_origin] {
+            let damaged = format!("{invalid}\n{{\"k\":\"tool_result\",\"call_id\":\"a\"");
+            fs::write(&path, &damaged).expect("damage segment");
+            let scan = sup.scan().expect("scan");
+            assert!(scan.entries.is_empty());
+            assert_eq!(scan.unreadable.len(), 1);
+            assert_eq!(scan.unreadable[0].session, sid);
+            assert!(
+                sup.read_summary(&sid, Some(&row))
+                    .expect("reread")
+                    .is_none()
+            );
+            assert!(
+                segment::load_active(&dir(&sup, &sid), &sid)
+                    .expect("load")
+                    .is_none()
+            );
+            assert_matches!(
+                WorkerSession::open(sup.state(), &sid).map_err(|e| *e),
+                Err(StoreErrorKind::Incomplete { .. })
+            );
+            assert!(sup.open_session(&sid, Some(&row)).is_err());
+            assert_eq!(fs::read_to_string(&path).expect("unchanged"), damaged);
+        }
+    }
 }
 
 #[test]
@@ -3057,4 +3149,182 @@ fn a_rewrite_copies_tail_lines_byte_for_byte_and_refuses_a_wrong_line() {
     );
     assert_eq!(worker.summary(), &start_row(&sup, &sid));
     assert_eq!(worker.summary().next_item_id(), rewritten.item.id + 1);
+}
+
+#[test]
+fn only_an_intact_prefix_rules_out_later_calls() {
+    let (_tmp, sup) = serve();
+    for (answers, intact) in [
+        (vec![], true),
+        (vec!["a"], true),
+        (vec!["b"], false),
+        (vec!["a", "c"], false),
+        (vec!["a", "a"], false),
+        (vec!["b", "a"], false),
+        (vec!["unknown"], false),
+    ] {
+        let sid = create(&sup, None);
+        let (mut writer, _) = WorkerSession::open(sup.state(), &sid).expect("open");
+        let calls = ["a", "b", "c", "d"];
+        writer.append_item(assistant(1, &calls)).expect("calls");
+        for id in &answers {
+            writer.append_item(tool_result(1, id)).expect("answer");
+        }
+        drop(writer);
+        let (_, loaded) = WorkerSession::open(sup.state(), &sid).expect("recover");
+        let unresolved = calls.into_iter().filter(|id| !answers.contains(id));
+        let mut results = loaded.records.iter().filter_map(|record| match record {
+            Record::ToolResult(r) if !r.ok => Some((r.call_id.as_str(), &r.content)),
+            _ => None,
+        });
+        for (index, id) in unresolved.enumerate() {
+            let expected = if intact && index > 0 {
+                "[not started: the agent process restarted before this call began.]"
+            } else {
+                INTERRUPTED_CALL
+            };
+            let (actual, content) = results.next().expect("missing result");
+            assert_eq!(actual, id);
+            assert_eq!(
+                content,
+                &[StoredPart::Text {
+                    text: expected.into()
+                }],
+                "{answers:?}"
+            );
+        }
+        assert!(results.next().is_none());
+    }
+}
+
+#[test]
+fn duplicate_call_ids_leave_ambiguous_results_interrupted() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut writer, _) = WorkerSession::open(sup.state(), &sid).expect("open");
+    writer
+        .append_item(assistant(1, &["a", "a", "b"]))
+        .expect("calls");
+    writer
+        .append_item(tool_result(1, "a"))
+        .expect("first answer");
+    drop(writer);
+    for _ in 0..2 {
+        let (_, loaded) = WorkerSession::open(sup.state(), &sid).expect("recover");
+        let results: Vec<_> = loaded
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::ToolResult(r) if !r.ok => {
+                    assert_eq!(
+                        r.content,
+                        [StoredPart::Text {
+                            text: INTERRUPTED_CALL.into()
+                        }]
+                    );
+                    Some(r.call_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, ["a", "b"]);
+    }
+}
+
+#[test]
+fn duplicate_ids_match_surviving_results_by_tool_name() {
+    use std::os::unix::fs::FileExt;
+
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut writer, _) = WorkerSession::open(sup.state(), &sid).expect("open");
+    let Item::Assistant(mut calls) = assistant(1, &["a", "a", "b"]) else {
+        unreachable!()
+    };
+    for (part, tool) in calls.parts.iter_mut().zip(["shell", "write", "edit"]) {
+        let NeutralPart::ToolCall { name, .. } = part else {
+            unreachable!()
+        };
+        *name = tool.into();
+    }
+    writer.append_item(Item::Assistant(calls)).expect("calls");
+    writer.append_item(tool_result(1, "a")).expect("shell");
+    let shell = writer.last_line();
+    let Item::ToolResult(mut result) = tool_result(1, "a") else {
+        unreachable!()
+    };
+    result.name = "write".into();
+    writer.append_item(Item::ToolResult(result)).expect("write");
+    drop(writer);
+    OpenOptions::new()
+        .write(true)
+        .open(transcript(&sup, &sid))
+        .expect("transcript")
+        .write_all_at(b"!", shell.at)
+        .expect("damage shell result");
+
+    for _ in 0..2 {
+        let (_, loaded) = WorkerSession::open(sup.state(), &sid).expect("recover");
+        let results: Vec<_> = loaded
+            .records
+            .iter()
+            .filter_map(|record| match record {
+                Record::ToolResult(r) => {
+                    let text = if r.ok { "ok" } else { INTERRUPTED_CALL };
+                    assert_eq!(r.content, [StoredPart::Text { text: text.into() }]);
+                    Some((r.name.as_str(), r.call_id.as_str(), r.ok))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [
+                ("write", "a", true),
+                ("shell", "a", false),
+                ("edit", "b", false)
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_rewrite_keeps_the_open_turns_attempts_and_latest_stop() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("open");
+    worker
+        .append_state(state(SessionState::Running, 1))
+        .expect("start");
+    worker.append_item(user(1, "go", vec![])).expect("input");
+    drop(worker);
+    let mut session = sup.open_session(&sid, None).expect("recovery");
+    session
+        .record_recovery(RecoveryKind::Attempt)
+        .expect("charge");
+    drop(session);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("resume");
+    worker
+        .append_state(state(SessionState::WaitingInput, 1))
+        .expect("wait");
+    worker.graceful_stop().expect("stop");
+    worker.rewrite(compaction(1, 2, 2), vec![]).expect("rotate");
+    drop(worker);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("rotated");
+    assert_eq!(
+        worker.summary().recovery(),
+        Some(Recovery {
+            turn: 1,
+            attempts: 1,
+            latest: RecoveryKind::GracefulStop,
+        })
+    );
+    worker
+        .append_state(state(SessionState::Completed, 1))
+        .expect("end");
+    worker
+        .append_state(state(SessionState::Running, 2))
+        .expect("new turn");
+    assert_eq!(worker.summary().recovery(), None);
+    assert_eq!(start_row(&sup, &sid).recovery(), None);
 }

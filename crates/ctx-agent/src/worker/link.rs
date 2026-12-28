@@ -51,6 +51,7 @@ pub(super) fn spawn(
                 && CANCELS.contains(&req.r#type.as_str())
             {
                 cancel.fetch_add(1, Ordering::SeqCst);
+                log::debug(format_args!("worker received {}", req.r#type));
             }
             tx.send(Msg::Frame(frame)).is_ok()
         });

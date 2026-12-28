@@ -387,6 +387,7 @@ pub(super) mod tests {
 
     pub(in crate::worker) fn assistant(id: u64, calls: &[u64]) -> Record {
         Record::Assistant(AssistantRecord {
+            boot_id: None,
             at: String::new(),
             id,
             turn: 1,

@@ -76,7 +76,13 @@ impl Seen {
             Kind::User | Kind::ToolResult | Kind::Compaction => {
                 Self::Item(serde_json::from_slice::<TurnOf>(line).ok()?.turn)
             }
-            Kind::Header | Kind::Config | Kind::Meta | Kind::Queued | Kind::Clear => Self::Other,
+            Kind::Header
+            | Kind::Config
+            | Kind::Meta
+            | Kind::Queued
+            | Kind::Clear
+            | Kind::Recovery
+            | Kind::TailRepaired => Self::Other,
         })
     }
 }

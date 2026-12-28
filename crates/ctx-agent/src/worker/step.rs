@@ -1035,6 +1035,7 @@ impl Worker {
             .collect();
         if let (false, Some(stop)) = (output.is_empty(), output.stop.stored()) {
             let item = self.append(Item::Assistant(AssistantRecord {
+                boot_id: None,
                 at: String::new(),
                 id: 0,
                 turn: turn_number,

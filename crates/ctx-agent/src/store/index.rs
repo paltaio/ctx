@@ -127,6 +127,19 @@ impl SupervisorLock {
                 }
                 Active::Incomplete => continue,
             };
+            let repair = dir.join(segment::REPAIR_TMP);
+            if segment::exists(&repair)? {
+                match SessionLock::try_acquire(self.state(), sid) {
+                    Ok(_lock) => {
+                        if segment::exists(&dir.join(super::TRANSCRIPT))? {
+                            super::remove_if_present(&repair)?;
+                        }
+                    }
+                    Err(e) if matches!(*e, StoreErrorKind::OwnedElsewhere { .. }) => {}
+                    Err(e) if matches!(*e, StoreErrorKind::NotFound { .. }) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
             let size = tree_size(&dir).map_err(io_error(&dir))?;
             scan.entries.push(IndexEntry { summary, size });
         }

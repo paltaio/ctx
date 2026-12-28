@@ -577,6 +577,7 @@ mod tests {
 
     fn assistant() -> AssistantRecord {
         AssistantRecord {
+            boot_id: None,
             at: String::new(),
             id: 3,
             turn: 1,

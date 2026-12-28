@@ -20,7 +20,7 @@ use crate::protocol::{
 };
 
 /// One transcript line.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "snake_case")]
 pub enum Record {
     Header(Header),
@@ -33,6 +33,31 @@ pub enum Record {
     ToolResult(ToolResultRecord),
     Clear(Clear),
     Compaction(CompactionRecord),
+    TailRepaired {
+        at: String,
+        discarded_bytes: u64,
+    },
+    Recovery {
+        at: String,
+        turn: u64,
+        kind: RecoveryKind,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryKind {
+    GracefulStop,
+    GracefulResume,
+    Attempt,
+}
+
+/// Recovery markers folded into a rotated segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    pub turn: u64,
+    pub attempts: u32,
+    pub latest: RecoveryKind,
 }
 
 /// The records that carry an item id.
@@ -113,6 +138,8 @@ pub struct Header {
     /// when the segment was written.
     #[serde(default)]
     pub delivered: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Recovery>,
 }
 
 /// A provider binding as transcripts store it: never a key.
@@ -285,6 +312,8 @@ pub struct AssistantRecord {
     pub id: u64,
     pub turn: u64,
     pub step: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     /// The profile name, or `inline`.
     pub provider: String,
     pub dialect: Dialect,
@@ -409,6 +438,8 @@ pub(super) enum Kind {
     ToolResult,
     Clear,
     Compaction,
+    TailRepaired,
+    Recovery,
 }
 
 impl Kind {
@@ -488,7 +519,8 @@ impl Prefix {
             b"assistant" => Kind::Assistant,
             b"tool_result" => Kind::ToolResult,
             b"compaction" => Kind::Compaction,
-            b"header" | b"config" | b"meta" | b"state" | b"queued" | b"clear" => {
+            b"header" | b"config" | b"meta" | b"state" | b"queued" | b"clear"
+            | b"tail_repaired" | b"recovery" => {
                 return (rest.first() == Some(&b'"')).then_some(Self::Other);
             }
             _ => return None,
@@ -520,6 +552,7 @@ impl Record {
 
     pub(super) fn parse_kind(kind: Kind, line: &[u8]) -> Option<Self> {
         let record = match kind {
+            Kind::TailRepaired | Kind::Recovery => serde_json::from_slice(line).ok()?,
             Kind::Header => Self::Header(serde_json::from_slice(line).ok()?),
             Kind::Config => Self::Config(serde_json::from_slice(line).ok()?),
             Kind::Meta => Self::Meta(serde_json::from_slice(line).ok()?),

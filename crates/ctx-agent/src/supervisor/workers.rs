@@ -12,10 +12,10 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::conn::publish;
-use super::hub::{Hub, Timer, Waiting};
-use super::recovery::crash_detail;
+use super::hub::{Hub, Timer, Waiting, announce_deleted};
+use super::recovery::{Recovery, crash_detail};
 use super::rows::{HeldCompact, Owed};
-use super::{ConnId, Msg, WorkerId, cap, gone, internal_error, worker_conn};
+use super::{ConnId, Msg, WorkerId, cap, ended, gone, internal_error, worker_conn};
 use crate::config::KeySource;
 use crate::internal::{
     self, Forwarded, Init, InitConfig, Payload, ResolvedProvider, Shutdown, ShutdownReason, Slot,
@@ -26,7 +26,7 @@ use crate::protocol::{
     Event, Frame, PROTO_VERSION, Reason, ReqFrame, Request, ResFrame, SessionState, TurnFinished,
     TurnInterrupted, TurnStatus, Usage, WireError, decode_data, wire_name,
 };
-use crate::store::{Fold, ProviderRef, StoreError, Summary, SupervisorState};
+use crate::store::{Fold, ProviderRef, StoreError, StoreErrorKind, Summary, SupervisorState};
 use crate::tools::group::kill_group;
 
 /// Workers are started from this path, which the kernel resolves to the
@@ -53,6 +53,10 @@ pub(super) enum KillRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Start {
     Started,
+    /// Recovery refused the launch and answered any waiting request.
+    Rejected,
+    /// Storage blocked recovery before the worker could start.
+    Retry,
     /// The session's owed record could not be appended.
     Owed,
     /// The worker could not be spawned or given its `internal.init`.
@@ -210,6 +214,7 @@ fn spawn(
     for var in hide {
         command.env_remove(var);
     }
+    log::debug(format_args!("session {sid}: spawning worker {id}"));
     let mut child = command.spawn()?;
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
@@ -303,6 +308,33 @@ impl Hub {
             return Start::Owed;
         }
         self.reconcile_and_append(sid);
+        match self.prepare_recovery(sid, true) {
+            Ok(Recovery::Ready) => self.spawn_worker(sid, reply),
+            Ok(Recovery::Idle) => {
+                self.reject_start(sid, ended(sid));
+                Start::Rejected
+            }
+            Ok(Recovery::Capped) => {
+                self.reject_start(
+                    sid,
+                    internal_error("the turn reached its crash recovery limit"),
+                );
+                Start::Rejected
+            }
+            Err(e) if matches!(*e, StoreErrorKind::NotFound { .. }) => {
+                let removed = [sid.to_owned()];
+                announce_deleted(&mut self.sessions, &mut self.conns, &removed);
+                self.forget_deleted(&removed);
+                Start::Rejected
+            }
+            Err(e) => {
+                log::error(format_args!("session {sid}: cannot record recovery: {e}"));
+                Start::Retry
+            }
+        }
+    }
+
+    fn spawn_worker(&mut self, sid: &str, reply: Option<(ConnId, String, Value)>) -> Start {
         self.reload_config();
         let Some((binding, resume, open)) = self.sessions.rows.get(sid).map(|row| {
             let summary = row.summary();
@@ -339,6 +371,11 @@ impl Hub {
                 return Start::Failed;
             }
         };
+        if let Some(row) = self.sessions.rows.get_mut(sid)
+            && row.pending_launch.take().is_some()
+        {
+            crate::store::test_crash_after("recovery_spawn");
+        }
         let init = Init {
             proto: PROTO_VERSION,
             session: sid.to_owned(),
@@ -375,6 +412,17 @@ impl Hub {
         }
         log::debug(format_args!("session {sid}: started worker {wid}"));
         Start::Started
+    }
+
+    fn reject_start(&mut self, sid: &str, error: WireError) {
+        if let Some(held) = self
+            .sessions
+            .rows
+            .get_mut(sid)
+            .and_then(|r| r.held_compact.take())
+        {
+            self.fail(held.conn, held.id, error);
+        }
     }
 
     /// A profile binding with its key resolved, or why it does not
@@ -845,11 +893,17 @@ impl Hub {
         if self.shutdown.is_some() {
             return;
         }
+        // A blocked transcript must not keep other sessions from running.
+        let mut remaining = self.queue.len();
         while self.free_slots() > 0 {
             if let Some(wid) = self.callbacks.pop_front() {
                 self.grant_slot(wid);
                 continue;
             }
+            if remaining == 0 {
+                return;
+            }
+            remaining -= 1;
             let room = self.live_places();
             let Some(index) = self
                 .queue
@@ -872,7 +926,11 @@ impl Hub {
                         continue;
                     }
                     match self.start_worker(&sid, None) {
-                        Start::Started | Start::Owed => {}
+                        Start::Retry => {
+                            self.schedule(&sid);
+                            self.retry_start();
+                        }
+                        Start::Started | Start::Owed | Start::Rejected => {}
                         Start::Failed => {
                             if let Some(row) = self.sessions.rows.get_mut(&sid) {
                                 row.scheduled = true;
@@ -1026,6 +1084,7 @@ impl Hub {
         }
         if let Some(row) = self.sessions.rows.get_mut(&sid) {
             row.worker = None;
+            row.pending_launch = None;
             if end_pending || interrupt_pending {
                 row.resume = false;
             }
@@ -1038,7 +1097,11 @@ impl Hub {
             }
         }
         let unasked = status.success() && worker.kill.is_none() && !worker.stopping && !end_pending;
-        self.refresh_after_exit(&sid, unasked);
+        let reported_storage_turn = worker.report.as_ref().and_then(|state| {
+            (state.state == SessionState::Failed && state.reason == Some(Reason::Storage))
+                .then_some(state.turn)
+        });
+        self.refresh_after_exit(&sid, unasked, reported_storage_turn);
         self.unreported_turn_end(&sid);
         self.wakes_after_exit(&sid, std::mem::take(&mut worker.wakes));
         self.answer_unanswered(&mut worker, record_error.as_ref());
@@ -1083,25 +1146,21 @@ impl Hub {
         self.pump();
     }
 
-    /// The reread after a worker exit. After an exit 0 nobody asked for,
-    /// the writer stopped on a failed write: eviction runs first, and a
-    /// turn still open on disk gets the `failed` record for storage, owed
-    /// when it cannot be appended either. `session.state` follows only when
-    /// the row differs from the row before the exit.
-    fn refresh_after_exit(&mut self, sid: &str, unasked: bool) {
-        if unasked {
+    /// A failed sync and rollback can leave the worker's terminal record
+    /// visible even though it reported a storage failure for that turn.
+    fn refresh_after_exit(&mut self, sid: &str, unasked: bool, reported_storage_turn: Option<u64>) {
+        let storage_failure = unasked || reported_storage_turn.is_some();
+        if storage_failure {
             self.evict();
         }
         let before = self.row_state(sid);
         self.refresh(sid);
-        let open_turn = self
-            .sessions
-            .rows
-            .get(sid)
-            .is_some_and(|row| row.summary().state().in_turn());
-        if unasked
-            && open_turn
-            && let Err(e) = self.record_end(sid, Owed::Storage)
+        if storage_failure
+            && let Some(summary) = self.sessions.summary(sid)
+            && (summary.state().in_turn()
+                || (reported_storage_turn == Some(summary.turn())
+                    && summary.state() != SessionState::Killed))
+            && let Err(e) = self.record_end(sid, Owed::Storage(summary.turn()))
         {
             log::error(format_args!("session {sid}: {e}"));
         }

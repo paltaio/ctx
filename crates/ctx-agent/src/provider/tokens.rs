@@ -424,6 +424,7 @@ mod tests {
     #[test]
     fn an_assistant_item_counts_the_native_output_alone() {
         let assistant = Item::Assistant(crate::store::AssistantRecord {
+            boot_id: None,
             at: String::new(),
             id: 3,
             turn: 1,

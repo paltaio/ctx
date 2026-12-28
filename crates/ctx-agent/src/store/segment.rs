@@ -15,8 +15,8 @@ pub(super) use pages::reads;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
-use std::os::unix::fs::FileExt;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -30,7 +30,7 @@ use super::{
     CREDENTIALS_TMP, Line, LineAt, SkippedLine, StateDir, StoreError, TRANSCRIPT, TRANSCRIPT_TMP,
     io_error, not_found, remove_if_present, sync_dir,
 };
-use crate::protocol::{Reason, SessionState, TurnStatus};
+use crate::protocol::{Origin, Reason, SessionState, TurnStatus};
 
 /// Calls `visit` with the 1-based number, byte offset and bytes (without
 /// the `\n`) of every complete line. An unterminated last line is not
@@ -81,10 +81,18 @@ pub(super) fn exists(path: &Path) -> Result<bool, StoreError> {
     }
 }
 
+pub(super) const REPAIR_TMP: &str = "transcript.jsonl.repair.tmp";
+
 /// Finishes or drops an interrupted rotation, deletes a leftover
-/// `credentials.json.tmp`, then cuts a torn last line: an unterminated one,
-/// or a complete one that is not JSON.
+/// `credentials.json.tmp` and replaces a torn tail with a repair record.
 pub(super) fn repair(dir: &Path) -> Result<(), StoreError> {
+    if let Some((path, file)) = open_active(dir)?
+        && read_start(&mut BufReader::new(file))
+            .map_err(io_error(&path))?
+            .is_none()
+    {
+        return Ok(());
+    }
     let active = dir.join(TRANSCRIPT);
     let tmp = dir.join(TRANSCRIPT_TMP);
     if exists(&tmp)? {
@@ -96,26 +104,105 @@ pub(super) fn repair(dir: &Path) -> Result<(), StoreError> {
         }
     }
     remove_if_present(&dir.join(CREDENTIALS_TMP))?;
-    truncate_tail(&active).map_err(io_error(&active))
+    let repair = dir.join(REPAIR_TMP);
+    remove_if_present(&repair)?;
+    let replaced = replace_tail(&active, &repair).map_err(io_error(&active))?;
+    if replaced {
+        super::test_crash_after("repair_rename");
+    }
+    // A previous writer may have died after rename and before syncing the directory.
+    super::session::check_sync("directory").map_err(io_error(dir))?;
+    sync_dir(dir)?;
+    if replaced {
+        super::test_crash_after("repair");
+    }
+    Ok(())
 }
 
-fn truncate_tail(path: &Path) -> io::Result<()> {
+fn replace_tail(path: &Path, tmp: &Path) -> io::Result<bool> {
     let file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
     let mut lines = Backward::new(Readable::open(file.try_clone()?)?)?;
-    let end = match lines.prev()? {
-        Some((start, line)) if is_json(&line) => line_end(start, &line),
-        Some((start, _)) => start,
-        None => 0,
+    let end = loop {
+        match lines.prev()? {
+            Some((start, line)) if is_json(&line) => break line_end(start, &line),
+            Some(_) => {}
+            None => break 0,
+        }
     };
-    if end < file.metadata()?.len() {
-        file.set_len(end)?;
-        file.sync_data()?;
+    let discarded_bytes = file.metadata()?.len() - end;
+    if discarded_bytes == 0 {
+        return Ok(false);
     }
-    Ok(())
+    replace_segment(path, tmp, |replacement| {
+        let mut prefix = BufReader::new(file.take(end));
+        let mut header = Vec::new();
+        prefix.read_until(b'\n', &mut header)?;
+        replacement.write_all(&header)?;
+        super::test_crash_after("repair_copy");
+        io::copy(&mut prefix, replacement)?;
+        if prefix.get_ref().limit() != 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let record = Record::TailRepaired {
+            at: super::now(),
+            discarded_bytes,
+        };
+        serde_json::to_writer(&mut *replacement, &record)?;
+        replacement.write_all(b"\n")?;
+        super::session::check_sync("repair")?;
+        replacement.sync_all()
+    })?;
+    Ok(true)
+}
+
+fn replace_segment(
+    path: &Path,
+    tmp: &Path,
+    write_and_sync: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<File> {
+    let mut replacement = OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tmp)?;
+    if let Err(e) = write_and_sync(&mut replacement).and_then(|()| fs::rename(tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(replacement)
+}
+
+/// A failed writeback can leave clean pages in cache. Force new writes
+/// for the whole segment, including any records appended since the error.
+pub(super) fn rewrite_synced(dir: &Path, boundary: &str) -> Result<File, StoreError> {
+    let path = dir.join(TRANSCRIPT);
+    let tmp = dir.join(REPAIR_TMP);
+    let replacement = replace_segment(&path, &tmp, |replacement| {
+        let mut source = BufReader::new(File::open(&path)?);
+        let len = source.get_ref().metadata()?.len();
+        let mut copied = 0;
+        loop {
+            let bytes = source.fill_buf()?;
+            if bytes.is_empty() {
+                break;
+            }
+            replacement.write_all(bytes)?;
+            let n = bytes.len();
+            copied += n as u64;
+            source.consume(n);
+        }
+        if copied != len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        super::session::sync_transcript(replacement, boundary)
+    })
+    .map_err(io_error(&path))?;
+    sync_dir(dir)?;
+    Ok(replacement)
 }
 
 fn open_existing(path: &Path) -> Result<Option<File>, StoreError> {
@@ -157,11 +244,32 @@ fn line_end(offset: u64, line: &[u8]) -> u64 {
     offset + line.len() as u64 + 1
 }
 
-/// A summary started from the header on line `number`, which ends at
-/// `end`.
-fn header_summary(header: Header, number: u64, end: u64) -> Summary {
+/// The first two complete lines determine whether a segment is readable.
+fn read_start(reader: &mut impl BufRead) -> io::Result<Option<(Header, Record, Line)>> {
+    let mut bytes = Vec::new();
+    let offset = reader.read_until(b'\n', &mut bytes)? as u64;
+    let Some(Record::Header(header)) = bytes.strip_suffix(b"\n").and_then(Record::parse) else {
+        return Ok(None);
+    };
+    bytes.clear();
+    let len = reader.read_until(b'\n', &mut bytes)?;
+    let Some(Record::User(user)) = bytes.strip_suffix(b"\n").and_then(Record::parse) else {
+        return Ok(None);
+    };
+    if user.id != 1 || user.origin != Origin::Context {
+        return Ok(None);
+    }
+    Ok(Some((
+        header,
+        Record::User(user),
+        Line::new(offset, len - 1),
+    )))
+}
+
+fn start_summary(header: Header, context: &Record, line: Line) -> Summary {
     let mut summary = Summary::new(header);
-    summary.folded(end, number);
+    summary.apply(context);
+    summary.folded(line.at + line.len as u64 + 1, 2);
     summary
 }
 
@@ -190,22 +298,19 @@ fn fold_line(summary: &mut Summary, number: u64, offset: u64, line: &[u8]) -> bo
     false
 }
 
-/// Folds every complete line of `reader`, which holds a segment from its
-/// first byte, into a summary built from its header. `None` when the first
-/// line is not a complete header.
+/// Folds a segment starting with a header and context item.
 fn fold_segment(
     mut reader: impl BufRead,
     sid: &str,
     path: &Path,
 ) -> io::Result<(Option<Summary>, Vec<SkippedLine>)> {
-    let mut first = Vec::new();
-    let end = reader.read_until(b'\n', &mut first)? as u64;
-    let Some(Record::Header(header)) = first.strip_suffix(b"\n").and_then(Record::parse) else {
+    let Some((header, context, line)) = read_start(&mut reader)? else {
         return Ok((None, Vec::new()));
     };
-    let mut summary = header_summary(header, 1, end);
+    let mut summary = start_summary(header, &context, line);
     let mut skips = Vec::new();
-    each_line(reader, end, 1, &mut |number, offset, line| {
+    let from = summary.fold_at().offset;
+    each_line(reader, from, 2, &mut |number, offset, line| {
         if !fold_line(&mut summary, number, offset, line) {
             skips.push(skipped(sid, path, number));
         }
@@ -221,7 +326,9 @@ fn fold_on(file: &File, sid: &str, path: &Path, row: &Summary) -> io::Result<Opt
     let Some(before) = at.offset.checked_sub(1) else {
         return Ok(None);
     };
-    if read_header(file)?.is_none_or(|header| header.segment != at.segment) {
+    if read_start(&mut BufReader::new(file))?
+        .is_none_or(|(header, _, _)| header.segment != at.segment)
+    {
         return Ok(None);
     }
     let mut byte = [0];
@@ -318,7 +425,7 @@ pub(super) fn scan_active(
     if folded.is_none() {
         folded = fold_whole(&file, sid, &path).map_err(io)?;
     }
-    if let Some(fold) = folded.filter(|fold| fold.summary.has_context_item()) {
+    if let Some(fold) = folded {
         return Ok(Active::Folded(Box::new(fold)));
     }
     let mut lines = 0;
@@ -350,8 +457,14 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
         return Ok(None);
     };
     let io = io_error(&path);
+    let mut reader = BufReader::new(&file);
+    let Some((header, context, line)) = read_start(&mut reader).map_err(io)? else {
+        return Ok(None);
+    };
+    let mut summary = start_summary(header, &context, line);
+    let from = summary.fold_at().offset;
     let mut cleared = HashSet::new();
-    for_each_line(&file, &mut |_, _, line| {
+    each_line(reader, from, 2, &mut |_, _, line| {
         if is_clear(line)
             && let Some(Record::Clear(clear)) = Record::parse(line)
         {
@@ -359,45 +472,34 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
         }
     })
     .map_err(io)?;
-    let mut summary: Option<Summary> = None;
-    let mut bad_header = false;
-    let mut records = Vec::new();
-    let mut lines = Vec::new();
+    let mut records = vec![context];
+    let mut lines = vec![line];
     let mut skips = Vec::new();
-    for_each_line(&file, &mut |number, offset, line| {
+    for_each_line_from(&file, from, 2, &mut |number, offset, line| {
         let end = line_end(offset, line);
-        match (&mut summary, Record::parse(line)) {
-            (None, Some(Record::Header(header))) if !bad_header => {
-                summary = Some(header_summary(header, number, end));
+        if let Some(mut record) = Record::parse(line) {
+            summary.apply(&record);
+            summary.folded(end, number);
+            if let Record::ToolResult(result) = &mut record
+                && cleared.contains(&result.id)
+            {
+                result.content = Vec::new();
             }
-            (None, _) => bad_header = true,
-            (Some(summary), Some(mut record)) => {
-                summary.apply(&record);
-                summary.folded(end, number);
-                if let Record::ToolResult(result) = &mut record
-                    && cleared.contains(&result.id)
-                {
-                    result.content = Vec::new();
-                }
-                records.push(record);
-                lines.push(Line::new(offset, line.len()));
-            }
-            (Some(summary), None) => {
-                fold_unread(summary, number, end, line);
-                skips.push(skipped(sid, &path, number));
-            }
+            records.push(record);
+            lines.push(Line::new(offset, line.len()));
+        } else {
+            fold_unread(&mut summary, number, end, line);
+            skips.push(skipped(sid, &path, number));
         }
     })
     .map_err(io)?;
-    Ok(summary
-        .filter(Summary::has_context_item)
-        .map(|summary| LoadedSegment {
-            summary,
-            records,
-            lines,
-            cleared,
-            skipped: skips,
-        }))
+    Ok(Some(LoadedSegment {
+        summary,
+        records,
+        lines,
+        cleared,
+        skipped: skips,
+    }))
 }
 
 pub(super) struct LoadedSegment {

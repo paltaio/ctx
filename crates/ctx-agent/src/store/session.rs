@@ -5,7 +5,7 @@
 //! segment before their first write, write each record with one `write(2)`
 //! on an `O_APPEND` descriptor, and refuse every write after one failed.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
@@ -15,8 +15,8 @@ use super::credentials::{self, CredId, Credentials};
 use super::lock::{SessionLock, SupervisorLock};
 use super::record::{
     Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, NeutralPart, Prefix,
-    ProviderRef, Queued, Record, StateRecord, StoredPart, StoredSystem, ToolResultRecord,
-    UserRecord, item_id,
+    ProviderRef, Queued, Record, Recovery, RecoveryKind, StateRecord, StoredPart, StoredSystem,
+    ToolResultRecord, UserRecord, item_id,
 };
 use super::segment::{self, archive_name};
 use super::summary::{self, Summary};
@@ -99,6 +99,7 @@ struct Writer {
     file: File,
     summary: Summary,
     stopped: bool,
+    unsynced: Option<Recovery>,
     /// The line of the record written last.
     last: Line,
 }
@@ -127,11 +128,53 @@ fn write_once(file: &mut File, buf: &[u8]) -> io::Result<()> {
     }
 }
 
-/// `queued` records, events a turn takes directly and every state that is
-/// not a turn in progress are synced to disk before the append returns.
-fn syncs(record: &Record) -> bool {
+fn boot_id() -> Option<String> {
+    let id = std::env::var("CTX_AGENT_TEST_BOOT_ID")
+        .ok()
+        .or_else(|| fs::read_to_string("/proc/sys/kernel/random/boot_id").ok())?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+pub(super) fn sync_transcript(file: &File, boundary: &str) -> io::Result<()> {
+    if let Some(path) = std::env::var_os("CTX_AGENT_TEST_SYNC_PAUSE") {
+        let path = Path::new(&path);
+        let start = std::time::Instant::now();
+        crate::log::debug(format_args!("waiting at {boundary} sync"));
+        while path.try_exists()? {
+            if start.elapsed() >= std::time::Duration::from_secs(10) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    check_sync(boundary)?;
+    file.sync_all()
+}
+
+pub(super) fn check_sync(boundary: &str) -> io::Result<()> {
+    if std::env::var("CTX_AGENT_TEST_SYNC_EIO").as_deref() == Ok(boundary)
+        && std::env::var_os("CTX_AGENT_TEST_SYNC_EIO_GATE")
+            .is_none_or(|path| Path::new(&path).exists())
+    {
+        crate::log::debug(format_args!(
+            "injecting transcript sync EIO before {boundary}"
+        ));
+        return Err(io::Error::from_raw_os_error(nix::libc::EIO));
+    }
+    Ok(())
+}
+
+fn marker_boundary(kind: RecoveryKind) -> &'static str {
+    match kind {
+        RecoveryKind::Attempt => "attempt",
+        RecoveryKind::GracefulResume => "graceful_resume",
+        RecoveryKind::GracefulStop => "graceful_stop",
+    }
+}
+
+fn sync_input(record: &Record) -> bool {
     match record {
-        Record::State(s) => !s.state.in_turn(),
         Record::Queued(_) => true,
         Record::User(u) => u.origin == Origin::Event && u.q.is_empty(),
         _ => false,
@@ -206,6 +249,7 @@ impl Writer {
             file,
             summary,
             stopped: false,
+            unsynced: None,
             last: Line::default(),
         }
     }
@@ -233,13 +277,8 @@ impl Writer {
         self.guarded(|w| {
             let mut line = serde_json::to_vec(record).map_err(StoreErrorKind::Encode)?;
             line.push(b'\n');
-            let end = write_once(&mut w.file, &line)
-                .and_then(|()| {
-                    if syncs(record) {
-                        w.file.sync_data()?;
-                    }
-                    w.file.stream_position()
-                })
+            let end = w
+                .append_record(record, &line)
                 .map_err(io_error(&w.dir.join(TRANSCRIPT)))?;
             let at = end - line.len() as u64;
             w.summary.apply(record);
@@ -252,7 +291,67 @@ impl Writer {
         })
     }
 
-    fn append_item(&mut self, item: Item) -> Result<Item, StoreError> {
+    fn append_record(&mut self, record: &Record, line: &[u8]) -> io::Result<u64> {
+        let marker = match record {
+            Record::Recovery { kind, .. } => Some(*kind),
+            Record::State(s) if !s.state.in_turn() => None,
+            _ => {
+                write_once(&mut self.file, line)?;
+                if sync_input(record) {
+                    self.file.sync_data()?;
+                }
+                return self.file.stream_position();
+            }
+        };
+        // An append descriptor can start at offset zero on reopen.
+        let before = self.file.metadata()?.len();
+        write_once(&mut self.file, line)?;
+        let synced = match marker {
+            Some(kind) => sync_transcript(&self.file, marker_boundary(kind)),
+            None => check_sync("state").and_then(|()| self.file.sync_data()),
+        };
+        if let Err(error) = synced {
+            self.rollback(before, marker)?;
+            return Err(error);
+        }
+        Ok(before + line.len() as u64)
+    }
+
+    fn rollback(&mut self, before: u64, marker: Option<RecoveryKind>) -> io::Result<()> {
+        let truncated = if std::env::var_os("CTX_AGENT_TEST_TRUNCATE_READ_ONLY").is_some() {
+            File::open(self.dir.join(TRANSCRIPT)).and_then(|file| file.set_len(before))
+        } else {
+            self.file.set_len(before)
+        };
+        if let Err(e) = truncated {
+            self.unsynced = marker.map(|kind| self.summary.next_recovery(kind));
+            crate::log::error(format_args!(
+                "session {}: cannot roll back transcript append: {e}",
+                self.sid
+            ));
+            return Ok(());
+        }
+        self.file.seek(io::SeekFrom::Start(before))?;
+        self.file.sync_all()
+    }
+
+    fn recovery(&mut self, kind: RecoveryKind) -> Result<(), StoreError> {
+        self.write(&Record::Recovery {
+            at: now(),
+            turn: self.summary.turn(),
+            kind,
+        })
+    }
+
+    fn append_item(&mut self, mut item: Item) -> Result<Item, StoreError> {
+        if let Item::Assistant(assistant) = &mut item
+            && assistant
+                .parts
+                .iter()
+                .any(|p| matches!(p, NeutralPart::ToolCall { .. }))
+        {
+            assistant.boot_id = boot_id();
+        }
         let id = self.summary.next_item_id();
         let record = Record::from(item.stamped(id, now()));
         self.write(&record)?;
@@ -459,14 +558,9 @@ impl WorkerSession {
         let dir = state.session(sid)?;
         segment::repair(&dir)?;
         let loaded = segment::load_active(&dir, sid)?.ok_or_else(|| incomplete(sid))?;
-        let context = loaded
-            .records
-            .iter()
-            .find_map(|r| match r {
-                Record::User(user) if user.id == 1 => Some(user.clone()),
-                _ => None,
-            })
-            .ok_or_else(|| incomplete(sid))?;
+        let Some(Record::User(context)) = loaded.records.first() else {
+            return Err(incomplete(sid).into());
+        };
         let queued = loaded
             .records
             .iter()
@@ -478,11 +572,11 @@ impl WorkerSession {
         let file = append_fd(&dir.join(TRANSCRIPT))?;
         let mut session = Self {
             w: Writer::new(sid, dir, lock, file, loaded.summary),
-            context,
+            context: context.clone(),
             queued,
         };
         let (mut records, mut lines) = (loaded.records, loaded.lines);
-        for result in interrupted_calls(&records) {
+        for result in interrupted_calls(&records, loaded.skipped.is_empty()) {
             let item = session.append_item(Item::ToolResult(result))?;
             records.push(item.into());
             lines.push(session.last_line());
@@ -496,6 +590,18 @@ impl WorkerSession {
                 skipped: loaded.skipped,
             },
         ))
+    }
+
+    pub(crate) fn sync_before_effect(&mut self, tool: &str) -> Result<(), StoreError> {
+        self.w
+            .guarded(|w| sync_transcript(&w.file, tool).map_err(io_error(&w.dir.join(TRANSCRIPT))))
+    }
+
+    pub(crate) fn graceful_stop(&mut self) -> Result<(), StoreError> {
+        if self.summary().state().in_turn() {
+            self.w.recovery(RecoveryKind::GracefulStop)?;
+        }
+        Ok(())
     }
 
     /// The line of the record appended last.
@@ -688,6 +794,7 @@ impl WorkerSession {
             preview: summary.preview().map(str::to_owned),
             q: summary.max_q(),
             delivered: summary.delivered().clone(),
+            recovery: summary.recovery(),
             ..old.clone()
         };
         let last_state = summary.last_state().cloned().map(Record::State);
@@ -809,39 +916,75 @@ fn rotate(w: &mut Writer, text: &[u8], archive: &str) -> Result<(), StoreError> 
 
 /// Failed results for the tool calls of the last assistant item that no
 /// later tool result answers.
-fn interrupted_calls(records: &[Record]) -> Vec<ToolResultRecord> {
+fn interrupted_calls(records: &[Record], clean: bool) -> Vec<ToolResultRecord> {
     let Some((at, assistant)) = records.iter().enumerate().rev().find_map(|(i, r)| match r {
         Record::Assistant(a) => Some((i, a)),
         _ => None,
     }) else {
         return Vec::new();
     };
-    let answered: HashSet<&str> = records[at + 1..]
-        .iter()
-        .filter_map(|r| match r {
-            Record::ToolResult(t) => Some(t.call_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    assistant
+    let calls: Vec<_> = assistant
         .parts
         .iter()
         .filter_map(|part| match part {
-            NeutralPart::ToolCall { call_id, name, .. } if !answered.contains(call_id.as_str()) => {
-                Some(ToolResultRecord {
-                    at: String::new(),
-                    id: 0,
-                    turn: assistant.turn,
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    ok: false,
-                    content: vec![StoredPart::Text {
-                        text: INTERRUPTED_CALL.to_owned(),
-                    }],
-                    spill: None,
-                })
-            }
+            NeutralPart::ToolCall { call_id, name, .. } => Some((call_id, name)),
             _ => None,
+        })
+        .collect();
+    if calls.is_empty() {
+        return Vec::new();
+    }
+    let mut ids = HashSet::new();
+    let mut intact = clean
+        && assistant.boot_id.is_some()
+        && assistant.boot_id == boot_id()
+        && calls
+            .iter()
+            .all(|(id, _)| !id.is_empty() && ids.insert(*id));
+    let mut answered = HashMap::new();
+    for record in &records[at + 1..] {
+        match record {
+            Record::TailRepaired { .. } => intact = false,
+            Record::ToolResult(result) => {
+                intact &= result.turn == assistant.turn
+                    && calls.get(answered.len()) == Some(&(&result.call_id, &result.name));
+                if result.turn == assistant.turn {
+                    *answered
+                        .entry((&result.call_id, &result.name))
+                        .or_insert(0usize) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    calls
+        .into_iter()
+        .filter(|call| {
+            let Some(count) = answered.get_mut(call).filter(|count| **count > 0) else {
+                return true;
+            };
+            *count -= 1;
+            false
+        })
+        .enumerate()
+        .map(|(index, (call_id, name))| {
+            let text = if intact && index > 0 {
+                super::NOT_STARTED_CALL
+            } else {
+                INTERRUPTED_CALL
+            };
+            ToolResultRecord {
+                at: String::new(),
+                id: 0,
+                turn: assistant.turn,
+                call_id: call_id.clone(),
+                name: name.clone(),
+                ok: false,
+                content: vec![StoredPart::Text {
+                    text: text.to_owned(),
+                }],
+                spill: None,
+            }
         })
         .collect()
 }
@@ -898,7 +1041,42 @@ pub struct SupervisorSession<'a> {
     _supervisor: &'a SupervisorLock,
 }
 
+pub(crate) struct LockedSession<'a> {
+    supervisor: &'a SupervisorLock,
+    lock: SessionLock,
+    dir: PathBuf,
+    sid: String,
+}
+
+impl<'a> LockedSession<'a> {
+    pub(crate) fn read(&self, row: Option<&Summary>) -> Result<Summary, StoreError> {
+        Ok(segment::scan_active(&self.dir, &self.sid, row)?
+            .folded()
+            .ok_or_else(|| incomplete(&self.sid))?
+            .summary)
+    }
+
+    pub(crate) fn open(self, row: Option<&Summary>) -> Result<SupervisorSession<'a>, StoreError> {
+        segment::repair(&self.dir)?;
+        let summary = self.read(row)?;
+        let file = append_fd(&self.dir.join(TRANSCRIPT))?;
+        Ok(SupervisorSession {
+            w: Writer::new(&self.sid, self.dir, self.lock, file, summary),
+            _supervisor: self.supervisor,
+        })
+    }
+}
+
 impl SupervisorLock {
+    pub(crate) fn lock_session(&self, sid: &str) -> Result<LockedSession<'_>, StoreError> {
+        Ok(LockedSession {
+            supervisor: self,
+            lock: SessionLock::acquire(self.state(), sid)?,
+            dir: self.state().session(sid)?,
+            sid: sid.to_owned(),
+        })
+    }
+
     /// Takes the session lock, retrying a held one briefly, and repairs
     /// the active segment. With `row`, the summary of an earlier read of
     /// the session, the segment is read on from where that read stopped
@@ -908,18 +1086,7 @@ impl SupervisorLock {
         sid: &str,
         row: Option<&Summary>,
     ) -> Result<SupervisorSession<'_>, StoreError> {
-        let lock = SessionLock::acquire(self.state(), sid)?;
-        let dir = self.state().session(sid)?;
-        segment::repair(&dir)?;
-        let summary = segment::scan_active(&dir, sid, row)?
-            .folded()
-            .ok_or_else(|| incomplete(sid))?
-            .summary;
-        let file = append_fd(&dir.join(TRANSCRIPT))?;
-        Ok(SupervisorSession {
-            w: Writer::new(sid, dir, lock, file, summary),
-            _supervisor: self,
-        })
+        self.lock_session(sid)?.open(row)
     }
 
     /// Creates a session directory and writes, under its lock: the
@@ -988,6 +1155,7 @@ impl SupervisorLock {
             preview,
             q: 0,
             delivered: BTreeMap::new(),
+            recovery: None,
         };
         let path = dir.join(TRANSCRIPT);
         let file = OpenOptions::new()
@@ -1043,6 +1211,29 @@ impl SupervisorLock {
 impl SupervisorSession<'_> {
     pub fn summary(&self) -> &Summary {
         &self.w.summary
+    }
+
+    pub(crate) fn record_recovery(&mut self, kind: RecoveryKind) -> Result<(), StoreError> {
+        self.w.recovery(kind)
+    }
+
+    pub(crate) fn unsynced_marker(&self) -> Option<Recovery> {
+        self.w.unsynced
+    }
+
+    pub(crate) fn sync_recovery(&mut self, kind: RecoveryKind) -> Result<(), StoreError> {
+        self.rewrite_synced(marker_boundary(kind))
+    }
+
+    pub(crate) fn sync_end(&mut self) -> Result<(), StoreError> {
+        self.rewrite_synced("state")
+    }
+
+    fn rewrite_synced(&mut self, boundary: &str) -> Result<(), StoreError> {
+        self.w.guarded(|w| {
+            w.file = segment::rewrite_synced(&w.dir, boundary)?;
+            Ok(())
+        })
     }
 
     /// Records a client input as `queued`: credentials and attachments

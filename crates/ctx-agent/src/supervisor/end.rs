@@ -270,22 +270,26 @@ impl Hub {
         };
         match deleted {
             Ok(sids) => {
-                for removed in &sids {
-                    let Some(row) = self.sessions.rows.remove(removed) else {
-                        continue;
-                    };
-                    for parked in row.parked {
-                        self.fail(parked.conn, parked.id, not_found(removed));
-                    }
-                    if let Some(held) = row.held_compact {
-                        self.fail(held.conn, held.id, not_found(removed));
-                    }
-                }
-                self.queue
-                    .retain(|w| !matches!(w, Waiting::Run(s) if sids.contains(s)));
+                self.forget_deleted(&sids);
                 self.conns.respond(conn, ResFrame::ok(id, None));
             }
             Err(e) => self.fail(conn, id, WireError::from(&e)),
         }
+    }
+
+    pub(super) fn forget_deleted(&mut self, sids: &[String]) {
+        for removed in sids {
+            let Some(row) = self.sessions.rows.remove(removed) else {
+                continue;
+            };
+            for parked in row.parked {
+                self.fail(parked.conn, parked.id, not_found(removed));
+            }
+            if let Some(held) = row.held_compact {
+                self.fail(held.conn, held.id, not_found(removed));
+            }
+        }
+        self.queue
+            .retain(|w| !matches!(w, Waiting::Run(s) if sids.contains(s)));
     }
 }

@@ -673,6 +673,7 @@ mod tests {
             args: args.into(),
         };
         let record = AssistantRecord {
+            boot_id: None,
             at: "2026-10-20T14:00:00.000Z".into(),
             id: 4,
             turn: 1,

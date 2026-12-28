@@ -11,7 +11,7 @@ use crate::internal::{State, Wake};
 use crate::protocol::{
     ContextUsage, Reason, Request, SessionCompact, SessionRow, SessionState, Snapshot,
 };
-use crate::store::{IndexEntry, Summary, SupervisorState};
+use crate::store::{IndexEntry, Recovery, Summary, SupervisorState};
 
 /// A request that waits for the session's worker to exit.
 #[derive(Debug)]
@@ -80,25 +80,45 @@ fn count_event(events: &mut VecDeque<Instant>, now: Instant, limit: usize) -> bo
     admitted
 }
 
-/// A `failed` record the supervisor could not append.
+/// The turn and reason of a failure the supervisor could not persist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Owed {
-    Storage,
-    CrashLoop,
+    Storage(u64),
+    CrashLoop(u64),
 }
 
 impl Owed {
-    pub(super) fn state(self) -> SupervisorState {
+    pub(super) fn turn(self) -> u64 {
         match self {
-            Self::Storage => SupervisorState::Storage,
-            Self::CrashLoop => SupervisorState::CrashLoop,
+            Self::Storage(turn) | Self::CrashLoop(turn) => turn,
         }
     }
 
-    fn reason(self) -> Reason {
+    pub(super) fn state(self) -> SupervisorState {
         match self {
-            Self::Storage => Reason::Storage,
-            Self::CrashLoop => Reason::CrashLoop,
+            Self::Storage(_) => SupervisorState::Storage,
+            Self::CrashLoop(_) => SupervisorState::CrashLoop,
+        }
+    }
+
+    pub(super) fn reason(self) -> Reason {
+        match self {
+            Self::Storage(_) => Reason::Storage,
+            Self::CrashLoop(_) => Reason::CrashLoop,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PendingLaunch {
+    Unsynced(Recovery),
+    Synced(Recovery),
+}
+
+impl PendingLaunch {
+    fn marker(self) -> Recovery {
+        match self {
+            Self::Unsynced(marker) | Self::Synced(marker) => marker,
         }
     }
 }
@@ -125,6 +145,8 @@ pub(super) struct Row {
     pub(super) end_on_exit: bool,
     /// The resume mark: the next worker starts with `resume: true`.
     pub(super) resume: bool,
+    /// A marker written for a start that has not spawned a process.
+    pub(super) pending_launch: Option<PendingLaunch>,
     pub(super) restart: Option<Restart>,
     pub(super) crashes: Crashes,
     /// When each event that brought a turn about came, within the hour.
@@ -158,6 +180,7 @@ impl Row {
             ending: None,
             end_on_exit: false,
             resume: false,
+            pending_launch: None,
             restart: None,
             crashes: Crashes::default(),
             events: VecDeque::new(),
@@ -210,6 +233,9 @@ impl Row {
     /// Takes a summary folded from the transcript while the worker lives,
     /// keeping the worker's last report as what clients see.
     pub(super) fn fold_under_report(&mut self, summary: Summary) {
+        if self.pending_launch.map(PendingLaunch::marker) != summary.recovery() {
+            self.pending_launch = None;
+        }
         self.entry.summary = summary;
         self.entry.summary.touch();
     }
