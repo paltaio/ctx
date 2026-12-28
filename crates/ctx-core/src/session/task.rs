@@ -101,6 +101,11 @@ const TRANSCRIPT_POLL: Duration = Duration::from_millis(250);
 /// loop comes to wait for them.
 const DUE_DEADLINES: u32 = 32;
 
+/// The most transcripts read at the close of a node that may add operations
+/// ahead of it, in one batch. What those past it add comes with the next
+/// batch, so files that keep opening nodes cannot hold up the turn.
+const NESTED_READS: usize = 1024;
+
 /// How much longer than the approval window the ask mode's permission
 /// hook may run, so the shim always answers before the engine's own
 /// hook timeout fires.
@@ -2272,7 +2277,9 @@ async fn forward_events(
 /// close-time backfill in: a close whose node has a tail first drains
 /// the file's unread lines into a node-keyed events op ahead of the
 /// close, so everything the transcript carried lands before the node
-/// finishes.
+/// finishes. Node operations those lines lead to come ahead of the close
+/// too, each handled in the same way: a node they open is opened while its
+/// parent still is.
 async fn splice_transcripts(
     mut raw: RawTurn,
     ops: Vec<NativeOp>,
@@ -2280,7 +2287,10 @@ async fn splice_transcripts(
     tails: &mut TranscriptTails,
 ) -> Result<(RawTurn, Vec<NativeOp>), Option<&'static str>> {
     let mut spliced = Vec::with_capacity(ops.len());
-    for op in ops {
+    let mut waiting = VecDeque::from(ops);
+    let mut nested = 0;
+    while let Some(op) = waiting.pop_front() {
+        let mut found = Vec::new();
         match &op {
             NativeOp::Open {
                 key,
@@ -2299,11 +2309,24 @@ async fn splice_transcripts(
                             events,
                         });
                     }
+                    if nested < NESTED_READS {
+                        found = parser.take_native_ops();
+                    }
                 }
             }
             _ => {}
         }
-        spliced.push(op);
+        if found.is_empty() {
+            spliced.push(op);
+        } else {
+            // The tail of this one is finished, so its close passes the
+            // next time.
+            nested += 1;
+            waiting.push_front(op);
+            for op in found.into_iter().rev() {
+                waiting.push_front(op);
+            }
+        }
     }
     Ok((raw, spliced))
 }
@@ -3135,12 +3158,11 @@ async fn run_turn(job: TurnJob) {
         process.terminate().await;
         Exit::Terminated
     };
-    // The process is gone, so its transcript has its last lines. How the
+    // The process is gone, so every transcript has its last lines. How the
     // turn ends is settled, and they only add detail.
-    let own = feed.tails.read_own().await;
-    if !own.is_empty()
-        && let Ok((raw, events)) =
-            feed_transcript(raw, OWN_TRANSCRIPT_KEY, own, parser.as_mut()).await
+    let tails = &mut feed.tails;
+    if let Ok((raw, Some(events))) =
+        poll_transcripts(&agent, turn, raw, parser.as_mut(), tails, &tx).await
     {
         let _ = forward_events(&agent, turn, events, raw, parser.as_mut(), &mut feed, &tx).await;
     }

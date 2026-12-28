@@ -250,3 +250,84 @@ fn finished(mut lines: Vec<String>, words: &str) -> String {
     lines.push("#drain".to_owned());
     lines.join("\n") + "\n"
 }
+
+/// The id of a subagent.
+pub(crate) const CHILD: &str = "01a2ab20-0000-7000-8000-00000000000c";
+
+/// Steps of a transcript as the lines of its file. The CLI numbers them one
+/// by one, and the results of an answer's calls follow it in their order.
+pub(crate) fn transcript(steps: &[Value]) -> Vec<String> {
+    let numbered = (0..).zip(steps).map(|(n, step)| {
+        let mut step = step.clone();
+        step["step_index"] = json!(n);
+        step.to_string()
+    });
+    numbered.collect()
+}
+
+/// The transcript of an answer that calls tools.
+pub(crate) fn calls(calls: &[(&str, Value)]) -> Value {
+    let calls = calls.iter();
+    let calls: Vec<Value> = calls
+        .map(|(name, args)| json!({"name": name, "args": args}))
+        .collect();
+    json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls})
+}
+
+/// The transcript of an answer in words.
+pub(crate) fn says(words: &str) -> Value {
+    json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "content": words})
+}
+
+/// The transcript of a tool's result.
+pub(crate) fn returned(text: &str) -> Value {
+    let times = "Created At: 2026-12-28T01:24:53Z\nCompleted At: 2026-12-28T01:24:53Z\n";
+    json!({"source": "MODEL", "type": "GENERIC", "status": "DONE", "content": format!("{times}{text}")})
+}
+
+/// The transcript of a call that failed.
+pub(crate) fn call_failed(error: &str) -> Value {
+    let mut step = returned(&format!("Encountered error in step execution: {error}"));
+    step["status"] = json!("ERROR");
+    step["error"] = json!(error);
+    step
+}
+
+/// The transcript of a message that wakes the model.
+pub(crate) fn message(sender: &str, words: &str) -> Value {
+    let content = format!(
+        "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T01:24:53Z sender={sender} \
+         priority=MESSAGE_PRIORITY_HIGH content={words}\n</SYSTEM_MESSAGE>"
+    );
+    json!({"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE", "content": content})
+}
+
+/// The transcript of a started subagent: the call and its result.
+pub(crate) fn started(id: &str) -> [Value; 2] {
+    let args = json!({"Prompt": "look around", "Role": "Helper", "TypeName": "self"});
+    let created =
+        format!("Created the following subagent:\n{{\n  \"conversationId\":  \"{id}\"\n}}");
+    [calls(&[("invoke_subagent", args)]), returned(&created)]
+}
+
+/// The transcript of a subagent's end.
+pub(crate) fn idle(id: &str, words: &str) -> Value {
+    let told = "has gone idle. This was the subagent's most recent response:";
+    message("system", &format!("Subagent {id} {told} {words}"))
+}
+
+/// The transcript of a kill and what came of it.
+pub(crate) fn kill(ids: &[&str], result: Value) -> [Value; 2] {
+    let args = json!({"Action": "kill", "ConversationIds": ids});
+    [calls(&[("manage_subagents", args)]), result]
+}
+
+pub(crate) fn killed() -> Value {
+    returned("Successfully killed 1 subagent(s) and their descendants.")
+}
+
+/// Where the CLI writes the transcript of a conversation, relative to the
+/// engine's state.
+pub(crate) fn transcript_path(id: &str) -> String {
+    format!(".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript_full.jsonl")
+}

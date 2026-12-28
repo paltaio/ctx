@@ -1199,7 +1199,7 @@ async fn opencode_acp_ceiling_counts_moved_shells() {
 async fn antigravity_wait(
     turn: Vec<String>,
     turn_max_s: u64,
-    transcript: &[Value],
+    transcript: &[String],
 ) -> (Vec<Event>, Duration, Option<String>) {
     let dir = tempfile::tempdir().unwrap();
     let pids = dir.path().join("pids");
@@ -1216,16 +1216,9 @@ async fn antigravity_wait(
             .store
             .engine_state_dir(&sid, "fake")
             .unwrap()
-            .join(format!(
-                ".gemini/antigravity-cli/brain/{}/.system_generated/logs",
-                agy::SID
-            ));
-        fs::create_dir_all(&logs).unwrap();
-        fs::write(
-            logs.join("transcript_full.jsonl"),
-            lines(&transcript.iter().map(Value::to_string).collect::<Vec<_>>()),
-        )
-        .unwrap();
+            .join(agy::transcript_path(agy::SID));
+        fs::create_dir_all(logs.parent().unwrap()).unwrap();
+        fs::write(logs, lines(transcript)).unwrap();
     }
     let procs = listed(&pids, 1).await;
     let events = wait_completed_within(&rig, &sid, Duration::from_secs(30)).await;
@@ -1254,11 +1247,8 @@ async fn antigravity_background_work_follows_the_table() {
     };
     let parked = || sleep_line(60_000);
     let turn = |parts: &[&[String]]| parts.concat();
-    let child = "01a2ab20-0000-7000-8000-00000000000c";
-    let ended_child = [
-        json!({"type": "GENERIC", "content": format!("Created the following subagent:\n{{\"conversationId\":  \"{child}\"}}")}),
-        json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "manage_subagents", "args": {"Action": "kill_all"}}]}),
-    ];
+    let kill_all = agy::calls(&[("manage_subagents", json!({"Action": "kill_all"}))]);
+    let ended_child = [&agy::started(agy::CHILD)[..], &[kill_all, agy::killed()]].concat();
 
     let requested = turn(&[
         &[agy::command("c1", 500)],
@@ -1298,6 +1288,8 @@ async fn antigravity_background_work_follows_the_table() {
         json!({"type": "PLANNER_RESPONSE", "status": "ERROR", "content": "partial "}),
         json!({"type": "ERROR_MESSAGE", "status": "DONE"}),
     ];
+    let ended_child = agy::transcript(&ended_child);
+    let broken_call = agy::transcript(&broken_call);
     let (requested, moved, wakes, held, freed, retried) = tokio::join!(
         antigravity_wait(requested, 60, &[]),
         antigravity_wait(moved, 7, &[]),

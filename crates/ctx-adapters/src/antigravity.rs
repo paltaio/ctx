@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, InputCap,
@@ -30,7 +30,7 @@ use ctx_engine::{
 };
 use ctx_image::cache::ANTIGRAVITY_PIN;
 use ctx_image::config::EngineSettingsConfig;
-use ctx_wire::kits::ResolvedKit;
+use ctx_wire::kits::{McpServer, McpTransport, ResolvedKit};
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::error_chain;
 
@@ -44,6 +44,7 @@ pub use turn::AntigravityAcpParser;
 
 mod login;
 mod query;
+mod subagents;
 mod turn;
 
 pub const ENGINE_ID: &str = "antigravity";
@@ -92,14 +93,14 @@ const SHADOW: &[ShadowEntry] = &[
     ShadowEntry::dir(".gemini/antigravity-cli/builtin"),
     ShadowEntry::dir(".gemini/antigravity-cli/bin"),
     ShadowEntry::dir(".gemini/config/agents"),
-    ShadowEntry::dir(".gemini/config/skills"),
+    ShadowEntry::dir(SKILLS_DIR),
     ShadowEntry::dir(".gemini/config/plugins"),
     ShadowEntry::dir(".gemini/config/projects"),
     ShadowEntry::file(".gemini/antigravity-cli/conversation_summaries.db"),
     ShadowEntry::file(SETTINGS_FILE),
     ShadowEntry::file(".gemini/config/AGENTS.md"),
     ShadowEntry::file(HOOKS_FILE),
-    ShadowEntry::file(".gemini/config/mcp_config.json"),
+    ShadowEntry::file(MCP_CONFIG_FILE),
 ];
 
 /// The CLI's settings, written by ctx per session.
@@ -107,6 +108,12 @@ const SETTINGS_FILE: &str = ".gemini/antigravity-cli/settings.json";
 
 /// The CLI's hooks, written by ctx per session.
 const HOOKS_FILE: &str = ".gemini/config/hooks.json";
+
+/// The CLI's MCP servers, written by ctx for a session with a kit.
+const MCP_CONFIG_FILE: &str = ".gemini/config/mcp_config.json";
+
+/// Where the CLI looks for skills: the `SKILL.md` of each directory in it.
+const SKILLS_DIR: &str = ".gemini/config/skills";
 
 /// The tools every session is denied. Both start turns of their own that
 /// outlive the one that asked for them.
@@ -167,7 +174,9 @@ impl AntigravitySettings {
     /// Validates and builds the surface from
     /// `[engines.antigravity.settings]`. A key another engine's surface
     /// owns is refused naming this engine. Deny entries must be bare
-    /// tool names (`[A-Za-z][A-Za-z0-9_]*`), duplicates collapsing.
+    /// tool names (`[A-Za-z][A-Za-z0-9_]*`) or name an MCP tool as
+    /// `mcp__<server>__<tool>`, where both parts can also have `-` and `.`;
+    /// duplicates collapse.
     ///
     /// # Errors
     ///
@@ -184,7 +193,14 @@ impl AntigravitySettings {
         }
         let mut deny: Vec<String> = Vec::new();
         for entry in config.deny.as_deref().unwrap_or_default() {
-            if !is_bare_tool_name(entry) {
+            let mcp = entry.starts_with(MCP_PREFIX);
+            if mcp && mcp_tools(entry).is_empty() {
+                return Err(format!(
+                    "[engines.antigravity.settings] deny entry {entry:?} is not an MCP tool \
+                     name: mcp__<server>__<tool>"
+                ));
+            }
+            if !mcp && !is_bare_tool_name(entry) {
                 return Err(format!(
                     "[engines.antigravity.settings] deny entry {entry:?} is not a bare \
                      tool name"
@@ -202,18 +218,76 @@ impl AntigravitySettings {
         &self.deny
     }
 
-    /// The session-owned `hooks.json`: a hook that denies tools by name,
-    /// those of subagents included. The model still sees them, and a hook
-    /// is no security boundary, since the CLI ignores one that fails.
+    /// The session-owned `hooks.json`: hooks that deny tools by name, those
+    /// of subagents included. The model still sees them, and a hook is no
+    /// security boundary, since the CLI ignores one that fails.
+    ///
+    /// The CLI runs MCP tools through one tool of its own, `call_mcp_tool`,
+    /// and gives a hook the server and the tool as arguments. A tool that is
+    /// set to load eagerly has a name of its own.
     fn hooks_json(&self) -> String {
-        let configured = self.deny.iter().map(String::as_str);
-        let names: Vec<&str> = ALWAYS_DENIED.into_iter().chain(configured).collect();
-        let hooks = json!({"ctx": {"PreToolUse": [{
-            "matcher": format!("^({})$", names.join("|")),
-            "hooks": [{"type": "command", "command": DENY_COMMAND, "timeout": 10}],
-        }]}});
+        let (mcp, bare): (Vec<&str>, Vec<&str>) = self
+            .deny
+            .iter()
+            .map(String::as_str)
+            .partition(|name| name.starts_with(MCP_PREFIX));
+        let mcp: Vec<(&str, &str)> = mcp.into_iter().flat_map(mcp_tools).collect();
+        let eager = mcp
+            .iter()
+            .map(|(server, tool)| format!("mcp_{server}_{tool}").replace('.', r"\."));
+        let names: Vec<String> = ALWAYS_DENIED
+            .into_iter()
+            .chain(bare)
+            .map(str::to_owned)
+            .chain(eager)
+            .collect();
+        let hook = |matcher: &str, command: &str| {
+            json!({
+                "matcher": format!("^({matcher})$"),
+                "hooks": [{"type": "command", "command": command, "timeout": 10}],
+            })
+        };
+        let mut rules = vec![hook(&names.join("|"), DENY_COMMAND)];
+        if !mcp.is_empty() {
+            rules.push(hook("call_mcp_tool", &deny_mcp_command(&mcp)));
+        }
+        let hooks = json!({"ctx": {"PreToolUse": rules}});
         format!("{hooks}\n")
     }
+}
+
+/// What a denied MCP tool's name starts with.
+const MCP_PREFIX: &str = "mcp__";
+
+/// Every server and tool that `mcp__<server>__<tool>` can stand for: both
+/// parts can have underscores. Empty for a name with any other character
+/// than letters, digits, `_`, `-` and `.`. The parts go into a pattern and
+/// into a quoted string of a shell command, and of these only the dot
+/// means something there.
+fn mcp_tools(name: &str) -> Vec<(&str, &str)> {
+    let Some(rest) = name.strip_prefix(MCP_PREFIX) else {
+        return Vec::new();
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    if !rest.chars().all(plain) {
+        return Vec::new();
+    }
+    (1..rest.len())
+        .filter_map(|at| Some((&rest[..at], rest[at..].strip_prefix("__")?)))
+        .filter(|(_, tool)| !tool.is_empty())
+        .collect()
+}
+
+/// The hook command for `call_mcp_tool`. The CLI gives it the call as one
+/// line of JSON with sorted keys. The command reads it in the shell itself
+/// and prints an empty answer for any other tool.
+fn deny_mcp_command(tools: &[(&str, &str)]) -> String {
+    let patterns: Vec<String> = tools
+        .iter()
+        .map(|(server, tool)| format!(r#"*'"ServerName":"{server}"'*'"ToolName":"{tool}"'*"#))
+        .collect();
+    let patterns = patterns.join("|");
+    format!("IFS= read -r call; case $call in {patterns}) {DENY_COMMAND};; *) printf '{{}}';; esac")
 }
 
 /// The antigravity engine adapter.
@@ -361,16 +435,27 @@ impl Engine for AntigravityEngine {
     fn session_files(
         &self,
         _prologue: Option<&str>,
-        _kit: Option<&ResolvedKit>,
+        kit: Option<&ResolvedKit>,
         auth: &ProfileAuth,
     ) -> Vec<SessionFile> {
-        vec![
+        let mut files = vec![
             settings_file(auth.kind),
             SessionFile {
                 name: HOOKS_FILE.to_owned(),
                 content: self.settings.hooks_json(),
             },
-        ]
+        ];
+        if let Some(kit) = kit.filter(|kit| !kit.manifest.mcp.is_empty()) {
+            files.push(SessionFile {
+                name: MCP_CONFIG_FILE.to_owned(),
+                content: mcp_config_json(&kit.manifest.mcp),
+            });
+        }
+        files
+    }
+
+    fn kit_skills_dir(&self, _kit_name: &str) -> Option<String> {
+        Some(SKILLS_DIR.to_owned())
     }
 
     async fn login(&self, l: LoginCtx<'_>) -> Result<LoginFlow, EngineError> {
@@ -501,6 +586,20 @@ fn settings_file(kind: ProfileKind) -> SessionFile {
         name: SETTINGS_FILE.to_owned(),
         content: format!("{settings}\n"),
     }
+}
+
+/// The CLI's `mcp_config.json`: one entry per kit server, with the values of
+/// the kit as they are. The CLI expands no variables in them.
+fn mcp_config_json(servers: &[McpServer]) -> String {
+    let entry = |server: &McpServer| match server.transport {
+        McpTransport::Stdio => {
+            json!({"command": server.command, "args": server.args, "env": server.env})
+        }
+        McpTransport::Http => json!({"serverUrl": server.url, "headers": server.headers}),
+    };
+    let entries = servers.iter().map(|one| (one.name.clone(), entry(one)));
+    let entries: Map<String, Value> = entries.collect();
+    format!("{}\n", json!({"mcpServers": entries}))
 }
 
 /// The fields read from [`TOKEN_FILE`].

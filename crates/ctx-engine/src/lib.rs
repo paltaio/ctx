@@ -963,8 +963,10 @@ pub trait TurnParser: Send {
     }
 
     /// Native-node lifecycle operations harvested from the stream and
-    /// not yet taken; drained after every fed line. Empty for engines
-    /// whose multi-agent surface is off or absent.
+    /// not yet taken; drained after every fed line, and for a transcript
+    /// after all the lines of one read. A node's close has the rest of its
+    /// transcript read, and what that adds here is applied ahead of the
+    /// close. Empty for engines whose multi-agent surface is off or absent.
     fn take_native_ops(&mut self) -> Vec<NativeOp> {
         Vec::new()
     }
@@ -1047,8 +1049,8 @@ pub trait TurnParser: Send {
     /// The file is polled, so a deadline can fire up to 250 ms after a line
     /// that would have moved it was written. It is read a last time, up to
     /// about 1 MiB, once the process of a turn that was not cancelled is
-    /// gone. Those lines still add detail but no longer change when or how
-    /// the turn ends.
+    /// gone, and so are those of the nodes still open. Those lines still add
+    /// detail but no longer change when or how the turn ends.
     fn own_transcript(&self) -> Option<String> {
         None
     }

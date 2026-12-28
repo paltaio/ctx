@@ -109,13 +109,16 @@ fn steer(text: &str) -> TurnCtl {
 }
 
 /// How a turn ended, how long it took, what its parser said, the steers it
-/// sent back, and the nodes it opened.
+/// sent back, the nodes it opened, what was read for them, and every
+/// operation on a node in its order.
 struct Ended {
     end: TurnEnded,
     after: Duration,
     said: Vec<String>,
     refused: Vec<String>,
     opened: Vec<String>,
+    nodes: Vec<String>,
+    ops: Vec<String>,
 }
 
 impl Turn {
@@ -211,21 +214,37 @@ impl Turn {
         let mut said = Vec::new();
         let mut refused = Vec::new();
         let mut opened = Vec::new();
+        let mut nodes = Vec::new();
+        let mut journal = Vec::new();
+        let words = |event| match event {
+            Event::Log(log) => log.message,
+            event => panic!("{event:?}"),
+        };
         let end = tokio::time::timeout(TURN_MAX * 2, async {
             loop {
                 match self.messages.recv().await.unwrap() {
                     TurnMsg::Line { events, .. } => {
-                        said.extend(events.into_iter().map(|event| match event {
-                            Event::Log(log) => log.message,
-                            event => panic!("{event:?}"),
-                        }));
+                        said.extend(events.into_iter().map(words));
                     }
                     TurnMsg::InjectRefused { text, .. } => refused.push(text),
                     TurnMsg::Native { ops, .. } => {
-                        opened.extend(ops.into_iter().filter_map(|op| match op {
-                            NativeOp::Open { key, .. } => Some(key),
-                            _ => None,
-                        }));
+                        for op in ops {
+                            match op {
+                                NativeOp::Open { key, parent, .. } => {
+                                    let parent = parent.as_deref().unwrap_or("root");
+                                    journal.push(format!("open {key} under {parent}"));
+                                    opened.push(key);
+                                }
+                                NativeOp::Events { key, events } => {
+                                    journal.push(format!("read {key}"));
+                                    nodes.extend(events.into_iter().map(words));
+                                }
+                                NativeOp::Close { key, .. } => {
+                                    journal.push(format!("close {key}"));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     TurnMsg::Ended { ended, .. } => break ended,
                     _ => {}
@@ -239,6 +258,8 @@ impl Turn {
             said,
             refused,
             opened,
+            nodes,
+            ops: journal,
         }
     }
 }
@@ -325,12 +346,12 @@ impl Script {
             "over" => self.over = true,
             "unfinished" => self.end = None,
             "own" => self.own = words.next().map(str::to_owned),
-            // A node under the path of its transcript.
+            // A node under the path of its transcript, and its parent.
             "node" => {
                 let path = words.next().unwrap().to_owned();
                 self.nodes.push(NativeOp::Open {
                     key: path.clone(),
-                    parent: None,
+                    parent: words.next().map(str::to_owned),
                     name: None,
                     model: None,
                     phase_index: None,
@@ -340,6 +361,10 @@ impl Script {
                     steerable: true,
                 });
             }
+            "close" => self.nodes.push(NativeOp::Close {
+                key: words.next().unwrap().to_owned(),
+                end: NativeEnd::Completed { message: None },
+            }),
             "frame" => self.frames.push(words.next().unwrap().to_owned()),
             _ => {}
         }
@@ -353,7 +378,7 @@ impl TurnParser for Script {
     }
 
     fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
-        assert_matches!(key, OWN_TRANSCRIPT_KEY | "n.jsonl");
+        assert_matches!(key, OWN_TRANSCRIPT_KEY | "n.jsonl" | "m.jsonl" | "l.jsonl");
         self.feed_line(line)
     }
 
@@ -757,6 +782,64 @@ async fn a_line_of_a_node_can_open_another_node() {
     assert_eq!(turn.ended().await.opened, ["n.jsonl", "m.jsonl"]);
 }
 
+/// The last lines of a node that closes can start and end others. Those are
+/// applied while it is still open, and their own files are read too.
+#[tokio::test(start_paused = true)]
+async fn nodes_found_while_a_node_closes_come_ahead_of_its_close() {
+    const FILES: [(&str, &str); 3] = [
+        ("l.jsonl", "lowest\n"),
+        ("m.jsonl", "node l.jsonl m.jsonl\nclose l.jsonl\n"),
+        ("n.jsonl", "node m.jsonl n.jsonl\nclose m.jsonl\nlast\n"),
+    ];
+    let nested = [
+        "open n.jsonl under root",
+        "read n.jsonl",
+        "open m.jsonl under n.jsonl",
+        "read m.jsonl",
+        "open l.jsonl under m.jsonl",
+        "read l.jsonl",
+        "close l.jsonl",
+        "close m.jsonl",
+        "close n.jsonl",
+    ];
+    for name in ["poll", "over", "eof"] {
+        let mut turn = Turn::start(Script::new(Reached::Handles));
+        turn.line("own t.jsonl");
+        // Behind one poll and ahead of the next.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for (file, text) in FILES {
+            std::fs::write(turn.dir.path().join(file), text).unwrap();
+        }
+        let own = "node n.jsonl\nclose n.jsonl\n";
+        std::fs::write(turn.dir.path().join("t.jsonl"), own).unwrap();
+        match name {
+            "over" => turn.line("over"),
+            "eof" => turn.lines = mpsc::unbounded_channel().0,
+            _ => {}
+        }
+        let ended = turn.ended().await;
+        assert_eq!(ended.ops, nested, "{name}");
+        assert!(ended.nodes.contains(&"lowest at 1".to_owned()), "{name}");
+    }
+}
+
+/// A file that has its own node opened and closed again cannot hold up the
+/// turn.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_opens_itself_again_does_not_hold_up_the_turn() {
+    let again = "node l.jsonl\nclose l.jsonl\n";
+    let mut turn = Turn::prepare(Script::new(Reached::Handles), |dir| {
+        std::fs::write(dir.join("l.jsonl"), again).unwrap();
+        std::fs::write(dir.join("t.jsonl"), again).unwrap();
+    });
+    turn.line("own t.jsonl");
+    tokio::time::sleep(SEC).await;
+    turn.line("over");
+    let ended = turn.ended().await;
+    assert_matches!(ended.end, TurnEnded::Finished { .. });
+    assert!(ended.opened.len() <= 4 * 1024, "{}", ended.opened.len());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_full_stdin_queue_holds_up_neither_a_cancel_nor_the_ceiling() {
     for cancel in [true, false] {
@@ -825,6 +908,31 @@ async fn a_resumed_turn_reads_only_its_own_transcript_lines() {
     let own = turn.dir.path().join("t.jsonl");
     std::fs::write(own, "old\nolder\nnew\n").unwrap();
     assert_eq!(turn.ended().await.said, ["new at 1"]);
+}
+
+/// A node that is still open when its turn ends has its last lines too.
+#[tokio::test(start_paused = true)]
+async fn the_transcript_of_an_open_node_is_read_once_more_at_the_end() {
+    for name in ["over", "eof", "cancel"] {
+        let mut turn = Turn::start(Script::new(Reached::Handles));
+        turn.line("node n.jsonl");
+        // Behind one poll and ahead of the next.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        std::fs::write(turn.dir.path().join("n.jsonl"), "last\n").unwrap();
+        match name {
+            "over" => turn.line("over"),
+            "eof" => turn.lines = mpsc::unbounded_channel().0,
+            _ => turn.token.cancel(),
+        }
+        let ended = turn.ended().await;
+        assert!(ended.after < Duration::from_millis(1250), "{name}");
+        let read: &[&str] = if name == "cancel" {
+            &[]
+        } else {
+            &["last at 1"]
+        };
+        assert_eq!(ended.nodes, read, "{name}");
+    }
 }
 
 /// What the last read finds is passed on, and changes nothing about an end

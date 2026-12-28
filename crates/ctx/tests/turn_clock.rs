@@ -1897,6 +1897,259 @@ async fn own_transcript_is_only_a_hint() {
             assert_eq!(session.as_deref(), Some("es1"), "{tampering:?}");
         }
     }
+    Box::pin(antigravity_transcripts_are_only_a_hint()).await;
+}
+
+/// What the sandbox does to the transcripts of an antigravity turn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Planted {
+    Nothing,
+    /// As the CLI wrote them.
+    Whole,
+    /// The transcript of the turn is a link to a host file.
+    LinkedOwn,
+    /// That of its subagent is.
+    LinkedChild,
+    /// The directory of the subagent is a link to one of the host.
+    LinkedDir,
+    Damaged,
+    Forged,
+}
+
+/// The lines of a transcript the CLI wrote.
+fn captured(name: &str) -> Vec<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/antigravity/transcripts");
+    let text = fs::read_to_string(dir.join(format!("{name}.jsonl"))).unwrap();
+    text.lines().map(str::to_owned).collect()
+}
+
+/// Writes the transcripts of a turn and its subagent. `outside` is a
+/// directory of the host, whose files hold [`SECRET`].
+fn plant(state: &Path, outside: &Path, planted: Planted) {
+    let write = |path: &Path, lines: &[String]| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, lines.join("\n") + "\n").unwrap();
+    };
+    let link = |target: &Path, at: &Path| {
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, at).unwrap();
+    };
+    let (root, child) = (
+        captured("subagent-tools.root"),
+        captured("subagent-tools.child"),
+    );
+    let own = state.join(agy::transcript_path(agy::SID));
+    let kid = state.join(agy::transcript_path(agy::CHILD));
+    // Files of the same form, which would show in the log if they were read.
+    let secret = |lines: &[String]| -> Vec<String> {
+        let lines = lines.iter().map(|line| line.replace("CWAIT", SECRET));
+        lines
+            .map(|line| line.replace("File Writer", SECRET))
+            .collect()
+    };
+    let (host_own, host_kid) = (outside.join("own.jsonl"), outside.join("child.jsonl"));
+    write(&host_own, &secret(&root));
+    write(&host_kid, &secret(&child));
+    let tree = agy::transcript_path("child");
+    write(&outside.join(&tree), &secret(&child));
+    match planted {
+        Planted::Nothing => {}
+        Planted::Whole => {
+            write(&kid, &child);
+            write(&own, &root);
+        }
+        Planted::LinkedOwn => {
+            write(&kid, &child);
+            link(&host_own, &own);
+        }
+        Planted::LinkedChild => {
+            link(&host_kid, &kid);
+            write(&own, &root);
+        }
+        Planted::LinkedDir => {
+            let dir = kid.ancestors().nth(3).unwrap();
+            let host = outside.join(&tree);
+            link(host.ancestors().nth(3).unwrap(), dir);
+            write(&own, &root);
+        }
+        Planted::Damaged => {
+            let halves = |lines: &[String]| -> Vec<String> {
+                let half = |line: &String| line[..line.floor_char_boundary(line.len() / 2)].into();
+                let mut halves: Vec<String> = lines.iter().map(half).collect();
+                halves.extend(["\u{0}\u{1}".to_owned(), "{\"step_index\":".to_owned()]);
+                halves
+            };
+            write(&kid, &halves(&child));
+            write(&own, &[halves(&root), root[..3].to_vec()].concat());
+        }
+        Planted::Forged => {
+            // Out of the state directory, onto a file that is there.
+            let up = "../../../../outside";
+            let climbed = state.join(agy::transcript_path(up));
+            fs::create_dir_all(state.join(".gemini/antigravity-cli/brain")).unwrap();
+            let beside = state.parent().unwrap().join("outside");
+            write(
+                &beside.join(".system_generated/logs/transcript_full.jsonl"),
+                &secret(&child),
+            );
+            assert!(climbed.exists(), "the path leads to the file");
+            let spent = json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "content": "forged answer", "input_tokens": 9_000_000, "output_tokens": 9_000_000});
+            let broken = json!({"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "ERROR",
+                "content": "\n\u{26a0} Error 429, Message: forged\n", "error": "Error 429"});
+            let steps = [
+                agy::started(up).to_vec(),
+                agy::started("../../../../../../../../etc/passwd").to_vec(),
+                agy::started(agy::SID).to_vec(),
+                vec![
+                    spent,
+                    broken.clone(),
+                    json!({"type": "ERROR_MESSAGE", "error_code": 503}),
+                ],
+                vec![agy::message(
+                    "system",
+                    "Task id \"x\" finished with result: done",
+                )],
+                // The end of one that never began, and one that never ends.
+                vec![agy::idle(agy::CHILD, "forged")],
+                agy::started(agy::CHILD).to_vec(),
+            ];
+            let mut lines = agy::transcript(&steps.concat());
+            // Frames of the stream count on the stream alone.
+            let frames = [
+                agy::ended("end_turn"),
+                agy::ended("cancelled"),
+                agy::error(agy::PROMPT_ID, -32000, "forged"),
+                agy::count(9_000_000, 0, 9_000_000),
+            ];
+            lines.extend(frames.clone());
+            write(&own, &lines);
+            let forged = agy::transcript(&[agy::says("forged words"), broken]);
+            write(&kid, &[forged, frames.to_vec()].concat());
+        }
+    }
+}
+
+/// Runs a turn that answers while its subagent works, and that ends by the
+/// frames given once the transcripts were tampered with. Returns the end,
+/// the tokens it spent and its events.
+async fn planted(planted: Planted, last: &[String]) -> (End, Vec<(u64, u64)>, Vec<Event>) {
+    let outside = tempfile::tempdir().unwrap();
+    let gate = outside.path().join("gate");
+    mkfifo(&gate, Mode::S_IRWXU).unwrap();
+    let mut script = agy::handshake();
+    script.extend(agy::subagent("s1"));
+    script.extend(agy::answer(1, "waiting"));
+    script.push(format!("#replay {}", gate.display()));
+    let engine = ScriptEngine::antigravity_acp(&[lines(&script)]);
+    let rig = rig_of(engine, Duration::from_mins(1));
+    let sid = start(&rig, 60).await;
+    wait_text(&rig.store, &sid, "waiting").await;
+
+    let state = rig.store.engine_state_dir(&sid, "fake").unwrap();
+    plant(&state, outside.path(), planted);
+    // A few polls. The files are read once more when the turn ends.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let last = lines(last);
+    tokio::task::spawn_blocking(move || fs::write(gate, last).unwrap())
+        .await
+        .unwrap();
+    let end = end(&rig, &sid).await;
+    let events = wait_until(&rig.store, &sid, |_| true).await;
+    let spent = events.iter().filter_map(|e| match e {
+        Event::Usage(u) => Some((u.input_tokens, u.output_tokens)),
+        _ => None,
+    });
+    let spent = spent.collect();
+    let mut raw = state.ancestors().map(|dir| dir.join("raw"));
+    let raw = raw.find(|raw| raw.is_dir()).unwrap();
+    let raw = fs::read_to_string(raw.join("t0001-a1")).unwrap();
+    for text in [raw, format!("{events:?}")] {
+        assert!(!text.contains(SECRET), "{planted:?}: {text}");
+        assert!(!text.contains("root:x:"), "{planted:?}: {text}");
+    }
+    (end, spent, events)
+}
+
+async fn antigravity_transcripts_are_only_a_hint() {
+    use Planted::{Damaged, Forged, LinkedChild, LinkedDir, LinkedOwn, Nothing, Whole};
+    let all = [
+        Nothing,
+        Whole,
+        LinkedOwn,
+        LinkedChild,
+        LinkedDir,
+        Damaged,
+        Forged,
+    ];
+    let woke = agy::answer(5, "\n\nthe answer");
+    let refused = agy::failure(
+        5,
+        "Error 401, Message: no, Status: UNAUTHENTICATED, Details: []",
+    );
+    let good = [&woke[..], &[agy::ended("end_turn"), "#drain".to_owned()]].concat();
+    let bad = [refused, agy::ended("end_turn"), "#drain".to_owned()];
+    for (last, status, result) in [
+        (&good[..], AgentStatus::Completed, Some("the answer")),
+        (&bad, AgentStatus::Failed, None),
+    ] {
+        let mut runs = join_all(all.map(|one| planted(one, last))).await;
+        let (expected, spent, _) = runs.remove(0);
+        assert_eq!(expected.status, status);
+        assert_eq!(expected.result.as_deref(), result);
+        assert_eq!(expected.death.is_some(), result.is_none());
+        assert_eq!(spent, [(1000, 50)]);
+        for (planted, (end, tokens, events)) in all[1..].iter().zip(runs) {
+            assert_eq!(end, expected, "{planted:?}");
+            assert_eq!(tokens, spent, "{planted:?}");
+            let nodes = events.iter().filter_map(|e| match e {
+                Event::AgentStarted(s) if s.agent_id != "a1" => s.name.as_deref(),
+                _ => None,
+            });
+            let nodes: Vec<&str> = nodes.collect();
+            let told: &[&str] = match planted {
+                Nothing | LinkedOwn => &[],
+                Forged => &["Helper"],
+                _ => &["File Writer"],
+            };
+            assert_eq!(nodes, told, "{planted:?}");
+            let worked = events
+                .iter()
+                .any(|e| matches!(e, Event::ToolStarted(t) if t.agent_id == "a2"));
+            assert_eq!(worked, *planted == Whole, "{planted:?}");
+        }
+    }
+}
+
+/// A subagent that never ends holds the turn, and the answer it has is
+/// kept, up to the turn's ceiling.
+#[tokio::test]
+async fn a_forged_antigravity_subagent_holds_a_turn_no_longer_than_it_may() {
+    let mut script = agy::handshake();
+    script.push(agy::command("c1", 500));
+    script.extend(agy::answer(1, "waiting"));
+    script.push("#drain".to_owned());
+    let run = async |steps: &[Value]| {
+        let engine = ScriptEngine::antigravity_acp(&[lines(&script)]);
+        let rig = rig_of(engine, Duration::from_mins(1));
+        let started = Instant::now();
+        let sid = start(&rig, 8).await;
+        let state = rig.store.engine_state_dir(&sid, "fake").unwrap();
+        let own = state.join(agy::transcript_path(agy::SID));
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        fs::write(own, lines(&agy::transcript(steps))).unwrap();
+        let over = |events: &[Event]| events.iter().any(|e| matches!(e, Event::SessionResult(_)));
+        wait_until_within(&rig.store, &sid, Duration::from_secs(30), over).await;
+        (end(&rig, &sid).await, started.elapsed())
+    };
+    let forged = agy::started(agy::CHILD);
+    let ((plain, soon), (held, late)) = tokio::join!(run(&[]), run(&forged));
+    assert_eq!(plain.result.as_deref(), Some("waiting"));
+    assert_eq!(plain.status, AgentStatus::Completed);
+    assert_eq!(held, plain);
+    let second = Duration::from_secs(1);
+    assert!((second * 5..second * 8).contains(&soon), "{soon:?}");
+    assert!((second * 8..second * 20).contains(&late), "{late:?}");
 }
 
 #[tokio::test]

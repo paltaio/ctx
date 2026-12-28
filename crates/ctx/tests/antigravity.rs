@@ -35,9 +35,10 @@ mod common_antigravity;
 mod common_turn;
 
 use common_antigravity::{
-    PROMPT_ID, SID, STEER_ID, answer, asked, asks, command, command_ended, configured, count,
-    ended, ended_as, ended_unmetered, error, exchange, failure, form, initialized, never_saved,
-    opened, refused, resumed, subagent, text, thought, tool, update,
+    CHILD, PROMPT_ID, SID, STEER_ID, answer, asked, asks, call_failed, calls, command,
+    command_ended, configured, count, ended, ended_as, ended_unmetered, error, exchange, failure,
+    form, idle, initialized, kill, killed, message, never_saved, opened, refused, resumed,
+    returned, says, started, subagent, text, thought, tool, transcript, transcript_path, update,
 };
 
 const DATA: &str = ".gemini/antigravity-cli";
@@ -310,24 +311,13 @@ fn step(kind: &str, content: &str) -> String {
     json!({"source": "SYSTEM", "type": kind, "status": "DONE", "content": content}).to_string()
 }
 
-/// The transcript line of a message the CLI wakes the model with.
-fn notice(message: &str) -> String {
-    step(
-        "SYSTEM_MESSAGE",
-        &format!(
-            "<SYSTEM_MESSAGE>\n[Message] sender=system priority=MESSAGE_PRIORITY_HIGH \
-             content={message}\n</SYSTEM_MESSAGE>"
-        ),
-    )
+/// Feeds steps to the parser as the transcript of its turn. They tell
+/// nothing for the stream.
+fn tell(parser: &mut AntigravityAcpParser, steps: &[Value]) {
+    for line in transcript(steps) {
+        assert_eq!(parser.feed_transcript_line(OWN_TRANSCRIPT_KEY, &line), []);
+    }
 }
-
-fn child_created(id: &str) -> String {
-    let created =
-        format!("Created the following subagent:\n{{\n  \"conversationId\":  \"{id}\"\n}}");
-    step("GENERIC", &created)
-}
-
-const CHILD: &str = "01a2ab20-0000-7000-8000-00000000000c";
 
 #[test]
 fn antigravity_prologue_is_whole() {
@@ -1224,62 +1214,54 @@ async fn a_subagent_holds_the_turn_until_the_transcript_ends_it() {
         feed(&mut parser, answer(1, "waiting"));
         parser
     };
-    let tell = |parser: &mut AntigravityAcpParser, line: &str| {
-        assert_eq!(parser.feed_transcript_line(OWN_TRANSCRIPT_KEY, line), []);
-    };
     // Without a transcript every subagent counts as running.
     let mut parser = start();
     assert_eq!(parser.deadline(), None);
     assert!(parser.background_wait() && parser.answer_waiting());
-    tell(&mut parser, &child_created(CHILD));
+    tell(&mut parser, &started(CHILD));
     assert_eq!(parser.deadline(), None);
 
     // The end of a subagent wakes the model, whose call can take any time.
-    let idle = format!("Subagent {CHILD} has gone idle. This was its last response: C");
     let died = format!(
-        "The subagent Helper (self) with id \"{CHILD}\" encountered an error and has stopped"
+        "The subagent Helper (self) with id \"{CHILD}\" encountered an error and has either \
+         stopped or failed to start execution: no answer"
     );
-    for end in [idle, died] {
+    for end in [idle(CHILD, "C"), message("system", &died)] {
         let mut parser = start();
-        tell(&mut parser, &child_created(CHILD));
-        tell(&mut parser, &notice(&end));
+        let mut steps = started(CHILD).to_vec();
+        steps.push(end.clone());
+        tell(&mut parser, &steps);
         advance(Duration::from_mins(3)).await;
         assert_eq!(parser.deadline(), None, "{end}");
         feed(&mut parser, answer(5, "\n\nwoke"));
-        tell(&mut parser, &step("PLANNER_RESPONSE", "woke"));
+        tell(&mut parser, &[says("woke")]);
         assert_eq!(parser.deadline(), Some(Instant::now() + requested), "{end}");
     }
 
-    // A message starts it again, and a kill ends it.
-    let mut parser = start();
-    tell(&mut parser, &child_created(CHILD));
-    let call = |name: &str, args: Value| {
-        json!({"type": "PLANNER_RESPONSE", "tool_calls": [{"name": name, "args": args}]})
-            .to_string()
-    };
-    for (line, runs) in [
-        (
-            call(
-                "manage_subagents",
-                json!({"Action": "kill", "ConversationIds": [CHILD]}),
-            ),
-            false,
-        ),
-        (
-            call(
-                "send_message",
-                json!({"Recipient": CHILD, "Message": "go on"}),
-            ),
-            true,
-        ),
-        (
-            call("manage_subagents", json!({"Action": "kill_all"})),
-            false,
-        ),
+    // A kill ends it, a message starts it again, and a kill that was
+    // refused leaves it running.
+    let kill_all = calls(&[("manage_subagents", json!({"Action": "kill_all"}))]);
+    let refused = call_failed("nothing was killed");
+    let mut steps = started(CHILD).to_vec();
+    for (more, runs) in [
+        (kill(&[CHILD], refused.clone()), true),
+        ([kill_all.clone(), refused], true),
+        (kill(&[CHILD], killed()), false),
+        (messaged(CHILD), true),
+        ([kill_all, killed()], false),
     ] {
-        tell(&mut parser, &line);
-        assert_eq!(parser.deadline().is_none(), runs, "{line}");
+        steps.extend(more);
+        let mut parser = start();
+        tell(&mut parser, &steps);
+        assert_eq!(parser.deadline().is_none(), runs, "{:?}", steps.last());
     }
+}
+
+/// The transcript of a message to a subagent.
+fn messaged(id: &str) -> [Value; 2] {
+    let args = json!({"Recipient": id, "Message": "go on"});
+    let sent = returned(&format!("Message sent to \"{id}\"."));
+    [calls(&[("send_message", args)]), sent]
 }
 
 /// With the count of the woken call in front of its text, an open command
@@ -1293,13 +1275,9 @@ async fn a_woken_answer_with_its_count_first_gives_a_command_its_time() {
         subagent("s1").into_iter().chain([command("c1", 500)]),
     );
     feed(&mut parser, answer(1, "waiting"));
-    for line in [
-        child_created(CHILD),
-        notice(&format!("Subagent {CHILD} has gone idle.")),
-        step("PLANNER_RESPONSE", "woke"),
-    ] {
-        parser.feed_transcript_line(OWN_TRANSCRIPT_KEY, &line);
-    }
+    let mut steps = started(CHILD).to_vec();
+    steps.extend([idle(CHILD, "C"), says("woke")]);
+    tell(&mut parser, &steps);
     advance(Duration::from_secs(3)).await;
     feed(&mut parser, [count(900, 400, 70), text(5, "\n\nwoke")]);
     assert_eq!(parser.deadline(), Some(Instant::now() + requested));
@@ -1316,83 +1294,71 @@ async fn a_woken_answer_with_its_count_first_gives_a_command_its_time() {
 #[tokio::test(start_paused = true)]
 async fn a_refused_message_starts_no_subagent() {
     const OTHER: &str = "01a2ab20-0000-7000-8000-00000000000d";
-    let call = |calls: &[Value]| {
-        json!({"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": calls}).to_string()
-    };
-    let message =
-        |to: &str| json!({"name": "send_message", "args": {"Recipient": to, "Message": "go on"}});
-    let kill = json!({"name": "manage_subagents",
-        "args": {"Action": "kill", "ConversationIds": [CHILD]}});
-    let shell = json!({"name": "run_command", "args": {"CommandLine": "echo hi"}});
-    let refused = |why: &str| {
-        json!({"type": "GENERIC", "status": "ERROR", "error": why,
-            "content": format!("Encountered error in step execution: {why}")})
-        .to_string()
-    };
-    let killed = format!("subagent \"{CHILD}\" is killed");
-    let unknown = format!("recipient \"{OTHER}\" not found");
-    let sent = step("GENERIC", &format!("Message sent to \"{CHILD}\"."));
-    let ran = step("GENERIC", "Command exited with code 0.");
-    let idle = notice(&format!("Subagent {CHILD} has gone idle."));
-    let end = call(std::slice::from_ref(&kill));
-    for (name, lines, runs) in [
+    let to = |id: &str| ("send_message", json!({"Recipient": id, "Message": "go on"}));
+    let shell = || ("run_command", json!({"CommandLine": "echo hi"}));
+    let refused = || call_failed(&format!("subagent \"{CHILD}\" is killed"));
+    let unknown = || call_failed(&format!("recipient \"{OTHER}\" not found"));
+    let sent = || returned(&format!("Message sent to \"{CHILD}\"."));
+    let ran = || returned("Command exited with code 0.");
+    let [stop, stopped] = kill(&[CHILD], killed());
+    let end = || vec![stop.clone(), stopped.clone()];
+    for (name, steps, runs) in [
         (
             "killed",
-            vec![end.clone(), call(&[message(CHILD)]), refused(&killed)],
+            [end(), vec![calls(&[to(CHILD)]), refused()]].concat(),
             false,
         ),
         (
             "killed, among other calls",
-            vec![
-                end.clone(),
-                call(&[shell.clone(), message(CHILD), shell]),
-                ran.clone(),
-                refused(&killed),
-                ran,
-            ],
+            [
+                end(),
+                vec![
+                    calls(&[shell(), to(CHILD), shell()]),
+                    ran(),
+                    refused(),
+                    ran(),
+                ],
+            ]
+            .concat(),
             false,
         ),
         (
             "killed, twice",
-            vec![
-                end.clone(),
-                call(&[message(CHILD), message(CHILD)]),
-                refused(&killed),
-                refused(&killed),
-            ],
+            [
+                end(),
+                vec![calls(&[to(CHILD), to(CHILD)]), refused(), refused()],
+            ]
+            .concat(),
             false,
         ),
         (
             "unknown",
-            vec![end.clone(), call(&[message(OTHER)]), refused(&unknown)],
+            [end(), vec![calls(&[to(OTHER)]), unknown()]].concat(),
             false,
         ),
         (
             "unknown, while the subagent runs",
-            vec![call(&[message(OTHER)]), refused(&unknown)],
+            vec![calls(&[to(OTHER)]), unknown()],
             true,
         ),
         (
             "refused, while the subagent runs",
-            vec![
-                call(&[message(CHILD)]),
-                refused(&format!("\"{CHILD}\" is busy")),
-            ],
+            vec![calls(&[to(CHILD)]), refused()],
             true,
         ),
         (
             "sent to an idle one",
-            vec![idle.clone(), call(&[message(CHILD)]), sent.clone()],
+            vec![idle(CHILD, "C"), calls(&[to(CHILD)]), sent()],
             true,
         ),
         (
             "sent, and a later error names it",
             vec![
-                idle,
-                call(&[message(CHILD)]),
-                sent,
-                call(&[]),
-                refused(&killed),
+                idle(CHILD, "C"),
+                calls(&[to(CHILD)]),
+                sent(),
+                calls(&[shell()]),
+                refused(),
             ],
             true,
         ),
@@ -1402,10 +1368,8 @@ async fn a_refused_message_starts_no_subagent() {
             &mut parser,
             subagent("s1").into_iter().chain([command("c1", 500)]),
         );
-        let lines = [vec![child_created(CHILD)], lines].concat();
-        for line in lines.iter().chain([&step("PLANNER_RESPONSE", "up")]) {
-            assert_eq!(parser.feed_transcript_line(OWN_TRANSCRIPT_KEY, line), []);
-        }
+        let steps = [started(CHILD).to_vec(), steps, vec![says("up")]].concat();
+        tell(&mut parser, &steps);
         feed(&mut parser, answer(9, "up"));
         let due = Instant::now() + Duration::from_secs(5);
         assert_eq!(parser.deadline(), (!runs).then_some(due), "{name}");
@@ -1416,14 +1380,17 @@ async fn a_refused_message_starts_no_subagent() {
 /// changes how it ended.
 #[tokio::test(start_paused = true)]
 async fn a_forged_transcript_changes_only_the_wait() {
-    let forged = [
+    let mut forged = vec![
         "not json".to_owned(),
         "{}".to_owned(),
         json!({"type": "SYSTEM_MESSAGE", "content": 5}).to_string(),
-        child_created("../../etc"),
-        notice("Subagent x has gone idle"),
         step("PLANNER_RESPONSE", "\n\u{26a0} Error 429\n"),
     ];
+    let steps = [
+        started("../../etc").to_vec(),
+        vec![idle("x", "C"), says("\n\u{26a0} Error 429\n")],
+    ];
+    forged.extend(transcript(&steps.concat()));
     let run = |lines: &[String]| {
         let mut parser = prompted();
         for line in lines.iter().cycle().take(5000) {
@@ -1444,22 +1411,22 @@ async fn a_forged_transcript_changes_only_the_wait() {
     let mut parser = prompted();
     feed(&mut parser, subagent("s1"));
     feed(&mut parser, answer(1, "waiting"));
-    parser.feed_transcript_line("another", &child_created(CHILD));
+    for line in transcript(&started(CHILD)) {
+        parser.feed_transcript_line("another", &line);
+    }
+    assert_eq!(parser.take_native_ops(), []);
     for index in 0..5000 {
         let id = format!("01a2ab20-0000-7000-8000-{index:012}");
-        parser.feed_transcript_line(OWN_TRANSCRIPT_KEY, &child_created(&id));
-        parser.feed_transcript_line(
-            OWN_TRANSCRIPT_KEY,
-            &notice(&format!("Subagent {id} has gone idle")),
-        );
+        let steps = [&started(&id)[..], &[idle(&id, "C")]].concat();
+        tell(&mut parser, &steps);
     }
+    assert!(parser.take_native_ops().len() <= 2 * 1024);
     assert!(!parser.turn_over());
 }
 
 #[test]
 fn the_transcript_path_needs_a_session_id_of_the_known_form() {
-    let path =
-        format!(".gemini/antigravity-cli/brain/{SID}/.system_generated/logs/transcript_full.jsonl");
+    let path = transcript_path(SID);
     // A stored conversation is known before the process starts.
     let parser = AntigravityAcpParser::new(&spec(Some(SID)));
     assert_eq!(parser.own_transcript(), Some(path.clone()));

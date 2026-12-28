@@ -17,11 +17,12 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use ctx_engine::{
-    NativeQuestion, OWN_TRANSCRIPT_KEY, OverloadSignal, RateLimitSignal, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT,
+    NativeOp, NativeQuestion, OWN_TRANSCRIPT_KEY, OverloadSignal, RateLimitSignal, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT,
 };
 use ctx_wire::wire::{Event, Log, QuestionOption, QuestionSpec};
 
+use super::subagents::{Subagents, transcript_path};
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::claude::is_uuid;
 use crate::codex_text;
@@ -89,9 +90,6 @@ const FOREGROUND_MAX_MS: u64 = 10_000;
 
 /// The most of a log line that is kept.
 const REPORT_MAX_BYTES: usize = 64 * 1024;
-
-/// The most subagents followed by id. Those past it count as running.
-const CHILDREN_MAX: usize = 1024;
 
 /// The most slashes escaped in one input. The input cap leaves room for
 /// this many characters.
@@ -334,16 +332,16 @@ enum Cause {
 
 /// A failure as it may be shown, without the provider's answer.
 #[derive(Debug)]
-struct Failure {
+pub(super) struct Failure {
     cause: Cause,
-    shown: String,
+    pub(super) shown: String,
 }
 
 impl Failure {
     /// Reads an error the CLI wrote: `Error <code>, Message: <sentence>,
     /// Status: <name>, Details: [...]`, or a sentence of its own. The
     /// provider's sentence can quote another code, so the first one counts.
-    fn read(raw: &str) -> Self {
+    pub(super) fn read(raw: &str) -> Self {
         let mut text = raw.strip_prefix(ERROR_START).unwrap_or(raw).trim();
         for layer in ERROR_LAYERS {
             text = text.strip_prefix(layer).unwrap_or(text);
@@ -493,11 +491,7 @@ pub struct AntigravityAcpParser {
     open_tools: BTreeMap<String, OpenTool>,
     /// The subagents the stream saw start. It never says that one ended.
     launched: usize,
-    /// The subagents named in the turn's transcript, and whether each runs.
-    children: BTreeMap<String, bool>,
-    /// The subagents that count as running only for a message the model just
-    /// sent them, and whether each was known before it.
-    messaged: BTreeMap<String, bool>,
+    subagents: Subagents,
     /// Whether the transcript ends with a message that wakes the model, or
     /// with a failed model call that the CLI tries again.
     waking: bool,
@@ -523,6 +517,7 @@ impl AntigravityAcpParser {
             effort: t.effort.clone(),
             append: (!append.is_empty()).then(|| append.join("\n\n")),
             stored: t.engine_session.clone(),
+            subagents: Subagents::new(kit_servers(t)),
             ..Self::default()
         }
     }
@@ -557,6 +552,13 @@ impl AntigravityAcpParser {
 
     fn session(&self) -> &str {
         self.outcome.engine_session.as_deref().unwrap_or_default()
+    }
+
+    /// The conversation of the turn, which a resumed one knows before the
+    /// CLI does.
+    fn conversation(&self) -> &str {
+        let session = self.outcome.engine_session.as_ref();
+        session.or(self.stored.as_ref()).map_or("", String::as_str)
     }
 
     fn request(&mut self, id: u64, method: &str, params: Value) {
@@ -1221,7 +1223,9 @@ impl AntigravityAcpParser {
         let mut events = self.release_error();
         events.extend(self.flush());
         self.on_tool(true);
-        let Some(Event::ToolStarted(mut started)) = acp::tool_call_event(update, tool_name) else {
+        let Some(Event::ToolStarted(mut started)) =
+            acp::tool_call_event(update, |update| tool_name(update, self.subagents.servers()))
+        else {
             events.push(outside(line));
             return events;
         };
@@ -1291,10 +1295,9 @@ impl AntigravityAcpParser {
         }
     }
 
-    /// Whether a subagent may still wake the model. One the transcript does
-    /// not name counts as running.
+    /// Whether a subagent may still wake the model.
     fn subagent_running(&self) -> bool {
-        self.launched > self.children.len() || self.children.values().any(|running| *running)
+        self.subagents.running(self.launched)
     }
 
     /// When an answered turn stops waiting; `None` while something that
@@ -1318,115 +1321,32 @@ impl AntigravityAcpParser {
         self.waiting_since.map(|since| since + grace)
     }
 
-    /// Follows the subagents and the model's calls through the transcript.
+    /// Follows the model's calls and the subagents through the transcript.
     fn on_step(&mut self, step: &Value) {
-        let content = step.get("content").and_then(Value::as_str);
-        let content = content.unwrap_or_default();
         match step.get("type").and_then(Value::as_str) {
-            Some("GENERIC") => {
-                if let Some((_, created)) = content.split_once("Created the following subagent:")
-                    && let Some(id) = quoted_after(created, "\"conversationId\":")
-                {
-                    self.set_child(id, true);
-                }
-                if step.get("status").and_then(Value::as_str) == Some("ERROR") {
-                    self.on_refused_message(content);
-                }
-            }
             Some("SYSTEM_MESSAGE") => {
-                let Some((head, message)) = content.split_once(" content=") else {
-                    return;
-                };
-                self.waking |= head.contains("priority=MESSAGE_PRIORITY_HIGH");
-                let ended = message
-                    .strip_prefix("Subagent ")
-                    .and_then(|rest| rest.split_once(" has gone idle"))
-                    .map(|(id, _)| id)
-                    .or_else(|| {
-                        let (named, _) = message.split_once(" encountered an error")?;
-                        quoted_after(named, " with id ")
-                    });
-                if let Some(id) = ended {
-                    self.set_child(id, false);
-                }
+                let content = step.get("content").and_then(Value::as_str);
+                let head = content.and_then(|text| text.split_once(" content="));
+                self.waking |=
+                    head.is_some_and(|(head, _)| head.contains("priority=MESSAGE_PRIORITY_HIGH"));
             }
             Some("ERROR_MESSAGE") => self.waking = true,
-            Some("PLANNER_RESPONSE") => {
-                match step.get("status").and_then(Value::as_str) {
-                    Some("ERROR") => self.waking = true,
-                    Some("DONE") => {
-                        // This line can be read before the answer it tells
-                        // of, so the wait starts anew.
-                        if self.waking {
-                            self.waiting_since = Some(Instant::now());
-                        }
-                        self.waking = false;
+            Some("PLANNER_RESPONSE") => match step.get("status").and_then(Value::as_str) {
+                Some("ERROR") => self.waking = true,
+                Some("DONE") => {
+                    // This line can be read before the answer it tells of,
+                    // so the wait starts anew.
+                    if self.waking {
+                        self.waiting_since = Some(Instant::now());
                     }
-                    _ => {}
-                }
-                // The results of the calls before this answer are all in.
-                self.messaged.clear();
-                let calls = step.get("tool_calls").and_then(Value::as_array);
-                for call in calls.into_iter().flatten() {
-                    self.on_child_call(call);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// A message starts an idle subagent again, and a kill ends one.
-    fn on_child_call(&mut self, call: &Value) {
-        let args = call.get("args");
-        let arg = |key: &str| args.and_then(|args| args.get(key));
-        match call.get("name").and_then(Value::as_str) {
-            Some("send_message") => {
-                if let Some(id) = arg("Recipient").and_then(Value::as_str) {
-                    let before = self.children.get(id).copied();
-                    self.set_child(id, true);
-                    if before != Some(true) && self.children.contains_key(id) {
-                        self.messaged.insert(id.to_owned(), before.is_some());
-                    }
-                }
-            }
-            Some("manage_subagents") => match arg("Action").and_then(Value::as_str) {
-                Some("kill_all") => self.children.values_mut().for_each(|run| *run = false),
-                Some("kill") => {
-                    let ids = arg("ConversationIds").and_then(Value::as_array);
-                    for id in ids.into_iter().flatten().filter_map(Value::as_str) {
-                        self.set_child(id, false);
-                    }
+                    self.waking = false;
                 }
                 _ => {}
             },
             _ => {}
         }
-    }
-
-    /// Undoes what a message to a subagent changed when the CLI refused to
-    /// send it: the subagent was killed, or there is none with that id.
-    fn on_refused_message(&mut self, error: &str) {
-        let named = |id: &str| error.contains(&format!("\"{id}\""));
-        let children = &mut self.children;
-        self.messaged.retain(|id, known| {
-            if !named(id) {
-                return true;
-            }
-            if *known {
-                children.insert(id.clone(), false);
-            } else {
-                children.remove(id);
-            }
-            false
-        });
-    }
-
-    fn set_child(&mut self, id: &str, running: bool) {
-        if let Some(child) = self.children.get_mut(id) {
-            *child = running;
-        } else if is_uuid(id) && self.children.len() < CHILDREN_MAX {
-            self.children.insert(id.to_owned(), running);
-        }
+        let session = self.conversation().to_owned();
+        self.subagents.read_own(&session, step);
     }
 }
 
@@ -1544,25 +1464,23 @@ impl TurnParser for AntigravityAcpParser {
     }
 
     fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
-        if key == OWN_TRANSCRIPT_KEY
-            && let Ok(step) = serde_json::from_str(line)
-        {
+        if key != OWN_TRANSCRIPT_KEY {
+            let session = self.conversation().to_owned();
+            return self.subagents.read_child(&session, key, line);
+        }
+        if let Ok(step) = serde_json::from_str(line) {
             self.on_step(&step);
         }
         Vec::new()
     }
 
+    fn take_native_ops(&mut self) -> Vec<NativeOp> {
+        self.subagents.take_ops()
+    }
+
     fn own_transcript(&self) -> Option<String> {
-        let session = self
-            .outcome
-            .engine_session
-            .as_ref()
-            .or(self.stored.as_ref());
-        session.filter(|id| is_uuid(id)).map(|id| {
-            format!(
-                ".gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript_full.jsonl"
-            )
-        })
+        let session = self.conversation();
+        is_uuid(session).then(|| transcript_path(session))
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -1687,12 +1605,6 @@ fn rpc_failure(error: &Value) -> Failure {
     failure
 }
 
-/// The first quoted string behind `mark`.
-fn quoted_after<'a>(text: &'a str, mark: &str) -> Option<&'a str> {
-    let (_, rest) = text.split_once(mark)?;
-    rest.split('"').nth(1)
-}
-
 /// Question `n` of a form, with what its answer is written back by. The
 /// choices are numbered, with a text field of their own beside them.
 fn question(properties: &Map<String, Value>, n: u32) -> Option<(Field, QuestionSpec)> {
@@ -1775,9 +1687,15 @@ fn exit_code(output: &Value) -> Option<i64> {
     output.get("exit_code").and_then(Value::as_i64)
 }
 
+/// The names of the kit's MCP servers.
+fn kit_servers(t: &TurnSpec) -> Vec<String> {
+    let servers = t.kit.iter().flat_map(|kit| &kit.manifest.mcp);
+    servers.map(|server| server.name.clone()).collect()
+}
+
 /// The tool of a call in the names every engine shares. A call of a kit's
 /// server is named after the server and its tool.
-fn tool_name(update: &Map<String, Value>) -> Option<String> {
+pub(super) fn tool_name(update: &Map<String, Value>, servers: &[String]) -> Option<String> {
     let name = update.get("name").and_then(Value::as_str)?;
     let input = |key: &str| update.get("rawInput")?.get(key)?.as_str();
     Some(match name {
@@ -1792,13 +1710,26 @@ fn tool_name(update: &Map<String, Value>) -> Option<String> {
             (Some(server), Some(tool)) => format!("mcp__{server}__{tool}"),
             _ => name.to_owned(),
         },
-        _ => name.to_owned(),
+        _ => eager_tool(name, servers).unwrap_or_else(|| name.to_owned()),
     })
+}
+
+/// The shared name of an MCP tool that the CLI offers by itself, as
+/// `mcp_<server>_<tool>`. Both parts can have underscores, so the longest
+/// server name that fits is taken.
+fn eager_tool(name: &str, servers: &[String]) -> Option<String> {
+    let rest = name.strip_prefix("mcp_")?;
+    let fits = servers.iter().filter_map(|server| {
+        let tool = rest.strip_prefix(server.as_str())?.strip_prefix('_')?;
+        (!tool.is_empty()).then_some((server, tool))
+    });
+    let (server, tool) = fits.max_by_key(|(server, _)| server.len())?;
+    Some(format!("mcp__{server}__{tool}"))
 }
 
 /// Gives the file and the command of a call the names the other engines
 /// use; written files are found by them.
-fn rename_args(args: &mut Value) {
+pub(super) fn rename_args(args: &mut Value) {
     let Some(args) = args.as_object_mut() else {
         return;
     };
