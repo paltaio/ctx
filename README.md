@@ -1,7 +1,28 @@
 # ctx
 
-ctx runs coding-agent CLIs (Claude Code, Codex, opencode, Grok Build) inside
-Docker sandboxes and exposes their sessions and events through one JSONL API.
+ctx runs coding-agent CLIs (Claude Code, Codex, opencode, Grok Build, Google
+Antigravity) inside Docker sandboxes and exposes their sessions and events
+through one JSONL API.
+
+## Engines
+
+| Engine id | CLI | Pinned version |
+|---|---|---|
+| `claude` | Claude Code | 2.1.358 |
+| `codex` | Codex | 0.180.0 |
+| `opencode` | opencode | 2.6.7 |
+| `grok` | Grok Build | 1.0.116 |
+| `antigravity` | Google Antigravity | 1.6.4 |
+
+`ctx image fetch` downloads the pinned versions. The pin is also the oldest
+version ctx runs: a lower `version` under `[engines.<id>]` in `config.toml` is
+refused. `antigravity` runs only at its pinned version.
+
+For an `antigravity` profile that signs in with a Google account:
+
+- One Google login must not be shared between people.
+- Google may use the prompts of a consumer account unless the account's
+  telemetry setting is off.
 
 ## Requirements
 
