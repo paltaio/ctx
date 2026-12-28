@@ -9,8 +9,14 @@
 //! A turn is one `antigravity acp` process, watched or not, fresh or
 //! resumed. The prologue rides the protocol; the CLI cuts its instruction
 //! files at a size of its own, so ctx writes none.
+//!
+//! The stored token is for the CLI alone. A login, a model listing and a
+//! usage report each run it in a disposable sandbox, and the status of a
+//! login is read from the token file.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -19,18 +25,25 @@ use serde_json::json;
 use ctx_engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, HealthReport, InputCap,
     LoginCtx, LoginEnv, LoginFlow, ModelInfo, Profile, ProfileAuth, Sandbox, SessionFile,
-    ShadowEntry, SteerAdvert, SteerClass, TurnParser, TurnSpec, UsageInfo, nonempty, oauth_status,
-    proxy_env, read_credentials_json, remove_credentials_file, unsupported,
+    ShadowEntry, SteerAdvert, SteerClass, TurnParser, TurnSpec, UsageInfo, failed, nonempty,
+    oauth_status, proxy_env, read_credentials_json, unsupported,
 };
 use ctx_image::cache::ANTIGRAVITY_PIN;
 use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
+use ctx_wire::wire::error_chain;
 
 use crate::helpers::{is_bare_tool_name, now_unix_secs, rfc3339_secs};
 
+use query::{Answer, Command, Queries, Query};
+
+#[doc(hidden)]
+pub use login::run_login_flow;
 pub use turn::AntigravityAcpParser;
 
+mod login;
+mod query;
 mod turn;
 
 pub const ENGINE_ID: &str = "antigravity";
@@ -39,6 +52,19 @@ pub const ENGINE_ID: &str = "antigravity";
 /// version's cache directory mounts read-only at
 /// `/ctx/engine-bin/antigravity`.
 const BIN: &str = "/ctx/engine-bin/antigravity/antigravity";
+
+/// The variable an env profile's key is in.
+const AUTH_KEY: &str = "GEMINI_API_KEY";
+
+/// The hosts the CLI needs: an API key dials generativelanguage, a
+/// consumer login the other three. The telemetry and update hosts stay
+/// closed.
+const PROVIDER_DOMAINS: [&str; 4] = [
+    "generativelanguage.googleapis.com",
+    "oauth2.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "www.googleapis.com",
+];
 
 /// The profile mount, the CLI's `HOME`.
 const PROFILE_HOME: &str = "/ctx/profile/antigravity";
@@ -194,9 +220,12 @@ impl AntigravitySettings {
 #[derive(Debug, Clone, Default)]
 pub struct AntigravityEngine {
     settings: AntigravitySettings,
-    /// The wiring login flows run against; without it login is
-    /// unsupported.
+    /// The wiring login flows, model listings and usage reports run
+    /// against; without it they are unsupported.
     login: Option<LoginEnv>,
+    /// Shared by all clones, so they run one command at a time per
+    /// profile.
+    queries: Arc<Queries>,
 }
 
 impl AntigravityEngine {
@@ -223,6 +252,27 @@ impl AntigravityEngine {
     pub fn settings(&self) -> &AntigravitySettings {
         &self.settings
     }
+
+    /// What the CLI prints for one command on a login profile.
+    async fn ask(&self, command: Command, p: &Profile) -> Result<Answer, EngineError> {
+        let query = Query {
+            env: self.login_env(command)?,
+            command,
+            profile_dir: p.dir.clone(),
+            api_key: None,
+        };
+        query.check_profile().await?;
+        self.queries.read(query).await
+    }
+
+    fn login_env(&self, command: Command) -> Result<LoginEnv, EngineError> {
+        self.login.clone().ok_or_else(|| {
+            unsupported(match command {
+                Command::Models => "models",
+                Command::Usage => "usage",
+            })
+        })
+    }
 }
 
 #[async_trait]
@@ -246,17 +296,7 @@ impl Engine for AntigravityEngine {
     }
 
     fn provider_domains(&self) -> Vec<String> {
-        // The union over both credential kinds: an API key dials
-        // generativelanguage, a consumer login the other three. The
-        // telemetry and update hosts stay closed.
-        [
-            "generativelanguage.googleapis.com",
-            "oauth2.googleapis.com",
-            "daily-cloudcode-pa.googleapis.com",
-            "www.googleapis.com",
-        ]
-        .map(str::to_owned)
-        .to_vec()
+        PROVIDER_DOMAINS.map(str::to_owned).to_vec()
     }
 
     fn turn_command(&self, _t: &TurnSpec) -> ExecSpec {
@@ -307,7 +347,7 @@ impl Engine for AntigravityEngine {
     }
 
     fn required_auth_keys(&self) -> &'static [&'static str] {
-        &["GEMINI_API_KEY"]
+        &[AUTH_KEY]
     }
 
     fn base_url_keys(&self) -> &'static [&'static str] {
@@ -325,10 +365,7 @@ impl Engine for AntigravityEngine {
         auth: &ProfileAuth,
     ) -> Vec<SessionFile> {
         vec![
-            SessionFile {
-                name: SETTINGS_FILE.to_owned(),
-                content: settings_json(auth.kind),
-            },
+            settings_file(auth.kind),
             SessionFile {
                 name: HOOKS_FILE.to_owned(),
                 content: self.settings.hooks_json(),
@@ -340,28 +377,42 @@ impl Engine for AntigravityEngine {
         if l.method != "oauth" {
             return Err(unsupported(&format!("login method {}", l.method)));
         }
-        Err(match &self.login {
-            Some(env) => unsupported(&format!("login on version {}", env.version)),
-            None => unsupported("login"),
+        let Some(env) = self.login.clone() else {
+            return Err(unsupported("login"));
+        };
+        // The sandbox mounts the pinned binary's cache directory, so a
+        // missing version is fetched here; a failed fetch fails the
+        // login request.
+        let binary_dir = env
+            .binaries
+            .ensure(ENGINE_ID, &env.version, |line| {
+                tracing::debug!(line, "login binary fetch");
+            })
+            .await
+            .map_err(|e| failed(error_chain(&e)))?;
+        let profile_dir = l.profile.dir.clone();
+        let (events, mut input, cancel) = (l.events, l.input, l.cancel);
+        let queries = Arc::clone(&self.queries);
+        Ok(LoginFlow {
+            task: Box::pin(async move {
+                run_login_flow(
+                    &env,
+                    &binary_dir,
+                    &profile_dir,
+                    &events,
+                    &mut input,
+                    &cancel,
+                    || queries.accept_login(&profile_dir),
+                )
+                .await
+            }),
         })
     }
 
     /// Reads the credential file. The CLI's own status command spends the
     /// refresh token without saving the new one, so it is never run.
     async fn auth_status(&self, p: &Profile) -> Result<AuthStatus, EngineError> {
-        let Some(token) = read_login(&p.dir).await?.and_then(|login| login.token) else {
-            return Ok(AuthStatus::Unauthenticated);
-        };
-        let refresh = nonempty(token.refresh_token);
-        if refresh.is_none() && nonempty(token.access_token).is_none() {
-            return Ok(AuthStatus::Unauthenticated);
-        }
-        let lapsed = token
-            .expiry
-            .as_deref()
-            .and_then(rfc3339_secs)
-            .is_some_and(|expiry| expiry <= now_unix_secs());
-        Ok(oauth_status(lapsed, refresh.as_deref()))
+        login_status(&p.dir).await
     }
 
     async fn account(&self, p: &Profile) -> AccountInfo {
@@ -376,20 +427,46 @@ impl Engine for AntigravityEngine {
         }
     }
 
-    async fn models(&self, _p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
-        Err(unsupported("models"))
+    async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError> {
+        query::models(&self.ask(Command::Models, p).await?)
     }
 
-    async fn usage(&self, _p: &Profile) -> Result<UsageInfo, EngineError> {
-        Err(unsupported("usage"))
+    /// The CLI lists the models of a key from a catalog of its own, once
+    /// the key is set.
+    async fn env_models(
+        &self,
+        p: &Profile,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Vec<ModelInfo>, EngineError> {
+        let command = Command::Models;
+        let login_env = self.login_env(command)?;
+        let Some(key) = nonempty(env.get(AUTH_KEY).cloned()) else {
+            return Err(failed(format!("the profile sets no {AUTH_KEY}")));
+        };
+        let query = Query {
+            env: login_env,
+            command,
+            profile_dir: p.dir.clone(),
+            api_key: Some(key),
+        };
+        query::models(&self.queries.read(query).await?)
+    }
+
+    async fn usage(&self, p: &Profile) -> Result<UsageInfo, EngineError> {
+        query::usage(&self.ask(Command::Usage, p).await?)
     }
 
     async fn logout(&self, p: &Profile) -> Result<(), EngineError> {
-        remove_credentials_file(&p.dir.join(TOKEN_FILE)).await?;
-        for file in UNIFIED_TOKEN_FILES {
-            remove_credentials_file(&p.dir.join(file)).await?;
-        }
-        Ok(())
+        let Some(env) = &self.login else {
+            return self.queries.log_out(&p.dir).await;
+        };
+        let (queries, dir) = (Arc::clone(&self.queries), p.dir.clone());
+        // In its own task: a command that still runs can save the token
+        // again, also after the caller has gone away.
+        let logout = env.tasks.spawn(async move { queries.log_out(&dir).await });
+        logout
+            .await
+            .map_err(|_| failed("the antigravity logout task panicked"))?
     }
 
     async fn health(&self, _s: &dyn Sandbox) -> Result<HealthReport, EngineError> {
@@ -406,12 +483,12 @@ fn antigravity_env() -> Vec<(String, String)> {
     env
 }
 
-/// The session-owned `settings.json`: no shared background server, no
-/// feedback survey, and no paid credits once a plan's quota runs out.
+/// The CLI's `settings.json`: no shared background server, no feedback
+/// survey, and no paid credits once a plan's quota runs out.
 /// Under an env profile the model provider is `gemini`, without which
 /// the CLI ignores `GEMINI_API_KEY`; with it and no key the CLI refuses
 /// to start, so an oauth profile leaves it out.
-fn settings_json(kind: ProfileKind) -> String {
+fn settings_file(kind: ProfileKind) -> SessionFile {
     let mut settings = json!({
         "sharedServer": "off",
         "showFeedbackSurvey": false,
@@ -420,7 +497,10 @@ fn settings_json(kind: ProfileKind) -> String {
     if kind == ProfileKind::Env {
         settings["modelProvider"] = json!("gemini");
     }
-    format!("{settings}\n")
+    SessionFile {
+        name: SETTINGS_FILE.to_owned(),
+        content: format!("{settings}\n"),
+    }
 }
 
 /// The fields read from [`TOKEN_FILE`].
@@ -448,6 +528,38 @@ struct Grant {
 
 async fn read_login(profile_dir: &Path) -> Result<Option<Login>, EngineError> {
     read_credentials_json(&profile_dir.join(TOKEN_FILE)).await
+}
+
+/// What the token file says about the login. The provider can have revoked
+/// it since.
+async fn login_status(profile_dir: &Path) -> Result<AuthStatus, EngineError> {
+    let Some(token) = read_login(profile_dir).await?.and_then(|login| login.token) else {
+        return Ok(AuthStatus::Unauthenticated);
+    };
+    let refresh = nonempty(token.refresh_token);
+    if refresh.is_none() && nonempty(token.access_token).is_none() {
+        return Ok(AuthStatus::Unauthenticated);
+    }
+    let lapsed = token
+        .expiry
+        .as_deref()
+        .and_then(rfc3339_secs)
+        .is_some_and(|expiry| expiry <= now_unix_secs());
+    Ok(oauth_status(lapsed, refresh.as_deref()))
+}
+
+/// Removes the token files of both login routes. Blocking.
+fn remove_login(profile_dir: &Path) -> Result<(), EngineError> {
+    for file in [TOKEN_FILE].into_iter().chain(UNIFIED_TOKEN_FILES) {
+        let path = profile_dir.join(file);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(failed(format!("cannot remove {}: {e}", path.display())));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

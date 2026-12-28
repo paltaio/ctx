@@ -4157,17 +4157,14 @@ async fn a_dropped_login_flow_still_cleans_up() {
     assert!(prompt.url.is_some());
 
     // An aborted driver task drops the flow future mid-run; the host
-    // footprint must still go away.
+    // footprint must still go away. The sandbox mounts the run dir, so
+    // both go in one task.
     drop(flow);
+    rig.env.tasks.close();
+    let cleaned = timeout(LOGIN_WAIT, rig.env.tasks.wait()).await;
+    cleaned.expect("the cleanup should end");
+    assert_eq!(rig.driver.destroyed_ids(), ["sb1"], "the sandbox leaked");
     assert_run_dir_cleaned(rig.state.path());
-    let deadline = tokio::time::Instant::now() + LOGIN_WAIT;
-    while rig.driver.destroyed_ids().is_empty() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the sandbox was never destroyed"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 #[tokio::test(start_paused = true)]

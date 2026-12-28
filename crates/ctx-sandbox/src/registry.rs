@@ -9,11 +9,13 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+
+use ctx_wire::wire::error_chain;
 
 use super::{
-    DeploymentScope, ExecSpec, SESSION_LABEL, SESSIONS_DIR, SandboxDriver, SandboxError, SandboxId,
-    SandboxInfo,
+    DeploymentScope, ExecSpec, Purpose, SESSION_LABEL, SESSIONS_DIR, STATE_DIR_LABEL,
+    SandboxDriver, SandboxError, SandboxId, SandboxInfo,
 };
 
 /// Creates a session's sandbox on demand: the lazy-recreation seam. The
@@ -28,6 +30,9 @@ pub type SandboxProvisioner = Box<
 /// How long a container's removal may take. A session's task or the reaper
 /// of all sessions waits for it.
 pub(crate) const REMOVAL_WAIT: Duration = Duration::from_secs(15);
+
+/// The pause before a refused removal is tried again.
+const REMOVAL_RETRY: Duration = Duration::from_millis(200);
 
 /// Kills every process in the container except pid 1 and itself:
 /// SIGTERM, then SIGKILL after the 2 s grace. Pid 1 is the shim (reaper
@@ -47,6 +52,38 @@ for p in /proc/[0-9]*; do
   kill -KILL "$pid" 2>/dev/null
 done
 exit 0"#;
+
+/// Removes a disposable sandbox and returns whether it is gone. A refused
+/// removal is tried once more, and both tries together get 15 s.
+///
+/// A sandbox that is not gone is logged. Its run directory has to stay as
+/// well: it is a mount of the container, and
+/// [`SandboxRegistry::remove_leftovers`] takes both.
+pub async fn remove_disposable(
+    driver: &dyn SandboxDriver,
+    id: &SandboxId,
+    purpose: Purpose,
+) -> bool {
+    let removal = async {
+        if driver.destroy(id).await.is_ok() {
+            return Ok(());
+        }
+        sleep(REMOVAL_RETRY).await;
+        driver.destroy(id).await
+    };
+    let removed = timeout(REMOVAL_WAIT, removal)
+        .await
+        .unwrap_or(Err(SandboxError::RemovalTimeout));
+    if let Err(error) = &removed {
+        tracing::warn!(
+            sandbox = id.as_str(),
+            purpose = purpose.as_str(),
+            error = %error_chain(error),
+            "disposable sandbox not removed"
+        );
+    }
+    removed.is_ok()
+}
 
 /// Binds sessions to their sandbox containers over one driver.
 pub struct SandboxRegistry {
@@ -130,6 +167,46 @@ impl SandboxRegistry {
             }
         }
         Ok(owned)
+    }
+
+    /// Removes the disposable sandboxes an earlier process of this
+    /// deployment left behind, and their run directories. The containers
+    /// of sessions stay, and so does everything of another deployment.
+    /// One that cannot be removed is logged and left for the next call.
+    ///
+    /// Call it at start: it also takes the sandbox of a login or a query
+    /// that is still running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon cannot be queried.
+    pub async fn remove_leftovers(&self) -> Result<(), SandboxError> {
+        let deadline = Instant::now() + REMOVAL_WAIT;
+        for purpose in Purpose::ALL {
+            let filters = [
+                purpose.label(),
+                format!("{STATE_DIR_LABEL}={}", self.scope.digest),
+            ];
+            let mut kept = false;
+            for info in self.driver.list(&filters).await? {
+                let sandbox = info.id.as_str();
+                let removed = timeout_at(deadline, self.driver.destroy(&info.id))
+                    .await
+                    .unwrap_or(Err(SandboxError::RemovalTimeout));
+                match removed {
+                    Ok(()) => tracing::info!(sandbox, "leftover sandbox removed"),
+                    Err(error) => {
+                        kept = true;
+                        tracing::warn!(sandbox, %error, "leftover sandbox not removed");
+                    }
+                }
+            }
+            if !kept {
+                let run_dirs = self.scope.state_dir.join(purpose.as_str());
+                let _ = tokio::fs::remove_dir_all(run_dirs).await;
+            }
+        }
+        Ok(())
     }
 
     /// Whether a listed container belongs to this deployment: its
@@ -291,5 +368,89 @@ impl SandboxRegistry {
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, SandboxId>> {
         self.bindings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::{ExecHandle, SandboxSpec};
+
+    /// Refuses that many removals, or never answers one.
+    struct Removals {
+        refused: Option<usize>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl SandboxDriver for Removals {
+        async fn create(&self, _spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+            Err(SandboxError::NoProcess)
+        }
+
+        async fn exec(
+            &self,
+            _id: &SandboxId,
+            _e: &ExecSpec,
+        ) -> Result<Box<dyn ExecHandle>, SandboxError> {
+            Err(SandboxError::NoProcess)
+        }
+
+        async fn destroy(&self, _id: &SandboxId) -> Result<(), SandboxError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.refused {
+                None => std::future::pending().await,
+                Some(refused) if call < refused => Err(SandboxError::Lookup {
+                    detail: "refused".to_owned(),
+                }),
+                Some(_) => Ok(()),
+            }
+        }
+
+        async fn list(&self, _filters: &[String]) -> Result<Vec<SandboxInfo>, SandboxError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disposable_sandbox_that_stays_is_logged_in_time() {
+        for (refused, calls, cause) in [
+            (Some(0), 1, None),
+            (Some(1), 2, None),
+            (Some(2), 2, Some("refused")),
+            (None, 1, Some("not removed within 15 s")),
+        ] {
+            let mut log = tempfile::tempfile().expect("the log should open");
+            let writer = Arc::new(log.try_clone().expect("the log should clone"));
+            let subscriber = tracing_subscriber::fmt().with_writer(writer).finish();
+            let logged = tracing::subscriber::set_default(subscriber);
+            let driver = Removals {
+                refused,
+                calls: AtomicUsize::new(0),
+            };
+            let from = Instant::now();
+            let removed = remove_disposable(&driver, &SandboxId::new("c1"), Purpose::Query).await;
+            drop(logged);
+
+            assert_eq!(removed, cause.is_none(), "{refused:?}");
+            assert_eq!(driver.calls.load(Ordering::SeqCst), calls, "{refused:?}");
+            assert!(from.elapsed() <= REMOVAL_WAIT + Duration::from_millis(1));
+            log.seek(SeekFrom::Start(0)).expect("the log should rewind");
+            let mut text = String::new();
+            log.read_to_string(&mut text).expect("the log should read");
+            match cause {
+                None => assert_eq!(text, ""),
+                Some(cause) => {
+                    for part in ["WARN", "c1", "query", cause] {
+                        assert!(text.contains(part), "{part}: {text}");
+                    }
+                }
+            }
+        }
     }
 }

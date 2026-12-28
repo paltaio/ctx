@@ -101,7 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()
         .await?;
     let server = Server::with_core(&ctx);
-    let orphans = ctx.manager().reconcile_orphans(&ctx.registry()).await?;
+    let orphans = ctx.recover().await?;
     for sid in &orphans {
         ctx.adopt_session(sid).await?;
     }

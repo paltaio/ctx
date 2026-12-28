@@ -12,6 +12,7 @@ use ctx::image::cache::BinaryCache;
 use ctx::sandbox::{DeploymentScope, SandboxDriver};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::common_driver::FakeDriver;
 
@@ -26,6 +27,8 @@ pub(crate) fn login_env(driver: Arc<dyn SandboxDriver>, state: &Path) -> LoginEn
         proxy: Arc::new(EgressProxy::new()),
         state_dir: state.to_owned(),
         state_dir_digest: DeploymentScope::resolve(state).digest,
+        cancel: CancellationToken::new(),
+        tasks: TaskTracker::new(),
     }
 }
 

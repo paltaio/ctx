@@ -57,6 +57,8 @@
 //! - `#ignore-term` makes the process survive SIGTERM.
 //! - `#setsid` moves the process to its own session.
 //! - `#pid <file>` appends the process id to the file as one line.
+//! - `#write <file> <text>` replaces the file by one that holds the text
+//!   as one line, through a rename.
 //! - `#child <file> [setsid] [ignore-term] [hold]` starts a child that
 //!   outlives this process and appends its pid to the file. Playback
 //!   goes on once the child is set up. With `hold` it keeps the inherited
@@ -225,6 +227,12 @@ impl Player {
             }
             // One write per line, so lines from several processes never mix.
             "#pid" => append(args)?.write_all(format!("{}\n", std::process::id()).as_bytes())?,
+            "#write" => {
+                let (file, text) = pair(args)?;
+                let staged = format!("{file}.staged-{}", std::process::id());
+                fs::write(&staged, format!("{text}\n"))?;
+                fs::rename(staged, file)?;
+            }
             "#child" => start_child(args)?,
             "#signal" => {
                 let signal: Signal = format!("SIG{args}").parse()?;

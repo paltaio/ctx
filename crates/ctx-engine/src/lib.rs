@@ -10,7 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,13 +19,16 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use ctx_image::cache::BinaryCache;
 use ctx_sandbox::proxy::EgressProxy;
 use ctx_sandbox::{
-    BindMount, ExecChunk, MountMode, SandboxDriver, SandboxId, SandboxSpec, grant_to_sandbox_user,
+    BindMount, ExecChunk, MountMode, Purpose, SandboxDriver, SandboxError, SandboxId, SandboxSpec,
+    grant_to_sandbox_user, remove_disposable,
 };
 use ctx_wire::egress::EgressPolicy;
 use ctx_wire::kits::ResolvedKit;
@@ -381,6 +384,23 @@ pub trait Engine: Send + Sync {
     ///
     /// Returns an error when the engine cannot be queried.
     async fn models(&self, p: &Profile) -> Result<Vec<ModelInfo>, EngineError>;
+
+    /// Lists the models an env-kind profile can use. `env` is the
+    /// profile's env map, which holds its auth key. The default has no
+    /// such listing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::Unsupported`] when the engine lists models
+    /// for a login only, and an error when it cannot be queried.
+    async fn env_models(
+        &self,
+        p: &Profile,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Vec<ModelInfo>, EngineError> {
+        let _ = (p, env);
+        Err(unsupported("model listing on an env profile"))
+    }
 
     /// Reports a profile's account usage.
     ///
@@ -1275,6 +1295,11 @@ pub struct LoginEnv {
     /// The owning deployment's state-dir digest, stamped on the flow's
     /// disposable sandbox as the `ctx.state_dir` label.
     pub state_dir_digest: String,
+    /// Ends every command in a disposable sandbox once cancelled.
+    pub cancel: CancellationToken,
+    /// The tasks that have to finish before the process exits: the removal
+    /// of a sandbox, and work that outlasts its caller.
+    pub tasks: TaskTracker,
 }
 
 impl fmt::Debug for LoginEnv {
@@ -1286,15 +1311,112 @@ impl fmt::Debug for LoginEnv {
     }
 }
 
-/// Where a login flow's run dir mounts in the sandbox: the proxy
-/// socket's in-container home.
+/// Where the run dir of a disposable sandbox mounts: the proxy socket's
+/// in-container home.
 const LOGIN_SOCK_MOUNT: &str = "/ctx/sock";
 
-/// Runs one login flow end to end: an egress listener scoped to the
-/// auth domains, a disposable sandbox with the profile and pinned
-/// binary mounted, the engine's login exec, and unconditional teardown
-/// of all three on every path - including a caller that drops this
-/// future mid-flight.
+/// A disposable sandbox for one engine command outside any session, beside
+/// the wiring in [`LoginEnv`].
+#[derive(Debug)]
+pub struct Scaffold<'a> {
+    pub engine: &'a str,
+    pub purpose: Purpose,
+    pub profile_mount: &'a str,
+    pub profile_dir: &'a Path,
+    pub binary_dir: &'a Path,
+    /// The hosts the sandbox may reach.
+    pub domains: &'a [&'a str],
+    /// Scratch state for an engine that needs the targets of its profile's
+    /// shadow symlinks. Without it the symlinks dangle.
+    pub state: Option<ScratchState>,
+    /// The most time between the start and the command's result. Up to 5 s
+    /// for the command to stop and 15 s for the removal of the sandbox come
+    /// on top.
+    pub limit: Option<Duration>,
+}
+
+impl Scaffold<'_> {
+    /// The sandbox without the scratch state.
+    fn sandbox(&self, env: &LoginEnv, flow: &str, run_dir: &Path) -> SandboxSpec {
+        let mut spec = SandboxSpec::new(&env.image, flow, self.purpose.as_str());
+        spec.state_dir_digest.clone_from(&env.state_dir_digest);
+        spec.memory_mib = 512;
+        spec.extra_labels
+            .push((self.purpose.label(), self.engine.to_owned()));
+        spec.mounts = vec![
+            BindMount {
+                host: self.profile_dir.to_owned(),
+                container: self.profile_mount.to_owned(),
+                mode: MountMode::ReadWrite,
+            },
+            BindMount {
+                host: self.binary_dir.to_owned(),
+                container: format!("/ctx/engine-bin/{}", self.engine),
+                mode: MountMode::ReadOnly,
+            },
+            BindMount {
+                host: run_dir.to_owned(),
+                container: LOGIN_SOCK_MOUNT.to_owned(),
+                mode: MountMode::ReadWrite,
+            },
+        ];
+        spec
+    }
+}
+
+/// How long a command may take to stop its process once its time is up.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// The same at shutdown, which waits two seconds for everything. The removal
+/// of the sandbox ends a process that is left.
+const SHUTDOWN_STOP_WAIT: Duration = Duration::from_millis(500);
+
+/// The engine state of a disposable sandbox, removed with it.
+#[derive(Debug, Clone)]
+pub struct ScratchState {
+    pub shadow: &'static [ShadowEntry],
+    pub files: Vec<SessionFile>,
+}
+
+impl ScratchState {
+    /// Creates every shadow target under `root` and writes the files.
+    fn create(&self, root: &Path) -> std::io::Result<()> {
+        create_granted(root, Path::new(""))?;
+        let empty = self.shadow.iter().filter(|e| e.kind == ShadowKind::File);
+        for entry in self.shadow.iter().filter(|e| e.kind == ShadowKind::Dir) {
+            create_granted(root, Path::new(entry.name))?;
+        }
+        for (name, content) in empty
+            .map(|entry| (entry.name, ""))
+            .chain(self.files.iter().map(|f| (f.name.as_str(), &*f.content)))
+        {
+            let name = Path::new(name);
+            create_granted(root, name.parent().unwrap_or(Path::new("")))?;
+            let path = root.join(name);
+            std::fs::write(&path, content)?;
+            grant_to_sandbox_user(&path);
+        }
+        Ok(())
+    }
+}
+
+/// Creates `root` and each missing directory of `relative` under it, for
+/// the sandbox user.
+fn create_granted(root: &Path, relative: &Path) -> std::io::Result<()> {
+    let mut dir = root.to_owned();
+    for level in std::iter::once(None).chain(relative.components().map(Some)) {
+        dir.extend(level);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => grant_to_sandbox_user(&dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Runs one login flow in a [`run_scaffold`] sandbox without scratch state
+/// or a time limit.
 pub async fn run_login_scaffold(
     env: &LoginEnv,
     engine: &str,
@@ -1304,119 +1426,244 @@ pub async fn run_login_scaffold(
     profile_dir: &Path,
     login_exec: impl AsyncFnOnce(&SandboxId) -> Result<Option<String>, EngineError>,
 ) -> Result<Option<String>, EngineError> {
-    let flow = format!("login-{}", uuid_v4());
-    let run_dir = env.state_dir.join("login").join(&flow);
+    let scaffold = Scaffold {
+        engine,
+        purpose: Purpose::Login,
+        profile_mount,
+        profile_dir,
+        binary_dir,
+        domains: auth_domains,
+        state: None,
+        limit: None,
+    };
+    run_scaffold(env, &scaffold, async |id, stop| {
+        let login = stop.run_until_cancelled(login_exec(id)).await;
+        login.unwrap_or_else(|| Err(shutting_down()))
+    })
+    .await
+}
+
+fn shutting_down() -> EngineError {
+    failed("ctx is shutting down")
+}
+
+/// Runs one engine command end to end: an egress listener scoped to the
+/// domains, a disposable sandbox with the profile and pinned binary
+/// mounted, the command itself, and unconditional teardown of all three on
+/// every path - including the time limit, a cancelled [`LoginEnv::cancel`]
+/// and a caller that drops this future mid-flight. A sandbox still being
+/// created at that point is removed once it exists, by a task in
+/// [`LoginEnv::tasks`]. One that cannot be removed is logged and keeps its
+/// run directory.
+///
+/// The token the command gets is cancelled when the limit has passed or ctx
+/// shuts down. The command then has a moment to stop its process, so that a
+/// sandbox that cannot be removed does not keep it running.
+///
+/// # Errors
+///
+/// Returns the command's own error, and one for a sandbox that cannot be
+/// built, a limit that has passed or a cancelled environment.
+pub async fn run_scaffold<T>(
+    env: &LoginEnv,
+    scaffold: &Scaffold<'_>,
+    command: impl AsyncFnOnce(&SandboxId, &CancellationToken) -> Result<T, EngineError>,
+) -> Result<T, EngineError> {
+    // Dropped after the guard, whose teardown is tracked by then, so a
+    // shutdown never finds the tracker empty in between.
+    let _running = env.tasks.token();
+    let Scaffold {
+        engine, purpose, ..
+    } = *scaffold;
+    let flow = format!("{}-{}", purpose.as_str(), uuid_v4());
+    let run_dir = env.state_dir.join(purpose.as_str()).join(&flow);
     tokio::fs::create_dir_all(&run_dir)
         .await
         .map_err(|e| failed(format!("cannot create {}: {e}", run_dir.display())))?;
+    let mut guard = FlowCleanup {
+        driver: Arc::clone(&env.driver),
+        proxy: Arc::clone(&env.proxy),
+        tasks: env.tasks.clone(),
+        flow: flow.clone(),
+        purpose,
+        run_dir: run_dir.clone(),
+        writing: None,
+        sandbox: Provisioned::Nothing,
+        done: false,
+    };
     // The production socket scheme: a world-connectable proxy socket
     // confined by a run dir the sandbox user owns, so the in-sandbox
     // net bridge can traverse it whatever uid the daemon runs as.
     let _ = tokio::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).await;
     let owned = run_dir.clone();
     let _ = tokio::task::spawn_blocking(move || grant_to_sandbox_user(&owned)).await;
-    let mut guard = FlowCleanup {
-        driver: Arc::clone(&env.driver),
-        proxy: Arc::clone(&env.proxy),
-        flow: flow.clone(),
-        run_dir: run_dir.clone(),
-        sandbox: None,
-        done: false,
-    };
-    let result = {
+    let stop = env.cancel.child_token();
+    let provision = {
         let guard = &mut guard;
         async move {
-            let policy = EgressPolicy::new(auth_domains.iter().map(|d| (*d).to_owned()));
+            let policy = EgressPolicy::new(scaffold.domains.iter().map(|d| (*d).to_owned()));
             env.proxy
                 .serve_session(&flow, &run_dir, policy)
                 .await
                 .map_err(|e| failed(error_chain(&e)))?;
-            let mut spec = SandboxSpec::new(&env.image, &flow, "login");
-            spec.state_dir_digest = env.state_dir_digest.clone();
-            spec.memory_mib = 512;
-            spec.extra_labels
-                .push(("ctx.login".to_owned(), engine.to_owned()));
-            spec.mounts = vec![
-                BindMount {
-                    host: profile_dir.to_owned(),
-                    container: profile_mount.to_owned(),
+            let mut spec = scaffold.sandbox(env, &flow, &run_dir);
+            if let Some(state) = scaffold.state.clone() {
+                let host = run_dir.join("engine");
+                let root = host.clone();
+                // A blocking task cannot be cut short, so the guard has to
+                // know of it.
+                let create = tokio::task::spawn_blocking(move || state.create(&root));
+                let created = guard.writing.insert(create).await;
+                guard.writing = None;
+                created
+                    .unwrap_or_else(|_| Err(std::io::Error::other("the task failed")))
+                    .map_err(|e| failed(format!("cannot create {}: {e}", host.display())))?;
+                spec.mounts.push(BindMount {
+                    host,
+                    container: format!("/ctx/engine/{engine}"),
                     mode: MountMode::ReadWrite,
-                },
-                BindMount {
-                    host: binary_dir.to_owned(),
-                    container: format!("/ctx/engine-bin/{engine}"),
-                    mode: MountMode::ReadOnly,
-                },
-                BindMount {
-                    host: run_dir.clone(),
-                    container: LOGIN_SOCK_MOUNT.to_owned(),
-                    mode: MountMode::ReadWrite,
-                },
-            ];
-            let id = env
-                .driver
-                .create(&spec)
-                .await
-                .map_err(|e| failed(error_chain(&e)))?;
-            guard.sandbox = Some(id.clone());
-            login_exec(&id).await
+                });
+            }
+            // In its own task: a creation cut short can still leave a
+            // container, whose id only the driver's answer has.
+            let driver = Arc::clone(&env.driver);
+            let creating = tokio::spawn(async move { driver.create(&spec).await });
+            guard.sandbox = Provisioned::Creating(creating);
+            guard.sandbox.created().await
         }
-    }
-    .await;
+    };
+    let result = 'run: {
+        let mut work = pin!(async {
+            let provisioned = stop.run_until_cancelled(provision).await;
+            let id = provisioned.unwrap_or_else(|| Err(shutting_down()))?;
+            command(&id, &stop).await
+        });
+        let limited = async {
+            match scaffold.limit {
+                Some(limit) => timeout(limit, work.as_mut()).await.map_err(|_| limit),
+                None => Ok(work.as_mut().await),
+            }
+        };
+        let (cause, wait) = match env.cancel.run_until_cancelled(limited).await {
+            // A command that stops at once is done before the shutdown shows.
+            Some(Ok(Err(_))) if stop.is_cancelled() => break 'run Err(shutting_down()),
+            Some(Ok(result)) => break 'run result,
+            Some(Err(limit)) => {
+                let cause = failed(format!(
+                    "{engine} did not answer within {:.0}s",
+                    limit.as_secs_f64().ceil()
+                ));
+                (cause, STOP_WAIT)
+            }
+            None => (shutting_down(), SHUTDOWN_STOP_WAIT),
+        };
+        stop.cancel();
+        // An answer that arrives before the command has stopped counts.
+        match timeout(wait, work).await {
+            Ok(Ok(answer)) => Ok(answer),
+            _ => Err(cause),
+        }
+    };
     guard.settle().await;
     result
 }
 
-/// A login flow's host footprint, torn down exactly once: the graceful
-/// path awaits [`FlowCleanup::settle`], and a future dropped mid-flight
-/// (an aborted driver task) is caught by `Drop`.
+/// How far the container of a disposable sandbox has got.
+enum Provisioned {
+    Nothing,
+    /// The driver has not answered yet.
+    Creating(JoinHandle<Result<SandboxId, SandboxError>>),
+    Created(SandboxId),
+}
+
+impl Provisioned {
+    /// Waits for a creation that is under way. Dropped before that has
+    /// answered, it leaves the creation in place.
+    async fn created(&mut self) -> Result<SandboxId, EngineError> {
+        let answer = match self {
+            Self::Nothing => return Err(failed("no sandbox was requested")),
+            Self::Creating(creating) => creating.await,
+            Self::Created(id) => return Ok(id.clone()),
+        };
+        *self = Self::Nothing;
+        let id = answer
+            .map_err(|_| failed("the sandbox creation task panicked"))?
+            .map_err(|e| failed(error_chain(&e)))?;
+        *self = Self::Created(id.clone());
+        Ok(id)
+    }
+}
+
+/// The host footprint of a disposable sandbox. A task of its own tears it
+/// down exactly once: [`FlowCleanup::settle`] starts it and waits, and a
+/// future dropped mid-flight (an aborted driver task) starts it in `Drop`.
 struct FlowCleanup {
     driver: Arc<dyn SandboxDriver>,
     proxy: Arc<EgressProxy>,
+    tasks: TaskTracker,
     flow: String,
+    purpose: Purpose,
     run_dir: PathBuf,
-    sandbox: Option<SandboxId>,
+    /// The task that writes the scratch state into the run dir.
+    writing: Option<JoinHandle<std::io::Result<()>>>,
+    sandbox: Provisioned,
     done: bool,
 }
 
 impl FlowCleanup {
-    /// The inline teardown: destroys the sandbox, stops the egress
-    /// listener, and removes the run dir, so the flow's result is only
-    /// returned once its footprint is gone. Every step is idempotent,
-    /// so a settle cut off mid-way is finished by `Drop`.
+    /// Tears the flow down and waits for it, so the flow's result is only
+    /// returned once its footprint is gone or its removal has failed. The
+    /// one exception is a sandbox still being created: how long that takes
+    /// is up to the driver, and the caller has its answer by then.
     async fn settle(mut self) {
-        if let Some(id) = self.sandbox.clone() {
-            let _ = self.driver.destroy(&id).await;
-            self.sandbox = None;
+        let late = matches!(self.sandbox, Provisioned::Creating(_));
+        if let Some(teardown) = self.tear_down()
+            && !late
+        {
+            let _ = teardown.await;
         }
-        self.proxy.stop_session(&self.flow).await;
-        let _ = tokio::fs::remove_dir_all(&self.run_dir).await;
+    }
+
+    /// Starts the teardown: the egress listener stops, the sandbox is
+    /// destroyed, and the run dir goes last. A container that starts
+    /// without the source of a mount gets a new one, owned by root. The run
+    /// dir of a sandbox that cannot be removed stays with it.
+    fn tear_down(&mut self) -> Option<JoinHandle<()>> {
         self.done = true;
+        let driver = Arc::clone(&self.driver);
+        let proxy = Arc::clone(&self.proxy);
+        let flow = std::mem::take(&mut self.flow);
+        let purpose = self.purpose;
+        let run_dir = std::mem::take(&mut self.run_dir);
+        let writing = self.writing.take();
+        let mut sandbox = std::mem::replace(&mut self.sandbox, Provisioned::Nothing);
+        // Outside a runtime the process is exiting, and the container
+        // stays discoverable by its labels.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let _ = std::fs::remove_dir_all(run_dir);
+            return None;
+        };
+        let teardown = async move {
+            proxy.stop_session(&flow).await;
+            let removed = match sandbox.created().await {
+                Ok(id) => remove_disposable(&*driver, &id, purpose).await,
+                Err(_) => true,
+            };
+            if let Some(writing) = writing {
+                let _ = writing.await;
+            }
+            if removed {
+                let _ = tokio::fs::remove_dir_all(run_dir).await;
+            }
+        };
+        Some(self.tasks.spawn_on(teardown, &runtime))
     }
 }
 
 impl Drop for FlowCleanup {
     fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        // Synchronous so it survives task abort; the dir holds only the
-        // proxy socket.
-        let _ = std::fs::remove_dir_all(&self.run_dir);
-        let driver = Arc::clone(&self.driver);
-        let proxy = Arc::clone(&self.proxy);
-        let flow = std::mem::take(&mut self.flow);
-        let sandbox = self.sandbox.take();
-        // Detached by necessity: Drop cannot await. Outside a runtime
-        // the process is exiting, and login containers stay discoverable
-        // by their labels.
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Some(id) = sandbox {
-                    let _ = driver.destroy(&id).await;
-                }
-                proxy.stop_session(&flow).await;
-            });
+        if !self.done {
+            self.tear_down();
         }
     }
 }

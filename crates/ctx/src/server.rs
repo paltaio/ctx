@@ -57,7 +57,7 @@ pub use ws::{WsConfig, WsListener};
 
 /// Time connections get to finish in-flight writes after shutdown before
 /// they are aborted.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 /// The wire type of `tool.callback` event frames, which reach only the
 /// connection owning the tool.
@@ -181,6 +181,22 @@ impl Server {
         self.cancel.cancel();
     }
 
+    /// Fails when another server answers on the unix socket. Call it before
+    /// [`Ctx::recover`], which removes the sandboxes of the logins and
+    /// queries that server runs on the same state directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServeError::AlreadyRunning`] in that case.
+    pub async fn check_unix(socket: &Path) -> Result<(), ServeError> {
+        match UnixStream::connect(socket).await {
+            Ok(_) => Err(ServeError::AlreadyRunning {
+                path: socket.to_owned(),
+            }),
+            Err(_) => Ok(()),
+        }
+    }
+
     /// Accepts connections on a unix socket until shutdown. The socket
     /// file is created mode 0600, a dead file at the path is replaced (a
     /// path something still answers on is refused), and connections from
@@ -196,11 +212,7 @@ impl Server {
             path: socket.to_owned(),
             source,
         };
-        if UnixStream::connect(socket).await.is_ok() {
-            return Err(ServeError::AlreadyRunning {
-                path: socket.to_owned(),
-            });
-        }
+        Self::check_unix(socket).await?;
         if let Err(e) = tokio::fs::remove_file(socket).await
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -2672,18 +2684,6 @@ const DEFAULT_PROFILE: &str = "default";
 
 async fn engine_models_res(core: &Ctx, id: &str, models: EngineModels) -> ResFrame {
     let profile = models.profile.as_deref().unwrap_or(DEFAULT_PROFILE);
-    if let Err(res) = refuse_env_profile(
-        core,
-        id,
-        &models.engine,
-        profile,
-        ErrorCode::Unsupported,
-        || format!("env profile {profile} has no model listing"),
-    )
-    .await
-    {
-        return res;
-    }
     match core.engine_models(&models.engine, profile).await {
         Ok(list) => ok_res(
             id,

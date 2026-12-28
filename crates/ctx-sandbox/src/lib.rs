@@ -16,7 +16,7 @@ mod registry;
 
 pub use docker::DockerDriver;
 pub use proctree::ProcessTree;
-pub use registry::{SandboxProvisioner, SandboxRegistry};
+pub use registry::{SandboxProvisioner, SandboxRegistry, remove_disposable};
 
 /// The sessions root under the state directory.
 pub const SESSIONS_DIR: &str = "sessions";
@@ -47,6 +47,34 @@ pub const STATE_LABEL: &str = "ctx.state";
 /// The container label carrying the owning deployment's state-dir
 /// digest.
 pub const STATE_DIR_LABEL: &str = "ctx.state_dir";
+
+/// What a disposable sandbox, one outside any session, is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// A login on a profile.
+    Login,
+    /// A question to an engine's CLI, like the models it offers.
+    Query,
+}
+
+impl Purpose {
+    /// Every purpose.
+    pub const ALL: [Self; 2] = [Self::Login, Self::Query];
+
+    /// The name, which is also that of the directory under the state
+    /// directory that holds the run directories.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::Query => "query",
+        }
+    }
+
+    /// The key of the container label. Its value is the engine's id.
+    pub fn label(self) -> String {
+        format!("ctx.{}", self.as_str())
+    }
+}
 
 /// The first 12 lowercase hex characters of the SHA-256 of `bytes`.
 pub fn digest12(bytes: &[u8]) -> String {

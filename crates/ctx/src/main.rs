@@ -88,6 +88,10 @@ enum Cmd {
         ws: Option<String>,
         ws_external: bool,
     },
+    /// Serves one connection over stdin and stdout. No socket tells it of a
+    /// daemon on the same state directory, and its recovery removes the
+    /// sandboxes of the logins and queries that daemon runs. While one runs,
+    /// give it a state directory of its own.
     Stdio {
         state_dir: Option<PathBuf>,
         config: Option<PathBuf>,
@@ -735,14 +739,16 @@ async fn run(invocation: Invocation) -> Result<u8, Box<dyn std::error::Error>> {
             // The same recovery pass serve runs: stored sessions get
             // marked orphaned and their containers bound, so adoption
             // quiesces leftover engine processes instead of racing them.
-            let orphans = ctx.manager().reconcile_orphans(&ctx.registry()).await?;
+            let orphans = ctx.recover().await?;
             for sid in &orphans {
                 eprintln!("ctx: session {sid} orphaned");
             }
             for sid in ctx.adopt_pending_retries().await? {
                 eprintln!("ctx: session {sid} adopted with a pending retry");
             }
-            Server::with_core(&ctx).serve_stdio().await?;
+            let outcome = Server::with_core(&ctx).serve_stdio().await;
+            ctx.shutdown().await;
+            outcome?;
         }
         Cmd::ImageBuild(request) => {
             let builder = ImageBuilder::connect()?;
@@ -821,6 +827,8 @@ async fn serve(
     ws: Option<String>,
     ws_external: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Before anything touches the state directory of a daemon that runs.
+    Server::check_unix(&socket).await?;
     let config = load_config(state_dir, config)?;
     // The flag and the config key are twins: either turning it on
     // adopts every orphan at start.
@@ -844,7 +852,7 @@ async fn serve(
     // Recovery runs before the socket accepts callers, so a
     // caller's first session.list already reports orphans. A
     // Docker daemon that cannot be reached fails serve here.
-    let orphans = manager.reconcile_orphans(&registry).await?;
+    let orphans = ctx.recover().await?;
     for sid in &orphans {
         eprintln!("ctx: session {sid} orphaned");
     }
@@ -873,15 +881,16 @@ async fn serve(
     );
     // The WS listener binds before serving starts, so a refused bind is
     // a startup error rather than a background failure.
-    match ws_config {
+    let outcome = match ws_config {
         Some(ws_config) => {
             let listener = server.bind_ws(ws_config).await?;
-            tokio::try_join!(server.serve_unix(&socket), listener.run())?;
+            tokio::try_join!(server.serve_unix(&socket), listener.run()).map(|_| ())
         }
-        None => server.serve_unix(&socket).await?,
-    }
+        None => server.serve_unix(&socket).await,
+    };
     reaper.stop().await;
-    Ok(())
+    ctx.shutdown().await;
+    Ok(outcome?)
 }
 
 /// Warns at daemon start when an engine runs under the command guard but

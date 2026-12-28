@@ -13,6 +13,7 @@ use std::time::Duration;
 use ctx::config::Config;
 use ctx::engine::fake::{self, FakeEngine};
 use ctx::engine::{AccountInfo, Engine};
+use ctx::image::cache::ANTIGRAVITY_PIN;
 use ctx::profiles::ProfileKind;
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo, SandboxSpec};
 use ctx::server::{ServeError, Server};
@@ -46,6 +47,9 @@ mod common_fake;
 #[path = "common/helper.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_helper;
+#[path = "common/http.rs"]
+#[expect(dead_code, reason = "this binary uses one origin")]
+mod common_http;
 #[path = "common/store.rs"]
 mod common_store;
 #[path = "common/wire.rs"]
@@ -918,6 +922,56 @@ async fn second_server_on_a_live_socket_is_refused() {
     hello(&mut client).await;
 }
 
+/// The daemon that runs can have a login or a query under way, and the
+/// recovery at start would take their sandboxes.
+#[tokio::test]
+async fn a_second_daemon_on_a_live_socket_removes_nothing() {
+    let d = daemon().await;
+    let state = d.dir.path().join("state");
+    for run_dir in ["login/login-1", "query/query-1"] {
+        std::fs::create_dir_all(state.join(run_dir)).unwrap();
+    }
+    // A Docker endpoint that lists one container and removes any.
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&heads);
+    let port = common_http::responding_origin(move |head| {
+        recorded.lock().unwrap().push(head.to_owned());
+        if head.starts_with("GET") {
+            (
+                "200 OK".to_owned(),
+                r#"[{"Id":"c-live","State":"running"}]"#.to_owned(),
+            )
+        } else {
+            ("204 No Content".to_owned(), String::new())
+        }
+    })
+    .await;
+    let config = format!("[sandbox]\ndocker_host = \"tcp://127.0.0.1:{port}\"\n");
+    std::fs::write(state.join("config.toml"), config).unwrap();
+
+    let second = tokio::process::Command::new(env!("CARGO_BIN_EXE_ctx"))
+        .arg("serve")
+        .arg("--socket")
+        .arg(&d.socket)
+        .arg("--state-dir")
+        .arg(&state)
+        .kill_on_drop(true)
+        .output();
+    let output = timeout(Duration::from_secs(20), second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("already listening"), "{stderr}");
+    assert_eq!(*heads.lock().unwrap(), Vec::<String>::new());
+    assert!(state.join("login/login-1").exists());
+    assert!(state.join("query/query-1").exists());
+
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
+}
+
 #[tokio::test]
 async fn attach_to_missing_session_is_not_found() {
     let d = daemon().await;
@@ -1011,6 +1065,9 @@ async fn two_connections_both_receive_a_live_event() {
 #[tokio::test]
 async fn socket_file_is_mode_0600() {
     let d = daemon().await;
+    // The mode is set between the bind and the first accept.
+    let mut client = connect(&d.socket).await;
+    hello(&mut client).await;
     let mode = std::fs::metadata(&d.socket).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
 }
@@ -3320,35 +3377,122 @@ async fn engine_login_on_an_oauth_grok_profile_reaches_the_adapter() {
     );
 }
 
+/// Puts the pinned antigravity binary into the cache, so that nothing is
+/// fetched.
+fn seed_antigravity(state: &Path) {
+    let dir = state.join("image/bin/antigravity").join(ANTIGRAVITY_PIN);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("antigravity"), "binary").unwrap();
+    let record = json!({"version": ANTIGRAVITY_PIN, "size": 6, "checksum": "seeded",
+        "companions": []});
+    std::fs::write(dir.join("meta.json"), record.to_string()).unwrap();
+}
+
+/// A login, the listing, the report and a logout over the socket, on the
+/// engine as the daemon builds it.
 #[tokio::test]
-async fn an_antigravity_login_is_unsupported_and_writes_no_credentials() {
+async fn an_antigravity_profile_is_managed_over_the_socket() {
+    const LINK: &str = "https://accounts.google.com/o/oauth2/auth?state=s1";
     let d = core_daemon(FAST_SCRIPT).await;
+    seed_antigravity(&d.dir.path().join("state"));
     let mut client = connect(&d.socket).await;
     hello(&mut client).await;
+    let login = |method: &str| {
+        Request::EngineLogin(EngineLogin {
+            engine: "antigravity".into(),
+            profile: "work".into(),
+            method: method.into(),
+        })
+    };
+    let profile = Some("work".to_owned());
+    let engine = "antigravity".to_owned();
 
-    for (method, named) in [
-        ("token", "login method token"),
-        ("oauth", "login on version"),
-    ] {
-        send_req(
-            &mut client,
-            "c1",
-            &Request::EngineLogin(EngineLogin {
-                engine: "antigravity".into(),
-                profile: "work".into(),
-                method: method.into(),
-            }),
-        )
-        .await;
-        let res = next_res(&mut client).await;
-        assert_eq!(error_code(&res), ErrorCode::Unsupported, "{res:?}");
-        assert!(
-            res.error.as_ref().unwrap().message.contains(named),
-            "{res:?}"
-        );
-    }
+    send_req(&mut client, "c1", &login("token")).await;
+    let res = next_res(&mut client).await;
+    assert_eq!(error_code(&res), ErrorCode::Unsupported, "{res:?}");
+
     let token = "state/profiles/antigravity/work/.gemini/antigravity-cli/antigravity-oauth-token";
-    assert!(!d.dir.path().join(token).exists());
+    let token = d.dir.path().join(token);
+    let saved = json!({"token": {"access_token": "AT-1", "refresh_token": "RT-1",
+        "expiry": "2099-01-01T00:00:00Z"}, "id_token_email": "dev@example.com"});
+    let report = json!({"groups": [{"name": "Gemini Models", "buckets": [
+        {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75}]}]});
+    d.driver.queue_engine_scripts([
+        format!(
+            "Open this link:\n\n  {LINK}\n\n#stdin\n#write {} {saved}\nLogged in as \
+             dev@example.com.\n",
+            token.display()
+        ),
+        "gemini-3.6-flash-low\tGemini 3.6 Flash (Low)\n".to_owned(),
+        format!(
+            "{}\n",
+            json!({"command": {"name": "usage", "data": report}})
+        ),
+    ]);
+
+    send_req(&mut client, "c2", &login("oauth")).await;
+    let res = next_res(&mut client).await;
+    assert!(res.ok, "{res:?}");
+    let login_id = res.data.unwrap()["login_id"].as_str().unwrap().to_owned();
+    let prompt = next_event(&mut client).await;
+    assert_eq!(prompt.r#type, "login.prompt");
+    assert_eq!(prompt.data["url"], json!(LINK));
+    let value = "4/0Asynthetic-code".to_owned();
+    let input = Request::LoginInput(LoginInput { login_id, value });
+    send_req(&mut client, "c3", &input).await;
+    let mut events = Vec::new();
+    let res = next_res_collecting(&mut client, &mut events).await;
+    assert!(res.ok, "{res:?}");
+    let done = match events.pop() {
+        Some(done) => done,
+        None => next_event(&mut client).await,
+    };
+    assert_eq!(done.r#type, "login.done");
+    assert_eq!(done.data["ok"], json!(true), "{done:?}");
+
+    let status = Request::EngineStatus(EngineStatus {
+        engine: engine.clone(),
+        profile: profile.clone(),
+    });
+    let models = Request::EngineModels(EngineModels {
+        engine: engine.clone(),
+        profile: profile.clone(),
+    });
+    let usage = Request::EngineUsage(EngineUsage {
+        engine: engine.clone(),
+        profile: profile.clone(),
+    });
+    let logout = Request::EngineLogout(EngineLogout { engine, profile });
+    let mut ask = async |request: &Request| {
+        send_req(&mut client, "c4", request).await;
+        next_res(&mut client).await
+    };
+    let row = |status: &str| json!({"name": "work", "status": status});
+    let mut logged_in = row("authenticated");
+    logged_in["email"] = json!("dev@example.com");
+    assert_eq!(
+        ask(&status).await.data.unwrap()["profiles"],
+        json!([logged_in])
+    );
+    assert_eq!(
+        ask(&models).await.data.unwrap()["models"],
+        json!([{"id": "gemini-3.6-flash-low", "display_name": "Gemini 3.6 Flash (Low)"}])
+    );
+    assert_eq!(ask(&usage).await.data.unwrap()["usage"], report);
+
+    let res = ask(&logout).await;
+    assert!(res.ok, "{res:?}");
+    assert!(!token.exists());
+    assert_eq!(
+        ask(&status).await.data.unwrap()["profiles"],
+        json!([row("unauthenticated")])
+    );
+    // Nothing is served from before the logout.
+    for request in [&models, &usage] {
+        let res = ask(request).await;
+        assert_eq!(error_code(&res), ErrorCode::Engine, "{res:?}");
+    }
+    assert_eq!(d.driver.destroyed_ids(), ["sb1", "sb2", "sb3"]);
 }
 
 #[tokio::test]
@@ -3425,7 +3569,7 @@ async fn engine_usage_is_unsupported_on_an_env_profile() {
     let mut client = connect(&d.socket).await;
     hello(&mut client).await;
 
-    for engine in ["claude", "codex"] {
+    for engine in ["claude", "codex", "antigravity"] {
         create_env_profile(&mut client, engine, "keys", &[]).await;
         send_req(
             &mut client,

@@ -11,6 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use ctx_engine::{LoginEnv, LoginInputs, LoginPromptDetail, LoginSink};
 use ctx_image::cache::BinaryCache;
@@ -116,6 +117,8 @@ pub(crate) fn test_login_env(driver: Arc<dyn SandboxDriver>) -> LoginEnv {
         proxy: Arc::new(EgressProxy::new()),
         state_dir: PathBuf::from("/nonexistent"),
         state_dir_digest: "0011aabbccdd".to_owned(),
+        cancel: CancellationToken::new(),
+        tasks: TaskTracker::new(),
     }
 }
 

@@ -23,18 +23,20 @@ use crate::engine::claude::{ClaudeEngine, ClaudeSettings, USAGE_WINDOW};
 use crate::engine::codex::{CodexEngine, CodexSettings};
 use crate::engine::grok::GrokEngine;
 use crate::engine::opencode::{OpencodeEngine, OpencodeSettings};
-use crate::engine::{Engine, EngineError, LoginEnv, ModelInfo, UsageInfo, outdated_pin};
+use crate::engine::{
+    Engine, EngineError, LoginEnv, ModelInfo, UsageInfo, outdated_pin, unsupported,
+};
 use crate::fork::{self, ForkError};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::kits;
-use crate::profiles::{self, ProfileError};
+use crate::profiles::{self, ProfileEnv, ProfileError, ProfileKind};
 use crate::remote::{self, RemoteError};
 use crate::sandbox::{
     BindMount, DeploymentScope, DockerDriver, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
     SandboxRegistry, SandboxSpec, digest12,
 };
-use crate::server::{EventHub, Subscription};
+use crate::server::{EventHub, SHUTDOWN_GRACE, Subscription};
 use crate::session::{
     ForkSeed, KILLED_BY_CALLER, ManagerConfig, SessionError, SessionManager, SessionSandboxRunner,
 };
@@ -217,35 +219,31 @@ impl CtxBuilder {
         let pins = resolved_pins(&engine_configs);
         let binaries = Arc::new(BinaryCache::new(&state_dir));
         let proxy = Arc::new(EgressProxy::new());
-        let claude = build_claude(
-            &engine_configs,
-            login_env(
-                "claude", &pins, &driver, &sandbox, &binaries, &proxy, &scope,
-            ),
-        )?;
+        let cancel = CancellationToken::new();
+        let stop_commands = cancel.child_token();
+        let commands = TaskTracker::new();
+        // An engine without a pinned binary gets no wiring, and its login
+        // stays unsupported.
+        let login_env = |engine: &str| {
+            Some(LoginEnv {
+                driver: Arc::clone(&driver),
+                image: sandbox.image.clone(),
+                binaries: Arc::clone(&binaries),
+                version: pins.get(engine)?.clone(),
+                proxy: Arc::clone(&proxy),
+                state_dir: scope.state_dir.clone(),
+                state_dir_digest: scope.digest.clone(),
+                cancel: stop_commands.clone(),
+                tasks: commands.clone(),
+            })
+        };
+        let claude = build_claude(&engine_configs, login_env("claude"))?;
         let mut engines: Vec<Arc<dyn Engine>> = vec![
             Arc::clone(&claude) as Arc<dyn Engine>,
-            build_codex(
-                &engine_configs,
-                login_env("codex", &pins, &driver, &sandbox, &binaries, &proxy, &scope),
-            )?,
+            build_codex(&engine_configs, login_env("codex"))?,
             build_opencode(&engine_configs)?,
-            build_grok(
-                &engine_configs,
-                login_env("grok", &pins, &driver, &sandbox, &binaries, &proxy, &scope),
-            )?,
-            build_antigravity(
-                &engine_configs,
-                login_env(
-                    "antigravity",
-                    &pins,
-                    &driver,
-                    &sandbox,
-                    &binaries,
-                    &proxy,
-                    &scope,
-                ),
-            )?,
+            build_grok(&engine_configs, login_env("grok"))?,
+            build_antigravity(&engine_configs, login_env("antigravity"))?,
         ];
         engines.extend(self.engines);
         validate_versions(&pins, &engines)?;
@@ -294,7 +292,6 @@ impl CtxBuilder {
             Arc::clone(&store),
             HarnessConfig::default(),
         ));
-        let cancel = CancellationToken::new();
         let tasks = TaskTracker::new();
         tasks.spawn(poll_usage(claude, state_dir.clone(), cancel.clone()));
         Ok(Ctx {
@@ -315,6 +312,8 @@ impl CtxBuilder {
                 dispatchers: Mutex::new(HashMap::new()),
                 cancel,
                 tasks,
+                stop_commands,
+                commands,
             }),
         })
     }
@@ -411,29 +410,6 @@ fn validate_versions(
         }
     }
     Ok(())
-}
-
-/// Builds one engine's login wiring when its binary is pinned; an
-/// unpinned engine gets none and its login stays unsupported.
-fn login_env(
-    engine: &str,
-    pins: &BTreeMap<String, String>,
-    driver: &Arc<dyn SandboxDriver>,
-    sandbox: &SandboxConfig,
-    binaries: &Arc<BinaryCache>,
-    proxy: &Arc<EgressProxy>,
-    scope: &DeploymentScope,
-) -> Option<LoginEnv> {
-    let version = pins.get(engine)?;
-    Some(LoginEnv {
-        driver: Arc::clone(driver),
-        image: sandbox.image.clone(),
-        binaries: Arc::clone(binaries),
-        version: version.clone(),
-        proxy: Arc::clone(proxy),
-        state_dir: scope.state_dir.clone(),
-        state_dir_digest: scope.digest.clone(),
-    })
 }
 
 /// Assembles the claude adapter from config: the window settings, the
@@ -868,6 +844,10 @@ struct Inner {
     dispatchers: Mutex<HashMap<String, JoinHandle<()>>>,
     cancel: CancellationToken,
     tasks: TaskTracker,
+    /// Ends the engine commands that run outside a session.
+    stop_commands: CancellationToken,
+    /// Those commands, and the removal of their sandboxes.
+    commands: TaskTracker,
 }
 
 impl Drop for Inner {
@@ -1002,6 +982,39 @@ impl Ctx {
             engines: Vec::new(),
             driver: None,
             store: None,
+        }
+    }
+
+    /// Takes over what an earlier process left in the state directory, to
+    /// be called once at start: the sandboxes of its logins and queries are
+    /// removed, and the sessions it was running are marked orphaned, as
+    /// [`SessionManager::reconcile_orphans`] does. Returns the ids of those
+    /// sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the containers cannot be listed or the store
+    /// cannot record a session's new state.
+    pub async fn recover(&self) -> Result<Vec<String>, CtxError> {
+        let registry = &self.inner.registry;
+        registry.remove_leftovers().await?;
+        Ok(self.inner.manager.reconcile_orphans(registry).await?)
+    }
+
+    /// Ends the logins, model listings and usage reports still running and
+    /// waits up to two seconds until their sandboxes are gone. None can
+    /// start afterwards. Sessions are left as they are.
+    ///
+    /// Call it before the runtime stops: a sandbox whose removal is cut
+    /// short stays until the next [`Ctx::recover`].
+    pub async fn shutdown(&self) {
+        self.inner.stop_commands.cancel();
+        self.inner.commands.close();
+        if timeout(SHUTDOWN_GRACE, self.inner.commands.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("a sandbox was still being removed at shutdown");
         }
     }
 
@@ -1603,25 +1616,30 @@ impl Ctx {
     /// # Errors
     ///
     /// Returns an error for an unknown engine or profile name, an engine
-    /// without usage support, or a failed provider request (including a
-    /// stale access token).
+    /// without usage support, an env-kind profile, or a failed provider
+    /// request (including a stale access token).
     pub async fn engine_usage(&self, engine: &str, profile: &str) -> Result<UsageInfo, CtxError> {
         let adapter = self.manager().engine(engine).ok_or(CtxError::Session(
             SessionError::UnknownEngine {
                 engine: engine.to_owned(),
             },
         ))?;
+        let stored = self.profile_env(engine, profile).await?;
+        if stored.kind == ProfileKind::Env {
+            return Err(unsupported("usage on an env profile").into());
+        }
         let profile = profiles::profile(self.state_dir(), engine, profile)?;
         Ok(adapter.usage(&profile).await?)
     }
 
-    /// The models the engine's provider offers one profile's account.
+    /// The models the engine's provider offers one profile's account, or
+    /// those an env-kind profile can use.
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown engine or profile name, an engine
-    /// without model listing, or a failed provider request (including a
-    /// stale access token).
+    /// without model listing for the profile's kind, or a failed provider
+    /// request (including a stale access token).
     pub async fn engine_models(
         &self,
         engine: &str,
@@ -1632,8 +1650,22 @@ impl Ctx {
                 engine: engine.to_owned(),
             },
         ))?;
+        let stored = self.profile_env(engine, profile).await?;
         let profile = profiles::profile(self.state_dir(), engine, profile)?;
-        Ok(adapter.models(&profile).await?)
+        Ok(match stored.kind {
+            ProfileKind::Env => adapter.env_models(&profile, &stored.env).await?,
+            ProfileKind::Oauth => adapter.models(&profile).await?,
+        })
+    }
+
+    /// The stored kind and env map of a profile.
+    async fn profile_env(&self, engine: &str, name: &str) -> Result<ProfileEnv, CtxError> {
+        let state_dir = self.state_dir().to_owned();
+        let (engine, name) = (engine.to_owned(), name.to_owned());
+        let load = move || profiles::load_env(&state_dir, &engine, &name);
+        Ok(tokio::task::spawn_blocking(load)
+            .await
+            .map_err(|_| CtxError::Task)??)
     }
 
     /// Removes one profile's credential artifacts host-side, leaving

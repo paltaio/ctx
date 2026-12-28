@@ -56,6 +56,7 @@ use ctx::sandbox::{DeploymentScope, DockerDriver, STATE_DIR_LABEL, SandboxDriver
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 #[path = "common/credentials.rs"]
 mod common_credentials;
@@ -106,6 +107,8 @@ async fn a_live_login_prompts_a_claude_url_and_cancel_removes_the_sandbox() {
         proxy: Arc::clone(&proxy),
         state_dir: state.path().to_owned(),
         state_dir_digest: DeploymentScope::resolve(state.path()).digest,
+        cancel: CancellationToken::new(),
+        tasks: TaskTracker::new(),
     });
 
     let (prompt_tx, mut prompts) = mpsc::channel(4);
@@ -179,6 +182,8 @@ async fn c_live_claude_rejected_code_fails_the_login_without_credentials() {
         proxy: Arc::clone(&proxy),
         state_dir: state.path().to_owned(),
         state_dir_digest: DeploymentScope::resolve(state.path()).digest,
+        cancel: CancellationToken::new(),
+        tasks: TaskTracker::new(),
     });
 
     let (prompt_tx, mut prompts) = mpsc::channel(4);
@@ -287,6 +292,8 @@ async fn d_live_grok_device_auth_completes_and_authenticates() {
         proxy: Arc::clone(&proxy),
         state_dir: state.path().to_owned(),
         state_dir_digest: DeploymentScope::resolve(state.path()).digest,
+        cancel: CancellationToken::new(),
+        tasks: TaskTracker::new(),
     });
 
     let (prompt_tx, mut prompts) = mpsc::channel(4);
@@ -376,6 +383,8 @@ async fn b_live_codex_device_auth_completes_and_authenticates() {
         proxy: Arc::clone(&proxy),
         state_dir: state.path().to_owned(),
         state_dir_digest: DeploymentScope::resolve(state.path()).digest,
+        cancel: CancellationToken::new(),
+        tasks: TaskTracker::new(),
     });
 
     let (prompt_tx, mut prompts) = mpsc::channel(4);
@@ -473,6 +482,8 @@ async fn e_live_codex_api_key_login_ends_and_stores_the_key() {
         proxy: Arc::clone(&proxy),
         state_dir: state.path().to_owned(),
         state_dir_digest: digest.clone(),
+        cancel: CancellationToken::new(),
+        tasks: TaskTracker::new(),
     });
 
     let (prompt_tx, mut prompts) = mpsc::channel(4);

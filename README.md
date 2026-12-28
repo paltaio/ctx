@@ -26,7 +26,8 @@ result `ctx-sandbox:latest`.
 
 - `ctx serve --socket PATH` serves the API on a unix socket; `--ws ADDR[:PORT]`
   adds a WebSocket listener.
-- `ctx stdio` serves one connection over stdin and stdout.
+- `ctx stdio` serves one connection over stdin and stdout. Beside a running
+  daemon it needs a `--state-dir` of its own.
 
 State and `config.toml` live in `~/.local/state/ctx` unless `--state-dir` or
 `--config` say otherwise. `ctx` with no arguments prints the full usage.

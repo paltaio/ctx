@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ctx::Ctx;
 use ctx::config::Config;
 use ctx::engine::now_unix_ms;
 use ctx::sandbox::{
@@ -889,6 +890,55 @@ async fn a_pre_scheme_container_needs_the_store_and_a_matching_mount() {
         "the foreign pre-scheme container never orphaned the session"
     );
     assert!(driver.destroyed_ids().is_empty());
+}
+
+/// What a killed process leaves of its logins and queries goes at the next
+/// start. The containers of sessions and of other state directories stay.
+#[tokio::test]
+async fn recovery_removes_leftover_login_and_query_sandboxes() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let store = FsStore::open(dir.path()).unwrap();
+    store
+        .create_bare("s-run", &stored_meta(SessionState::Running, None))
+        .unwrap();
+    for left in ["login/login-1", "query/query-1"] {
+        std::fs::create_dir_all(dir.path().join(left)).unwrap();
+    }
+
+    let driver = Arc::new(FakeDriver::new());
+    let mine = DeploymentScope::resolve(dir.path()).digest;
+    let foreign = DeploymentScope::resolve(other.path()).digest;
+    *driver.listing.lock().unwrap() = vec![
+        labeled("c-run", Some("s-run"), &mine),
+        labeled("c-ghost", Some("s-ghost"), &mine),
+    ];
+    *driver.disposable.lock().unwrap() = vec![
+        ("ctx.login", labeled("c-login", Some("login-1"), &mine)),
+        ("ctx.query", labeled("c-query", Some("query-1"), &mine)),
+        ("ctx.query", labeled("c-foreign", Some("query-2"), &foreign)),
+        (
+            "ctx.login",
+            pre_scheme("c-unowned", "login-3", &[&dir.path().join("login")]),
+        ),
+        ("ctx.other", labeled("c-other", None, &mine)),
+    ];
+    let config = Config {
+        state_dir: dir.path().to_owned(),
+        ..Config::default()
+    };
+    let ctx = Ctx::builder()
+        .config(config)
+        .driver(Arc::clone(&driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+
+    assert_eq!(ctx.recover().await.unwrap(), ["s-run"]);
+    assert_eq!(driver.destroyed_ids(), ["c-login", "c-query"]);
+    assert_eq!(ctx.registry().binding("s-run").unwrap().as_str(), "c-run");
+    assert!(!dir.path().join("login").exists());
+    assert!(!dir.path().join("query").exists());
 }
 
 /// A turn that hits a rate limit reporting no reset.

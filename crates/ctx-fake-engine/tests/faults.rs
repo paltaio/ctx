@@ -118,6 +118,21 @@ async fn a_chunk_delay_paces_the_stream() {
 }
 
 #[tokio::test]
+async fn a_written_file_replaces_the_one_before_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    fs::write(&file, "an older and longer text\n").unwrap();
+    let mut child = play(&format!(
+        "#write {} {{\"a\": 1}}\nwritten\n",
+        file.display()
+    ));
+    let reads = reads(child.stdout.take().unwrap()).await;
+    assert_eq!(reads.concat(), b"written\n");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "{\"a\": 1}\n");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
 async fn a_sleep_leaves_both_streams_open_and_silent() {
     let start = Instant::now();
     let mut child = play(&format!("#sleep 100\nup\n#stderr up\n{FOREVER}"));
