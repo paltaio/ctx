@@ -79,6 +79,25 @@ fn several_matches_need_replace_all_and_list_their_lines() {
 }
 
 #[test]
+fn ambiguous_matches_share_the_replacement_and_leave_the_file_intact() {
+    let mut dir = Dir::new();
+    let body = "x\n".repeat(128);
+    let new = "y".repeat(32 << 10);
+    fs::write(dir.path().join("a"), &body).expect("file");
+    let error = dir.edit("a", "x", &new, false).expect_err("ambiguous");
+    assert!(error.starts_with("old_string matches 128 times"));
+    assert_eq!(dir.content("a"), body);
+    let (_, matches) = find(&body, "x", &new, false, false, State::Unread);
+    assert!(matches.kept.len() <= LISTED_LINES + 1);
+    assert!(
+        matches
+            .kept
+            .iter()
+            .all(|m| m.replacement.as_ptr() == new.as_ptr())
+    );
+}
+
+#[test]
 fn line_lists_stop_at_ten() {
     let mut dir = Dir::new();
     dir.file("a.txt", "k\n".repeat(12));
@@ -311,7 +330,7 @@ fn checks_before_matching_have_their_own_texts() {
     dir.file("a.txt", "abc");
     fs::write(dir.path().join("a.txt"), "abcd").expect("change");
     assert_eq!(
-        dir.edit("a.txt", "a", "b", false),
+        dir.edit("a.txt", "a", "b", true),
         Err("a.txt changed on disk since it was last read. Read it again before editing.".into())
     );
     dir.file("b.txt", "abc");
@@ -374,5 +393,62 @@ fn an_unread_exact_unique_edit_runs_without_unlocking_write_or_fuzzy_passes() {
             &mut dir.ledger,
         ),
         Err("u.txt has not been read in this session. Read it before editing.".into())
+    );
+}
+
+#[test]
+fn an_unread_file_reports_missing_and_ambiguous_exact_matches() {
+    let mut dir = Dir::new();
+    fs::write(dir.path().join("a"), "one\ntwo\none\n").expect("write");
+    assert!(
+        dir.edit("a", "gone", "new", false)
+            .expect_err("missing")
+            .starts_with("old_string not found in a.")
+    );
+    assert_eq!(
+        dir.edit("a", "one", "new", false),
+        Err("old_string matches 2 times (lines 1, 3); add surrounding lines to make it unique or set replace_all.".into())
+    );
+    assert_eq!(dir.content("a"), "one\ntwo\none\n");
+}
+
+#[test]
+fn an_unread_edit_refuses_to_write_in_place_through_a_hard_link() {
+    let mut dir = Dir::new();
+    fs::write(dir.path().join("a"), "one").expect("write");
+    fs::hard_link(dir.path().join("a"), dir.path().join("b")).expect("link");
+    assert_eq!(
+        dir.edit("a", "one", "new", false),
+        Err("a changed on disk since it was last read. Read it again before editing.".into())
+    );
+    assert_eq!(dir.content("a"), "one");
+    assert_eq!(dir.content("b"), "one");
+}
+
+#[test]
+fn a_stale_edit_requires_one_exact_match_and_leaves_the_new_inode_unread() {
+    let mut dir = Dir::new();
+    dir.file("a", "one\ntwo  \n");
+    fs::write(dir.path().join("a"), "one\ntwo  \none\n").expect("external change");
+    for (old, all) in [
+        ("one", false),
+        ("two\n", false),
+        ("two", true),
+        ("gone", false),
+    ] {
+        assert_eq!(
+            dir.edit("a", old, "new", all),
+            Err("a changed on disk since it was last read. Read it again before editing.".into())
+        );
+    }
+    assert_eq!(
+        dir.edit("a", "two", "new", false),
+        Ok("Edited a: 1 replacement(s) at line(s) 2\nNote: a changed on disk since your last read; exact match applied.".into())
+    );
+    assert_eq!(dir.content("a"), "one\nnew  \none\n");
+    assert_eq!(
+        dir.ledger
+            .state(&fs::metadata(dir.path().join("a")).expect("stat")),
+        State::Unread
     );
 }

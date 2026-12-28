@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use super::args::ReadArgs;
-use super::file::{Ledger, open_nonblocking, read_some, resolve};
+use super::file::{Ledger, open_nonblocking, read_some, resolve, test_pause};
 
 /// Longer lines are cut to this many characters.
 const LINE_CHARS: usize = 2000;
@@ -44,8 +44,12 @@ pub(super) fn run(args: &ReadArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
             meta.len()
         ));
     }
+    test_pause("CTX_AGENT_TEST_AFTER_SCAN").map_err(cannot)?;
+    let closing = file.metadata().map_err(cannot)?;
+    let lines = scan.coverage().filter(|_| scan.read == closing.len());
+    let eof = scan.count;
     let text = scan.render(shown)?;
-    ledger.record(&file.metadata().map_err(cannot)?);
+    ledger.record_read(&meta, &closing, lines, eof);
     Ok(text)
 }
 
@@ -64,11 +68,10 @@ struct Scan {
     out: String,
     /// Lines in `out`.
     lines: u64,
-    /// False once a line follows the last one returned.
-    collecting: bool,
     read: u64,
     /// The scan ended at [`SCAN_BYTES`] before the end of the data.
     stopped: bool,
+    any_line_truncated: bool,
     binary: bool,
 }
 
@@ -82,9 +85,9 @@ impl Scan {
             count: 0,
             out: String::new(),
             lines: 0,
-            collecting: true,
             read: 0,
             stopped: false,
+            any_line_truncated: false,
             binary: false,
         }
     }
@@ -136,24 +139,30 @@ impl Scan {
         let n = self.count;
         let line = std::mem::take(&mut self.line);
         self.line_len = 0;
-        if n < self.offset || !self.collecting {
-            return;
-        }
-        if self.lines >= self.limit {
-            self.collecting = false;
+        // Once a line does not fit, later lines cannot join the window.
+        if n.checked_sub(self.offset) != Some(self.lines) || self.lines >= self.limit {
             return;
         }
         let start = self.out.len();
         if self.lines > 0 {
             self.out.push('\n');
         }
-        let _ = write!(self.out, "{n:>6}\t{}", text(&line));
+        let (text, truncated) = text(&line);
+        let _ = write!(self.out, "{n:>6}\t{text}");
         if self.out.len() + 1 > OUTPUT_BYTES {
             self.out.truncate(start);
-            self.collecting = false;
             return;
         }
         self.lines += 1;
+        self.any_line_truncated |= truncated;
+    }
+
+    fn coverage(&self) -> Option<std::ops::Range<u64>> {
+        if self.stopped || self.any_line_truncated {
+            return None;
+        }
+        let start = if self.read == 0 { 0 } else { self.offset - 1 };
+        Some(start..start + self.lines)
     }
 
     fn render(self, shown: &str) -> Result<String, String> {
@@ -175,7 +184,7 @@ impl Scan {
         let first = self.offset;
         let last = first + self.lines - 1;
         let mut text = self.out;
-        if !self.collecting || self.stopped {
+        if last < self.count || self.stopped {
             let total = if self.stopped {
                 "?".to_owned()
             } else {
@@ -193,12 +202,12 @@ impl Scan {
 
 /// A line as returned: decoded lossily, one trailing `\r` removed, cut to
 /// `LINE_CHARS` characters.
-fn text(line: &[u8]) -> String {
+fn text(line: &[u8]) -> (String, bool) {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let decoded = String::from_utf8_lossy(line).replace('\0', "\u{fffd}");
     match decoded.char_indices().nth(LINE_CHARS) {
-        Some((cut, _)) => format!("{} [line truncated]", &decoded[..cut]),
-        None => decoded,
+        Some((cut, _)) => (format!("{} [line truncated]", &decoded[..cut]), true),
+        None => (decoded, false),
     }
 }
 
@@ -313,10 +322,41 @@ mod tests {
         );
         let mut started = (&b"first\n"[..]).chain(endless());
         let scan = Scan::new(1, 10).run(&mut started).expect("scan");
+        assert_eq!(scan.coverage(), None);
         assert_eq!(
             scan.render("big.log"),
             Ok("     1\tfirst\n[PARTIAL: lines 1-1 of ?. Read more with offset=2.]".into())
         );
+    }
+
+    #[test]
+    fn a_change_between_scan_and_close_discards_the_entire_window() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("a");
+        fs::write(&path, "one\ntwo").expect("file");
+        let mut file = open_nonblocking(&path).expect("open");
+        let opening = file.metadata().expect("opening stamp");
+        let scan = Scan::new(1, 2).run(&mut file).expect("scan");
+        fs::write(&path, "changed\ntwo").expect("change in place");
+        let closing = file.metadata().expect("closing stamp");
+        let mut ledger = Ledger::default();
+        ledger.record_read(&opening, &closing, scan.coverage(), scan.count);
+        assert!(ledger.check("a", &closing).is_err());
+        assert!(!ledger.full(&closing));
+        ledger.record_read(&closing, &closing, Some(1..2), 2);
+        assert_eq!(ledger.check("a", &closing), Ok(()));
+        assert!(!ledger.full(&closing));
+    }
+
+    #[test]
+    fn only_truncated_lines_in_the_returned_window_disqualify_coverage() {
+        let text = format!("short\n{}\nlast", "x".repeat(3000));
+        for (start, limit, expected) in [(1, 1, Some(0..1)), (1, 3, None), (3, 1, Some(2..3))] {
+            let scan = Scan::new(start, limit)
+                .run(&mut text.as_bytes())
+                .expect("scan");
+            assert_eq!(scan.coverage(), expected);
+        }
     }
 
     #[test]

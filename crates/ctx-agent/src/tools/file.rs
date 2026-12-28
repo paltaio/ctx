@@ -5,11 +5,17 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
+use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use nix::errno::Errno;
 use nix::fcntl::OFlag;
-use nix::unistd::geteuid;
+use nix::sys::signal::kill;
+use nix::unistd::{Pid, geteuid};
 
 /// The largest file edit reads and the largest content write takes.
 pub(super) const MAX_FILE_BYTES: u64 = 4 << 20;
@@ -74,11 +80,44 @@ pub(super) fn lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The files read in this session: `(dev, ino)` to `(mtime_ns, size)` as
-/// the last read or write left them.
+/// Read coverage by device and inode, shared across hard links.
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
-    files: HashMap<(u64, u64), (i128, u64)>,
+    files: HashMap<(u64, u64), Entry>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    stamp: (i128, u64),
+    coverage: Coverage,
+}
+
+#[derive(Debug)]
+enum Coverage {
+    /// The closing stamp identifies the version that needs a stable reread.
+    Unstable,
+    /// Disjoint ranges of rendered lines, numbered from zero.
+    Partial(Vec<Range<u64>>),
+    Full,
+}
+
+impl Coverage {
+    fn cover(&mut self, mut lines: Range<u64>, eof: u64) {
+        let Self::Partial(ranges) = self else {
+            return;
+        };
+        let start = ranges.partition_point(|r| r.end < lines.start);
+        let end = ranges.partition_point(|r| r.start <= lines.end);
+        for range in ranges.drain(start..end) {
+            lines.start = lines.start.min(range.start);
+            lines.end = lines.end.max(range.end);
+        }
+        if lines == (0..eof) {
+            *self = Self::Full;
+        } else {
+            ranges.insert(start, lines);
+        }
+    }
 }
 
 fn key(meta: &Metadata) -> (u64, u64) {
@@ -90,6 +129,14 @@ fn stamp(meta: &Metadata) -> (i128, u64) {
     (ns, meta.size())
 }
 
+fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+    key(a) == key(b) && stamp(a) == stamp(b)
+}
+
+fn stale(path: &str) -> String {
+    format!("{path} changed on disk since it was last read. Read it again before editing.")
+}
+
 /// Where a file stands in [`Ledger`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -99,14 +146,72 @@ pub(super) enum State {
 }
 
 impl Ledger {
-    pub(super) fn record(&mut self, meta: &Metadata) {
-        self.files.insert(key(meta), stamp(meta));
+    pub(super) fn record(&mut self, meta: &Metadata, full: bool) {
+        let coverage = if full {
+            Coverage::Full
+        } else {
+            Coverage::Partial(Vec::new())
+        };
+        self.set_coverage(meta, coverage);
+    }
+
+    fn set_coverage(&mut self, meta: &Metadata, coverage: Coverage) {
+        self.files.insert(
+            key(meta),
+            Entry {
+                stamp: stamp(meta),
+                coverage,
+            },
+        );
+    }
+
+    pub(super) fn record_read(
+        &mut self,
+        opening: &Metadata,
+        closing: &Metadata,
+        lines: Option<Range<u64>>,
+        eof: u64,
+    ) {
+        if !unchanged(opening, closing) {
+            self.set_coverage(closing, Coverage::Unstable);
+            return;
+        }
+        if self.state(closing) != State::Current {
+            self.record(closing, false);
+        }
+        if let Some(lines) = lines
+            && let Some(entry) = self.files.get_mut(&key(closing))
+        {
+            entry.coverage.cover(lines, eof);
+        }
+    }
+
+    fn coverage(&self, meta: &Metadata) -> Option<&Coverage> {
+        self.files
+            .get(&key(meta))
+            .filter(|entry| entry.stamp == stamp(meta))
+            .map(|entry| &entry.coverage)
+    }
+
+    pub(super) fn full(&self, meta: &Metadata) -> bool {
+        matches!(self.coverage(meta), Some(Coverage::Full))
+    }
+
+    pub(super) fn check_write(&self, path: &str, meta: &Metadata) -> Result<(), String> {
+        match self.coverage(meta) {
+            Some(Coverage::Full) => Ok(()),
+            Some(Coverage::Partial(_) | Coverage::Unstable) => Err(format!(
+                "{path} was only partially read in this session. Read the full file before replacing it with write."
+            )),
+            None => self.check(path, meta),
+        }
     }
 
     pub(super) fn state(&self, meta: &Metadata) -> State {
         match self.files.get(&key(meta)) {
             None => State::Unread,
-            Some(seen) if *seen != stamp(meta) => State::Stale,
+            Some(seen) if seen.stamp != stamp(meta) => State::Stale,
+            Some(seen) if matches!(seen.coverage, Coverage::Unstable) => State::Stale,
             Some(_) => State::Current,
         }
     }
@@ -118,9 +223,7 @@ impl Ledger {
             State::Unread => Err(format!(
                 "{path} has not been read in this session. Read it before editing."
             )),
-            State::Stale => Err(format!(
-                "{path} changed on disk since it was last read. Read it again before editing."
-            )),
+            State::Stale => Err(stale(path)),
             State::Current => Ok(()),
         }
     }
@@ -151,24 +254,58 @@ pub(super) fn store(shown: &str, target: &Target, content: &[u8]) -> Result<Meta
     if meta.is_some_and(|m| m.nlink() > 1) {
         return in_place(&resolved, content).map_err(cannot);
     }
-    let name = resolved.file_name().map(OsString::from).unwrap_or_default();
-    let mut temp_name = OsString::from(".");
-    temp_name.push(&name);
-    temp_name.push(format!(".ctx-agent.{}.tmp", std::process::id()));
-    let temp = resolved.with_file_name(temp_name);
-    let file = match create_temp(&temp) {
-        Ok(file) => file,
+    let temp = match create_temp(&resolved) {
+        Ok(temp) => temp,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             return in_place(&resolved, content).map_err(cannot);
         }
         Err(e) => return Err(cannot(e)),
     };
-    let written = fill(file, content, meta).and_then(|()| fs::rename(&temp, &resolved));
-    if let Err(e) = written {
-        let _ = fs::remove_file(&temp);
-        return Err(cannot(e));
+    let written = replace(temp, &resolved, content, meta, || Ok(())).map_err(cannot)?;
+    test_pause("CTX_AGENT_TEST_AFTER_RENAME").map_err(cannot)?;
+    Ok(written)
+}
+
+/// A stale edit must leave the target intact if it cannot replace it atomically.
+pub(super) fn store_stale(
+    shown: &str,
+    path: &Path,
+    destination: File,
+    opening: &Metadata,
+    content: &[u8],
+    ledger: &mut Ledger,
+) -> Result<(), String> {
+    if opening.nlink() > 1 {
+        return Err(stale(shown));
     }
-    fs::metadata(&resolved).map_err(cannot)
+    let resolved = fs::canonicalize(path).map_err(|_| stale(shown))?;
+    let temp = create_temp(&resolved).map_err(|_| stale(shown))?;
+    let written = replace(temp, &resolved, content, Some(opening), || {
+        test_pause("CTX_AGENT_TEST_BEFORE_RENAME")?;
+        destination.try_lock()?;
+        let current = fs::symlink_metadata(&resolved)?;
+        if current.nlink() > 1
+            || !unchanged(opening, &current)
+            || !unchanged(opening, &fs::metadata(path)?)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        test_pause("CTX_AGENT_TEST_AFTER_VALIDATE")
+    })
+    .map_err(|_| stale(shown))?;
+    drop(destination);
+    // The filesystem can reuse an inode from a previous edit.
+    ledger.files.remove(&key(&written));
+    test_pause("CTX_AGENT_TEST_AFTER_RENAME").map_err(|_| stale(shown))
+}
+
+pub(super) fn test_pause(variable: &str) -> io::Result<()> {
+    if let Some(socket) = std::env::var_os(variable) {
+        let mut gate = UnixStream::connect(socket)?;
+        gate.set_read_timeout(Some(Duration::from_secs(10)))?;
+        gate.read_exact(&mut [0])?;
+    }
+    Ok(())
 }
 
 /// The resolved path of a new file at `path`, its parent directories
@@ -187,38 +324,110 @@ fn new_target(shown: &str, path: &Path) -> Result<PathBuf, String> {
     })
 }
 
-/// Creates the temp file; a leftover from an earlier run is removed and
-/// the create tried once more.
-fn create_temp(temp: &Path) -> io::Result<File> {
+fn remove_temp(path: &Path, file: &File) -> io::Result<()> {
+    if key(&fs::symlink_metadata(path)?) == key(&file.metadata()?) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn cleanup_temps(dir: &Path, prefix: &[u8]) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .as_bytes()
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(b".tmp"))
+            .filter(|s| matches!(s.first(), Some(b'1'..=b'9')))
+            .and_then(|s| str::from_utf8(s).ok())
+            .and_then(|s| s.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits())
+            .open(&path)
+            // A live writer may have created its temp but not locked it yet.
+            && kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH)
+            && file.try_lock().is_ok()
+        {
+            let _ = remove_temp(&path, &file);
+        }
+    }
+}
+
+fn create_temp(resolved: &Path) -> io::Result<(PathBuf, File)> {
+    let mut name = OsString::from(".");
+    name.push(resolved.file_name().unwrap_or_default());
+    name.push(".ctx-agent.");
+    if let Some(dir) = resolved.parent() {
+        cleanup_temps(dir, name.as_bytes());
+    }
+    name.push(format!("{}.tmp", std::process::id()));
+    let temp = resolved.with_file_name(name);
     let create = || {
         OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o644)
             .custom_flags(OFlag::O_NOFOLLOW.bits())
-            .open(temp)
+            .open(&temp)
     };
-    match create() {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            fs::remove_file(temp)?;
-            create()
+    let file = match create() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && temp.is_symlink() => {
+            fs::remove_file(&temp)?;
+            create()?
         }
-        other => other,
+        other => other?,
+    };
+    Ok((temp, file))
+}
+
+fn replace(
+    (temp, mut file): (PathBuf, File),
+    resolved: &Path,
+    content: &[u8],
+    replaced: Option<&Metadata>,
+    validate: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Metadata> {
+    let result = (|| {
+        file.try_lock()?;
+        let written = fill(&mut file, content, replaced)?;
+        validate()?;
+        let pending = fs::symlink_metadata(&temp)?;
+        if pending.nlink() != 1 || !unchanged(&written, &pending) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        fs::rename(&temp, resolved)?;
+        Ok(written)
+    })();
+    if result.is_err() {
+        let _ = remove_temp(&temp, &file);
     }
+    result
 }
 
 /// Writes the temp file and gives it the replaced file's owner and mode.
 /// The owner goes first: a change of owner clears set-id bits, which the
 /// mode then restores.
-fn fill(mut file: File, content: &[u8], replaced: Option<&Metadata>) -> io::Result<()> {
+fn fill(file: &mut File, content: &[u8], replaced: Option<&Metadata>) -> io::Result<Metadata> {
     file.write_all(content)?;
     if let Some(meta) = replaced {
         if geteuid().is_root() {
-            std::os::unix::fs::fchown(&file, Some(meta.uid()), Some(meta.gid()))?;
+            std::os::unix::fs::fchown(&*file, Some(meta.uid()), Some(meta.gid()))?;
         }
         file.set_permissions(Permissions::from_mode(meta.mode() & 0o7777))?;
     }
-    file.sync_all()
+    file.sync_all()?;
+    file.metadata()
 }
 
 fn in_place(path: &Path, content: &[u8]) -> io::Result<Metadata> {
@@ -309,6 +518,58 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_skips_live_pids_locked_temps_and_unrelated_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = written(dir.path(), "a", "old");
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let sibling = format!(".a.ctx-agent.{}.tmp", child.id());
+        child.wait().expect("reap");
+        let locked = written(dir.path(), &sibling, "busy");
+        let live = format!(".a.ctx-agent.{}.tmp", nix::unistd::getppid());
+        let pending = written(dir.path(), &live, "pending");
+        let other = written(dir.path(), ".b.ctx-agent.12345.tmp", "different target");
+        let unrelated = written(dir.path(), ".a.ctx-agent.notes.tmp", "unrelated");
+        let file = File::open(&locked).expect("open");
+        file.try_lock().expect("lock");
+        store("a", &existing(&path), b"first").expect("write");
+        assert_eq!(fs::read(&locked).expect("live temp"), b"busy");
+        drop(file);
+        store("a", &existing(&path), b"second").expect("retry");
+        assert!(!locked.try_exists().expect("orphan"));
+        assert_eq!(fs::read(pending).expect("live temp"), b"pending");
+        assert_eq!(fs::read(other).expect("other temp"), b"different target");
+        assert_eq!(fs::read(unrelated).expect("unrelated"), b"unrelated");
+    }
+
+    #[test]
+    fn a_failed_temp_lock_removes_the_pending_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = written(dir.path(), "a", "old");
+        let temp = create_temp(&path).expect("temp");
+        let other = File::open(&temp.0).expect("second handle");
+        other.try_lock().expect("lock");
+        let error = replace(temp, &path, b"new", None, || Ok(())).expect_err("busy");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!temp_of(&path).try_exists().expect("temp"));
+        assert_eq!(fs::read(path).expect("unchanged"), b"old");
+    }
+
+    #[test]
+    fn a_directory_that_denies_temp_creation_allows_an_in_place_write() {
+        if geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = written(dir.path(), "a", "old");
+        let before = fs::metadata(&path).expect("stat");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).expect("restrict directory");
+        let result = store("a", &existing(&path), b"new");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).expect("restore directory");
+        assert_eq!(result.expect("write").ino(), before.ino());
+        assert_eq!(fs::read(path).expect("read"), b"new");
+    }
+
+    #[test]
     fn a_file_with_two_links_is_written_in_place() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = written(dir.path(), "a.txt", "old");
@@ -341,6 +602,68 @@ mod tests {
     }
 
     #[test]
+    fn stale_replacement_refuses_a_changed_target_or_a_hard_link() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = written(dir.path(), "a", "old");
+        let opening = fs::metadata(&path).expect("open");
+        let mut ledger = Ledger::default();
+        fs::write(&path, "changed").expect("external change");
+        let replace = |meta: &Metadata, ledger: &mut Ledger| {
+            let file = File::open(&path).expect("open");
+            assert_eq!(
+                store_stale("a", &path, file, meta, b"new", ledger),
+                Err(stale("a"))
+            );
+            assert_eq!(fs::read(&path).expect("unchanged"), b"changed");
+            assert!(!temp_of(&path).exists());
+        };
+        replace(&opening, &mut ledger);
+        let link = dir.path().join("link");
+        fs::hard_link(&path, &link).expect("link");
+        replace(&fs::metadata(&path).expect("stat"), &mut ledger);
+        assert_eq!(fs::read(link).expect("link content"), b"changed");
+    }
+
+    #[test]
+    fn a_blocked_temp_file_never_falls_back_to_an_in_place_stale_edit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = written(dir.path(), "a", "original");
+        let opening = fs::metadata(&path).expect("stat");
+        let mut ledger = Ledger::default();
+        fs::create_dir(temp_of(&path)).expect("block temp");
+        let file = File::open(&path).expect("open");
+        assert_eq!(
+            store_stale("a", &path, file, &opening, b"new", &mut ledger),
+            Err(stale("a"))
+        );
+        assert_eq!(fs::read(&path).expect("unchanged"), b"original");
+        fs::remove_dir(temp_of(&path)).expect("unblock");
+        let file = File::open(&path).expect("reopen");
+        store_stale("a", &path, file, &opening, b"new", &mut ledger).expect("retry");
+        assert_eq!(fs::read(&path).expect("edited"), b"new");
+    }
+
+    #[test]
+    fn coverage_merges_overlaps_and_gaps_only_within_one_stamp() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = written(dir.path(), "a", "a\nb\nc\nd\ne\nf");
+        let mut ledger = Ledger::default();
+        let meta = fs::metadata(&path).expect("stat");
+        for range in [4..6, 0..2, 0..2, 3..5] {
+            ledger.record_read(&meta, &meta, Some(range), 6);
+            assert!(!ledger.full(&meta));
+        }
+        ledger.record_read(&meta, &meta, Some(2..3), 6);
+        assert!(ledger.full(&meta));
+        fs::write(&path, "first\nb\nc\nd\ne\nf").expect("change");
+        let new = fs::metadata(&path).expect("stat");
+        ledger.record_read(&new, &new, Some(1..6), 6);
+        assert!(!ledger.full(&new));
+        ledger.record_read(&new, &new, Some(0..1), 6);
+        assert!(ledger.full(&new));
+    }
+
+    #[test]
     fn the_ledger_refuses_unread_and_changed_files() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = written(dir.path(), "a.txt", "one");
@@ -350,7 +673,7 @@ mod tests {
             ledger.check("a.txt", &meta),
             Err("a.txt has not been read in this session. Read it before editing.".into())
         );
-        ledger.record(&meta);
+        ledger.record(&meta, true);
         assert_eq!(ledger.check("a.txt", &meta), Ok(()));
         fs::write(&path, "three").expect("change");
         let changed = fs::metadata(&path).expect("stat");

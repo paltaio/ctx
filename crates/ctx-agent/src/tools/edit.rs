@@ -2,6 +2,7 @@
 //! then three passes that forgive trailing whitespace, an indentation
 //! offset and typographic look-alikes, line by line.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
@@ -9,7 +10,7 @@ use std::path::Path;
 use super::args::EditArgs;
 use super::file::{
     Ledger, MAX_FILE_BYTES, State, Target, dangling, lines, open_nonblocking, read_all, resolve,
-    store,
+    store, store_stale,
 };
 
 /// At most this many line numbers are listed.
@@ -43,11 +44,28 @@ impl Pass {
 /// One place `old_string` matched: the bytes it covers, the line it starts
 /// on and what replaces it.
 #[derive(Debug)]
-struct Match {
+struct Match<'a> {
     start: usize,
     end: usize,
     line: usize,
-    replacement: String,
+    replacement: &'a str,
+    indent: Option<(&'a str, &'a str)>,
+}
+
+struct Matches<'a> {
+    count: usize,
+    kept: Vec<Match<'a>>,
+    replace_all: bool,
+}
+
+impl<'a> Matches<'a> {
+    fn push(&mut self, found: Match<'a>) {
+        self.count += 1;
+        // One extra line tells line_list when to append "...".
+        if self.replace_all || self.count <= LISTED_LINES + 1 {
+            self.kept.push(found);
+        }
+    }
 }
 
 pub(super) fn run(args: &EditArgs, cwd: &Path, ledger: &mut Ledger) -> Result<String, String> {
@@ -79,7 +97,7 @@ pub(super) fn run(args: &EditArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{shown} is not valid UTF-8; edit it with shell"))?;
     let state = ledger.state(&meta);
-    if state == State::Stale || (state == State::Unread && args.replace_all) {
+    if args.replace_all {
         ledger.check(shown, &meta)?;
     }
     if args.old_string == args.new_string {
@@ -93,53 +111,47 @@ pub(super) fn run(args: &EditArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
         None => ("", text.as_str()),
     };
     let crlf = body.find('\n').is_some_and(|at| body[..at].ends_with('\r'));
-    let (old, new) = if crlf {
-        (to_crlf(&args.old_string), to_crlf(&args.new_string))
-    } else {
-        (args.old_string.clone(), args.new_string.clone())
-    };
-    let (pass, matches) = find(body, &old, &new, crlf);
-    if matches.is_empty() {
-        let mut message = format!(
-            "old_string not found in {shown}. It must match the file exactly, including whitespace and indentation. Read the file again and copy the text."
-        );
-        if let Some((line, text)) = closest_line(body, &old) {
-            let _ = write!(message, "\nClosest line ({line}): {text}");
-        }
-        return Err(message);
-    }
-    if state == State::Unread && pass != Pass::Exact {
+    let old = line_endings(&args.old_string, crlf);
+    let new = line_endings(&args.new_string, crlf);
+    let (pass, matches) = find(body, &old, &new, crlf, args.replace_all, state);
+    if pass != Pass::Exact || (state == State::Stale && matches.count != 1) {
         ledger.check(shown, &meta)?;
     }
-    let after = pass
-        .name()
-        .map(|name| format!(" after {name} normalization"))
-        .unwrap_or_default();
-    if matches.len() > 1 && !args.replace_all {
-        let starts: Vec<usize> = matches.iter().map(|m| m.line).collect();
+    if matches.count == 0 {
+        return Err(no_match(shown, body, &old));
+    }
+    if matches.count > 1 && !args.replace_all {
+        let after = pass
+            .name()
+            .map(|name| format!(" after {name} normalization"))
+            .unwrap_or_default();
+        let starts: Vec<usize> = matches.kept.iter().map(|m| m.line).collect();
         return Err(format!(
             "old_string matches {} times{after} (lines {}); add surrounding lines to make it unique or set replace_all.",
-            matches.len(),
+            matches.count,
             line_list(&starts)
         ));
     }
-    let chosen = if args.replace_all {
-        &matches[..]
-    } else {
-        &matches[..1]
-    };
-    let (edited, starts) = apply(body, chosen);
+    let (edited, starts) = apply(body, &matches.kept);
     let content = format!("{bom}{edited}");
-    let written = store(shown, &Target::Existing { path, meta }, content.as_bytes())?;
     if state == State::Current {
-        ledger.record(&written);
+        let full = ledger.full(&meta);
+        let written = store(shown, &Target::Existing { path, meta }, content.as_bytes())?;
+        ledger.record(&written, full);
+    } else {
+        store_stale(shown, &path, file, &meta, content.as_bytes(), ledger)?;
     }
     let mut result = format!(
         "Edited {shown}: {} replacement(s) at line(s) {}",
-        chosen.len(),
+        matches.count,
         line_list(&starts)
     );
-    if let Some(name) = pass.name() {
+    if state == State::Stale {
+        let _ = write!(
+            result,
+            "\nNote: {shown} changed on disk since your last read; exact match applied."
+        );
+    } else if let Some(name) = pass.name() {
         let _ = write!(
             result,
             "\nNote: old_string matched only after {name} normalization; check the result."
@@ -148,8 +160,20 @@ pub(super) fn run(args: &EditArgs, cwd: &Path, ledger: &mut Ledger) -> Result<St
     Ok(result)
 }
 
-/// Every `\n` not already preceded by `\r` becomes `\r\n`.
-fn to_crlf(text: &str) -> String {
+fn no_match(shown: &str, body: &str, old: &str) -> String {
+    let mut message = format!(
+        "old_string not found in {shown}. It must match the file exactly, including whitespace and indentation. Read the file again and copy the text."
+    );
+    if let Some((line, text)) = closest_line(body, old) {
+        let _ = write!(message, "\nClosest line ({line}): {text}");
+    }
+    message
+}
+
+fn line_endings(text: &str, crlf: bool) -> Cow<'_, str> {
+    if !crlf {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut previous = '\0';
     for c in text.chars() {
@@ -159,7 +183,7 @@ fn to_crlf(text: &str) -> String {
         out.push(c);
         previous = c;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Line numbers, at most [`LISTED_LINES`] of them, then `...` when there
@@ -178,7 +202,7 @@ fn line_list(lines: &[usize]) -> String {
 
 /// Replaces each match in order; returns the new text and the line of the
 /// new text on which each replacement starts.
-fn apply(body: &str, chosen: &[Match]) -> (String, Vec<usize>) {
+fn apply(body: &str, chosen: &[Match<'_>]) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(body.len());
     let mut starts = Vec::with_capacity(chosen.len());
     let mut line = 1;
@@ -188,7 +212,11 @@ fn apply(body: &str, chosen: &[Match]) -> (String, Vec<usize>) {
         line += kept.matches('\n').count();
         out.push_str(kept);
         starts.push(line);
-        out.push_str(&m.replacement);
+        if let Some((file_indent, old_indent)) = m.indent {
+            reindent(&mut out, m.replacement, file_indent, old_indent);
+        } else {
+            out.push_str(m.replacement);
+        }
         line += m.replacement.matches('\n').count();
         at = m.end;
     }
@@ -197,10 +225,22 @@ fn apply(body: &str, chosen: &[Match]) -> (String, Vec<usize>) {
 }
 
 /// The first pass that finds `old` in `body`, and its matches.
-fn find(body: &str, old: &str, new: &str, crlf: bool) -> (Pass, Vec<Match>) {
-    let exact = exact(body, old, new);
-    if !exact.is_empty() {
-        return (Pass::Exact, exact);
+fn find<'a>(
+    body: &'a str,
+    old: &'a str,
+    new: &'a str,
+    crlf: bool,
+    replace_all: bool,
+    state: State,
+) -> (Pass, Matches<'a>) {
+    let mut found = Matches {
+        count: 0,
+        kept: Vec::new(),
+        replace_all,
+    };
+    exact(body, old, new, &mut found);
+    if found.count > 0 || state == State::Stale {
+        return (Pass::Exact, found);
     }
     let old_lines = OldLines::new(old, new, crlf);
     let spans = line_spans(body);
@@ -209,33 +249,29 @@ fn find(body: &str, old: &str, new: &str, crlf: bool) -> (Pass, Vec<Match>) {
         Pass::IndentationOffset,
         Pass::UnicodeEquivalence,
     ] {
-        let found = old_lines.matches(body, &spans, pass);
-        if !found.is_empty() {
+        old_lines.matches(body, &spans, pass, &mut found);
+        if found.count > 0 {
             return (pass, found);
         }
     }
-    (Pass::Exact, Vec::new())
+    (Pass::Exact, found)
 }
 
 /// Non-overlapping byte matches, scanned from the start.
-fn exact(body: &str, old: &str, new: &str) -> Vec<Match> {
-    let mut found = Vec::new();
-    let mut from = 0;
+fn exact<'a>(body: &str, old: &str, new: &'a str, found: &mut Matches<'a>) {
     let mut line = 1;
     let mut counted = 0;
-    while let Some(offset) = body[from..].find(old) {
-        let start = from + offset;
+    for (start, _) in body.match_indices(old) {
         line += body[counted..start].matches('\n').count();
         counted = start;
         found.push(Match {
             start,
             end: start + old.len(),
             line,
-            replacement: new.to_owned(),
+            replacement: new,
+            indent: None,
         });
-        from = start + old.len();
     }
-    found
 }
 
 /// The start of each line of `text` and the end of its text, its line
@@ -282,39 +318,43 @@ impl<'a> OldLines<'a> {
         Self { lines, replacement }
     }
 
-    fn matches(&self, body: &str, spans: &[(usize, usize)], pass: Pass) -> Vec<Match> {
+    fn matches(
+        &self,
+        body: &'a str,
+        spans: &[(usize, usize)],
+        pass: Pass,
+        found: &mut Matches<'a>,
+    ) {
         let n = self.lines.len();
-        let mut found = Vec::new();
         let mut i = 0;
         while i + n <= spans.len() {
             let window: Vec<&str> = spans[i..i + n].iter().map(|&(s, e)| &body[s..e]).collect();
-            let replacement = match pass {
+            let mut indent = None;
+            let matched = match pass {
                 Pass::IndentationOffset => {
-                    indentation(&window, &self.lines).map(|(f, o)| reindent(self.replacement, f, o))
+                    indent = indentation(&window, &self.lines);
+                    indent.is_some()
                 }
                 Pass::UnicodeEquivalence => {
                     same(&window, &self.lines, |l| trailing(&unify(l)).to_owned())
-                        .then(|| self.replacement.to_owned())
                 }
                 Pass::TrailingWhitespace | Pass::Exact => {
                     same(&window, &self.lines, |l| trailing(l).to_owned())
-                        .then(|| self.replacement.to_owned())
                 }
             };
-            match replacement {
-                Some(replacement) => {
-                    found.push(Match {
-                        start: spans[i].0,
-                        end: spans[i + n - 1].1,
-                        line: i + 1,
-                        replacement,
-                    });
-                    i += n;
-                }
-                None => i += 1,
+            if matched {
+                found.push(Match {
+                    start: spans[i].0,
+                    end: spans[i + n - 1].1,
+                    line: i + 1,
+                    replacement: self.replacement,
+                    indent,
+                });
+                i += n;
+            } else {
+                i += 1;
             }
         }
-        found
     }
 }
 
@@ -361,8 +401,7 @@ fn indentation<'f, 'o>(file: &[&'f str], old: &[&'o str]) -> Option<(&'f str, &'
 
 /// Each line of `text` that starts with `old_indent` gets `file_indent`
 /// in its place.
-fn reindent(text: &str, file_indent: &str, old_indent: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn reindent(out: &mut String, text: &str, file_indent: &str, old_indent: &str) {
     for line in text.split_inclusive('\n') {
         match line.strip_prefix(old_indent) {
             Some(rest) => {
@@ -372,7 +411,6 @@ fn reindent(text: &str, file_indent: &str, old_indent: &str) -> String {
             None => out.push_str(line),
         }
     }
-    out
 }
 
 /// Typographic quotes, dashes and spaces mapped to their ASCII forms.

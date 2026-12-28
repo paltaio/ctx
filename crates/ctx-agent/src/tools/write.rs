@@ -20,7 +20,7 @@ pub(super) fn run(args: &WriteArgs, cwd: &Path, ledger: &mut Ledger) -> Result<S
             return Err(format!("{shown} is not a regular file; use shell"));
         }
         Ok(meta) => {
-            ledger.check(shown, &meta)?;
+            ledger.check_write(shown, &meta)?;
             Target::Existing { path, meta }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -32,7 +32,7 @@ pub(super) fn run(args: &WriteArgs, cwd: &Path, ledger: &mut Ledger) -> Result<S
         Err(e) => return Err(format!("cannot write {shown}: {e}")),
     };
     let meta = store(shown, &target, args.content.as_bytes())?;
-    ledger.record(&meta);
+    ledger.record(&meta, true);
     let how = match target {
         Target::Existing { .. } => "replaced",
         Target::New { .. } => "new file",
@@ -91,6 +91,25 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn replacement_requires_every_line_in_full() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut ledger = Ledger::default();
+        let path = dir.path().join("a");
+        for content in ["one\ntwo".to_owned(), "x".repeat(3000)] {
+            fs::write(&path, &content).expect("file");
+            read_into(dir.path(), &mut ledger, "a");
+            assert_eq!(
+                write(dir.path(), &mut ledger, "a", "new"),
+                Err("a was only partially read in this session. Read the full file before replacing it with write.".into())
+            );
+            assert_eq!(fs::read_to_string(&path).expect("unchanged"), content);
+        }
+        fs::write(&path, "").expect("empty file");
+        read_into(dir.path(), &mut ledger, "a");
+        write(dir.path(), &mut ledger, "a", "new").expect("replace empty file");
     }
 
     #[test]

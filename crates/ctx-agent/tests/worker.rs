@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -4009,6 +4010,561 @@ fn result_texts(setup: &Setup) -> Vec<(String, bool, String)> {
             )
         })
         .collect()
+}
+
+fn gated_worker(setup: &Setup, fake: &FakeProvider, variable: &str) -> (Worker, UnixListener) {
+    let socket = setup.tmp.path().join("gate");
+    let listener = UnixListener::bind(&socket).expect("bind gate");
+    let mut worker = spawn_with(setup, |cmd| {
+        cmd.env(variable, &socket);
+    });
+    worker.init(&init_for(setup, fake));
+    (worker, listener)
+}
+
+fn wait_for_gate(listener: &UnixListener) -> UnixStream {
+    use std::os::fd::AsFd;
+
+    use nix::poll::{PollFd, PollFlags, poll};
+
+    let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+    let timeout = u16::try_from(WAIT.as_millis()).expect("timeout");
+    assert_eq!(poll(&mut fds, timeout).expect("wait for worker"), 1);
+    listener.accept().expect("worker ready").0
+}
+
+fn change_during_file_call(
+    setup: &Setup,
+    fake: &FakeProvider,
+    variable: &str,
+    change: impl FnOnce(u32),
+) -> u32 {
+    let (mut worker, listener) = gated_worker(setup, fake, variable);
+    let mut gate = wait_for_gate(&listener);
+    drop(listener);
+    change(worker.child.id());
+    gate.write_all(b"1").expect("resume worker");
+    let (end, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "completed");
+    worker.child.id()
+}
+
+#[test]
+fn a_replacement_after_rename_does_not_inherit_write_access() {
+    let setup = setup(Some("write twice"));
+    let path = setup.tmp.path().join("a");
+    let external = setup.tmp.path().join("other");
+    fs::write(&external, "external bytes").expect("external file");
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("create", "write", r#"{"path":"a","content":"first"}"#),
+            ("overwrite", "write", r#"{"path":"a","content":"second"}"#),
+        ]),
+        text("done"),
+    ]);
+    change_during_file_call(&setup, &fake, "CTX_AGENT_TEST_AFTER_RENAME", |_| {
+        assert_eq!(fs::read(&path).expect("first write"), b"first");
+        fs::rename(&external, &path).expect("replace destination");
+    });
+    assert_eq!(fs::read(path).expect("external file"), b"external bytes");
+    let results = result_texts(&setup);
+    assert!(results[0].1);
+    assert_eq!(
+        results[1],
+        (
+            "overwrite".into(),
+            false,
+            "a has not been read in this session. Read it before editing.".into()
+        )
+    );
+}
+
+const EDIT_A: &str = r#"{"path":"a","old_string":"old","new_string":"edited"}"#;
+
+#[test]
+fn a_swapped_temp_file_cannot_replace_the_target() {
+    let setup = setup(Some("edit a"));
+    let path = setup.tmp.path().join("a");
+    fs::write(&path, "old").expect("file");
+    let fake = FakeProvider::start([tool_step(&[("edit", "edit", EDIT_A)]), text("done")]);
+    let pid = change_during_file_call(&setup, &fake, "CTX_AGENT_TEST_BEFORE_RENAME", |pid| {
+        let other = path.with_file_name("other");
+        fs::write(&other, "foreign").expect("other file");
+        fs::rename(
+            other,
+            path.with_file_name(format!(".a.ctx-agent.{pid}.tmp")),
+        )
+        .expect("swap");
+    });
+    assert_eq!(fs::read(&path).expect("original"), b"old");
+    assert!(!result_texts(&setup)[0].1);
+    assert_eq!(
+        fs::read(path.with_file_name(format!(".a.ctx-agent.{pid}.tmp"))).expect("other file"),
+        b"foreign"
+    );
+}
+
+#[test]
+fn retry_after_sigkill_removes_the_abandoned_temp() {
+    use std::assert_matches;
+
+    let setup = setup(Some("edit a"));
+    let dir = setup.tmp.path();
+    let path = dir.join("a");
+    fs::write(&path, "old").expect("file");
+    let fake = FakeProvider::start([
+        tool_step(&[("edit", "edit", EDIT_A)]),
+        tool_step(&[("retry", "edit", EDIT_A)]),
+        text("done"),
+    ]);
+    let (mut worker, listener) = gated_worker(&setup, &fake, "CTX_AGENT_TEST_BEFORE_RENAME");
+    let _gate = wait_for_gate(&listener);
+    let temp = dir.join(format!(".a.ctx-agent.{}.tmp", worker.child.id()));
+    assert_eq!(fs::read(&temp).expect("pending edit"), b"edited");
+    let pending = fs::File::open(&temp).expect("open pending edit");
+    assert_matches!(pending.try_lock(), Err(fs::TryLockError::WouldBlock));
+    worker.kill();
+    pending.try_lock().expect("worker released its lock");
+    drop(pending);
+    assert_eq!(fs::read(&path).expect("original"), b"old");
+    assert_eq!(fs::read(&temp).expect("abandoned temp"), b"edited");
+
+    let mut retry = spawn(&setup);
+    retry.init(&resume_frame(&setup, profile(&fake.base_url())));
+    let (end, _) = retry.until("turn end", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "completed");
+    let results = result_texts(&setup);
+    assert_eq!(results[0], ("edit".into(), false, INTERRUPTED_CALL.into()));
+    assert_eq!(results[1].0, "retry");
+    assert!(results[1].1);
+    assert_eq!(fs::read(path).expect("edited"), b"edited");
+    assert_no_edit_temps(dir);
+}
+
+fn assert_no_edit_temps(dir: &Path) {
+    for entry in fs::read_dir(dir).expect("list files") {
+        let name = entry.expect("file").file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !(name.contains(".ctx-agent.") && name.ends_with(".tmp")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn sigkill_after_stale_rename_recovers_without_replaying_the_edit() {
+    let mut setup = setup(Some("edit a"));
+    let path = setup.tmp.path().join("a");
+    fs::write(&path, "old").expect("file");
+    let write = r#"{"path":"a","content":"lost"}"#;
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("read", "read", r#"{"path":"a"}"#),
+            (
+                "change",
+                "shell",
+                r#"{"command":"printf '\\nnext\\n' >> a"}"#,
+            ),
+            (
+                "edit",
+                "edit",
+                r#"{"path":"a","old_string":"old","new_string":"old edited"}"#,
+            ),
+        ]),
+        tool_step(&[
+            ("unread", "write", write),
+            ("partial", "read", r#"{"path":"a","limit":1}"#),
+            ("incomplete", "write", write),
+            ("full", "read", r#"{"path":"a"}"#),
+            (
+                "replace",
+                "write",
+                r#"{"path":"a","content":"old edited\nnext\n"}"#,
+            ),
+        ]),
+        text("done"),
+    ]);
+    let (mut worker, listener) = gated_worker(&setup, &fake, "CTX_AGENT_TEST_AFTER_RENAME");
+    let _gate = wait_for_gate(&listener);
+    worker.kill();
+    assert_eq!(result_texts(&setup).len(), 2);
+    assert_eq!(fs::read(&path).expect("edited"), b"old edited\nnext\n");
+    assert_no_edit_temps(setup.tmp.path());
+
+    recover_with_supervisor(&mut setup, &fake, false);
+    assert_eq!(setup.last_state()["state"], "completed");
+    let results = result_texts(&setup);
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[2], ("edit".into(), false, INTERRUPTED_CALL.into()));
+    assert!(sent_result(&fake.requests()[1].json(), "edit").contains(INTERRUPTED_CALL));
+    assert!(!results[3].1);
+    assert_eq!(
+        results[3].2,
+        "a has not been read in this session. Read it before editing."
+    );
+    assert!(results[4].1);
+    assert!(!results[5].1);
+    assert_eq!(results[5].2, partial_read_error("a"));
+    assert!(results[6].1);
+    assert_eq!(results[6].2, "     1\told edited\n     2\tnext");
+    assert!(results[7].1);
+    assert_eq!(fs::read(path).expect("recovered"), b"old edited\nnext\n");
+    assert_no_edit_temps(setup.tmp.path());
+}
+
+#[test]
+fn concurrent_stale_edits_cannot_both_replace_one_version() {
+    let first = setup(Some("read a"));
+    let second = setup(Some("read a"));
+    let path = first.tmp.path().join("a");
+    fs::write(&path, "old").expect("file");
+    std::os::unix::fs::symlink(&path, second.tmp.path().join("a")).expect("shared target");
+    let script = |edit| {
+        FakeProvider::start([
+            tool_step(&[("read", "read", r#"{"path":"a"}"#)]),
+            text("ready"),
+            tool_step(&[("edit", "edit", edit)]),
+            text("done"),
+        ])
+    };
+    let a = script(EDIT_A);
+    let b = script(r#"{"path":"a","old_string":"old","new_string":"other"}"#);
+    let (mut winner, listener) = gated_worker(&first, &a, "CTX_AGENT_TEST_AFTER_VALIDATE");
+    let mut contender = spawn(&second);
+    contender.init(&init_for(&second, &b));
+    for worker in [&mut winner, &mut contender] {
+        worker.until("initial read", is_event("turn.finished"));
+    }
+    fs::write(&path, "old version").expect("external change");
+    winner.request(
+        "w1",
+        "session.send",
+        &json!({"session":first.sid,"text":"edit","grant":true}),
+    );
+    let mut gate = wait_for_gate(&listener);
+    run_send(
+        &mut contender,
+        "w1",
+        json!({"session":second.sid,"text":"edit"}),
+    );
+    gate.write_all(b"1").expect("finish rename");
+    winner.until("first edit", is_event("turn.finished"));
+    assert!(result_texts(&first)[1].1);
+    assert_eq!(
+        result_texts(&second)[1],
+        (
+            "edit".into(),
+            false,
+            "a changed on disk since it was last read. Read it again before editing.".into()
+        )
+    );
+    assert_eq!(fs::read(path).expect("winner"), b"edited version");
+    assert_no_edit_temps(first.tmp.path());
+}
+
+#[test]
+fn a_stale_exact_miss_on_repeated_lines_returns_promptly() {
+    let setup = setup(Some("edit a"));
+    let path = setup.tmp.path().join("a");
+    fs::write(&path, "old").expect("file");
+    let repeated = "x\n".repeat(250_000);
+    fs::write(setup.tmp.path().join("changed"), &repeated).expect("changed file");
+    let edit = json!({"path":"a","old_string": "x\n".repeat(1024) + "y","new_string":"z"});
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("read", "read", r#"{"path":"a"}"#),
+            ("change", "shell", r#"{"command":"cat changed > a"}"#),
+            ("edit", "edit", &edit.to_string()),
+        ]),
+        text("done"),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    worker.until("edit start", |f| {
+        is_event("tool.started")(f) && f["data"]["call_id"] == "edit"
+    });
+    worker.until_within(
+        Duration::from_secs(2),
+        "stale refusal",
+        is_event("tool.finished"),
+    );
+    worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(
+        result_texts(&setup)[2],
+        (
+            "edit".into(),
+            false,
+            "a changed on disk since it was last read. Read it again before editing.".into()
+        )
+    );
+    assert_eq!(fs::read_to_string(path).expect("unchanged"), repeated);
+}
+
+fn interrupted_stale_edit(change_target: bool) {
+    let setup = setup(Some("edit the file"));
+    let path = setup.tmp.path().join("a");
+    fs::write(&path, "old").expect("file");
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("read", "read", r#"{"path":"a"}"#),
+            ("change", "shell", r#"{"command":"printf changed > a"}"#),
+            (
+                "edit",
+                "edit",
+                r#"{"path":"a","old_string":"changed","new_string":"edited"}"#,
+            ),
+        ]),
+        text("done"),
+    ]);
+    let temp = |pid| path.with_file_name(format!(".a.ctx-agent.{pid}.tmp"));
+    let pid = change_during_file_call(&setup, &fake, "CTX_AGENT_TEST_BEFORE_RENAME", |pid| {
+        assert_eq!(fs::read(temp(pid)).expect("pending edit"), b"edited");
+        if change_target {
+            fs::write(&path, "external change").expect("race");
+        } else {
+            fs::remove_file(temp(pid)).expect("force rename failure");
+        }
+    });
+    let results = result_texts(&setup);
+    assert_eq!(
+        results[2],
+        (
+            "edit".into(),
+            false,
+            "a changed on disk since it was last read. Read it again before editing.".into()
+        )
+    );
+    let expected = if change_target {
+        "external change"
+    } else {
+        "changed"
+    };
+    assert_eq!(
+        fs::read_to_string(&path).expect("surviving change"),
+        expected
+    );
+    assert!(!temp(pid).try_exists().expect("check pending edit"));
+}
+
+#[test]
+fn stale_exact_unique_edit_and_unstamped_followup() {
+    use std::fmt::Write as _;
+    use std::os::unix::fs::MetadataExt;
+
+    let setup = setup(Some("update notes"));
+    let dir = setup.tmp.path();
+    let path = dir.join("notes");
+    let mut original = String::new();
+    for i in 1..=80 {
+        writeln!(original, "line {i}").expect("numbered line");
+    }
+    fs::write(&path, &original).expect("notes");
+    let changed = original.replace("line 5\n", "external\n");
+    fs::write(dir.join("changed"), &changed).expect("change");
+    let before = fs::metadata(&path).expect("stat").ino();
+    fs::write(dir.join("a"), "one").expect("linked file");
+    fs::hard_link(dir.join("a"), dir.join("b")).expect("link");
+    let fuzzy = r#"{"path":"notes","old_string":"last\n","new_string":"fixed\n"}"#;
+    let all = r#"{"path":"notes","old_string":"line ","new_string":"row ","replace_all":true}"#;
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("read", "read", r#"{"path":"notes"}"#),
+            ("change", "shell", r#"{"command":"cat changed > notes"}"#),
+            (
+                "exact",
+                "edit",
+                r#"{"path":"notes","old_string":"line 80","new_string":"last  "}"#,
+            ),
+            ("fuzzy", "edit", fuzzy),
+            ("all", "edit", all),
+            ("replace", "write", r#"{"path":"notes","content":"lost"}"#),
+            ("linked", "read", r#"{"path":"b"}"#),
+            (
+                "link_edit",
+                "edit",
+                r#"{"path":"a","old_string":"one","new_string":"two"}"#,
+            ),
+        ]),
+        text("done"),
+        tool_step(&[
+            ("again", "read", r#"{"path":"notes"}"#),
+            ("retry_fuzzy", "edit", fuzzy),
+            ("retry_all", "edit", all),
+            (
+                "retry_write",
+                "write",
+                r#"{"path":"notes","content":"done"}"#,
+            ),
+        ]),
+        text("done"),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    let (end, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "completed");
+    let results = result_texts(&setup);
+    assert!(results[2].1);
+    assert_eq!(
+        results[2].2,
+        "Edited notes: 1 replacement(s) at line(s) 80\nNote: notes changed on disk since your last read; exact match applied."
+    );
+    for (id, ok, message) in &results[3..6] {
+        assert!(!ok, "{id}");
+        assert_eq!(
+            message,
+            "notes has not been read in this session. Read it before editing."
+        );
+    }
+    assert_ne!(fs::metadata(&path).expect("stat").ino(), before);
+    assert_eq!(
+        fs::read_to_string(&path).expect("notes"),
+        changed.replace("line 80", "last  ")
+    );
+    assert!(results[7].1);
+    for name in ["a", "b"] {
+        assert_eq!(fs::read(dir.join(name)).expect("linked content"), b"two");
+        assert_eq!(fs::metadata(dir.join(name)).expect("stat").nlink(), 2);
+    }
+    run_send(
+        &mut worker,
+        "w1",
+        json!({"session":setup.sid,"text":"read again"}),
+    );
+    let results = result_texts(&setup);
+    assert_eq!(results.len(), 12);
+    for (id, ok, message) in &results[8..] {
+        assert!(*ok, "{id}: {message}");
+    }
+    assert_eq!(fs::read(&path).expect("replacement"), b"done");
+    interrupted_stale_edit(true);
+    interrupted_stale_edit(false);
+}
+
+fn partial_read_error(path: &str) -> String {
+    format!(
+        "{path} was only partially read in this session. Read the full file before replacing it with write."
+    )
+}
+
+#[test]
+fn read_racing_an_in_place_write() {
+    let setup = setup(Some("replace a"));
+    let path = setup.tmp.path().join("a");
+    fs::write(&path, "one\ntwo\n").expect("file");
+    let fuzzy = r#"{"path":"a","old_string":"changed\n","new_string":"edited\n"}"#;
+    let all = r#"{"path":"a","old_string":"row","new_string":"line","replace_all":true}"#;
+    let write = r#"{"path":"a","content":"new"}"#;
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("read", "read", r#"{"path":"a"}"#),
+            ("fuzzy", "edit", fuzzy),
+            ("all", "edit", all),
+            ("write", "write", write),
+            ("again", "read", r#"{"path":"a"}"#),
+            ("retry_fuzzy", "edit", fuzzy),
+            ("retry_all", "edit", all),
+            ("retry_write", "write", write),
+        ]),
+        text("done"),
+    ]);
+    let (mut worker, listener) = gated_worker(&setup, &fake, "CTX_AGENT_TEST_AFTER_SCAN");
+    let mut first = wait_for_gate(&listener);
+    let changed = "changed  \nrow\nrow\n";
+    fs::write(&path, changed).expect("race");
+    first.write_all(b"1").expect("resume");
+    let mut second = wait_for_gate(&listener);
+    assert_eq!(
+        fs::read_to_string(&path).expect("surviving change"),
+        changed
+    );
+    second.write_all(b"1").expect("resume reread");
+    let (end, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "completed");
+    let results = result_texts(&setup);
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[0].2, "     1\tone\n     2\ttwo");
+    for (id, ok, message) in &results[1..3] {
+        assert!(!ok, "{id}: {message}");
+        assert_eq!(
+            message,
+            "a changed on disk since it was last read. Read it again before editing."
+        );
+    }
+    assert_eq!(results[3], ("write".into(), false, partial_read_error("a")));
+    for (id, ok, message) in &results[4..] {
+        assert!(*ok, "{id}: {message}");
+    }
+    assert_eq!(fs::read(path).expect("replacement"), b"new");
+}
+
+#[test]
+fn write_contiguous_full_read_and_truncation_guard() {
+    let setup = setup(Some("replace files"));
+    let dir = setup.tmp.path();
+    let long = "x".repeat(3000);
+    fs::write(dir.join("long"), &long).expect("long line");
+    fs::write(dir.join("empty"), "").expect("empty file");
+    fs::write(dir.join("partial"), "one\ntwo\n").expect("partial file");
+    let large = format!("first\n{}", format!("{}\n", "x".repeat(1000)).repeat(100));
+    for name in ["forward", "reverse"] {
+        fs::write(dir.join(name), &large).expect("large file");
+    }
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("create", "write", r#"{"path":"self","content":"old"}"#),
+            ("self", "write", r#"{"path":"self","content":"new"}"#),
+            ("zero", "read", r#"{"path":"empty"}"#),
+            ("empty", "write", r#"{"path":"empty","content":"new"}"#),
+            ("start", "read", r#"{"path":"forward"}"#),
+            ("end", "read", r#"{"path":"forward","offset":52}"#),
+            (
+                "edit",
+                "edit",
+                r#"{"path":"forward","old_string":"first","new_string":"start"}"#,
+            ),
+            ("forward", "write", r#"{"path":"forward","content":"new"}"#),
+            ("tail", "read", r#"{"path":"reverse","offset":52}"#),
+            ("head", "read", r#"{"path":"reverse"}"#),
+            ("reverse", "write", r#"{"path":"reverse","content":"new"}"#),
+            ("part", "read", r#"{"path":"partial","limit":1}"#),
+            (
+                "part_edit",
+                "edit",
+                r#"{"path":"partial","old_string":"one","new_string":"1"}"#,
+            ),
+            ("partial", "write", r#"{"path":"partial","content":"new"}"#),
+            ("cut", "read", r#"{"path":"long"}"#),
+            ("long", "write", r#"{"path":"long","content":"new"}"#),
+        ]),
+        text("done"),
+    ]);
+    let (end, _) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(end["data"]["status"], "completed");
+    let results = result_texts(&setup);
+    assert_eq!(results.len(), 16);
+    for (id, ok, output) in results {
+        if matches!(id.as_str(), "partial" | "long") {
+            assert!(!ok);
+            assert_eq!(output, partial_read_error(&id));
+            continue;
+        }
+        assert!(ok, "{id}: {output}");
+        match id.as_str() {
+            "zero" => assert_eq!(output, "[empty file]"),
+            "cut" => assert!(output.ends_with(" [line truncated]")),
+            "start" | "head" => assert!(output.ends_with("Read more with offset=52.]")),
+            _ => {}
+        }
+    }
+    for name in ["self", "empty", "forward", "reverse"] {
+        assert_eq!(fs::read(dir.join(name)).expect("replacement"), b"new");
+    }
+    assert_eq!(fs::read(dir.join("partial")).expect("edit"), b"1\ntwo\n");
+    assert_eq!(
+        fs::read_to_string(dir.join("long")).expect("long line"),
+        long
+    );
 }
 
 #[test]
