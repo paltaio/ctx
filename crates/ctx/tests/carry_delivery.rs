@@ -32,17 +32,21 @@ use ctx::session::{ManagerConfig, SessionManager};
 use ctx::store::{AgentMeta, SessionMeta, Store};
 use ctx::wire::{
     AgentCarry, AgentEngine, AgentInput, AgentSource, AgentStarted, AgentText, CarryDelivery,
-    CarryElision, Delivery, Event, EventFrame, Log, Policies, SessionCreate, SessionState,
-    ToolFinished, ToolStarted, TurnStarted,
+    CarryElision, ContextBudgetPolicy, Delivery, Event, EventFrame, Log, Policies, SessionCreate,
+    SessionState, ToolFinished, ToolStarted, TurnStarted,
 };
 use serde_json::json;
 
+#[path = "common/antigravity.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_antigravity;
 #[path = "common/events.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
+use common_antigravity as agy;
 use common_events::{assert_carry_follows_turn_started, completions};
 use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, RecordingRunner, Rig, ScriptEngine,
@@ -2484,6 +2488,268 @@ async fn an_input_interrupted_before_its_carry_arrived_is_carried_back() {
     let prompt = &spec.prompt;
     assert!(prompt.contains(BRIDGE_BEGIN), "got {prompt}");
     assert_eq!(prompt.matches("over to beta").count(), 1, "got {prompt}");
+}
+
+/// A drive whose engine gets the prompt some time after its process starts.
+struct LatePrompt {
+    name: &'static str,
+    engine: fn(&[String]) -> Arc<ScriptEngine>,
+    /// Whether a context-budget ladder watches the turns.
+    watched: bool,
+    session: &'static str,
+    /// Plays a whole turn, on a new conversation or a stored one.
+    done: fn(bool, &str) -> String,
+    /// Plays a turn up to where the session is known and the prompt is not
+    /// out, on a new conversation or a stored one. `None` when such a turn
+    /// has its prompt from the start.
+    waits: fn(bool) -> Option<Vec<String>>,
+}
+
+const OPENCODE: &str = "ses_01a2ab20000070008000000000000001";
+
+/// The last line a turn of [`LatePrompt::waits`] prints before it hangs.
+const WAITS: &str = "the prompt is not out";
+
+fn opencode_acp_opening() -> Vec<String> {
+    vec![
+        json!({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}}).to_string(),
+        json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": OPENCODE}}).to_string(),
+    ]
+}
+
+fn opencode_acp_done(_resumed: bool, text: &str) -> String {
+    let idle = |id: u64| {
+        json!({"jsonrpc": "2.0", "id": id, "error": {
+            "code": -32603,
+            "message": r#"Internal error: {"queued":0,"owed":0,"dropped":0}"#,
+            "data": {"service": "command", "errorName": "CommandExecutionError"},
+        }})
+    };
+    let update = |update: serde_json::Value| {
+        json!({"jsonrpc": "2.0", "method": "session/update",
+            "params": {"sessionId": OPENCODE, "update": update}})
+    };
+    let mut script = opencode_acp_opening();
+    let rest = [
+        update(json!({"sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": "ctx-turn-hold", "description": "2"}]})),
+        json!({"jsonrpc": "2.0", "id": 3, "result": {"configOptions": []}}),
+        idle(5),
+        update(
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": "m1",
+            "content": {"type": "text", "text": text}}),
+        ),
+        json!({"jsonrpc": "2.0", "id": 6, "result": {"stopReason": "end_turn",
+            "usage": {"inputTokens": 15, "outputTokens": 5, "totalTokens": 20}}}),
+        json!({"jsonrpc": "2.0", "id": 100,
+            "result": {"outcome": "promptRequired", "reason": "noRunningTurn"}}),
+        idle(101),
+    ];
+    script.extend(rest.iter().map(ToString::to_string));
+    script.push("#drain".to_owned());
+    lines(&script)
+}
+
+fn opencode_run_done(_resumed: bool, text: &str) -> String {
+    let record = |kind: &str, at: u64, part: serde_json::Value| {
+        json!({"type": kind, "timestamp": at, "sessionID": OPENCODE, "part": part}).to_string()
+    };
+    lines(&[
+        record("step_start", 1, json!({"type": "step-start"})),
+        record("text", 2, json!({"type": "text", "text": text})),
+        record(
+            "step_finish",
+            3,
+            json!({"type": "step-finish", "reason": "stop", "cost": 0.0001,
+                "tokens": {"input": 10, "output": 2, "reasoning": 0,
+                    "cache": {"read": 0, "write": 0}}}),
+        ),
+    ])
+}
+
+const LATE_PROMPTS: [LatePrompt; 3] = [
+    LatePrompt {
+        name: "opencode acp",
+        engine: ScriptEngine::opencode_acp,
+        watched: true,
+        session: OPENCODE,
+        done: opencode_acp_done,
+        waits: |_| Some(opencode_acp_opening()),
+    },
+    LatePrompt {
+        name: "opencode run",
+        engine: ScriptEngine::opencode_acp,
+        watched: false,
+        session: OPENCODE,
+        done: opencode_run_done,
+        // The lookup of the stored session prints nothing.
+        waits: |resumed| resumed.then(Vec::new),
+    },
+    LatePrompt {
+        name: "antigravity acp",
+        engine: ScriptEngine::antigravity_acp,
+        watched: true,
+        session: agy::SID,
+        done: |resumed, text| {
+            if resumed {
+                agy::resumed_done(text)
+            } else {
+                agy::done(text)
+            }
+        },
+        waits: |resumed| {
+            let session = agy::handshake().into_iter().take(3);
+            Some(if resumed {
+                vec![agy::initialized(), agy::resumed()]
+            } else {
+                session.collect()
+            })
+        },
+    },
+];
+
+/// Waits until the running turn has printed [`WAITS`], and so has everything
+/// ahead of it behind it.
+async fn wait_for_the_late_prompt(rig: &Rig, sid: &str) {
+    let raw = rig.state_dir().join("sessions").join(sid).join("raw");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let printed = std::fs::read_dir(&raw).unwrap().any(|log| {
+            let log = std::fs::read_to_string(log.unwrap().path()).unwrap();
+            log.lines().any(|line| line == WAITS)
+        });
+        if printed {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no turn waits");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// A turn that owes a carry is cut, by an interrupt or by the death of the
+/// daemon, after the engine opened its session and before it got the prompt.
+/// The next turn carries the same history and the lost input, once.
+async fn a_cut_before_the_prompt_keeps_the_carry(drive: &LatePrompt, bridge: bool, dies: bool) {
+    let name = format!("{}, bridge {bridge}, daemon dies {dies}", drive.name);
+    let Some(mut cut) = (drive.waits)(bridge) else {
+        return;
+    };
+    cut.extend([format!("#stderr {WAITS}"), sleep_line(30_000)]);
+    let alpha_turn = |text: &str| {
+        lines(&[
+            session_line("alpha-s1"),
+            text_line(text),
+            EXIT_OK.to_owned(),
+        ])
+    };
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[alpha_turn("alpha work"), alpha_turn("alpha more")],
+    );
+    let mut scripts = Vec::new();
+    if bridge {
+        scripts.push((drive.done)(false, "beta work"));
+    }
+    scripts.push(lines(&cut));
+    scripts.push((drive.done)(bridge, "beta next"));
+    scripts.push((drive.done)(true, "beta last"));
+    let beta = (drive.engine)(&scripts).named("beta");
+    let mut rig = two_engine_rig(
+        &alpha,
+        &beta,
+        ManagerConfig::default(),
+        HarnessConfig::default(),
+    );
+    let mut spec = two_engine_spec("kick off", "beta");
+    if !drive.watched {
+        spec.policies = Some(Policies {
+            context_budget: Some(ContextBudgetPolicy::Off),
+            ..Policies::default()
+        });
+    }
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let mut done = 1;
+    wait_until(&rig.store, &sid, |events| completions(events) == done).await;
+    if bridge {
+        for (text, engine) in [("first visit", "beta"), ("back to alpha", "alpha")] {
+            send_to(&rig, &sid, text, Some(engine)).await;
+            done += 1;
+            wait_until(&rig.store, &sid, |events| completions(events) == done).await;
+        }
+    }
+    let before = carries(&decode(&rig.store.events_after(&sid, 0).unwrap())).len();
+    assert_eq!(before, if bridge { 2 } else { 0 }, "{name}");
+
+    send_to(&rig, &sid, "over to beta", Some("beta")).await;
+    wait_for_the_late_prompt(&rig, &sid).await;
+    if dies {
+        rig = restart(rig, [&alpha, &beta], &sid).await;
+    } else {
+        rig.manager.interrupt(&sid, None).await.unwrap();
+        wait_state(&rig.store, &sid, SessionState::WaitingInput).await;
+    }
+    let events = decode(&rig.store.events_after(&sid, 0).unwrap());
+    assert_eq!(carries(&events).len(), before, "{name}: none was delivered");
+
+    send_to(&rig, &sid, "go on", None).await;
+    done += 1;
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == done).await;
+    let turn = beta.specs().pop().unwrap();
+    let prompt = &turn.prompt;
+    let (begin, work, framing, session) = if bridge {
+        let session = Some(drive.session);
+        (BRIDGE_BEGIN, "alpha more", CarryFraming::Bridge, session)
+    } else {
+        (REPLAY_BEGIN, "alpha work", CarryFraming::Replay, None)
+    };
+    assert_eq!(turn.engine_session.as_deref(), session, "{name}");
+    for part in [begin, work, "over to beta"] {
+        let count = prompt.matches(part).count();
+        assert_eq!(count, 1, "{name}: {part:?} in {prompt}");
+    }
+    assert!(prompt.ends_with("go on"), "{name}: {prompt}");
+    let carried = carries(&events);
+    assert_eq!(carried.len(), before + 1, "{name}");
+    let last = carried.last().unwrap();
+    assert_eq!(last.framing, Some(framing), "{name}");
+    assert_eq!(last.delivery, Some(CarryDelivery::Prompt), "{name}");
+
+    // It has arrived now, so nothing is carried again.
+    send_to(&rig, &sid, "and then", None).await;
+    done += 1;
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == done).await;
+    let turn = beta.specs().pop().unwrap();
+    assert_eq!(turn.prompt, "and then", "{name}");
+    assert_eq!(
+        turn.engine_session.as_deref(),
+        Some(drive.session),
+        "{name}"
+    );
+    assert_eq!(carries(&events).len(), before + 1, "{name}");
+}
+
+#[tokio::test]
+async fn an_interrupt_ahead_of_a_late_prompt_keeps_the_bridge() {
+    for drive in &LATE_PROMPTS {
+        a_cut_before_the_prompt_keeps_the_carry(drive, true, false).await;
+    }
+}
+
+#[tokio::test]
+async fn an_interrupt_ahead_of_a_late_prompt_keeps_the_replay() {
+    for drive in &LATE_PROMPTS {
+        a_cut_before_the_prompt_keeps_the_carry(drive, false, false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_daemon_death_ahead_of_a_late_prompt_keeps_the_carry() {
+    for drive in &LATE_PROMPTS {
+        for bridge in [true, false] {
+            a_cut_before_the_prompt_keeps_the_carry(drive, bridge, true).await;
+        }
+    }
 }
 
 /// App-server lines answering a watched codex turn on `thread` through

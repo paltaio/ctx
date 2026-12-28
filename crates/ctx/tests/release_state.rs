@@ -32,6 +32,7 @@ use ctx::engine::{
 use ctx::history::{self, PageQuery};
 use ctx::image::cache::{BinaryCache, CLAUDE_PIN, CODEX_PIN, GROK_PIN, OPENCODE_PIN};
 use ctx::kits::ResolvedKit;
+use ctx::profiles::{self, ProfileEnv, ProfileKind};
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::server::{ServeError, Server};
 use ctx::session::SpawnSpec;
@@ -131,6 +132,10 @@ impl Engine for Pinned {
 
     fn reserved_env_keys(&self) -> Vec<String> {
         self.real.reserved_env_keys()
+    }
+
+    fn required_auth_keys(&self) -> &'static [&'static str] {
+        self.real.required_auth_keys()
     }
 
     fn shadow_entries(&self) -> &'static [ShadowEntry] {
@@ -1529,5 +1534,198 @@ async fn a_build_refuses_an_engine_version_below_the_minimum() {
     for version in ["3.0.1", "3.0.10", "3.1", "4"] {
         let engine = Pinned::new("claude", Some("3.0.1"), version);
         build(dir.path(), &driver, &[engine], None).await.unwrap();
+    }
+}
+
+/// Has an idle session run `engine` under another profile, which gets a key.
+async fn switch_profile(daemon: &Daemon, sid: &str, engine: &Pinned, profile: &str) {
+    let id = engine.id();
+    let env = ProfileEnv {
+        kind: ProfileKind::Env,
+        env: BTreeMap::from([(engine.required_auth_keys()[0].to_owned(), "key".to_owned())]),
+    };
+    let registry = daemon.ctx.registry();
+    profiles::save_env(&registry.scope().state_dir, id.as_str(), profile, &env).unwrap();
+    let switch = Request::SessionSetProfile(SessionSetProfile {
+        session: sid.to_owned(),
+        engine: id.as_str().to_owned(),
+        profile: profile.to_owned(),
+    });
+    let mut host = client(daemon, None).await;
+    let switched = request(&mut host, &switch).await;
+    assert!(switched.ok, "{switched:?}");
+}
+
+/// A profile made by the previous release lacks the links its engine has had
+/// since. The first container that mounts it plants them. Has each stored
+/// session run a turn on such a profile: its own, or one it is switched to.
+async fn a_container_mounts_a_profile_with_all_its_links(switched: bool) {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    materialize(&state_dir);
+    hold_retry(&state_dir);
+    let profile = if switched { "second" } else { "default" };
+    let mut engines = Vec::new();
+    for (_, engine, version) in ENGINE_SESSIONS {
+        cache_binary(&state_dir, engine, version);
+        engines.push(Pinned::new(engine, None, version));
+        let profiles = state_dir.join("profiles").join(engine);
+        let mut planted = BTreeMap::new();
+        links(
+            &profiles.join("default"),
+            &profiles.join("default"),
+            &mut planted,
+        );
+        for (link, target) in planted {
+            let link = profiles.join("second").join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+    }
+    let setup = Setup {
+        engines: engines.clone(),
+        ..Setup::default()
+    };
+    let daemon = start_with(&state_dir, dir.path().join("ctx.sock"), setup).await;
+    let mut host = client(&daemon, None).await;
+
+    let mut lacking = 0;
+    for ((sid, engine, _), adapter) in ENGINE_SESSIONS.into_iter().zip(&engines) {
+        let profile_dir = state_dir.join("profiles").join(engine).join(profile);
+        let planted = || {
+            let mut planted = BTreeMap::new();
+            links(&profile_dir, &profile_dir, &mut planted);
+            planted
+        };
+        let entries = adapter.shadow_entries();
+        lacking += entries.len() - planted().len();
+        if switched {
+            switch_profile(&daemon, sid, adapter, profile).await;
+        }
+        run_turn(&mut host, &state_dir, sid, adapter).await;
+        {
+            let created = daemon.driver.created.lock().unwrap();
+            let mounts = &created.last().unwrap().mounts;
+            assert!(mounts.iter().any(|mount| mount.host == profile_dir));
+        }
+        let expected: BTreeMap<PathBuf, PathBuf> = entries
+            .iter()
+            .map(|entry| {
+                let target = Path::new("/ctx/engine").join(engine).join(entry.name);
+                (PathBuf::from(entry.name), target)
+            })
+            .collect();
+        assert_eq!(planted(), expected, "{engine}/{profile}");
+    }
+    assert_eq!(lacking, 10, "the links the release state lacks");
+}
+
+#[tokio::test]
+async fn a_stored_session_mounts_its_old_profile_with_all_its_links() {
+    a_container_mounts_a_profile_with_all_its_links(false).await;
+}
+
+#[tokio::test]
+async fn a_switch_mounts_an_old_profile_with_all_its_links() {
+    a_container_mounts_a_profile_with_all_its_links(true).await;
+}
+
+/// A profile whose shadow path holds real files is not mounted, and the
+/// failed turn names the path.
+#[tokio::test]
+async fn a_switch_to_an_occupied_profile_runs_no_turn_and_names_the_path() {
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    materialize(&state_dir);
+    hold_retry(&state_dir);
+    let (sid, engine, version) = ENGINE_SESSIONS[0];
+    cache_binary(&state_dir, engine, version);
+    let occupied = state_dir.join("profiles/claude/limited/plans");
+    fs::create_dir(&occupied).unwrap();
+    let claude = Pinned::new(engine, None, version);
+    let setup = Setup {
+        engines: vec![Arc::clone(&claude)],
+        ..Setup::default()
+    };
+    let daemon = start_with(&state_dir, dir.path().join("ctx.sock"), setup).await;
+    let mut host = client(&daemon, None).await;
+    switch_profile(&daemon, sid, &claude, "limited").await;
+    assert!(request(&mut host, &send(sid, false)).await.ok);
+
+    let store = FsStore::open(&state_dir).unwrap();
+    let expected = format!("{} does not fit the shadow-home layout", occupied.display());
+    common_fake::wait_until(&store, sid, |events| {
+        events
+            .iter()
+            .any(|event| format!("{event:?}").contains(&expected))
+    })
+    .await;
+    assert!(daemon.driver.created.lock().unwrap().is_empty());
+    assert!(occupied.is_dir());
+}
+
+/// The sandbox can put a link to a host file where the engine keeps its
+/// transcript. The file it names reaches neither the anchor of the turn nor
+/// a fork.
+#[tokio::test]
+async fn a_link_at_the_transcript_path_leaks_no_host_file_into_a_fork() {
+    const SECRET: &str = "a host file the sandbox cannot read\n";
+    let dir = TempDir::new().unwrap();
+    let state_dir = dir.path().join("state");
+    materialize(&state_dir);
+    hold_retry(&state_dir);
+    let (sid, engine, version) = ENGINE_SESSIONS[0];
+    cache_binary(&state_dir, engine, version);
+    let claude = Pinned::new(engine, None, version);
+    let setup = Setup {
+        engines: vec![Arc::clone(&claude)],
+        ..Setup::default()
+    };
+    let store = FsStore::open(&state_dir).unwrap();
+    let anchors = || store.read_meta(sid).unwrap().agents["a1"].anchors.clone();
+    let stored = anchors().pop().unwrap();
+    let transcript = store
+        .engine_state_dir(sid, engine)
+        .unwrap()
+        .join(stored.path.unwrap());
+    let secret = dir.path().join("secret");
+    fs::write(&secret, SECRET).unwrap();
+    let daemon = start_with(&state_dir, dir.path().join("ctx.sock"), setup).await;
+    let mut host = client(&daemon, None).await;
+
+    // The file itself, and then the directory it is in.
+    let parent = transcript.parent().unwrap();
+    for linked_dir in [false, true] {
+        if linked_dir {
+            let outside = dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::rename(&secret, outside.join(transcript.file_name().unwrap())).unwrap();
+            fs::remove_dir_all(parent).unwrap();
+            std::os::unix::fs::symlink(&outside, parent).unwrap();
+        } else {
+            fs::remove_file(&transcript).unwrap();
+            std::os::unix::fs::symlink(&secret, &transcript).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&transcript).unwrap(), SECRET);
+        let settled = anchors().len();
+        run_turn(&mut host, &state_dir, sid, &claude).await;
+        for _ in 0..2000 {
+            if anchors().len() > settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let anchor = anchors().pop().unwrap();
+        assert_eq!(anchors().len(), settled + 1);
+        assert_eq!((anchor.bytes, anchor.sha256), (None, None), "{linked_dir}");
+
+        let forked: SessionForkOk = payload(request(&mut host, &fork(sid)).await);
+        assert_eq!(forked.mechanism, ForkMechanism::Carry, "{linked_dir}");
+        let session_dir = state_dir.join("sessions").join(&forked.session);
+        for (path, bytes) in tree(&session_dir) {
+            let bytes = bytes.unwrap_or_default();
+            let found = bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes());
+            assert!(!found, "{linked_dir}: {}", path.display());
+        }
     }
 }

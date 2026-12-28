@@ -3,7 +3,8 @@
 //! engine-state dir while the node is open: the turn driver polls for
 //! complete new lines and feeds them through the parser's transcript
 //! feed, and at node close the unread remainder backfills ahead of the
-//! close. A file that never appears, cannot be read, or stops parsing
+//! close, up to what one turn may read that way. A file that never
+//! appears, cannot be read, or stops parsing
 //! produces nothing - the node stays at its lifecycle floor and the turn
 //! never fails over it. The transcript of the turn itself is tailed the
 //! same way for as long as the turn runs.
@@ -18,33 +19,31 @@
 //! read position, or is another file than before, is read from its start.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use nix::errno::Errno;
-use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
 use tokio::time::sleep;
 
 use ctx_engine::OWN_TRANSCRIPT_KEY;
+use ctx_sandbox::hostread::{OpenError, open_beneath};
 
 /// Byte budget for one read of one tail: a fast-growing file yields
 /// its backlog across polls instead of monopolizing one.
-const READ_CAP: u64 = 1 << 20;
+pub(super) const READ_CAP: u64 = 1 << 20;
 
 /// Ceiling on one line's length. A full capped read with no newline is
 /// one oversized line, so the read extends toward its newline; a line
 /// still unterminated at this size is hostile and kills its tail.
 const MAX_LINE: u64 = 16 << 20;
 
-/// Ceiling on a close-time drain's total bytes. A remainder past this
-/// at node close is hostile and kills its tail instead of pulling the
-/// whole file into memory; the node keeps its lifecycle floor with the
-/// transcript absent.
-const DRAIN_CAP: u64 = 128 << 20;
+/// Ceiling on what one turn reads of its nodes' transcripts as they close
+/// and after its process is gone, over all nodes together. A sandbox can
+/// name any number of nodes and link one big file under all of them, so a
+/// limit for each node alone would bound nothing. A read starts only while
+/// some of it is left, and goes past it by one read at most.
+const BACKFILL_CAP: u64 = 128 << 20;
 
 /// How often a read that has no later poll to retry it is tried again
 /// after an error that can pass, and the pause before each retry.
@@ -59,6 +58,10 @@ pub(super) struct TranscriptTails {
     root: Option<PathBuf>,
     tails: HashMap<String, Tail>,
     own: Option<Tail>,
+    /// What is left of [`BACKFILL_CAP`].
+    backfill: u64,
+    /// Whether a read was skipped because nothing was left.
+    spent: bool,
 }
 
 /// One tail: the path relative to the engine-state dir and how far into
@@ -68,12 +71,14 @@ struct Tail {
     offset: u64,
     /// The file last read, by device and inode.
     file: Option<(u64, u64)>,
-    /// Set when the path failed confinement or a read bound tripped. A
-    /// dead tail stays registered so its close still resolves, but
-    /// never reads again.
+    /// Set when the path failed confinement, a read bound tripped, or the
+    /// close reached the end of the file. A dead tail stays registered so
+    /// its close still resolves, but never reads again.
     dead: bool,
     /// Whether a read error has been logged.
     warned: bool,
+    /// How many bytes were read, those read twice included.
+    taken: u64,
 }
 
 /// Why a read yielded nothing: a missing file and an error that can pass
@@ -100,6 +105,8 @@ impl TranscriptTails {
             root,
             tails: HashMap::new(),
             own: None,
+            backfill: BACKFILL_CAP,
+            spent: false,
         }
     }
 
@@ -148,27 +155,38 @@ impl TranscriptTails {
         }
     }
 
-    /// Polls every node's tail once, returning each node's new complete
-    /// lines in key order. A torn trailing line - the file mid-write - is
-    /// left unconsumed and re-read whole once its newline lands; absent
-    /// and unreadable files yield nothing.
-    pub(super) async fn read_new(&mut self) -> Vec<(String, Vec<String>)> {
-        let Some(root) = self.root.as_deref() else {
-            return Vec::new();
-        };
-        let mut batches = Vec::new();
-        for (key, tail) in &mut self.tails {
-            let lines = tail.read_complete(root).await;
-            if !lines.is_empty() {
-                batches.push((key.clone(), lines));
-            }
-        }
-        batches.sort_by(|(a, _), (b, _)| a.cmp(b));
-        batches
+    /// The keys of the nodes with a tail, in order.
+    pub(super) fn nodes(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.tails.keys().cloned().collect();
+        keys.sort();
+        keys
     }
 
-    /// Polls the turn's own transcript once, as [`Self::read_new`] polls
-    /// the nodes'.
+    /// Polls one node's tail once, returning its new complete lines. A torn
+    /// trailing line - the file mid-write - is left unconsumed and re-read
+    /// whole once its newline lands; absent and unreadable files yield
+    /// nothing.
+    pub(super) async fn read_node(&mut self, key: &str) -> Vec<String> {
+        match (&self.root, self.tails.get_mut(key)) {
+            (Some(root), Some(tail)) => tail.read_complete(root).await,
+            _ => Vec::new(),
+        }
+    }
+
+    /// [`Self::read_node`] for a turn whose process is gone. It counts
+    /// against what the turn may read.
+    pub(super) async fn read_node_last(&mut self, key: &str) -> Vec<String> {
+        if !self.may_backfill(key) {
+            return Vec::new();
+        }
+        let before = self.taken(key);
+        let lines = self.read_node(key).await;
+        self.charge(self.taken(key) - before);
+        lines
+    }
+
+    /// Polls the turn's own transcript once, as [`Self::read_node`] polls
+    /// that of a node.
     pub(super) async fn read_own(&mut self) -> Vec<String> {
         match (&self.root, &mut self.own) {
             (Some(root), Some(own)) => own.read_complete(root).await,
@@ -176,13 +194,54 @@ impl TranscriptTails {
         }
     }
 
-    /// Ends a node's tail at its close, returning every line not yet
-    /// read - a trailing line missing its newline included, since the
-    /// writer is done. `None` when no tail is registered under the key.
-    pub(super) async fn finish(&mut self, key: &str) -> Option<Vec<String>> {
-        let mut tail = self.tails.remove(key)?;
+    /// The next lines a closing node's transcript still holds, about
+    /// [`READ_CAP`] bytes at a time, a trailing line missing its newline
+    /// included, since the writer is done. `None` once there are no more,
+    /// and when the turn has read all it may.
+    pub(super) async fn read_rest(&mut self, key: &str) -> Option<Vec<String>> {
+        if !self.may_backfill(key) {
+            return None;
+        }
         let root = self.root.as_deref()?;
-        Some(tail.read_rest(root).await)
+        let tail = self.tails.get_mut(key)?;
+        let before = tail.taken;
+        let lines = tail.read_rest(root).await;
+        let taken = tail.taken - before;
+        self.charge(taken);
+        lines
+    }
+
+    /// Ends a node's tail, whatever its file still holds.
+    pub(super) fn close(&mut self, key: &str) {
+        self.tails.remove(key);
+    }
+
+    /// Whether the node has a file to read and the turn may still read it.
+    /// The first read skipped for the turn's limit is logged.
+    fn may_backfill(&mut self, key: &str) -> bool {
+        let Some(tail) = self.tails.get(key).filter(|tail| !tail.dead) else {
+            return false;
+        };
+        if self.backfill > 0 {
+            return true;
+        }
+        if !self.spent {
+            self.spent = true;
+            tracing::warn!(
+                path = %tail.rel.display(),
+                cap = BACKFILL_CAP,
+                "the transcripts of closing nodes exceed what one turn reads; the rest is skipped"
+            );
+        }
+        false
+    }
+
+    fn taken(&self, key: &str) -> u64 {
+        self.tails.get(key).map_or(0, |tail| tail.taken)
+    }
+
+    fn charge(&mut self, bytes: u64) {
+        self.backfill = self.backfill.saturating_sub(bytes);
     }
 }
 
@@ -194,6 +253,7 @@ impl Tail {
             file: None,
             dead: false,
             warned: false,
+            taken: 0,
         };
         let plain = |c| matches!(c, Component::Normal(_));
         if !tail.rel.components().all(plain) {
@@ -271,29 +331,25 @@ impl Tail {
         }
     }
 
-    /// Everything past the consumed offset as lines, a final
-    /// newline-less line included; capped reads repeat until the file
-    /// is drained.
-    async fn read_rest(&mut self, root: &Path) -> Vec<String> {
-        self.read_rest_bounded(root, READ_CAP, DRAIN_CAP).await
+    /// The next lines past the consumed offset, a final newline-less line
+    /// included; `None` at the end of the file.
+    async fn read_rest(&mut self, root: &Path) -> Option<Vec<String>> {
+        self.read_rest_bounded(root, READ_CAP, MAX_LINE).await
     }
 
-    /// [`read_rest`](Self::read_rest) with the bounds explicit. A drain
-    /// reaching `drain_cap` total bytes kills the tail and yields
-    /// nothing: the node keeps its lifecycle floor with the transcript
-    /// absent rather than the whole remainder held in memory.
+    /// [`read_rest`](Self::read_rest) with the bounds explicit, which are
+    /// those of [`read_complete_bounded`](Self::read_complete_bounded).
     async fn read_rest_bounded(
         &mut self,
         root: &Path,
         read_cap: u64,
-        drain_cap: u64,
-    ) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut rest = Vec::new();
-        let mut drained: u64 = 0;
+        max_line: u64,
+    ) -> Option<Vec<String>> {
+        let mut buf = Vec::new();
         let mut retries = 0;
         loop {
-            let chunk = match self.read_at(root, self.offset, read_cap).await {
+            let from = self.offset.saturating_add(byte_count(&buf));
+            let chunk = match self.read_at(root, from, read_cap).await {
                 Ok(chunk) => chunk,
                 Err(ReadFail::Missing | ReadFail::Refused(_)) => break,
                 Err(ReadFail::Transient(_)) if retries < RETRIES => {
@@ -304,31 +360,34 @@ impl Tail {
                 Err(ReadFail::Transient(error)) => {
                     tracing::warn!(
                         path = %self.rel.display(),
-                        offset = self.offset,
+                        offset = from,
                         %error,
                         "the rest of a transcript is lost"
                     );
                     break;
                 }
             };
-            if chunk.restarted {
-                lines.append(&mut split_lines(&rest));
-                rest.clear();
+            if chunk.restarted && !buf.is_empty() {
+                // What the old file ended with is a line of its own, and
+                // the next call reads the new one from its start.
+                return Some(split_lines(&buf));
             }
-            self.consume(chunk.bytes.len());
-            rest.extend_from_slice(&chunk.bytes);
-            let read = byte_count(&chunk.bytes);
-            drained = drained.saturating_add(read);
-            if drained >= drain_cap {
-                self.kill("close drain exceeds the drain cap");
-                return Vec::new();
-            }
-            if read < read_cap {
+            buf.extend_from_slice(&chunk.bytes);
+            if byte_count(&chunk.bytes) < read_cap {
                 break;
             }
+            if let Some(last_newline) = buf.iter().rposition(|b| *b == b'\n') {
+                self.consume(last_newline + 1);
+                return Some(split_lines(&buf[..last_newline]));
+            }
+            if byte_count(&buf) >= max_line {
+                self.kill("line exceeds the line cap");
+                return None;
+            }
         }
-        lines.append(&mut split_lines(&rest));
-        lines
+        self.dead = true;
+        let lines = split_lines(&buf);
+        (!lines.is_empty()).then_some(lines)
     }
 
     fn consume(&mut self, bytes: usize) {
@@ -365,6 +424,7 @@ impl Tail {
                     self.offset = 0;
                 }
                 self.file = Some(chunk.file);
+                self.taken = self.taken.saturating_add(byte_count(&chunk.bytes));
             }
             Err(ReadFail::Missing) => {}
             Err(ReadFail::Transient(error)) => {
@@ -379,14 +439,9 @@ impl Tail {
     }
 }
 
-/// Opens `rel` strictly beneath `root` and reads up to `cap` bytes from
-/// `from`, or from the start when the file is not the `known` one or is
-/// shorter than that. `openat2` with `RESOLVE_BENEATH` and
-/// `RESOLVE_NO_SYMLINKS` refuses symlinks at every component, so a
-/// link planted in the sandbox-writable tree cannot pull host files
-/// into the read; `O_NONBLOCK` keeps a fifo from wedging the open, and
-/// the fstat on the opened descriptor pins the target to a regular
-/// file, whose reads never block.
+/// Opens the regular file `rel` strictly beneath `root` and reads up to
+/// `cap` bytes from `from`, or from the start when the file is not the
+/// `known` one or is shorter than that.
 fn read_beneath(
     root: &Path,
     rel: &Path,
@@ -394,26 +449,8 @@ fn read_beneath(
     from: u64,
     cap: u64,
 ) -> Result<Chunk, ReadFail> {
-    let dir = File::open(root)?;
-    let how = OpenHow::new()
-        .flags(OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC)
-        .resolve(ResolveFlag::RESOLVE_BENEATH | ResolveFlag::RESOLVE_NO_SYMLINKS);
-    let fd = openat2(dir.as_fd(), rel, how).map_err(|errno| match errno {
-        Errno::ELOOP => ReadFail::Refused("symlink in path"),
-        // Under RESOLVE_BENEATH, EXDEV is any resolution that would
-        // leave the root: an absolute or `..` path, or a mount crossed.
-        Errno::EXDEV => ReadFail::Refused("path escapes engine-state root"),
-        // A socket, or a device without a driver.
-        Errno::ENXIO | Errno::ENODEV => ReadFail::Refused("not a regular file"),
-        // EAGAIN among them: openat2 detected a rename race during
-        // RESOLVE_BENEATH resolution and asks for a retry.
-        errno => io::Error::from(errno).into(),
-    })?;
-    let mut file = File::from(fd);
+    let mut file = open_beneath(root, rel)?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(ReadFail::Refused("not a regular file"));
-    }
     let id = (meta.dev(), meta.ino());
     let restarted = known.is_some_and(|known| known != id) || meta.len() < from;
     file.seek(SeekFrom::Start(if restarted { 0 } else { from }))?;
@@ -437,6 +474,15 @@ impl From<io::Error> for ReadFail {
     }
 }
 
+impl From<OpenError> for ReadFail {
+    fn from(error: OpenError) -> Self {
+        match error {
+            OpenError::Refused(reason) => Self::Refused(reason),
+            OpenError::Io(error) => error.into(),
+        }
+    }
+}
+
 fn byte_count(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
@@ -454,7 +500,35 @@ fn split_lines(buf: &[u8]) -> Vec<String> {
 mod tests {
     #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
 
+    use std::fs::File;
+
     use super::*;
+
+    impl TranscriptTails {
+        /// Polls every node once.
+        async fn read_new(&mut self) -> Vec<(String, Vec<String>)> {
+            let mut batches = Vec::new();
+            for key in self.nodes() {
+                let lines = self.read_node(&key).await;
+                if !lines.is_empty() {
+                    batches.push((key, lines));
+                }
+            }
+            batches
+        }
+
+        /// Closes a node, returning every line not yet read; `None` when
+        /// there is none under the key.
+        async fn finish(&mut self, key: &str) -> Option<Vec<String>> {
+            self.tails.get(key)?;
+            let mut lines = Vec::new();
+            while let Some(more) = self.read_rest(key).await {
+                lines.extend(more);
+            }
+            self.close(key);
+            Some(lines)
+        }
+    }
 
     async fn seeded(dir: &Path, name: &str, content: &str) -> TranscriptTails {
         let mut tails = TranscriptTails::new(Some(dir.to_path_buf()));
@@ -849,23 +923,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_close_drain_past_the_drain_cap_kills_the_tail() {
+    async fn a_close_reads_its_file_in_pieces_of_the_read_cap() {
         let dir = tempfile::tempdir().unwrap();
         let line = "a".repeat(99) + "\n";
-        tokio::fs::write(dir.path().join("t.jsonl"), line.repeat(100))
-            .await
-            .unwrap();
+        let text = line.repeat(25) + &"b".repeat(1500) + "\n\n\ntorn";
+        std::fs::write(dir.path().join("t.jsonl"), text).unwrap();
         let mut tail = Tail::new("t.jsonl");
 
-        let drained = tail.read_rest_bounded(dir.path(), 1024, 4096).await;
-        assert!(drained.is_empty(), "the over-cap drain yields nothing");
-        assert!(tail.dead, "the over-cap drain kills the tail");
-        assert!(
-            tail.read_rest_bounded(dir.path(), 1024, 4096)
-                .await
-                .is_empty(),
-            "a dead tail never reads again"
-        );
+        let mut pieces = Vec::new();
+        while let Some(lines) = tail.read_rest_bounded(dir.path(), 1024, 4096).await {
+            pieces.push(lines);
+        }
+        let sizes: Vec<usize> = pieces.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [10, 10, 5, 2]);
+        assert_eq!(pieces[3], ["b".repeat(1500), "torn".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn blank_lines_do_not_end_a_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "\n".repeat(300) + "last\n";
+        std::fs::write(dir.path().join("t.jsonl"), text).unwrap();
+        let mut tail = Tail::new("t.jsonl");
+        let mut lines = Vec::new();
+        while let Some(more) = tail.read_rest_bounded(dir.path(), 64, 256).await {
+            lines.extend(more);
+        }
+        assert_eq!(lines, ["last"]);
+    }
+
+    /// The limit covers every node of the turn, and the last poll with them.
+    #[tokio::test]
+    async fn closing_nodes_share_one_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tails = TranscriptTails::new(Some(dir.path().to_path_buf()));
+        for key in ["n1", "n2", "n3"] {
+            std::fs::write(dir.path().join(key), "one\ntwo\n").unwrap();
+            tails.open(key, key);
+        }
+        tails.backfill = 9;
+        assert_eq!(tails.finish("n1").await.unwrap(), ["one", "two"]);
+        assert_eq!(tails.read_node_last("n2").await, ["one", "two"]);
+        assert!(tails.read_node_last("n3").await.is_empty());
+        assert_eq!(tails.finish("n3").await.unwrap(), [""; 0]);
+        // A poll during the turn is not part of it.
+        tails.open("n1", "n1");
+        assert_eq!(tails.read_node("n1").await, ["one", "two"]);
     }
 
     #[tokio::test]
@@ -926,7 +1029,7 @@ mod tests {
         );
         assert!(tail.dead, "the over-cap line kills the tail");
         assert!(
-            tail.read_rest_bounded(dir.path(), 64, 256).await.is_empty(),
+            tail.read_rest_bounded(dir.path(), 64, 256).await.is_none(),
             "the close backfills nothing after the kill"
         );
     }

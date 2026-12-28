@@ -1,12 +1,20 @@
-//! Shared fork-plant file handling: a verified transcript prefix lands
-//! at its anchored relative path under a fork's engine-state dir.
+//! Shared fork file handling: a transcript is looked up in the parent's
+//! engine-state dir, and a verified prefix of it lands at its anchored
+//! relative path under a fork's.
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ctx_engine::{EngineError, ForkPrefix, failed};
 use ctx_sandbox::grant_to_sandbox_user;
+use ctx_sandbox::hostread::open_beneath;
+
+/// `rel` when it is a regular file under `state_dir`. The sandbox writes
+/// there, so a path with a symlink in it is none.
+pub(crate) fn regular_file(state_dir: &Path, rel: PathBuf) -> Option<PathBuf> {
+    open_beneath(state_dir, &rel).is_ok().then_some(rel)
+}
 
 /// Writes a fork prefix at its anchored relative path under
 /// `dst_state_dir` and returns the preserved native id. The write is

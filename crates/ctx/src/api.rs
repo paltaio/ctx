@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -30,7 +30,7 @@ use crate::fork::{self, ForkError};
 use crate::harness::{AnswerError, HarnessConfig, HarnessError, HarnessServer};
 use crate::image::cache::{BinaryCache, FetchError, resolved_pins};
 use crate::kits;
-use crate::profiles::{self, ProfileEnv, ProfileError, ProfileKind};
+use crate::profiles::{self, ProfileEnv, ProfileError, ProfileKind, ShadowMap};
 use crate::remote::{self, RemoteError};
 use crate::sandbox::{
     BindMount, DeploymentScope, DockerDriver, SandboxDriver, SandboxError, SandboxId, SandboxInfo,
@@ -285,7 +285,7 @@ impl CtxBuilder {
         install_binary_ensurer(&manager, &binaries, &store, &hub);
         install_egress_refresher(&manager, &proxy);
         install_provisioner(
-            &registry, &driver, &store, &hub, &binaries, &sandbox, &scope,
+            &registry, &manager, &driver, &store, &hub, &binaries, &sandbox, &scope,
         );
         let harness = Arc::new(HarnessServer::new(
             Arc::clone(&manager),
@@ -697,12 +697,31 @@ async fn ensure_binary(
     result
 }
 
+/// Materializes each profile, given by engine, with the shadow links of its
+/// engine. One whose engine has no entry gets none.
+fn ensure_all(
+    state_dir: &Path,
+    shadow: &ShadowMap,
+    profiles: &BTreeMap<String, String>,
+) -> Result<(), ProfileError> {
+    for (engine, name) in profiles {
+        let entries = shadow.get(engine).copied().unwrap_or_default();
+        profiles::ensure(state_dir, engine, name, entries)?;
+    }
+    Ok(())
+}
+
 /// Installs the lazy sandbox provisioner: a turn that needs a container
 /// and finds none bound gets one created from the session's stored
 /// profiles, its recorded engine-binary pins, and the `[sandbox]`
 /// config.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "everything a container is made from, handed over once"
+)]
 fn install_provisioner(
     registry: &SandboxRegistry,
+    manager: &Arc<SessionManager>,
     driver: &Arc<dyn SandboxDriver>,
     store: &Arc<dyn Store>,
     hub: &Arc<EventHub>,
@@ -710,6 +729,8 @@ fn install_provisioner(
     sandbox: &SandboxConfig,
     scope: &DeploymentScope,
 ) {
+    // The manager owns the registry this closure goes into.
+    let manager = Arc::downgrade(manager);
     let driver = Arc::clone(driver);
     let store = Arc::clone(store);
     let hub = Arc::clone(hub);
@@ -717,6 +738,7 @@ fn install_provisioner(
     let sandbox = sandbox.clone();
     let scope = scope.clone();
     registry.set_provisioner(Box::new(move |sid| {
+        let manager = Weak::clone(&manager);
         let driver = Arc::clone(&driver);
         let store = Arc::clone(&store);
         let hub = Arc::clone(&hub);
@@ -725,15 +747,28 @@ fn install_provisioner(
         let scope = scope.clone();
         let sid = sid.to_owned();
         Box::pin(async move {
-            provision(&driver, &store, &hub, &binaries, &sandbox, &scope, &sid).await
+            let shadow = |profiles: &BTreeMap<String, String>| {
+                let manager = manager.upgrade()?;
+                Some(manager.shadow_entries(profiles.keys()))
+            };
+            provision(
+                &driver, &store, &hub, &binaries, &sandbox, &scope, shadow, &sid,
+            )
+            .await
         })
     }));
 }
 
 /// Creates one session's container: reads the session's profiles and
 /// pins from its meta, refetches any pinned binary the cache no longer
-/// holds valid, validates the configured helpers directory, composes the
-/// mount table, and drives the sandbox driver.
+/// holds valid, validates the configured helpers directory, plants what
+/// the profiles lack of their shadow links, composes the mount table, and
+/// drives the sandbox driver. `shadow` looks up the entries of the engines
+/// the profiles are for; `None` when the core is gone.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "everything a container is made from"
+)]
 async fn provision(
     driver: &Arc<dyn SandboxDriver>,
     store: &Arc<dyn Store>,
@@ -741,6 +776,7 @@ async fn provision(
     binaries: &Arc<BinaryCache>,
     sandbox: &SandboxConfig,
     scope: &DeploymentScope,
+    shadow: impl FnOnce(&BTreeMap<String, String>) -> Option<ShadowMap>,
     sid: &str,
 ) -> Result<SandboxId, SandboxError> {
     let fail = |detail: String| SandboxError::Provision { detail };
@@ -783,6 +819,16 @@ async fn provision(
             .map_err(|_| fail("memory dir task failed".to_owned()))?
             .map_err(|e| fail(e.to_string()))?;
     }
+    // A session comes to a profile by a switch or a failover too, and an
+    // older release can have made the profile without some of its links. The
+    // engine would write real files where one is missing, for every session
+    // on the profile to see.
+    let shadow = shadow(&meta.config.profiles).ok_or_else(|| fail("shutting down".to_owned()))?;
+    let (state_dir, named) = (scope.state_dir.clone(), meta.config.profiles.clone());
+    tokio::task::spawn_blocking(move || ensure_all(&state_dir, &shadow, &named))
+        .await
+        .map_err(|_| fail("profile task failed".to_owned()))?
+        .map_err(|e| fail(error_chain(&e)))?;
     let mounts = profiles::session_mounts(
         &scope.state_dir,
         sid,
@@ -1292,15 +1338,9 @@ impl Ctx {
         let state_dir = self.inner.state_dir.clone();
         let shadow = self.inner.manager.shadow_entries(profiles.keys());
         let profiles = profiles.clone();
-        tokio::task::spawn_blocking(move || {
-            for (engine, name) in &profiles {
-                let entries = shadow.get(engine).copied().unwrap_or_default();
-                profiles::ensure(&state_dir, engine, name, entries)?;
-            }
-            Ok::<(), ProfileError>(())
-        })
-        .await
-        .map_err(|_| CtxError::Task)??;
+        tokio::task::spawn_blocking(move || ensure_all(&state_dir, &shadow, &profiles))
+            .await
+            .map_err(|_| CtxError::Task)??;
         Ok(())
     }
 

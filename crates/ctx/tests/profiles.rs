@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::claude::ClaudeEngine;
@@ -368,6 +369,75 @@ fn ensure_is_idempotent_and_retargets_a_stray_symlink() {
     }
     let planted = fs::read_dir(&profile.dir).unwrap().count();
     assert_eq!(planted, CLAUDE_DIRS.len() + CLAUDE_FILES.len());
+}
+
+/// Sessions that share a profile can start their containers together.
+#[test]
+fn callers_at_once_all_ensure_the_same_profile() {
+    let entries = shadow("opencode");
+    for _ in 0..20 {
+        let dir = TempDir::new().unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    ensure(dir.path(), "opencode", "shared").unwrap();
+                });
+            }
+        });
+        let profile = dir.path().join("profiles/opencode/shared");
+        for entry in entries {
+            assert_shadow_link(&profile, "opencode", entry.name);
+        }
+    }
+}
+
+/// Callers that find the same wrong links all succeed, and a container
+/// that one of them starts never sees a link missing.
+#[test]
+fn callers_at_once_all_retarget_the_same_stray_links() {
+    let entries = shadow("opencode");
+    for _ in 0..20 {
+        let dir = TempDir::new().unwrap();
+        let profile = ensure(dir.path(), "opencode", "shared").unwrap().dir;
+        let links: Vec<PathBuf> = entries.iter().map(|e| profile.join(e.name)).collect();
+        for link in &links {
+            fs::remove_file(link).unwrap();
+            std::os::unix::fs::symlink("/somewhere/else", link).unwrap();
+        }
+        let start = std::sync::Barrier::new(9);
+        let done = AtomicBool::new(false);
+        let (failed, missing) = std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                start.wait();
+                let mut missing = 0;
+                while !done.load(Ordering::Relaxed) {
+                    missing += links.iter().filter(|l| fs::read_link(l).is_err()).count();
+                }
+                missing
+            });
+            let callers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        ensure(dir.path(), "opencode", "shared").err()
+                    })
+                })
+                .collect();
+            let failed: Vec<ProfileError> = callers
+                .into_iter()
+                .filter_map(|caller| caller.join().unwrap())
+                .collect();
+            done.store(true, Ordering::Relaxed);
+            (failed, watcher.join().unwrap())
+        });
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(missing, 0, "a link was missing");
+        // Every link is right, and no temporary one is left behind.
+        assert_opencode_home(&profile);
+        assert_eq!(names(&profile.join(".local/state")), ["opencode"]);
+    }
 }
 
 #[test]

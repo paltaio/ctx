@@ -131,8 +131,7 @@ pub fn transcript_rel(native_id: &str) -> PathBuf {
 /// transcript exactly when the file is present, so a test arms native
 /// forking by writing it.
 pub fn resolve_fork_transcript(state_dir: &Path, native_id: &str) -> Option<PathBuf> {
-    let rel = transcript_rel(native_id);
-    state_dir.join(&rel).is_file().then_some(rel)
+    crate::plant::regular_file(state_dir, transcript_rel(native_id))
 }
 
 /// The fake fork planting: writes the prefix at its anchored relative

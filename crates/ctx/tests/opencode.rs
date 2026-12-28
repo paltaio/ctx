@@ -12,12 +12,12 @@ use std::time::Duration;
 use ctx::config::EngineSettingsConfig;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, ForkPrefix, LoginCtx, LoginInputs,
-    LoginSink, NativeEnd, NativeOp, ProfileAuth, SteerAdvert, TurnEnd, TurnOutcome, TurnParser,
-    TurnSpec, TurnUsage,
+    LoginSink, NativeEnd, NativeOp, ProfileAuth, SteerAdvert, TurnCarry, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
-use ctx::wire::Event;
+use ctx::wire::{CarryDelivery, Event};
 use ctx_adapters::antigravity::AntigravityAcpParser;
 use ctx_adapters::grok::GrokAcpParser;
 use ctx_adapters::opencode::{OpencodeAcpParser, OpencodeEngine, OpencodeParser, OpencodeSettings};
@@ -208,6 +208,13 @@ fn removed_compaction_keys_are_rejected_as_unknown() {
 #[test]
 fn min_version_matches_the_pin() {
     assert_eq!(OpencodeEngine::new().min_version(), Some("2.6.7"));
+}
+
+#[test]
+fn neither_the_guard_nor_the_ask_mode_is_declared_verified() {
+    let engine = OpencodeEngine::new();
+    assert!(!engine.guard_verified());
+    assert!(!engine.ask_verified());
 }
 
 #[test]
@@ -3404,6 +3411,47 @@ fn acp_settle_waits_for_inflight_steer_and_bounds_on_deadline() {
     assert_eq!(b.unconfirmed_steers(), [0]);
 }
 
+/// A turn that owes a carry.
+fn carrying(engine_session: Option<&str>) -> TurnSpec {
+    let mut t = spec(engine_session);
+    t.carry = Some(TurnCarry {
+        text: "what happened meanwhile".to_owned(),
+        send: "go on".to_owned(),
+    });
+    t
+}
+
+#[test]
+fn a_resumed_run_reports_its_carry_at_the_first_record_of_its_own() {
+    let record = r#"{"type":"step_start","timestamp":1,"sessionID":"ses_1","part":{}}"#;
+    let mut parser = OpencodeParser::new(&carrying(Some("ses_1")));
+    assert!(parser.reports_carry());
+    // The lookup ahead of `run` can still refuse.
+    let _ = parser.feed_stderr_line("some warning");
+    assert_eq!(parser.take_carry_delivery(), None);
+    let _ = parser.feed_line(record);
+    assert_eq!(parser.take_carry_delivery(), Some(CarryDelivery::Prompt));
+    let _ = parser.feed_line(record);
+    assert_eq!(parser.take_carry_delivery(), None, "reported once");
+
+    // An error ahead of any session is no delivery.
+    let mut refused = OpencodeParser::new(&carrying(Some("ses_1")));
+    let _ = refused.feed_line(r#"{"type":"error","timestamp":1,"sessionID":"","error":{}}"#);
+    assert_eq!(refused.take_carry_delivery(), None);
+
+    // A new conversation has the prompt on stdin from the start, and a turn
+    // without a carry has nothing to report.
+    assert!(!OpencodeParser::new(&carrying(None)).reports_carry());
+    assert!(!OpencodeParser::new(&spec(Some("ses_1"))).reports_carry());
+}
+
+#[test]
+fn an_acp_turn_without_a_carry_reports_none() {
+    assert!(OpencodeAcpParser::new(&carrying(None)).reports_carry());
+    assert!(OpencodeAcpParser::new(&carrying(Some("ses_1"))).reports_carry());
+    assert!(!OpencodeAcpParser::new(&spec(None)).reports_carry());
+}
+
 fn write_fake_lookup_opencode(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -3475,7 +3523,12 @@ fn resume_lookup_wrapper_executes_through_sh() {
             .spawn()
             .unwrap();
         let child_pid = child.id();
-        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+        let written = child.stdin.take().unwrap().write_all(stdin_bytes);
+        if let Err(error) = written {
+            // A lookup that refuses exits without reading the prompt.
+            let refused = mode != "ok" && error.kind() == std::io::ErrorKind::BrokenPipe;
+            assert!(refused, "{mode}: {error}");
+        }
         let output = child.wait_with_output().unwrap();
         (child_pid, output)
     };

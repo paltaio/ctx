@@ -568,11 +568,10 @@ impl ForkStaging {
         ) else {
             return Err("the boundary anchor's native extension is incomplete".to_owned());
         };
-        let src = store
+        let state_dir = store
             .engine_state_dir(&self.parent, engine)
-            .map_err(|e| format!("the parent's engine state is unreachable: {e}"))?
-            .join(rel);
-        let data = fork::verified_prefix(&src, bytes, sha256)
+            .map_err(|e| format!("the parent's engine state is unreachable: {e}"))?;
+        let data = fork::verified_prefix(&state_dir, rel, bytes, sha256)
             .map_err(|divergence| format!("native transcript {} {divergence}", rel.display()))?;
         Ok(ForkPrefix {
             native_id: native_id.clone(),

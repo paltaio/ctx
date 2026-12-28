@@ -17,7 +17,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::input::{self, SEPARATOR};
 use super::runner::{OutputLine, ProcessError, ProcessRunner, RunningProcess};
-use super::transcript::TranscriptTails;
+use super::transcript::{READ_CAP, TranscriptTails};
 use super::{
     AGENT_TOKEN_ENV, AgentInfo, AgentJoin, AgentTokens, AskSpec, EgressRefresher, ManagerConfig,
     PendingKind, PendingResolution, ResolvedSpawn, SessionError, check_owner, check_pins, locks,
@@ -40,6 +40,7 @@ use ctx_engine::{
     rfc3339_utc,
 };
 use ctx_image::{GUARD_DIR, SANDBOX_PATH};
+use ctx_sandbox::hostread::open_beneath;
 use ctx_sandbox::{ExecStream, hostwrite};
 use ctx_wire::carry::{self, CarryFraming, CarryOutput, CarryRange};
 use ctx_wire::consume::{self, Consumer};
@@ -1449,7 +1450,8 @@ enum Backstop {
 #[derive(Clone)]
 struct SteerPaths {
     state: PathBuf,
-    ack: PathBuf,
+    /// The ack file's directory and name.
+    ack: (PathBuf, String),
     /// The settings file's in-container path, passed on every exec.
     settings: String,
 }
@@ -2059,10 +2061,12 @@ struct Announced {
 }
 
 /// The per-turn feed state threaded through the line loop: the announce
-/// dedupe and the native-node transcript tails.
-struct FeedState {
+/// dedupe, the native-node transcript tails, and what ends their reading
+/// ahead of time.
+struct FeedState<'a> {
     announced: Announced,
     tails: TranscriptTails,
+    cut: Cut<'a>,
 }
 
 /// Forwards the parser's newly harvested engine session id, occupancy
@@ -2127,6 +2131,25 @@ async fn announce(
     true
 }
 
+/// Reports the delivery of the turn's carry once the parser has it; false
+/// when the session task is gone.
+async fn report_carry(
+    agent: &str,
+    turn: u32,
+    parser: &mut dyn TurnParser,
+    tx: &mpsc::Sender<TurnMsg>,
+) -> bool {
+    let Some(delivery) = parser.take_carry_delivery() else {
+        return true;
+    };
+    let delivered = TurnMsg::CarryDelivered {
+        agent: agent.to_owned(),
+        turn,
+        delivery,
+    };
+    tx.send(delivered).await.is_ok()
+}
+
 /// Persists one output line and parses it, stdout through the parser's
 /// line feed and stderr through its stderr feed. Returns the raw handle
 /// to keep streaming beside the line's events, or `Err` when the turn must
@@ -2166,20 +2189,11 @@ async fn forward_events(
     events: Vec<Event>,
     raw: RawTurn,
     parser: &mut dyn TurnParser,
-    feed: &mut FeedState,
+    feed: &mut FeedState<'_>,
     tx: &mpsc::Sender<TurnMsg>,
 ) -> Result<RawTurn, Option<&'static str>> {
     // The carry's delivery report precedes everything its line yields.
-    if let Some(delivery) = parser.take_carry_delivery()
-        && tx
-            .send(TurnMsg::CarryDelivered {
-                agent: agent.to_owned(),
-                turn,
-                delivery,
-            })
-            .await
-            .is_err()
-    {
+    if !report_carry(agent, turn, parser, tx).await {
         return Err(None);
     }
     if !announce(
@@ -2201,19 +2215,7 @@ async fn forward_events(
     // Node opens precede the line's events, so nothing referencing a
     // node can outrun its `agent.started`.
     let ops = parser.take_native_ops();
-    let (raw, ops) = splice_transcripts(raw, ops, parser, &mut feed.tails).await?;
-    if !ops.is_empty()
-        && tx
-            .send(TurnMsg::Native {
-                agent: agent.to_owned(),
-                turn,
-                ops,
-            })
-            .await
-            .is_err()
-    {
-        return Err(None);
-    }
+    let raw = splice_transcripts(agent, turn, raw, ops, parser, feed, tx).await?;
     // Engine-asked questions register on the ctx question surface;
     // their node opens rode the ops batch above.
     let questions = parser.take_questions();
@@ -2273,20 +2275,47 @@ async fn forward_events(
     Ok(raw)
 }
 
-/// Registers the transcript tails a batch's opens name and splices
-/// close-time backfill in: a close whose node has a tail first drains
-/// the file's unread lines into a node-keyed events op ahead of the
+/// Sends the operations gathered so far, if any, as one message. `Err`
+/// when the session task is gone.
+async fn send_ops(
+    agent: &str,
+    turn: u32,
+    ops: &mut Vec<NativeOp>,
+    tx: &mpsc::Sender<TurnMsg>,
+) -> Result<(), Option<&'static str>> {
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let sent = tx.send(TurnMsg::Native {
+        agent: agent.to_owned(),
+        turn,
+        ops: std::mem::take(ops),
+    });
+    sent.await.map_err(|_| None)
+}
+
+/// Registers the transcript tails a batch's opens name, splices close-time
+/// backfill in and forwards it all: a close whose node has a tail first
+/// drains the file's unread lines into node-keyed events ops ahead of the
 /// close, so everything the transcript carried lands before the node
 /// finishes. Node operations those lines lead to come ahead of the close
 /// too, each handled in the same way: a node they open is opened while its
 /// parent still is.
+///
+/// The operations go out in messages that hold little more than
+/// [`READ_CAP`] of transcript each. Once the turn is cut, no file is read
+/// any further and the rest of the batch goes out without its lines.
 async fn splice_transcripts(
+    agent: &str,
+    turn: u32,
     mut raw: RawTurn,
     ops: Vec<NativeOp>,
     parser: &mut dyn TurnParser,
-    tails: &mut TranscriptTails,
-) -> Result<(RawTurn, Vec<NativeOp>), Option<&'static str>> {
+    feed: &mut FeedState<'_>,
+    tx: &mpsc::Sender<TurnMsg>,
+) -> Result<RawTurn, Option<&'static str>> {
     let mut spliced = Vec::with_capacity(ops.len());
+    let mut held = 0;
     let mut waiting = VecDeque::from(ops);
     let mut nested = 0;
     while let Some(op) = waiting.pop_front() {
@@ -2296,11 +2325,14 @@ async fn splice_transcripts(
                 key,
                 transcript: Some(rel),
                 ..
-            } => tails.open(key, rel),
+            } => feed.tails.open(key, rel),
             NativeOp::Close { key, .. } => {
-                if let Some(lines) = tails.finish(key).await
-                    && !lines.is_empty()
+                let mut read = false;
+                while !feed.cut.is_due()
+                    && let Some(lines) = feed.tails.read_rest(key).await
                 {
+                    read = true;
+                    held += lines.iter().map(String::len).sum::<usize>();
                     let (returned, events) = feed_transcript(raw, key, lines, parser).await?;
                     raw = returned;
                     if !events.is_empty() {
@@ -2309,9 +2341,14 @@ async fn splice_transcripts(
                             events,
                         });
                     }
-                    if nested < NESTED_READS {
-                        found = parser.take_native_ops();
+                    if u64::try_from(held).unwrap_or(u64::MAX) >= READ_CAP {
+                        held = 0;
+                        send_ops(agent, turn, &mut spliced, tx).await?;
                     }
+                }
+                feed.tails.close(key);
+                if read && nested < NESTED_READS {
+                    found = parser.take_native_ops();
                 }
             }
             _ => {}
@@ -2328,7 +2365,8 @@ async fn splice_transcripts(
             }
         }
     }
-    Ok((raw, spliced))
+    send_ops(agent, turn, &mut spliced, tx).await?;
+    Ok(raw)
 }
 
 /// Raw-logs tailed transcript lines read under one key, then normalizes them
@@ -2358,42 +2396,55 @@ async fn feed_transcript(
     Ok((raw, events))
 }
 
+/// Which poll of a turn's transcripts it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Poll {
+    /// One of many while the turn runs.
+    Running,
+    /// The one after its process is gone.
+    Last,
+}
+
 /// Polls every open transcript tail once, forwarding each node's new
 /// lines as a node-keyed events op. Returns the events of the turn's own
-/// new lines, or `None` when no transcript has a new line.
+/// new lines, or `None` when no transcript has a new line. A turn that is
+/// cut meanwhile leaves the files of the nodes behind it unread. Its own is
+/// skipped by a cancel only: at the ceiling it is one read more.
 async fn poll_transcripts(
     agent: &str,
     turn: u32,
     mut raw: RawTurn,
     parser: &mut dyn TurnParser,
-    tails: &mut TranscriptTails,
+    feed: &mut FeedState<'_>,
+    poll: Poll,
     tx: &mpsc::Sender<TurnMsg>,
 ) -> Result<(RawTurn, Option<Vec<Event>>), Option<&'static str>> {
-    let mut ops = Vec::new();
-    let nodes = tails.read_new().await;
-    let fed = !nodes.is_empty();
-    for (key, lines) in nodes {
+    let mut news = false;
+    for key in feed.tails.nodes() {
+        if feed.cut.is_due() {
+            break;
+        }
+        let lines = match poll {
+            Poll::Running => feed.tails.read_node(&key).await,
+            Poll::Last => feed.tails.read_node_last(&key).await,
+        };
+        if lines.is_empty() {
+            continue;
+        }
+        news = true;
         let (returned, events) = feed_transcript(raw, &key, lines, parser).await?;
         raw = returned;
         if !events.is_empty() {
-            ops.push(NativeOp::Events { key, events });
+            let mut ops = vec![NativeOp::Events { key, events }];
+            send_ops(agent, turn, &mut ops, tx).await?;
         }
     }
-    if !ops.is_empty()
-        && tx
-            .send(TurnMsg::Native {
-                agent: agent.to_owned(),
-                turn,
-                ops,
-            })
-            .await
-            .is_err()
-    {
-        return Err(None);
+    if feed.cut.token.is_cancelled() {
+        return Ok((raw, news.then(Vec::new)));
     }
-    let own = tails.read_own().await;
+    let own = feed.tails.read_own().await;
     if own.is_empty() {
-        return Ok((raw, fed.then(Vec::new)));
+        return Ok((raw, news.then(Vec::new)));
     }
     let (raw, events) = feed_transcript(raw, OWN_TRANSCRIPT_KEY, own, parser).await?;
     Ok((raw, Some(events)))
@@ -2566,6 +2617,13 @@ struct Cut<'a> {
     ceiling: Option<Instant>,
 }
 
+impl Cut<'_> {
+    /// Whether the turn is cut by now.
+    fn is_due(&self) -> bool {
+        self.token.is_cancelled() || self.ceiling.is_some_and(|at| at <= Instant::now())
+    }
+}
+
 /// What became of a parser's stdin frames.
 #[derive(PartialEq, Eq)]
 enum Written {
@@ -2705,8 +2763,10 @@ async fn spawn_process(
         () = token.cancelled() => Err(TurnEnded::NotRun {
             detail: "cancelled before its process started".to_owned(),
         }),
+        // The runner's own message names the command alone, and what kept it
+        // from starting is in its source.
         spawned = runner.spawn(sid, exec) => spawned.map_err(|e| TurnEnded::NotRun {
-            detail: e.to_string(),
+            detail: error_chain(&e),
         }),
     }
 }
@@ -2865,10 +2925,6 @@ async fn run_turn(job: TurnJob) {
         process.terminate().await;
         return;
     }
-    let mut feed = FeedState {
-        announced: Announced::default(),
-        tails,
-    };
     // A drained control channel is disabled rather than re-polled: recv
     // on a closed channel resolves immediately and would spin the loop.
     let mut ctl_open = true;
@@ -2883,6 +2939,11 @@ async fn run_turn(job: TurnJob) {
     let cut = Cut {
         token: &token,
         ceiling,
+    };
+    let mut feed = FeedState {
+        announced: Announced::default(),
+        tails,
+        cut,
     };
     // When silence ends the turn. Output, what the engine is handed and the
     // end of a hold restart it; the other arms leave it alone.
@@ -2991,8 +3052,10 @@ async fn run_turn(job: TurnJob) {
                 continue;
             }
             _ = tail_poll.tick(), if feed.tails.active() => {
-                let tails = &mut feed.tails;
-                match poll_transcripts(&agent, turn, raw, parser.as_mut(), tails, &tx).await {
+                let parser = parser.as_mut();
+                match poll_transcripts(&agent, turn, raw, parser, &mut feed, Poll::Running, &tx)
+                    .await
+                {
                     Ok((returned, None)) => {
                         raw = returned;
                         continue;
@@ -3043,7 +3106,17 @@ async fn run_turn(job: TurnJob) {
             tracing::error!(sid, agent, turn, detail, "a parser broke its deadline");
             break Stop::Clock(detail);
         }
-        write_frames(process.as_mut(), parser.as_mut(), cut).await;
+        let written = write_frames(process.as_mut(), parser.as_mut(), cut).await;
+        if written == Written::All {
+            // The next line can be a long model call away.
+            if !report_carry(&agent, turn, parser.as_mut(), &tx).await {
+                process.terminate().await;
+                return;
+            }
+        } else {
+            // A carry that rode the frames was not delivered with them.
+            let _ = parser.take_carry_delivery();
+        }
         if parser.turn_over() {
             break Stop::Over;
         }
@@ -3160,9 +3233,9 @@ async fn run_turn(job: TurnJob) {
     };
     // The process is gone, so every transcript has its last lines. How the
     // turn ends is settled, and they only add detail.
-    let tails = &mut feed.tails;
+    let last = Poll::Last;
     if let Ok((raw, Some(events))) =
-        poll_transcripts(&agent, turn, raw, parser.as_mut(), tails, &tx).await
+        poll_transcripts(&agent, turn, raw, parser.as_mut(), &mut feed, last, &tx).await
     {
         let _ = forward_events(&agent, turn, events, raw, parser.as_mut(), &mut feed, &tx).await;
     }
@@ -7156,13 +7229,12 @@ impl SessionTask {
             };
             let run = store.run_dir(&sid).map_err(|e| e.to_string())?;
             let state = run.join(&state_name);
-            let ack = run.join(&ack_name);
             write(&run.join(&settings_name), &settings, 0o644)
                 .and_then(|()| write(&state, r#"{"step":0,"message":""}"#, 0o644))
                 // Sandbox-writable: the hook records delivered steps here.
-                .and_then(|()| write(&ack, r#"{"step":0}"#, 0o666))
+                .and_then(|()| write(&run.join(&ack_name), r#"{"step":0}"#, 0o666))
                 .map_err(|e| e.to_string())?;
-            Ok::<(PathBuf, PathBuf), String>((state, ack))
+            Ok::<_, String>((state, (run, ack_name)))
         })
         .await;
         match authored {
@@ -7332,16 +7404,17 @@ impl SessionTask {
     /// the ack is bumped past it.
     async fn flush_hook_step(&mut self, id: &str, paths: SteerPaths, armed: usize, message: &str) {
         let armed_step = u64::try_from(armed).unwrap_or(u64::MAX);
-        let ack_path = paths.ack.clone();
-        // The ack is untrusted sandbox input: the read is capped (legit
-        // content is a few bytes, and the file is sandbox-writable), and
-        // unreadable, malformed, or oversized content reads as
-        // undelivered - re-injection is harmless.
+        let (run, name) = paths.ack.clone();
+        // The ack is untrusted sandbox input: a link, a fifo or anything
+        // but a file is not opened, the read is capped (legit content is a
+        // few bytes, and the file is sandbox-writable), and unreadable,
+        // malformed, or oversized content reads as undelivered -
+        // re-injection is harmless.
         let acked = tokio::task::spawn_blocking(move || {
             use std::io::Read as _;
 
             let mut data = Vec::new();
-            std::fs::File::open(&ack_path)
+            open_beneath(&run, Path::new(&name))
                 .ok()?
                 .take(ACK_READ_CAP)
                 .read_to_end(&mut data)
@@ -7359,7 +7432,8 @@ impl SessionTask {
             return;
         }
         let content = serde_json::json!({"step": armed_step}).to_string();
-        let ack_path = paths.ack;
+        let (run, name) = paths.ack;
+        let ack_path = run.join(name);
         let _ = tokio::task::spawn_blocking(move || {
             hostwrite::write_replacing(&ack_path, content.as_bytes(), Some(0o666))
         })
@@ -8053,8 +8127,11 @@ impl SessionTask {
     /// Resolves and digests the native transcript backing the turn just
     /// settled: the adapter names the path, and the transcript is read
     /// as opaque bytes - length and SHA-256 hex digest of exactly what
-    /// the file held. `None` - no adapter support, or an unresolvable
-    /// or unreadable file - leaves the anchor boundary-only.
+    /// the file held. The sandbox can put a link to a host file at the
+    /// path or give the file any length, so only a regular file in the
+    /// engine-state dir within the size limit counts. `None` - no adapter
+    /// support, or an unresolvable, unreadable, or oversized file - leaves
+    /// the anchor boundary-only.
     async fn native_extension(
         &self,
         engine: Arc<dyn Engine>,
@@ -8066,7 +8143,18 @@ impl SessionTask {
         tokio::task::spawn_blocking(move || {
             let state_dir = store.engine_state_dir(&sid, &engine_name).ok()?;
             let rel = engine.fork_transcript(&state_dir, &native_id)?;
-            let data = std::fs::read(state_dir.join(&rel)).ok()?;
+            let data = match fork::read_transcript(&state_dir, &rel) {
+                Ok(data) => data,
+                Err(reason) => {
+                    tracing::warn!(
+                        sid,
+                        path = %rel.display(),
+                        reason,
+                        "a fork at this turn cannot copy the native transcript"
+                    );
+                    return None;
+                }
+            };
             let sha256 = fork::sha256_hex(&data);
             Some((rel, u64::try_from(data.len()).unwrap_or(u64::MAX), sha256))
         })

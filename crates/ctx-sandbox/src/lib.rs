@@ -9,6 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 mod docker;
+pub mod hostread;
 pub mod hostwrite;
 mod proctree;
 pub mod proxy;

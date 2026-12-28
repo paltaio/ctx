@@ -180,6 +180,33 @@ async fn clean_settles_stamp_anchors_and_the_native_extension_when_resolvable() 
     );
 }
 
+/// The sandbox can give its transcript any length at no cost in disk
+/// space. One over the limit is not read, and the turn still settles.
+#[tokio::test]
+async fn an_oversized_transcript_leaves_the_anchor_boundary_only() {
+    let turn = lines(&[session_line("es1"), usage_line(0.01), EXIT_OK.to_owned()]);
+    let rig = rig(&[turn.clone(), turn.clone(), turn]);
+    let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    write_transcript(&rig.store, &sid, "es1", b"");
+    let transcript = rig
+        .store
+        .engine_state_dir(&sid, "fake")
+        .unwrap()
+        .join("transcripts/es1.jsonl");
+
+    for (settled, len) in [(2, (128 << 20) + 1), (3, 200 << 30)] {
+        fs::File::create(&transcript).unwrap().set_len(len).unwrap();
+        rig.manager
+            .send(&sid, None, "again", None, None, None, true, false)
+            .await
+            .unwrap();
+        wait_until(&rig.store, &sid, |events| completions(events) == settled).await;
+        let anchors = wait_anchors(&rig.store, &sid, settled).await;
+        assert_boundary_only(&anchors[settled - 1]);
+    }
+}
+
 #[tokio::test]
 async fn a_model_rebind_accepted_mid_turn_leaves_the_running_turns_anchor_on_the_old_model() {
     let rig = rig(&[

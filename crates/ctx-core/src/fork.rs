@@ -7,11 +7,12 @@
 //! clone), and the snapshot reader carry delivery replays from.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
 use std::path::Path;
 
 use ctx_sandbox::grant_to_sandbox_user;
+use ctx_sandbox::hostread::open_beneath;
 use ctx_wire::consume::{self, Consumer};
 use ctx_wire::wire::{AgentSource, Event, EventFrame, ForkMechanism};
 
@@ -22,6 +23,11 @@ use crate::store::{ForkAnchor, SessionMeta};
 /// fork root, staged at fork time so the parent's later deletion cannot
 /// break the fork. Internal state, never on the wire.
 pub const FORK_PREFIX_FILE: &str = "fork-prefix.jsonl";
+
+/// The most bytes a native transcript may hold to be anchored or forked
+/// from. The sandbox writes the file, and it can have any length at no cost
+/// in disk space.
+const TRANSCRIPT_CAP: u64 = 128 << 20;
 
 /// A fork-resolution failure. Every variant is a create-style `invalid`,
 /// and all but [`ForkError::NoFinishedTurn`] name the offending request
@@ -121,20 +127,72 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
-/// Reads the anchored prefix of a native transcript: exactly `bytes`
-/// bytes of the file at `path`, verified against the anchored `sha256`.
-/// The file may have grown past the prefix - appends are the transcript
-/// lifecycle - but the read never observes them.
+/// Opens the native transcript `rel` in the engine-state dir `state_dir`.
+/// The dir is sandbox-writable, so only a regular file reached without a
+/// symlink and no longer than `cap` is opened.
+fn open_transcript(state_dir: &Path, rel: &Path, cap: u64) -> Result<File, String> {
+    let file = open_beneath(state_dir, rel).map_err(|e| format!("could not be read: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("could not be read: {e}"))?;
+    if meta.len() > cap {
+        return Err(over(cap));
+    }
+    Ok(file)
+}
+
+fn over(cap: u64) -> String {
+    format!("is over the limit of {cap} bytes")
+}
+
+/// Reads a native transcript whole.
 ///
 /// # Errors
 ///
-/// Returns the divergence - an unreadable file, a file shorter than the
-/// anchored prefix, or a digest mismatch - phrased for the fork's warn
-/// log.
-pub(crate) fn verified_prefix(path: &Path, bytes: u64, sha256: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read as _;
+/// Returns why it was not read - an unreadable file, or one over
+/// [`TRANSCRIPT_CAP`] - phrased to follow the file's name.
+pub(crate) fn read_transcript(state_dir: &Path, rel: &Path) -> Result<Vec<u8>, String> {
+    read_capped(state_dir, rel, TRANSCRIPT_CAP)
+}
 
-    let file = fs::File::open(path).map_err(|e| format!("could not be read: {e}"))?;
+/// [`read_transcript`] with the limit given. The file can grow after its
+/// length was looked up, so the read has the limit as well.
+fn read_capped(state_dir: &Path, rel: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    let file = open_transcript(state_dir, rel, cap)?;
+    let mut data = Vec::new();
+    let read = file
+        .take(cap + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("could not be read: {e}"))?;
+    if u64::try_from(read).unwrap_or(u64::MAX) > cap {
+        return Err(over(cap));
+    }
+    Ok(data)
+}
+
+/// Reads the anchored prefix of a native transcript: exactly `bytes`
+/// bytes of the file `rel` in the engine-state dir `state_dir`, verified
+/// against the anchored `sha256`.
+/// The file may have grown past the prefix - appends are the transcript
+/// lifecycle - but the read never observes them. One that grew over
+/// [`TRANSCRIPT_CAP`] is refused.
+///
+/// # Errors
+///
+/// Returns the divergence - an unreadable or oversized file, a file
+/// shorter than the anchored prefix, or a digest mismatch - phrased for
+/// the fork's warn log.
+pub(crate) fn verified_prefix(
+    state_dir: &Path,
+    rel: &Path,
+    bytes: u64,
+    sha256: &str,
+) -> Result<Vec<u8>, String> {
+    let file = open_transcript(state_dir, rel, TRANSCRIPT_CAP)?;
+    // An anchor stored by a release without the limit can be longer.
+    if bytes > TRANSCRIPT_CAP {
+        return Err(over(TRANSCRIPT_CAP));
+    }
     let mut data = Vec::new();
     file.take(bytes)
         .read_to_end(&mut data)
@@ -1103,28 +1161,82 @@ mod tests {
     #[test]
     fn the_verified_prefix_reads_exactly_the_anchored_bytes_of_a_grown_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t.jsonl");
+        let rel = Path::new("t.jsonl");
         let prefix = b"line one\n";
-        fs::write(&path, b"line one\nline two appended later\n").unwrap();
+        fs::write(dir.path().join(rel), b"line one\nline two appended later\n").unwrap();
         let bytes = u64::try_from(prefix.len()).unwrap();
-        let read = verified_prefix(&path, bytes, &sha256_hex(prefix)).unwrap();
+        let read = verified_prefix(dir.path(), rel, bytes, &sha256_hex(prefix)).unwrap();
         assert_eq!(read, prefix);
+    }
+
+    #[test]
+    fn a_link_in_place_of_an_anchored_transcript_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let content = b"line one\n";
+        fs::write(outside.path().join("t.jsonl"), content).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("t.jsonl"), dir.path().join("t.jsonl"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+        for rel in ["t.jsonl", "sub/t.jsonl"] {
+            let refused = verified_prefix(dir.path(), Path::new(rel), 9, &sha256_hex(content));
+            assert_eq!(
+                refused.unwrap_err(),
+                "could not be read: symlink in path",
+                "{rel}"
+            );
+        }
+    }
+
+    const OVER: &str = "is over the limit of 134217728 bytes";
+
+    /// The anchored bytes of the file are intact, so its length alone
+    /// decides.
+    #[test]
+    fn an_oversized_transcript_is_refused_whatever_its_prefix_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = Path::new("t.jsonl");
+        let file = fs::File::create(dir.path().join(rel)).unwrap();
+        let anchored = sha256_hex(&[0; 9]);
+        for len in [(128 << 20) + 1, 200 << 30] {
+            file.set_len(len).unwrap();
+            let refused = verified_prefix(dir.path(), rel, 9, &anchored);
+            assert_eq!(refused.unwrap_err(), OVER, "{len}");
+            assert_eq!(read_transcript(dir.path(), rel).unwrap_err(), OVER, "{len}");
+        }
+        file.set_len(128 << 20).unwrap();
+        verified_prefix(dir.path(), rel, 9, &anchored).unwrap();
+        let refused = verified_prefix(dir.path(), rel, (128 << 20) + 1, &anchored);
+        assert_eq!(refused.unwrap_err(), OVER);
+    }
+
+    /// Files in `/proc` report a length of 0 whatever they hold, as a file
+    /// does that grows once its length was looked up.
+    #[test]
+    fn a_transcript_longer_than_its_reported_length_is_cut_off_at_the_limit() {
+        let root = Path::new("/proc/self");
+        let rel = Path::new("status");
+        assert_eq!(fs::metadata(root.join(rel)).unwrap().len(), 0);
+        let refused = read_capped(root, rel, 16);
+        assert_eq!(refused.unwrap_err(), "is over the limit of 16 bytes");
+        read_capped(root, rel, 1 << 20).unwrap();
     }
 
     #[test]
     fn a_missing_short_or_rewritten_file_names_its_divergence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("t.jsonl");
+        let read = |sha256: &str| verified_prefix(dir.path(), Path::new("t.jsonl"), 9, sha256);
         let anchored = sha256_hex(b"line one\n");
-        let missing = verified_prefix(&path, 9, &anchored).unwrap_err();
+        let missing = read(&anchored).unwrap_err();
         assert!(missing.starts_with("could not be read:"), "{missing}");
 
         fs::write(&path, b"short\n").unwrap();
-        let short = verified_prefix(&path, 9, &anchored).unwrap_err();
+        let short = read(&anchored).unwrap_err();
         assert_eq!(short, "holds 6 bytes, short of the anchored 9");
 
         fs::write(&path, b"rewritten\n").unwrap();
-        let diverged = verified_prefix(&path, 9, &anchored).unwrap_err();
+        let diverged = read(&anchored).unwrap_err();
         assert_eq!(diverged, "does not match the anchored digest");
     }
 

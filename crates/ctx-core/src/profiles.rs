@@ -107,9 +107,10 @@ pub fn profile(state_dir: &Path, engine: &str, name: &str) -> Result<Profile, Pr
 /// declares ([`ctx_engine::Engine::shadow_entries`]), each targeting the
 /// container-absolute `/ctx/engine/<engine>/<entry>`. A nested entry's
 /// intermediate parents are created first as real directories.
-/// Idempotent: existing symlinks are left (retargeted if wrong), and a
-/// real file or directory at a shadow path - or anything but a real
-/// directory at a parent path - is refused rather than deleted.
+/// Idempotent, also when two callers do it at once: existing symlinks are
+/// left (retargeted if wrong), and a real file or directory at a shadow
+/// path - or anything but a real directory at a parent path - is refused
+/// rather than deleted.
 ///
 /// # Errors
 ///
@@ -130,22 +131,50 @@ pub fn ensure(
         let link = profile.dir.join(entry.name);
         let target = PathBuf::from(engine_state_mount(engine)).join(entry.name);
         materialize_parents(&profile.dir, entry.name)?;
-        match fs::symlink_metadata(&link) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                if fs::read_link(&link).map_err(|e| io_err(&link, e))? == target {
-                    continue;
-                }
-                fs::remove_file(&link).map_err(|e| io_err(&link, e))?;
-                symlink(&target, &link).map_err(|e| io_err(&link, e))?;
-            }
-            Ok(_) => return Err(ProfileError::ShadowOccupied { path: link }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                symlink(&target, &link).map_err(|e| io_err(&link, e))?;
-            }
-            Err(e) => return Err(io_err(&link, e)),
-        }
+        ensure_link(&target, &link)?;
     }
     Ok(profile)
+}
+
+/// How often a shadow link is looked at before its path counts as
+/// occupied. A second look finds the link another caller planted after the
+/// first; the sandbox, which can write the profile, could keep changing it.
+const LINK_LOOKS: usize = 3;
+
+/// Makes `link` a symlink to `target`, unless anything but a symlink is
+/// there.
+fn ensure_link(target: &Path, link: &Path) -> Result<(), ProfileError> {
+    for _ in 0..LINK_LOOKS {
+        match fs::read_link(link) {
+            Ok(planted) if planted == target => return Ok(()),
+            Ok(_) => return retarget_link(target, link).map_err(|e| io_err(link, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match symlink(target, link) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                planted => return planted.map_err(|e| io_err(link, e)),
+            },
+            // What is there is no symlink.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => break,
+            Err(e) => return Err(io_err(link, e)),
+        }
+    }
+    Err(ProfileError::ShadowOccupied {
+        path: link.to_owned(),
+    })
+}
+
+/// Replaces the symlink `link` by one to `target`. The new one is made
+/// under a name of its own beside it and renamed over it, so the path is
+/// never without a link and callers at once do not undo each other.
+fn retarget_link(target: &Path, link: &Path) -> io::Result<()> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).expect("the OS randomness source should be available");
+    let mut name = link.as_os_str().to_owned();
+    name.push(format!(".{:016x}.tmp", u64::from_ne_bytes(random)));
+    let tmp = PathBuf::from(name);
+    symlink(target, &tmp)?;
+    fs::rename(&tmp, link).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
 }
 
 /// Materializes a nested shadow entry's intermediate parents as real
@@ -164,7 +193,11 @@ fn materialize_parents(profile_dir: &Path, entry_name: &str) -> Result<(), Profi
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => return Err(ProfileError::ShadowOccupied { path: dir }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&dir).map_err(|e| io_err(&dir, e))?;
+                match fs::create_dir(&dir) {
+                    // Another caller made it meanwhile.
+                    Err(_) if fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) => {}
+                    made => made.map_err(|e| io_err(&dir, e))?,
+                }
                 grant_to_sandbox_user(&dir);
             }
             Err(e) => return Err(io_err(&dir, e)),
@@ -516,4 +549,26 @@ fn check_name(name: &str) -> Result<(), ProfileError> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
+
+    use super::*;
+
+    #[test]
+    fn a_failed_retarget_leaves_no_temporary_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("logs");
+        // A symlink cannot be renamed over a directory.
+        fs::create_dir(&link).unwrap();
+        let err = retarget_link(Path::new("/target"), &link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["logs"]);
+    }
 }

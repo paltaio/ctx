@@ -558,6 +558,60 @@ async fn an_oversized_ack_reads_as_undelivered_and_the_fallback_still_fires() {
     assert_eq!(ack, serde_json::json!({"step": 1}), "the host rewrote it");
 }
 
+/// The sandbox can put anything at the path of the ack. A fifo does not
+/// hold up the session, and a file outside is not read through a link.
+#[tokio::test]
+async fn a_fifo_or_a_link_in_place_of_the_ack_reads_as_undelivered() {
+    let outside = tempfile::tempdir().unwrap();
+    let elsewhere = outside.path().join("ack.json");
+    std::fs::write(&elsewhere, r#"{"step":1}"#).unwrap();
+    for planted in ["fifo", "link"] {
+        let rig = rig(ScriptEngine::windowed(
+            WINDOW,
+            true,
+            &[
+                lines(&[occupancy_line(430), sleep_line(800), EXIT_OK.to_owned()]),
+                lines(&[EXIT_OK.to_owned()]),
+            ],
+        ));
+        let sid = rig
+            .manager
+            .create_session(create_spec("replace the ack"))
+            .await
+            .unwrap();
+        let run = rig.store.run_dir(&sid).unwrap();
+        wait_for_state_step(&run, 1).await;
+        let ack = run.join("ladder-a1.ack.json");
+        std::fs::remove_file(&ack).unwrap();
+        if planted == "fifo" {
+            nix::unistd::mkfifo(&ack, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&elsewhere, &ack).unwrap();
+        }
+
+        let over = wait_state(&rig.store, &sid, SessionState::Completed);
+        let over = tokio::time::timeout(Duration::from_secs(5), over).await;
+        if over.is_err() && planted == "fifo" {
+            // Lets a reader that waits on it go, so the test can end.
+            drop(std::fs::OpenOptions::new().write(true).open(&ack));
+        }
+        assert!(over.is_ok(), "the {planted} holds up the session");
+        let specs = rig.engine.specs();
+        assert_eq!(specs.len(), 2, "{planted}: the fallback turn runs");
+        assert_eq!(
+            specs[1].prompt,
+            format!("[ctx] {}", ContextBudget::default().steps[0].message)
+        );
+        let kind = std::fs::symlink_metadata(&ack).unwrap().file_type();
+        assert!(kind.is_file(), "{planted}: the host replaced it");
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ack).unwrap()).unwrap();
+        assert_eq!(rewritten, serde_json::json!({"step": 1}));
+    }
+    let kept = std::fs::read_to_string(&elsewhere).unwrap();
+    assert_eq!(kept, r#"{"step":1}"#);
+}
+
 #[tokio::test]
 async fn a_multi_step_jump_delivers_only_the_latest_step() {
     // One snapshot crosses all three default thresholds: the single-slot

@@ -1092,8 +1092,7 @@ impl Engine for ClaudeEngine {
     }
 
     fn fork_transcript(&self, state_dir: &Path, native_id: &str) -> Option<PathBuf> {
-        let rel = transcript_rel(native_id);
-        state_dir.join(&rel).is_file().then_some(rel)
+        crate::plant::regular_file(state_dir, transcript_rel(native_id))
     }
 
     /// Plants the main-conversation transcript alone, under the
@@ -4807,6 +4806,25 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(TRANSCRIPT_ROOT)).expect("transcript root");
         std::fs::write(dir.path().join(&rel), b"{}\n").expect("transcript");
         assert_eq!(engine.fork_transcript(dir.path(), id), Some(rel));
+    }
+
+    #[test]
+    fn a_link_at_the_transcript_path_is_no_fork_transcript() {
+        let engine = ClaudeEngine::default();
+        let outside = tempfile::tempdir().expect("tempdir");
+        let id = "11111111-2222-3333-4444-555555555555";
+        let name = format!("{id}.jsonl");
+        std::fs::write(outside.path().join(&name), b"{}\n").expect("host file");
+
+        // The file itself, and the directory it is in.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join(TRANSCRIPT_ROOT);
+        std::fs::create_dir_all(&root).expect("transcript root");
+        std::os::unix::fs::symlink(outside.path().join(&name), root.join(&name)).expect("link");
+        assert_eq!(engine.fork_transcript(dir.path(), id), None);
+        std::fs::remove_dir_all(&root).expect("clear the root");
+        std::os::unix::fs::symlink(outside.path(), &root).expect("link");
+        assert_eq!(engine.fork_transcript(dir.path(), id), None);
     }
 
     #[test]

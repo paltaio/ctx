@@ -20,13 +20,13 @@ use ctx_engine::{
     NativeOp, NativeQuestion, OWN_TRANSCRIPT_KEY, OverloadSignal, RateLimitSignal, TurnEnd,
     TurnOutcome, TurnParser, TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT,
 };
-use ctx_wire::wire::{Event, Log, QuestionOption, QuestionSpec};
+use ctx_wire::wire::{CarryDelivery, Event, Log, QuestionOption, QuestionSpec};
 
 use super::subagents::{Subagents, transcript_path};
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::claude::is_uuid;
 use crate::codex_text;
-use crate::helpers::{frame, now_unix_secs, rfc3339_secs};
+use crate::helpers::{PromptCarry, frame, now_unix_secs, rfc3339_secs};
 
 /// Request ids, one per step of the handshake. Prompts for the running
 /// turn count on from the last.
@@ -467,6 +467,7 @@ pub struct AntigravityAcpParser {
     stored: Option<String>,
     phase: Phase,
     delivery: Delivery,
+    carry: PromptCarry,
     open_prompts: Vec<OpenPrompt>,
     /// The usage of the prompts that have a result.
     spent: Option<Tokens>,
@@ -517,6 +518,7 @@ impl AntigravityAcpParser {
             effort: t.effort.clone(),
             append: (!append.is_empty()).then(|| append.join("\n\n")),
             stored: t.engine_session.clone(),
+            carry: PromptCarry::of(t),
             subagents: Subagents::new(kit_servers(t)),
             ..Self::default()
         }
@@ -1536,6 +1538,17 @@ impl TurnParser for AntigravityAcpParser {
             self.delivery = Delivery::Drained;
         }
         std::mem::take(&mut self.stdin)
+    }
+
+    fn reports_carry(&self) -> bool {
+        self.carry.reports()
+    }
+
+    fn take_carry_delivery(&mut self) -> Option<CarryDelivery> {
+        if self.delivery != Delivery::Drained {
+            return None;
+        }
+        self.carry.deliver()
     }
 
     fn turn_over(&self) -> bool {

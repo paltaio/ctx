@@ -378,6 +378,13 @@ impl TurnParser for Script {
     }
 
     fn feed_transcript_line(&mut self, key: &str, line: &str) -> Vec<Event> {
+        if key.starts_with(BIG) {
+            // As text of the node, whole.
+            return vec![Event::Log(Log {
+                level: "info".to_owned(),
+                message: line.to_owned(),
+            })];
+        }
         assert_matches!(key, OWN_TRANSCRIPT_KEY | "n.jsonl" | "m.jsonl" | "l.jsonl");
         self.feed_line(line)
     }
@@ -562,20 +569,28 @@ async fn a_transcript_line_ends_a_row_of_overdue_deadlines() {
 /// Set in the process that runs a test alone.
 const ALONE: &str = "CTX_TEST_ALONE";
 
+/// Runs one of these tests in a process of its own and returns what it
+/// printed, or `None` in that process. Whether anything listens to a log
+/// line is cached for the whole process by the first thread to reach it, and
+/// other tests reach theirs with no subscriber.
+fn alone(test: &str) -> Option<String> {
+    if std::env::var_os(ALONE).is_some() {
+        return None;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([&format!("session::task::turn_tests::{test}")])
+        .args(["--exact", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{printed}");
+    Some(printed)
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_parser_clock_fault_is_logged() {
-    if std::env::var_os(ALONE).is_none() {
-        // Whether anything listens to a log line is cached for the whole
-        // process by the first thread to reach it, and other tests reach
-        // this one with no subscriber.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["session::task::turn_tests::a_parser_clock_fault_is_logged"])
-            .args(["--exact", "--nocapture"])
-            .env(ALONE, "1")
-            .output()
-            .unwrap();
-        let printed = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{printed}");
+    if let Some(printed) = alone("a_parser_clock_fault_is_logged") {
         assert_eq!(printed.matches("ERROR").count(), 1, "{printed}");
         assert!(printed.contains("parser clock"), "{printed}");
         return;
@@ -1100,4 +1115,224 @@ async fn ceiling_grace_writes_frames_and_collects_usage_or_completes_without_it(
         TurnEnded::Finished { ref outcome, .. }
             if outcome.end == Some(TurnEnd::Completed) && outcome.usage.is_none()
     );
+}
+
+/// How the names of the files of [`flood`] start.
+const BIG: &str = "big";
+
+const MIB: u64 = 1 << 20;
+
+/// The transcript of a turn that opens and closes `nodes` nodes in one
+/// batch, each with a name of its own for one file of 20 MiB.
+fn flood(dir: &Path, nodes: usize) -> String {
+    let line = "x".repeat((1 << 20) - 1) + "\n";
+    std::fs::write(dir.join("big0"), line.repeat(20)).unwrap();
+    let name = |n: usize| format!("{BIG}{n}");
+    for n in 1..nodes {
+        std::fs::hard_link(dir.join("big0"), dir.join(name(n))).unwrap();
+    }
+    let own: Vec<String> = (0..nodes)
+        .map(|n| format!("node {0}\nclose {0}\n", name(n)))
+        .collect();
+    own.concat()
+}
+
+/// The bytes of the raw log of the turn.
+fn raw_log(turn: &Turn) -> u64 {
+    let raw = turn.dir.path().join("sessions/s/raw");
+    let files = std::fs::read_dir(raw).unwrap();
+    files
+        .map(|file| file.unwrap().metadata().unwrap().len())
+        .sum()
+}
+
+/// What a turn sent until its end: the end, the most bytes of transcript in
+/// one message and in all, and the nodes it closed.
+struct Flooded {
+    end: TurnEnded,
+    largest: u64,
+    read: u64,
+    closed: usize,
+}
+
+async fn drain(turn: &mut Turn) -> Flooded {
+    let (mut largest, mut read, mut closed) = (0, 0, 0);
+    loop {
+        let ops = match turn.messages.recv().await.unwrap() {
+            TurnMsg::Native { ops, .. } => ops,
+            TurnMsg::Ended { ended: end, .. } => {
+                return Flooded {
+                    end,
+                    largest,
+                    read,
+                    closed,
+                };
+            }
+            _ => continue,
+        };
+        let mut size = 0;
+        for op in ops {
+            match op {
+                NativeOp::Events { events, .. } => {
+                    for event in events {
+                        if let Event::Log(log) = event {
+                            size += u64::try_from(log.message.len()).unwrap();
+                        }
+                    }
+                }
+                NativeOp::Close { .. } => closed += 1,
+                _ => {}
+            }
+        }
+        largest = largest.max(size);
+        read += size;
+    }
+}
+
+/// A sandbox can name many nodes in one write and link one big file under
+/// all of them. Neither a cancel nor the ceiling waits for those reads,
+/// whether they come while the turn runs or after its process is gone.
+#[tokio::test(start_paused = true)]
+async fn a_cut_turn_stops_reading_the_files_of_closing_nodes() {
+    for gone in [false, true] {
+        for cancel in [true, false] {
+            let case = format!("process gone {gone}, cancel {cancel}");
+            let mut own = String::new();
+            let mut turn = Turn::prepare(Script::new(Reached::Handles), |dir| {
+                own = flood(dir, 48);
+            });
+            turn.line("own t.jsonl");
+            // Behind one poll and ahead of the next.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            std::fs::write(turn.dir.path().join("t.jsonl"), &own).unwrap();
+            if gone {
+                turn.lines = mpsc::unbounded_channel().0;
+            } else {
+                tokio::time::advance(Duration::from_millis(200)).await;
+            }
+            // The transcript of the turn itself is far below this.
+            while raw_log(&turn) < MIB {
+                tokio::task::yield_now().await;
+            }
+            if cancel {
+                turn.token.cancel();
+            } else {
+                tokio::time::advance(TURN_MAX).await;
+            }
+            let cut = std::time::Instant::now();
+            let ended = drain(&mut turn).await;
+            assert!(cut.elapsed() < SEC * 2, "{case}: {:?}", cut.elapsed());
+            assert!(ended.largest <= 2 * MIB, "{case}: {}", ended.largest);
+            let raw = raw_log(&turn);
+            assert!(raw <= 16 * MIB, "{case}: {raw}");
+            assert_eq!(ended.closed, 48, "{case}");
+            match (gone, cancel) {
+                (true, _) => assert_matches!(ended.end, TurnEnded::Finished { .. }, "{case}"),
+                (_, true) => assert_matches!(ended.end, TurnEnded::Cancelled, "{case}"),
+                _ => assert_matches!(ended.end, TurnEnded::Overran { .. }, "{case}"),
+            }
+        }
+    }
+}
+
+/// Without a cut the nodes of a turn share one limit, and those behind it
+/// close without their lines.
+#[tokio::test(start_paused = true)]
+async fn the_files_of_closing_nodes_share_one_limit_in_a_turn() {
+    if let Some(printed) = alone("the_files_of_closing_nodes_share_one_limit_in_a_turn") {
+        assert_eq!(printed.matches("WARN").count(), 1, "{printed}");
+        assert!(printed.contains("the rest is skipped"), "{printed}");
+        return;
+    }
+    tracing_subscriber::fmt().init();
+    let mut own = String::new();
+    let mut turn = Turn::prepare(Script::new(Reached::Handles), |dir| own = flood(dir, 48));
+    turn.line("own t.jsonl");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    std::fs::write(turn.dir.path().join("t.jsonl"), &own).unwrap();
+    // A second batch gets no limit of its own.
+    tokio::time::sleep(SEC).await;
+    std::fs::write(turn.dir.path().join("t.jsonl"), own.repeat(2)).unwrap();
+    let ended = drain(&mut turn).await;
+    assert_matches!(ended.end, TurnEnded::Stalled { .. });
+    assert_eq!(ended.closed, 96);
+    assert!(ended.largest <= 2 * MIB, "{}", ended.largest);
+    // Each line lacks its newline here.
+    assert_eq!(ended.read, 128 * (MIB - 1));
+    assert!(raw_log(&turn) <= 129 * MIB);
+}
+
+/// A carry the parser reports as it hands out the prompt goes to the session
+/// once the prompt is written, ahead of any answer, and not at all when the
+/// write fails.
+#[tokio::test(start_paused = true)]
+async fn a_carry_is_delivered_once_the_frame_that_holds_it_is_written() {
+    for written in [true, false] {
+        let parser = CarryParser::default();
+        let mut turn = Turn::start_with(parser, Leaves::Exits);
+        if !written {
+            turn.stdin.close();
+        }
+        turn.line("ready");
+        // Nothing follows on the stream but one line much later.
+        tokio::time::sleep(SEC).await;
+        let early = turn.messages.try_recv();
+        if written {
+            assert!(matches!(early, Ok(TurnMsg::CarryDelivered { .. })));
+            assert_eq!(turn.stdin.try_recv().unwrap(), b"prompt\n");
+        } else {
+            assert!(early.is_err());
+        }
+        turn.line("answer");
+        turn.lines = mpsc::unbounded_channel().0;
+        loop {
+            match turn.messages.recv().await.unwrap() {
+                TurnMsg::CarryDelivered { .. } => panic!("delivered again, written {written}"),
+                TurnMsg::Ended { .. } => break,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Sends its prompt at the first line, and counts the carry in it as
+/// delivered when the frame is taken.
+#[derive(Default)]
+struct CarryParser {
+    prompt: Option<String>,
+    asked: bool,
+    delivery: Option<CarryDelivery>,
+}
+
+impl TurnParser for CarryParser {
+    fn feed_line(&mut self, _line: &str) -> Vec<Event> {
+        if !std::mem::replace(&mut self.asked, true) {
+            self.prompt = Some("prompt".to_owned());
+        }
+        Vec::new()
+    }
+
+    fn engine_session(&self) -> Option<String> {
+        None
+    }
+
+    fn take_stdin(&mut self) -> Vec<String> {
+        let frames: Vec<String> = self.prompt.take().into_iter().collect();
+        if !frames.is_empty() {
+            self.delivery = Some(CarryDelivery::Prompt);
+        }
+        frames
+    }
+
+    fn reports_carry(&self) -> bool {
+        true
+    }
+
+    fn take_carry_delivery(&mut self) -> Option<CarryDelivery> {
+        self.delivery.take()
+    }
+
+    fn finish(self: Box<Self>) -> TurnOutcome {
+        TurnOutcome::default()
+    }
 }

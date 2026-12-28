@@ -3,8 +3,43 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ctx_engine::TurnUsage;
+use ctx_engine::{TurnSpec, TurnUsage};
+use ctx_wire::wire::CarryDelivery;
 use serde_json::{Map, Value, json};
+
+/// The engine-switch carry of a turn whose prompt goes out some time after
+/// its process started, so the parser is the one to tell when.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PromptCarry {
+    #[default]
+    None,
+    /// It rides a prompt the engine does not have yet.
+    Owed,
+    Reported,
+}
+
+impl PromptCarry {
+    pub(crate) fn of(t: &TurnSpec) -> Self {
+        if t.carry.is_some() {
+            Self::Owed
+        } else {
+            Self::None
+        }
+    }
+
+    /// Whether the turn has a carry to report.
+    pub(crate) fn reports(self) -> bool {
+        self != Self::None
+    }
+
+    /// The report, once: called when the engine has the prompt.
+    pub(crate) fn deliver(&mut self) -> Option<CarryDelivery> {
+        (*self == Self::Owed).then(|| {
+            *self = Self::Reported;
+            CarryDelivery::Prompt
+        })
+    }
+}
 
 /// One JSON-RPC frame as a wire line.
 pub(crate) fn frame(id: Option<u64>, method: &str, params: Option<Value>) -> String {

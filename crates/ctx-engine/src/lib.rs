@@ -1139,9 +1139,12 @@ pub trait TurnParser: Send {
         false
     }
 
-    /// The channel that delivered the turn's carry, once the engine
-    /// accepted it; polled after every fed line and reported once. A
-    /// turn whose parser never reports delivered no carry.
+    /// The channel that delivered the turn's carry, once the engine has
+    /// it; polled after every fed line and after every write of
+    /// [`TurnParser::take_stdin`] frames, and reported once. A parser may
+    /// count a prompt as delivered when its frame is taken: a report that
+    /// comes with frames that could not be written does not count. A turn
+    /// whose parser never reports delivered no carry.
     fn take_carry_delivery(&mut self) -> Option<CarryDelivery> {
         None
     }

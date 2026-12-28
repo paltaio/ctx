@@ -39,12 +39,13 @@ use ctx_image::config::EngineSettingsConfig;
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{
-    AgentReasoning, AgentText, Event, Log, QuestionOption, QuestionSpec, ToolFinished, ToolStarted,
+    AgentReasoning, AgentText, CarryDelivery, Event, Log, QuestionOption, QuestionSpec,
+    ToolFinished, ToolStarted,
 };
 
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::codex_text;
-use crate::helpers::{frame, is_bare_tool_name, now_unix_secs, strip_ansi};
+use crate::helpers::{PromptCarry, frame, is_bare_tool_name, now_unix_secs, strip_ansi};
 
 pub const ENGINE_ID: &str = "opencode";
 
@@ -583,9 +584,7 @@ impl Engine for OpencodeEngine {
         if use_acp(t) {
             return Box::new(OpencodeAcpParser::new(t));
         }
-        Box::new(OpencodeParser::with_baseline(
-            t.usage_baseline.as_ref().and_then(|u| u.cost_usd),
-        ))
+        Box::new(OpencodeParser::new(t))
     }
 
     fn runtime_window(&self) -> bool {
@@ -639,7 +638,9 @@ impl Engine for OpencodeEngine {
     }
 
     fn guard_verified(&self) -> bool {
-        true
+        // No turn of the pinned version has shown a guarded shell command
+        // end to end.
+        false
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
@@ -926,14 +927,25 @@ pub struct OpencodeParser {
     /// timestamp, until the model goes on. The record can be printed ahead
     /// of the answer it follows, so only the timestamps give the order.
     waiting_shells: Option<(usize, Option<u64>)>,
+    /// The carry of a resumed turn. The lookup ahead of `run` can still
+    /// refuse, so only a record of `run` itself shows that the prompt
+    /// arrived.
+    carry: PromptCarry,
 }
 
 impl OpencodeParser {
-    /// Builds a `run` stream parser carrying the stored running cost
-    /// total of the resumed engine session, if any.
-    pub fn with_baseline(baseline_cost: Option<f64>) -> Self {
+    /// Builds the `run` stream parser of one turn, with the stored running
+    /// cost total of the engine session it resumes, if any.
+    pub fn new(t: &TurnSpec) -> Self {
+        // Nothing comes ahead of a fresh `run`, which gets its prompt as it
+        // starts.
+        let carry = match t.engine_session {
+            Some(_) => PromptCarry::of(t),
+            None => PromptCarry::None,
+        };
         Self {
-            baseline_cost,
+            baseline_cost: t.usage_baseline.as_ref().and_then(|u| u.cost_usd),
+            carry,
             ..Self::default()
         }
     }
@@ -1089,6 +1101,15 @@ impl TurnParser for OpencodeParser {
 
     fn engine_session(&self) -> Option<String> {
         self.phase.session().map(str::to_owned)
+    }
+
+    fn reports_carry(&self) -> bool {
+        self.carry.reports()
+    }
+
+    fn take_carry_delivery(&mut self) -> Option<CarryDelivery> {
+        self.phase.session()?;
+        self.carry.deliver()
     }
 
     fn occupancy(&self) -> Option<u64> {
@@ -1747,6 +1768,7 @@ pub struct OpencodeAcpParser {
     baseline_cost: Option<f64>,
     phase: AcpPhase,
     prompt_delivery: PromptDelivery,
+    carry: PromptCarry,
     next_id: u64,
     plugin_marker_seen: bool,
     pending_stdin: Vec<String>,
@@ -1799,6 +1821,7 @@ impl OpencodeAcpParser {
             baseline_cost: t.usage_baseline.as_ref().and_then(|u| u.cost_usd),
             phase: AcpPhase::Init,
             prompt_delivery: PromptDelivery::NotQueued,
+            carry: PromptCarry::of(t),
             next_id: ACP_DYNAMIC_ID_BASE,
             plugin_marker_seen: false,
             pending_stdin: Vec::new(),
@@ -3396,6 +3419,17 @@ impl TurnParser for OpencodeAcpParser {
             self.prompt_delivery = PromptDelivery::Drained;
         }
         std::mem::take(&mut self.pending_stdin)
+    }
+
+    fn reports_carry(&self) -> bool {
+        self.carry.reports()
+    }
+
+    fn take_carry_delivery(&mut self) -> Option<CarryDelivery> {
+        if self.prompt_delivery != PromptDelivery::Drained {
+            return None;
+        }
+        self.carry.deliver()
     }
 
     fn turn_over(&self) -> bool {

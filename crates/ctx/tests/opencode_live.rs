@@ -7,7 +7,9 @@
 //! wedging the session, and the command guard refuses a protected `rm`
 //! from the engine's own shell tool. Two sessions driven through the
 //! crate API cover an engine killed mid-turn, whose retry keeps the
-//! history, and a background command that ends with its turn.
+//! history, and a background command that ends with its turn. One test
+//! is not ignored and needs neither a daemon nor a key: the guard check
+//! can start.
 //!
 //! Run explicitly (needs `OPENROUTER_API_KEY` in the test process env
 //! and the sandbox image build context):
@@ -26,18 +28,19 @@
     reason = "build progress and probe observations go to the test log"
 )]
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ctx::SessionSpec;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnSpec};
 use ctx::sandbox::{DockerDriver, ExecStream, SandboxDriver, SandboxId};
 use ctx::store::FsStore;
 use ctx::wire::{Event, SessionState};
+use ctx::{Ctx, CtxError, SessionSpec};
 use futures_util::FutureExt;
 
 #[path = "common/credentials.rs"]
@@ -358,6 +361,22 @@ async fn a_kill_mid_turn_leaves_truncation_and_the_session_resumes() {
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 async fn the_guard_refuses_a_protected_rm_live() {
     common_guard::assert_guard_refuses_live(&LiveEngine::opencode(), None).await;
+}
+
+/// The builder refuses the guard on an engine that does not declare it
+/// verified, and the live check of that engine gets its ctx all the same.
+#[tokio::test]
+async fn the_live_guard_check_starts_on_an_engine_the_builder_refuses() {
+    for engine in ["opencode", "antigravity"] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = common_guard::guard_config(dir.path(), engine);
+        let refused = Ctx::builder().config(config).build().await.err().unwrap();
+        let expected = format!(
+            "[engines.{engine}] dangerous_commands = \"guard\" is not supported on {engine}"
+        );
+        assert_matches!(refused, CtxError::Config { detail } if detail == expected);
+        common_guard::guarded_ctx(dir.path(), engine).await;
+    }
 }
 
 /// How long one stage of a crate-driven session may take; every stage is

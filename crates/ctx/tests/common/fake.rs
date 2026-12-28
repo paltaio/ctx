@@ -593,9 +593,7 @@ impl Engine for ScriptEngine {
         } else if self.opencode_acp && t.watched && !t.prompt.trim_start().starts_with('/') {
             Box::new(ctx::engine::opencode::OpencodeAcpParser::new(t))
         } else if self.opencode_acp {
-            Box::new(ctx::engine::opencode::OpencodeParser::with_baseline(
-                t.usage_baseline.as_ref().and_then(|u| u.cost_usd),
-            ))
+            Box::new(ctx::engine::opencode::OpencodeParser::new(t))
         } else if self.antigravity_acp {
             Box::new(ctx::engine::antigravity::AntigravityAcpParser::new(t))
         } else {
