@@ -68,7 +68,7 @@ fn the_adapter_declares_its_limits_and_auth_surface() {
     assert_eq!(engine.min_version(), Some(ANTIGRAVITY_PIN));
     assert_eq!(engine.input_cap(), Some(InputCap::Bytes(188_000)));
     assert!(!engine.extra_in_prompt());
-    assert!(!engine.guard_verified());
+    assert!(engine.guard_verified());
     assert!(!engine.ask_verified());
     assert!(!engine.reports_cost());
     assert!(engine.runtime_window());

@@ -1349,11 +1349,6 @@ async fn guard_and_ask_are_accepted_only_for_an_engine_declaring_them_verified()
             DangerousCommands::Ask,
             FakeEngine::new(SLOW_SCRIPT),
         ),
-        (
-            "antigravity",
-            DangerousCommands::Guard,
-            FakeEngine::new(SLOW_SCRIPT),
-        ),
     ] {
         let err = build(mode_config(dir.path(), engine, mode), fake)
             .await

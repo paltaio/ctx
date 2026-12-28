@@ -7,12 +7,14 @@
 //! through the nested data-root links under its `HOME`, the grok
 //! session tree through its home shadow set, resumed from a freshly
 //! created container off the same mounts. Pairs of sessions on both of an
-//! engine's drives share one profile without crossing state.
+//! engine's drives share one profile without crossing state, and so does
+//! a pair of antigravity sessions, whose engine has one drive.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and
-//! `XAI_API_KEY` in the test process env, and the sandbox image build
-//! context):
+//! `XAI_API_KEY` in the test process env, the antigravity login that
+//! `ANTIGRAVITY_LIVE_HOME` and `ANTIGRAVITY_LIVE_PROFILE` name, and the
+//! sandbox image build context):
 //! `cargo test -p ctx --test shadow_live -- --ignored --test-threads 1`
 //!
 //! The test builds only the dedicated `ctx-sandbox-test:latest` tag,
@@ -36,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ctx::config::{Config, SandboxConfig};
+use ctx::engine::antigravity::AntigravityEngine;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
@@ -1411,4 +1414,143 @@ async fn two_grok_sessions_share_one_profile_across_both_drives() {
     }
     killed_exec.expect("exec sandbox should be destroyed");
     killed_acp.expect("ACP sandbox should be destroyed");
+}
+
+/// What the antigravity CLI keeps in a profile besides the shadow links. All
+/// but the last are files; `cli.log` is a link the CLI makes itself.
+const ANTIGRAVITY_PROFILE_FILES: [&str; 8] = [
+    ".gemini/antigravity-cli/antigravity-oauth-token",
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified",
+    ".gemini/antigravity-cli/antigravity-oauth-token-unified-session",
+    ".gemini/antigravity-cli/installation_id",
+    ".gemini/antigravity-cli/jetski_state.pbtxt",
+    ".gemini/config/.migrated",
+    ".gemini/config/config.json",
+    ".gemini/antigravity-cli/cli.log",
+];
+
+/// How long a token has to be good for before two processes start on it at
+/// once: both would renew it with the same refresh token otherwise.
+const ANTIGRAVITY_TOKEN_LEFT: Duration = Duration::from_mins(10);
+
+/// Every file and link under a directory, relative to it.
+fn tree(root: &Path, dir: &Path) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if fs::symlink_metadata(&path).unwrap().is_dir() {
+            names.extend(tree(root, &path));
+        } else {
+            let name = path.strip_prefix(root).unwrap();
+            names.insert(name.to_string_lossy().into_owned());
+        }
+    }
+    names
+}
+
+/// Renews a token that runs out soon, which one command does alone.
+async fn renew_antigravity_token(ctx: &Ctx, engine: &LiveEngine) {
+    let left = engine.token_left().expect("the login is leased");
+    if left < ANTIGRAVITY_TOKEN_LEFT {
+        // The CLI renews a token only once it has expired.
+        tokio::time::sleep(left).await;
+        ctx.engine_models(engine.id, "default").await.unwrap();
+    }
+    assert!(engine.token_left() >= Some(ANTIGRAVITY_TOKEN_LEFT));
+}
+
+/// Two concurrent antigravity sessions share one profile. Both complete,
+/// each keeps its conversation and what its command printed under its own
+/// session dir, every shadow link stays intact, and the profile gains only
+/// what sessions are meant to share.
+#[tokio::test]
+#[ignore = "requires the local docker daemon and an antigravity login"]
+async fn two_antigravity_sessions_share_one_profile() {
+    build_test_image().await;
+    let live_engine = LiveEngine::antigravity();
+    let (state, profile_dir) = seed_state(&live_engine).await;
+    let state_dir = state.path().to_owned();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: state_dir.clone(),
+            sandbox: SandboxConfig {
+                image: TEST_TAG.to_owned(),
+                ..SandboxConfig::default()
+            },
+            ..Config::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    renew_antigravity_token(&ctx, &live_engine).await;
+    let words = ["first-side-ok", "second-side-ok"];
+    let spec = |word: &str| SessionSpec {
+        engine: live_engine.id.to_owned(),
+        model: Some(live_engine.model.to_owned()),
+        effort: Some("low".to_owned()),
+        prompt: format!(
+            "Use your run_command tool to run exactly this single command: echo {word}\n\
+             Then reply with exactly: {word}"
+        ),
+        profiles: BTreeMap::from([(live_engine.id.to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    };
+    let (first, second) = create_session_pair(&ctx, spec(words[0]), spec(words[1]))
+        .await
+        .expect("both concurrent antigravity sessions should start");
+    let sids = [first.id().to_owned(), second.id().to_owned()];
+    eprintln!("concurrent antigravity sessions created: {sids:?}");
+
+    let reads = FsStore::open(&state_dir).unwrap();
+    let wait = Duration::from_mins(5);
+    let ended = |events: &[Event], state: SessionState| {
+        let ended = |e: &Event| matches!(e, Event::SessionState(s) if s.state == state);
+        events.iter().any(ended)
+    };
+    let done = |events: &[Event]| {
+        ended(events, SessionState::Completed) || ended(events, SessionState::Failed)
+    };
+    let outcome = AssertUnwindSafe(async {
+        let (first_events, second_events) = tokio::join!(
+            wait_until(&reads, &sids[0], wait, done),
+            wait_until(&reads, &sids[1], wait, done),
+        );
+        for events in [&first_events, &second_events] {
+            assert!(ended(events, SessionState::Completed), "{events:#?}");
+        }
+        let engine = AntigravityEngine::new();
+        let native = sids.each_ref().map(|sid| {
+            reads.read_meta(sid).unwrap().agents["a1"].engine_sessions["antigravity"].clone()
+        });
+        assert_ne!(native[0], native[1], "conversation ids must be distinct");
+        for (own, other) in [(0, 1), (1, 0)] {
+            assert_shadow_resolves(&engine, &state_dir, &sids[own], &profile_dir);
+            let dir = state_dir.join("sessions").join(&sids[own]);
+            let dir = dir.join("engine/antigravity");
+            let conversations = dir.join(".gemini/antigravity-cli/conversations");
+            assert!(conversations.join(format!("{}.db", native[own])).is_file());
+            assert!(tree_holds(&dir, words[own]), "its own output");
+            for foreign in [&native[other][..], words[other]] {
+                assert!(!tree_holds(&dir, foreign), "{} holds {foreign}", sids[own]);
+            }
+        }
+        let shadow = engine.shadow_entries().iter().map(|entry| entry.name);
+        let known: BTreeSet<&str> = shadow.chain(ANTIGRAVITY_PROFILE_FILES).collect();
+        let found = tree(&profile_dir, &profile_dir);
+        eprintln!("antigravity profile entries: {found:#?}");
+        let leaked: Vec<_> = found
+            .iter()
+            .filter(|name| !known.contains(name.as_str()))
+            .collect();
+        assert!(leaked.is_empty(), "the shared profile holds {leaked:?}");
+    })
+    .catch_unwind()
+    .await;
+
+    let (killed_first, killed_second) = tokio::join!(first.kill(), second.kill());
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    killed_first.expect("the first sandbox should be destroyed");
+    killed_second.expect("the second sandbox should be destroyed");
 }

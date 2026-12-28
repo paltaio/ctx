@@ -367,16 +367,12 @@ async fn the_guard_refuses_a_protected_rm_live() {
 /// verified, and the live check of that engine gets its ctx all the same.
 #[tokio::test]
 async fn the_live_guard_check_starts_on_an_engine_the_builder_refuses() {
-    for engine in ["opencode", "antigravity"] {
-        let dir = tempfile::tempdir().unwrap();
-        let config = common_guard::guard_config(dir.path(), engine);
-        let refused = Ctx::builder().config(config).build().await.err().unwrap();
-        let expected = format!(
-            "[engines.{engine}] dangerous_commands = \"guard\" is not supported on {engine}"
-        );
-        assert_matches!(refused, CtxError::Config { detail } if detail == expected);
-        common_guard::guarded_ctx(dir.path(), engine).await;
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = common_guard::guard_config(dir.path(), "opencode");
+    let refused = Ctx::builder().config(config).build().await.err().unwrap();
+    let expected = "[engines.opencode] dangerous_commands = \"guard\" is not supported on opencode";
+    assert_matches!(refused, CtxError::Config { detail } if detail == expected);
+    common_guard::guarded_ctx(dir.path(), "opencode").await;
 }
 
 /// How long one stage of a crate-driven session may take; every stage is

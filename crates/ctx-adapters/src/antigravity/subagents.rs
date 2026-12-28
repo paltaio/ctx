@@ -1,9 +1,10 @@
 //! The subagents of a turn, followed through the transcripts of the CLI.
 //!
 //! The stream shows the call that starts a subagent and nothing after it.
-//! The transcript of the conversation that started it has its id and its
-//! end, and the subagent writes a transcript of its own. That one tells of
-//! the subagents it starts itself in the same way.
+//! The transcript of the conversation that started it has its id and mostly
+//! its end, and the subagent writes a transcript of its own. That one tells of
+//! the subagents it starts itself in the same way, and of its own end when it
+//! reported to its starter before.
 //!
 //! The sandbox can write these files, so an id has to be a UUID before it
 //! becomes part of a path, and everything kept from a line has a limit.
@@ -32,6 +33,10 @@ const OPEN_MAX: usize = 64;
 /// The most tool calls read from one answer.
 const CALLS_MAX: usize = 256;
 
+/// The most background tasks remembered of one subagent. Past it, one that
+/// has ended is not told from one that still waits for a task.
+const TASKS_MAX: usize = 1024;
+
 /// The most of a subagent's role that names its node, in bytes.
 const NAME_MAX_BYTES: usize = 200;
 
@@ -56,7 +61,13 @@ enum Call {
         ids: Vec<String>,
     },
     KillAll,
-    Command,
+    Command {
+        /// The CLI does not wait for a daemon, and one that never ends would
+        /// hold the node of its subagent open. So a subagent ends at its
+        /// answer while its daemon runs. If the daemon exits after that and
+        /// wakes the subagent, what it does then is not followed.
+        daemon: bool,
+    },
     Other,
     /// Its result was read, or it has no name.
     Settled,
@@ -68,7 +79,9 @@ impl Call {
         let text = |key: &str| arg(key).and_then(Value::as_str);
         match call.get("name").and_then(Value::as_str) {
             None | Some("") => Self::Settled,
-            Some("run_command") => Self::Command,
+            Some("run_command") => Self::Command {
+                daemon: arg("IsDaemon").and_then(Value::as_bool) == Some(true),
+            },
             Some("invoke_subagent") => Self::Start {
                 role: text("Role")
                     .filter(|role| !role.is_empty())
@@ -128,6 +141,18 @@ fn tool_calls(step: &Value) -> impl Iterator<Item = &Value> {
     calls.take(CALLS_MAX)
 }
 
+/// What a subagent did since it last wrote to its starter.
+#[derive(Debug, Default)]
+enum Report {
+    /// It has not written, or went on to other work.
+    #[default]
+    None,
+    /// The last answer that called tools wrote to the starter.
+    Sent,
+    /// The answer in words that came right behind that one.
+    Answered(String),
+}
+
 #[derive(Debug)]
 struct Subagent {
     /// The subagent that started it; `None` for one of the root.
@@ -144,6 +169,14 @@ struct Subagent {
     /// Whether its node is open.
     shown: bool,
     calls: Calls,
+    /// See [`Subagents::end_idle`].
+    report: Report,
+    /// Its commands, workflows and other calls that run in the background, by
+    /// the step of their result. Daemons are left out.
+    tasks: BTreeSet<u64>,
+    /// How many messages were sent to it, and how many its transcript has.
+    sent: usize,
+    received: usize,
     /// The step its transcript goes on with. A subagent that is started
     /// again has its transcript read from the beginning.
     next: u64,
@@ -167,6 +200,8 @@ pub(super) struct Subagents {
     began: Option<i64>,
     /// Those that a subagent which is gone turned out to have started.
     late: Vec<String>,
+    /// Those that answered behind a report and have not ended.
+    idle: BTreeSet<String>,
     ops: Vec<NativeOp>,
 }
 
@@ -193,7 +228,38 @@ impl Subagents {
                 self.take_down(&id, end.clone(), &end);
             }
         }
+        for id in self.idle.clone() {
+            self.end_idle(id);
+        }
         std::mem::take(&mut self.ops)
+    }
+
+    /// Ends a subagent whose last answer came behind a report, and then the
+    /// one above it that waited for this. The CLI tells a starter that its
+    /// subagent went idle, but not when the subagent has just written to it.
+    /// One that still has a background task, a subagent or a message to read
+    /// goes on.
+    fn end_idle(&mut self, id: String) {
+        let mut next = Some(id);
+        while let Some(id) = next.take() {
+            let Some(one) = self.followed.get(&id) else {
+                return;
+            };
+            let busy = |id: &String| self.followed.get(id).is_some_and(|one| one.running);
+            let Report::Answered(answer) = &one.report else {
+                return;
+            };
+            if !one.running
+                || !one.tasks.is_empty()
+                || one.received < one.sent
+                || one.children.iter().any(busy)
+            {
+                return;
+            }
+            let message = (!answer.is_empty()).then(|| answer.clone());
+            next.clone_from(&one.parent);
+            self.end(&id, NativeEnd::Completed { message });
+        }
     }
 
     /// Whether a subagent of the root may still wake it, when the stream saw
@@ -241,19 +307,51 @@ impl Subagents {
         {
             return Vec::new();
         }
+        // Whatever it does after an answer, that was not its last.
+        if self.idle.remove(key) {
+            one.report = Report::None;
+        }
         match kind(&step) {
             "PLANNER_RESPONSE" => {
                 one.calls.answer(index, &step);
+                if status(&step) == "DONE"
+                    && matches!(std::mem::take(&mut one.report), Report::Sent)
+                    && one.calls.calls.is_empty()
+                {
+                    let answer = step.get("content").and_then(Value::as_str);
+                    let answer = answer.unwrap_or_default().trim();
+                    one.report = Report::Answered(head_of_text(answer));
+                    self.idle.insert(key.to_owned());
+                }
                 answer_events(key, index, &step, &self.servers)
             }
             "GENERIC" => {
                 let Some(call) = one.calls.settle(index) else {
                     return Vec::new();
                 };
+                match (&call, status(&step)) {
+                    (Call::Message { to }, "DONE")
+                        if to.as_str() == one.parent.as_deref().unwrap_or(session) =>
+                    {
+                        one.report = Report::Sent;
+                    }
+                    (Call::Command { daemon: true }, "RUNNING") => {}
+                    (_, "RUNNING") if one.tasks.len() < TASKS_MAX => {
+                        one.tasks.insert(index);
+                    }
+                    _ => {}
+                }
                 self.follow(session, Some(key), &call, &step);
                 result_event(key, index, &call, &step).into_iter().collect()
             }
             "SYSTEM_MESSAGE" => {
+                if let Some((sender, message)) = notice(&step) {
+                    if is_uuid(sender) {
+                        one.received += 1;
+                    } else if let Some(task) = ended_task(key, message) {
+                        one.tasks.remove(&task);
+                    }
+                }
                 self.on_notice(&step);
                 Vec::new()
             }
@@ -298,6 +396,7 @@ impl Subagents {
                 }
                 if let Some(one) = self.followed.get_mut(to) {
                     one.direct |= by.is_none();
+                    one.sent += 1;
                     if !std::mem::replace(&mut one.running, true) {
                         one.gone = None;
                         let parent = one.parent.clone();
@@ -326,7 +425,7 @@ impl Subagents {
                     self.kill(id);
                 }
             }
-            Call::Command | Call::Other | Call::Settled => {}
+            Call::Command { .. } | Call::Other | Call::Settled => {}
         }
     }
 
@@ -343,6 +442,11 @@ impl Subagents {
             direct: by.is_none(),
             shown: false,
             calls: Calls::default(),
+            report: Report::None,
+            tasks: BTreeSet::new(),
+            // The prompt it starts with, or the message that named it.
+            sent: 1,
+            received: 0,
             next: 0,
         };
         self.followed.insert(id.to_owned(), one);
@@ -389,16 +493,9 @@ impl Subagents {
     /// Reads the end of a subagent from a message of the CLI itself. The
     /// text of an agent can have the same words.
     fn on_notice(&mut self, step: &Value) {
-        let content = step.get("content").and_then(Value::as_str);
-        let Some((head, message)) = content.and_then(|text| text.split_once(" content=")) else {
+        let Some(("system", message)) = notice(step) else {
             return;
         };
-        if !head.contains(" sender=system ") {
-            return;
-        }
-        let message = message
-            .strip_suffix("\n</SYSTEM_MESSAGE>")
-            .unwrap_or(message);
         if let Some((id, rest)) = message
             .strip_prefix("Subagent ")
             .and_then(|rest| rest.split_once(" has gone idle"))
@@ -451,6 +548,8 @@ impl Subagents {
             return;
         };
         one.running = false;
+        one.report = Report::None;
+        self.idle.remove(id);
         if std::mem::replace(&mut one.shown, false) {
             self.open -= 1;
             self.ops.push(NativeOp::Close {
@@ -524,7 +623,7 @@ fn result_event(key: &str, index: u64, call: &Call, step: &Value) -> Option<Even
         ),
     ]);
     let ended = acp::tool_update(&update, |_| {
-        matches!(call, Call::Command).then(|| CommandEnd {
+        matches!(call, Call::Command { .. }).then(|| CommandEnd {
             exit_code: step.get("exit_code").and_then(Value::as_i64),
         })
     });
@@ -532,6 +631,24 @@ fn result_event(key: &str, index: u64, call: &Call, step: &Value) -> Option<Even
         ToolUpdate::Finished(event) => Some(*event),
         ToolUpdate::Silent | ToolUpdate::Outside => None,
     }
+}
+
+/// The sender and the text of a message that wakes the model.
+fn notice(step: &Value) -> Option<(&str, &str)> {
+    let content = step.get("content").and_then(Value::as_str)?;
+    let (head, message) = content.split_once(" content=")?;
+    let (_, sender) = head.split_once(" sender=")?;
+    let sender = sender.split(' ').next().unwrap_or(sender);
+    let end = "\n</SYSTEM_MESSAGE>";
+    Some((sender, message.strip_suffix(end).unwrap_or(message)))
+}
+
+/// The step of a background task that the CLI says has ended.
+fn ended_task(key: &str, message: &str) -> Option<u64> {
+    let (id, rest) = message.strip_prefix("Task id \"")?.split_once('"')?;
+    let over = rest.starts_with(" finished") || rest.starts_with(" was canceled");
+    let task = id.strip_prefix(key)?.strip_prefix("/task-")?;
+    task.parse().ok().filter(|_| over)
 }
 
 /// The text of a tool result, without the times in front of it.

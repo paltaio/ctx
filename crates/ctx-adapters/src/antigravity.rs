@@ -59,7 +59,8 @@ const AUTH_KEY: &str = "GEMINI_API_KEY";
 
 /// The hosts the CLI needs: an API key dials generativelanguage, a
 /// consumer login the other three. The telemetry and update hosts stay
-/// closed.
+/// closed, and so do aicode, a second source of the CLI's settings, and the
+/// host of the account's picture: without them it falls back or goes on.
 const PROVIDER_DOMAINS: [&str; 4] = [
     "generativelanguage.googleapis.com",
     "oauth2.googleapis.com",
@@ -410,6 +411,10 @@ impl Engine for AntigravityEngine {
 
     fn input_cap(&self) -> Option<InputCap> {
         Some(INPUT_CAP)
+    }
+
+    fn guard_verified(&self) -> bool {
+        true
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {

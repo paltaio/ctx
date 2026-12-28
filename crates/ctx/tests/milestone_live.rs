@@ -173,7 +173,6 @@ impl Demo {
             "claude" => LiveEngine::claude(),
             "codex" => LiveEngine::codex(),
             "grok" => LiveEngine::grok_env(),
-            "antigravity" => LiveEngine::antigravity(),
             "opencode" => LiveEngine::opencode(),
             other => panic!("no live engine {other}"),
         }

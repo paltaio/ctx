@@ -604,6 +604,236 @@ fn a_captured_message_starts_a_subagent_again() {
     assert_eq!(texts(&events), ["C3"]);
 }
 
+/// The transcript of a message to another agent and its result.
+fn sent(to: &str) -> [Value; 2] {
+    let args = json!({"Message": "report", "Recipient": to});
+    [
+        calls(&[("send_message", args)]),
+        returned(&format!("Message sent to \"{to}\".")),
+    ]
+}
+
+/// The transcript of a call that goes on in the background.
+fn in_background(name: &str, args: Value) -> [Value; 2] {
+    let mut running = returned("Tool is running as a background task with task id: x");
+    running["status"] = json!("RUNNING");
+    [calls(&[(name, args)]), running]
+}
+
+/// The transcript of a command that moved to the background.
+fn moved(daemon: bool) -> [Value; 2] {
+    let args = json!({"CommandLine": "sleep 600", "WaitMsBeforeAsync": 500, "IsDaemon": daemon});
+    in_background("run_command", args)
+}
+
+/// The transcript of a workflow, which always runs in the background.
+fn workflow() -> [Value; 2] {
+    let args = json!({"Description": "probe", "Script": "await agent('x')"});
+    in_background("run_workflow", args)
+}
+
+/// What the CLI tells the subagent of its background task.
+fn over(step: u32, how: &str) -> Value {
+    let task = format!("{CHILD}/task-{step}");
+    message(&task, &format!("Task id \"{task}\" {how} with result: x"))
+}
+
+/// The CLI writes no notice of the end of a subagent that has just written to
+/// its starter.
+#[test]
+fn a_captured_report_ends_a_subagent_that_gets_no_notice() {
+    let root = captured("subagent-reports.root");
+    let child = captured("subagent-reports.child");
+    assert!(!root.iter().any(|line| line.contains("has gone idle")));
+    let open = "open c Kid under root";
+
+    let mut parser = prompted(None, &[]);
+    assert_eq!(briefs(&own(&mut parser, &root[..4])), [open]);
+    let (events, ops) = feed(&mut parser, CHILD, &child[..3]);
+    assert_eq!((events.len(), ops), (2, Vec::new()));
+    let (events, ops) = feed(&mut parser, CHILD, &child[3..4]);
+    assert_eq!(texts(&events), ["C1"]);
+    assert_eq!(briefs(&ops), ["completed c C1"]);
+    // The next message starts it again, and it ends the same way.
+    assert_eq!(briefs(&own(&mut parser, &root[4..])), [open]);
+    let (events, ops) = feed(&mut parser, CHILD, &child);
+    assert_eq!(texts(&events), ["C2"]);
+    assert_eq!(briefs(&ops), ["completed c C2"]);
+
+    // The whole of the root's transcript first: the answer to the first
+    // prompt is not the last one.
+    let mut parser = prompted(None, &[]);
+    assert_eq!(briefs(&own(&mut parser, &root)), [open]);
+    assert_eq!(feed(&mut parser, CHILD, &child[..4]).1, []);
+    let (_, ops) = feed(&mut parser, CHILD, &child[4..]);
+    assert_eq!(briefs(&ops), ["completed c C2"]);
+}
+
+#[test]
+fn a_report_ends_a_subagent_only_when_nothing_is_left_to_do() {
+    for (what, steps, closed) in [
+        ("a report", vec![sent(SID).to_vec(), vec![says("C")]], true),
+        ("no words", vec![sent(SID).to_vec(), vec![says("")]], true),
+        ("no report", vec![vec![says("C")]], false),
+        (
+            "a report to another",
+            vec![sent(GRANDCHILD).to_vec(), vec![says("C")]],
+            false,
+        ),
+        (
+            "a report that failed",
+            vec![vec![sent(SID)[0].clone(), call_failed("x"), says("C")]],
+            false,
+        ),
+        (
+            "work after the report",
+            vec![
+                sent(SID).to_vec(),
+                vec![calls(&[("read_file", json!({}))]), returned("x"), says("C")],
+            ],
+            false,
+        ),
+        (
+            "an answer that broke off",
+            vec![sent(SID).to_vec(), {
+                let mut broken = says("C");
+                broken["status"] = json!("ERROR");
+                vec![broken]
+            }],
+            false,
+        ),
+        (
+            "a command that runs",
+            vec![moved(false).to_vec(), sent(SID).to_vec(), vec![says("C")]],
+            false,
+        ),
+        (
+            "a workflow that runs",
+            vec![workflow().to_vec(), sent(SID).to_vec(), vec![says("C")]],
+            false,
+        ),
+        (
+            "a workflow that finished",
+            vec![
+                workflow().to_vec(),
+                vec![over(2, "finished")],
+                sent(SID).to_vec(),
+                vec![says("C")],
+            ],
+            true,
+        ),
+        (
+            "a daemon that runs",
+            vec![moved(true).to_vec(), sent(SID).to_vec(), vec![says("C")]],
+            true,
+        ),
+        (
+            "a command that was stopped",
+            vec![
+                moved(false).to_vec(),
+                vec![over(2, "was canceled")],
+                sent(SID).to_vec(),
+                vec![says("C")],
+            ],
+            true,
+        ),
+        (
+            "the end of another command",
+            vec![
+                moved(false).to_vec(),
+                vec![over(3, "finished"), over(2, "is still running")],
+                sent(SID).to_vec(),
+                vec![says("C")],
+            ],
+            false,
+        ),
+        // It wakes up again, and the CLI tells of that end.
+        (
+            "a command that ends later",
+            vec![
+                moved(false).to_vec(),
+                sent(SID).to_vec(),
+                vec![says("WAIT"), over(2, "finished"), says("C")],
+            ],
+            false,
+        ),
+    ] {
+        let mut parser = prompted(None, &[]);
+        own(&mut parser, &transcript(&started(CHILD)));
+        let steps = [vec![message(SID, "x")], steps.concat()].concat();
+        let (_, ops) = feed(&mut parser, CHILD, &transcript(&steps));
+        let expected = match (closed, what) {
+            (true, "no words") => vec!["completed c -"],
+            (true, _) => vec!["completed c C"],
+            (false, _) => Vec::new(),
+        };
+        assert_eq!(briefs(&ops), expected, "{what}");
+        // A notice that comes all the same closes nothing twice.
+        let told = own(&mut parser, &transcript(&[idle(CHILD, "C")]));
+        assert_eq!(told.is_empty(), closed, "{what}");
+    }
+}
+
+/// The files are read one after the other, so that of a subagent can come
+/// behind the last answer of the one above it.
+#[test]
+fn a_subagent_ends_after_those_below_it_in_any_order() {
+    let mut parser = prompted(None, &[]);
+    own(&mut parser, &transcript(&started(CHILD)));
+    let child = [
+        vec![message(SID, "x")],
+        started(GRANDCHILD).to_vec(),
+        vec![says("WAIT"), message(GRANDCHILD, "report")],
+        sent(SID).to_vec(),
+        vec![says("C")],
+    ]
+    .concat();
+    let child = transcript(&child);
+    // Up to the grandchild's report, which its own file still has to tell of.
+    let (_, ops) = feed(&mut parser, CHILD, &child);
+    assert_eq!(briefs(&ops), ["open d Helper under c"]);
+    let grandchild = [&[message(CHILD, "x")][..], &sent(CHILD), &[says("G")]].concat();
+    let (_, ops) = feed(&mut parser, GRANDCHILD, &transcript(&grandchild));
+    assert_eq!(briefs(&ops), ["completed d G", "completed c C"]);
+
+    // A report that the one above it has not read wakes it up later.
+    let mut parser = prompted(None, &[]);
+    own(&mut parser, &transcript(&started(CHILD)));
+    let above = [
+        &[message(SID, "x")][..],
+        &started(GRANDCHILD),
+        &sent(SID),
+        &[says("WAIT")],
+    ]
+    .concat();
+    feed(&mut parser, CHILD, &transcript(&above));
+    let (_, ops) = feed(&mut parser, GRANDCHILD, &transcript(&grandchild));
+    assert_eq!(briefs(&ops), ["completed d G"]);
+}
+
+/// A background command of the root holds the turn for its grace only, once
+/// the subagent has ended.
+#[tokio::test(start_paused = true)]
+async fn a_subagent_that_reported_does_not_hold_the_turn() {
+    let mut parser = prompted(None, &[]);
+    for line in subagent("s1") {
+        parser.feed_line(&line);
+    }
+    parser.feed_line(&command("c1", 500));
+    for line in answer(1, "done") {
+        parser.feed_line(&line);
+    }
+    let root = [&started(CHILD)[..], &[says("done")]].concat();
+    own(&mut parser, &transcript(&root));
+    let steps = [&[message(SID, "x")][..], &sent(SID), &[says("C")]].concat();
+    let steps = transcript(&steps);
+    feed(&mut parser, CHILD, &steps[..3]);
+    assert_eq!(parser.deadline(), None, "it still runs");
+    let (_, ops) = feed(&mut parser, CHILD, &steps[3..]);
+    assert_eq!(briefs(&ops), ["completed c C"]);
+    assert!(parser.deadline().is_some());
+}
+
 #[test]
 fn a_kill_takes_those_below_with_it_and_a_refused_one_nothing() {
     let start = || {

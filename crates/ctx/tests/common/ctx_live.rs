@@ -113,15 +113,25 @@ pub(crate) fn denials(events: &[Event]) -> Vec<ToolDenied> {
         .collect()
 }
 
-/// Copies the session's first raw turn into `CTX_LIVE_CAPTURE_DIR`
-/// under `name`, when set, and returns the raw lines.
+/// The text without the log lines that name the account an engine runs on, by
+/// its address or its picture. Records of the stream stay.
+pub(crate) fn without_account(text: &str) -> String {
+    let names = |line: &&str| line.contains('@') || line.contains("googleusercontent.com/");
+    text.split_inclusive('\n')
+        .filter(|line| line.contains("\"jsonrpc\"") || line.starts_with('{') || !names(line))
+        .collect()
+}
+
+/// Copies the session's first raw turn, without the account, into
+/// `CTX_LIVE_CAPTURE_DIR` under `name`, when set, and returns the raw lines.
 pub(crate) fn capture_raw(state_dir: &Path, sid: &str, name: &str) -> String {
     let raw = state_dir.join("sessions").join(sid).join("raw/t0001-a1");
+    let raw = fs::read_to_string(raw).unwrap();
     if let Some(capture) = std::env::var_os("CTX_LIVE_CAPTURE_DIR") {
         let capture = PathBuf::from(capture);
         fs::create_dir_all(&capture).unwrap();
-        fs::copy(&raw, capture.join(name)).unwrap();
+        fs::write(capture.join(name), without_account(&raw)).unwrap();
         eprintln!("raw stream copied to {}", capture.join(name).display());
     }
-    fs::read_to_string(raw).unwrap()
+    raw
 }

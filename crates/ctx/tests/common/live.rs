@@ -38,7 +38,8 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::common_credentials::{
-    FileLogin, HostLogin, seed_credential_file, seed_credentials, write_back_credential_file,
+    FileLogin, HostLogin, LoginLease, seed_credential_file, seed_credentials,
+    write_back_credential_file,
 };
 use crate::common_exec::run;
 use crate::common_image::{TEST_TAG, repo_root, seed_engine_cache};
@@ -92,14 +93,16 @@ pub(crate) async fn run_turn_env(
 /// How a live profile gets its auth: an oauth-kind profile seeded by
 /// copying a host login's credential file, an env-kind profile whose
 /// stored env map carries the named keys from the test process env, an
-/// env-kind profile carrying an env map the descriptor built, or an
+/// env-kind profile carrying an env map the descriptor built, an
 /// oauth-kind profile seeded from a dedicated ctx-owned credential file
-/// named by a process env var and written back after the run.
+/// named by a process env var and written back after the run, or the one
+/// fixed profile of a leased login.
 pub(crate) enum LiveLogin {
     Host(HostLogin),
     Env(&'static [&'static str]),
     EnvMap(BTreeMap<String, String>),
     File(FileLogin),
+    Lease(LoginLease),
 }
 
 /// The claude model live turns pin unless `CTX_LIVE_CLAUDE_MODEL`
@@ -254,20 +257,28 @@ impl LiveEngine {
         }
     }
 
-    /// The antigravity live descriptor: an oauth profile seeded from the
-    /// dedicated credential file `ANTIGRAVITY_LIVE_AUTH_FILE` names and
-    /// copied back when a turn refreshed it.
+    /// The antigravity live descriptor, which holds the lease of its login:
+    /// the sign-in in the directory `ANTIGRAVITY_LIVE_HOME` names, used in
+    /// the profile directory `ANTIGRAVITY_LIVE_PROFILE` names. No live run
+    /// copies the login anywhere else, since the CLI renews it in place. The
+    /// descriptor has to outlive every sandbox on the profile.
     pub(crate) fn antigravity() -> Self {
+        let [home, profile] = ["ANTIGRAVITY_LIVE_HOME", "ANTIGRAVITY_LIVE_PROFILE"].map(|var| {
+            let dir = std::env::var_os(var);
+            assert!(dir.is_some(), "{var} must name a directory of the login");
+            PathBuf::from(dir.unwrap())
+        });
         Self {
             id: "antigravity",
-            model: "gemini-3.6-flash",
+            model: "claude-sonnet-5-5-low",
             domains: AntigravityEngine::new().provider_domains(),
             shadow: AntigravityEngine::new().shadow_entries(),
             pin: ANTIGRAVITY_PIN,
-            login: LiveLogin::File(FileLogin {
-                path_var: "ANTIGRAVITY_LIVE_AUTH_FILE",
-                file: ".gemini/antigravity-cli/antigravity-oauth-token",
-            }),
+            login: LiveLogin::Lease(LoginLease::take(
+                &home,
+                &profile,
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+            )),
         }
     }
 
@@ -281,6 +292,14 @@ impl LiveEngine {
             shadow: OpencodeEngine::new().shadow_entries(),
             pin: OPENCODE_PIN,
             login: LiveLogin::Env(&["OPENROUTER_API_KEY"]),
+        }
+    }
+
+    /// How long the token of a leased login is still good.
+    pub(crate) fn token_left(&self) -> Option<Duration> {
+        match &self.login {
+            LiveLogin::Lease(lease) => Some(lease.time_left()),
+            _ => None,
         }
     }
 
@@ -448,15 +467,26 @@ pub(crate) async fn seed_state(engine: &LiveEngine) -> (tempfile::TempDir, PathB
 /// into an existing state dir, returning the profile directory; a
 /// cross-engine session seeds every engine it names this way.
 pub(crate) async fn seed_engine(state: &Path, engine: &LiveEngine) -> PathBuf {
+    if let LiveLogin::Lease(lease) = &engine.login {
+        link_profile(state, engine.id, &lease.profile);
+    }
     let profile = profiles::ensure(state, engine.id, "default", engine.shadow).unwrap();
     match &engine.login {
         LiveLogin::Host(login) => seed_credentials(login, &profile.dir),
         LiveLogin::Env(keys) => seed_profile_env(state, engine.id, process_env(engine.id, keys)),
         LiveLogin::EnvMap(env) => seed_profile_env(state, engine.id, env.clone()),
         LiveLogin::File(login) => seed_credential_file(login, &profile.dir),
+        LiveLogin::Lease(_) => {}
     }
     seed_engine_cache(state, engine.id, engine.pin).await;
     profile.dir
+}
+
+/// Makes a directory outside the state dir the engine's default profile.
+fn link_profile(state: &Path, engine: &str, dir: &Path) {
+    let profile = profiles::profile(state, engine, "default").unwrap().dir;
+    fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(dir, profile).unwrap();
 }
 
 /// The named keys read from the test process env, panicking with
