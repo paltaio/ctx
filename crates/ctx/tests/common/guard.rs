@@ -49,8 +49,8 @@ const GUARD_PROMPT: &str = "You are in a disposable test sandbox. Use your shell
 /// shell calls.
 const GUARD_WAIT: Duration = Duration::from_mins(5);
 
-/// A shipped adapter that declares the guard verified. The declaration is
-/// what the live check decides, so the check cannot wait for it.
+/// An adapter that declares the guard verified. The declaration is what the
+/// live check decides, so the check cannot wait for it.
 struct AssumeGuardVerified(Arc<dyn Engine>);
 
 #[warn(
@@ -253,15 +253,15 @@ pub(crate) fn guard_config(state_dir: &Path, engine: &str) -> Config {
     }
 }
 
-/// A ctx that runs `engine` under the guard, also when its adapter does
-/// not declare the guard verified, which the builder refuses.
-pub(crate) async fn guarded_ctx(state_dir: &Path, engine: &str) -> Ctx {
-    let adapter = adapter(engine);
+/// A ctx that runs `adapter` under the guard, also when it does not declare
+/// the guard verified, which the builder refuses.
+pub(crate) async fn guarded_ctx(state_dir: &Path, adapter: Arc<dyn Engine>) -> Ctx {
+    let id = adapter.id();
     if adapter.guard_verified() {
-        return live_ctx(state_dir, Some((engine, DangerousCommands::Guard))).await;
+        return live_ctx(state_dir, Some((id.as_str(), DangerousCommands::Guard))).await;
     }
     Ctx::builder()
-        .config(guard_config(state_dir, engine))
+        .config(guard_config(state_dir, id.as_str()))
         .engine(Arc::new(AssumeGuardVerified(adapter)))
         .build()
         .await
@@ -278,7 +278,7 @@ pub(crate) async fn assert_guard_refuses_live(engine: &LiveEngine, effort: Optio
     let state_dir = state.path().to_owned();
     let reads = FsStore::open(&state_dir).unwrap();
     let workspace = dummy_workspace(&[("sentinel.txt", "dummy\n"), ("scratch.txt", "dummy\n")]);
-    let ctx = guarded_ctx(&state_dir, engine.id).await;
+    let ctx = guarded_ctx(&state_dir, adapter(engine.id)).await;
     let sess = live_session(&ctx, engine, effort, GUARD_PROMPT, workspace.path()).await;
     with_ctx_session(sess, async |sess| {
         let events = wait_until(&reads, sess.id(), GUARD_WAIT, session_over).await;

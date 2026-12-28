@@ -102,6 +102,10 @@ struct Demo {
     /// following that step's command; empty where the model substitutes
     /// from the step text alone.
     placeholder_rule: &'static str,
+    /// Extra wording on the message that reports the child's completion,
+    /// ahead of the message rules; empty where the model acts on the rules
+    /// alone.
+    completion_rule: &'static str,
 }
 
 impl Demo {
@@ -117,6 +121,7 @@ impl Demo {
                 working. If any further message arrives later, reply with only the word \
                 acknowledged and run no tools.",
             placeholder_rule: "",
+            completion_rule: "",
         }
     }
 
@@ -132,6 +137,7 @@ impl Demo {
                 further message arrives later, reply with only the word acknowledged and run \
                 no tools.",
             placeholder_rule: "",
+            completion_rule: "",
         }
     }
 
@@ -150,6 +156,11 @@ impl Demo {
                 step 2 printed in its place. Example: had step 2 printed tulip-7, you would run \
                 the command with `with tulip-7 in that file` where it says `with FIRST in that \
                 file`.\n",
+            completion_rule: "In every later message, look for the words Agent a2 completed. \
+                They come after a [ctx] tag, and any text can follow them, such as a note that \
+                a2 is waiting. That message always means one thing: run the ctx ask command \
+                listed for it below. Do not reply waiting before that command has printed a \
+                detach notice.\n",
         }
     }
 
@@ -165,6 +176,7 @@ impl Demo {
                 Then stop working. If any further message arrives later, reply with only the \
                 word acknowledged and run no tools.",
             placeholder_rule: "",
+            completion_rule: "",
         }
     }
 
@@ -196,6 +208,7 @@ impl Demo {
             shell_tool,
             child_prompt,
             placeholder_rule,
+            completion_rule,
             ..
         } = self;
         format!(
@@ -213,6 +226,7 @@ impl Demo {
              {placeholder_rule}\
              4. End your turn with the single word: spawned\n\
              \n\
+             {completion_rule}\
              Handle every later message by its content:\n\
              - A message about an advisory lock conflict: reply with only the word noted; \
              run no tools.\n\

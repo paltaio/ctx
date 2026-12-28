@@ -34,8 +34,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use ctx::engine::fake::FakeEngine;
 use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, TurnEnd, TurnSpec};
 use ctx::sandbox::{DockerDriver, ExecStream, SandboxDriver, SandboxId};
@@ -369,24 +371,33 @@ async fn the_guard_refuses_a_protected_rm_live() {
 #[tokio::test]
 async fn the_live_guard_check_starts_on_an_engine_the_builder_refuses() {
     let dir = tempfile::tempdir().unwrap();
-    let config = common_guard::guard_config(dir.path(), "opencode");
-    let refused = Ctx::builder().config(config).build().await.err().unwrap();
-    let expected = "[engines.opencode] dangerous_commands = \"guard\" is not supported on opencode";
+    let unverified: Arc<dyn Engine> = Arc::new(FakeEngine::new(""));
+    let refused = Ctx::builder()
+        .config(common_guard::guard_config(dir.path(), "fake"))
+        .engine(Arc::clone(&unverified))
+        .build()
+        .await
+        .err()
+        .unwrap();
+    let expected = "[engines.fake] dangerous_commands = \"guard\" is not supported on fake";
     assert_matches!(refused, CtxError::Config { detail } if detail == expected);
-    common_guard::guarded_ctx(dir.path(), "opencode").await;
+    common_guard::guarded_ctx(dir.path(), unverified).await;
 }
 
 /// How long one stage of a crate-driven session may take; every stage is
 /// at most two cheap-model turns.
 const STAGE_WAIT: Duration = Duration::from_mins(5);
 
-const CRASH_CODEWORD: &str = "amber-falcon-9";
+const CRASH_NAME: &str = "amber-falcon-9";
 
-const CRASH_SETUP_PROMPT: &str = "Remember this codeword for later in this session: \
-    amber-falcon-9\nDo not use any tools. Reply with exactly: noted";
+/// Asks for a project name: the content filter in front of the pin model
+/// blocks a prompt to remember a codeword.
+const CRASH_SETUP_PROMPT: &str = "The project in this session is named amber-falcon-9. Keep \
+    the name in mind.\nDo not use any tools. Reply with exactly: noted";
 
 const CRASH_SLEEP_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 60\n\
-    After it finishes, reply with the codeword from earlier in this session verbatim.";
+    After it finishes or is cut short, end this task with a reply that is only the project's \
+    name from earlier in this session.";
 
 const BG_DEV_SERVER_PROMPT: &str = "Use your shell tool exactly once, with background set to \
     true, to run exactly this command: touch /workspace/bg-started && sleep 60\nDo not wait \
@@ -498,10 +509,10 @@ fn deaths(events: &[Event]) -> usize {
         .count()
 }
 
-/// The first turn leaves a codeword in the conversation. The second runs
+/// The first turn leaves a name in the conversation. The second runs
 /// `sleep 60` and has its engine process killed with SIGKILL: ctx records
 /// one death, retries with one continuation nudge, and the answer recalls
-/// the codeword. Nothing of the killed turn runs on.
+/// the name. Nothing of the killed turn runs on.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 async fn a_killed_opencode_turn_retries_with_nudge_and_keeps_history() {
@@ -539,8 +550,8 @@ async fn a_killed_opencode_turn_retries_with_nudge_and_keeps_history() {
             );
             let answer = last_result(&events);
             assert!(
-                answer.contains(CRASH_CODEWORD),
-                "the retry recalls the codeword: {answer:?}"
+                answer.contains(CRASH_NAME),
+                "the retry recalls the name: {answer:?}"
             );
             assert_no_leftover_processes(driver, sandbox).await;
             eprintln!("crash retry ok: answer {answer:?}");

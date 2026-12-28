@@ -1338,11 +1338,6 @@ async fn guard_and_ask_are_accepted_only_for_an_engine_declaring_them_verified()
             DangerousCommands::Ask,
             FakeEngine::new(SLOW_SCRIPT),
         ),
-        (
-            "opencode",
-            DangerousCommands::Guard,
-            FakeEngine::new(SLOW_SCRIPT),
-        ),
         ("grok", DangerousCommands::Ask, FakeEngine::new(SLOW_SCRIPT)),
         (
             "antigravity",
@@ -1376,6 +1371,10 @@ async fn guard_and_ask_are_accepted_only_for_an_engine_declaring_them_verified()
         build(mode_config(dir.path(), "fake", mode), fake)
             .await
             .unwrap();
+    }
+    for engine in ["claude", "codex", "opencode", "grok", "antigravity"] {
+        let config = mode_config(dir.path(), engine, DangerousCommands::Guard);
+        build(config, FakeEngine::new(SLOW_SCRIPT)).await.unwrap();
     }
 }
 

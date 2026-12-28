@@ -716,7 +716,8 @@ async fn a_mid_turn_steer_injects_into_the_live_watched_grok_turn() {
         .await;
 }
 
-const OPENCODE_CODEWORD: &str = "STEER-INJ-O2";
+/// The content filter in front of the pin model blocks `STEER-INJ` names.
+const OPENCODE_CODEWORD: &str = "kite-string-8";
 
 const OPENCODE_INJECT_PROMPT: &str = "Use your shell tool to run exactly this single command: \
     sleep 45\nThen reply with one short line naming what you ran. If any later message names a \

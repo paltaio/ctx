@@ -211,9 +211,9 @@ fn min_version_matches_the_pin() {
 }
 
 #[test]
-fn neither_the_guard_nor_the_ask_mode_is_declared_verified() {
+fn the_guard_is_declared_verified_and_the_ask_mode_is_not() {
     let engine = OpencodeEngine::new();
-    assert!(!engine.guard_verified());
+    assert!(engine.guard_verified());
     assert!(!engine.ask_verified());
 }
 

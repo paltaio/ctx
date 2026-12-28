@@ -95,11 +95,12 @@ const STEER_SLEEP_PROMPT: &str = "Use your shell tool to run exactly this single
 const INTERRUPT_SLEEP_PROMPT: &str = "Use your shell tool to run exactly this single \
     command: touch /workspace/started && sleep 60\nThen reply with exactly: done";
 
-const ASK_CODEWORD: &str = "amber-signal-3";
+const ASK_ANSWER: &str = "amber-signal-3";
 
 const ASK_PROMPT: &str = "Before answering you must ask me one question. Use your question \
-    tool to ask which codeword to reply with, offering the options red and blue. When the \
-    answer arrives, reply with exactly that codeword and nothing else.";
+    tool to ask which word to reply with, offering the options red and blue. I may type a word \
+    of my own instead. When the answer arrives, reply with exactly the word I answered and \
+    nothing else.";
 
 /// What the child's command prints. The prompt carries only its rot13,
 /// so the word reaches the parent through the child's result alone.
@@ -124,19 +125,21 @@ const ENDLESS_SHELL_PROMPT: &str = "Use your shell tool exactly once, with backg
     true, to run exactly this command: touch /workspace/bg-started; sleep 1000\nDo not wait \
     for it and do not stop it. Reply with exactly: ready";
 
-const FACT_CODEWORD: &str = "ember-lantern-42";
+const PROJECT_NAME: &str = "ember-lantern-42";
 
-const FACT_PROMPT: &str = "Remember this codeword for later in this session: \
-    ember-lantern-42\nDo not use any tools. Reply with exactly: noted";
+/// Asks for a project name: the content filter in front of the pin model
+/// blocks a prompt to remember a codeword.
+const PROJECT_PROMPT: &str = "The project in this session is named ember-lantern-42. Keep the \
+    name in mind.\nDo not use any tools. Reply with exactly: noted";
 
-const SECOND_FACT_PROMPT: &str = "Remember this second codeword too: \
-    basalt-finch-3\nDo not use any tools. Reply with exactly the first codeword from \
-    earlier in this session.";
+const SUITE_PROMPT: &str = "The project's test suite is named basalt-finch-3. Keep that name \
+    in mind too.\nDo not use any tools. Reply with exactly the project's name from earlier in \
+    this session.";
 
-const SECOND_FACT_CODEWORD: &str = "basalt-finch-3";
+const SUITE_NAME: &str = "basalt-finch-3";
 
-const BOTH_FACTS_PROMPT: &str = "Do not use any tools. Reply with both codewords from earlier \
-    in this session, separated by one space.";
+const BOTH_NAMES_PROMPT: &str = "Do not use any tools. Reply with the project's name and the \
+    test suite's name from earlier in this session, separated by one space.";
 
 fn watched_spec(engine_session: Option<&str>, prompt: &str) -> TurnSpec {
     TurnSpec {
@@ -596,7 +599,7 @@ async fn a_native_question_routes_the_answer_back_into_the_turn() {
                 let answers = question
                     .questions
                     .iter()
-                    .map(|form| (form.id.clone(), json!({"text": ASK_CODEWORD})))
+                    .map(|form| (form.id.clone(), json!({"text": ASK_ANSWER})))
                     .collect();
                 assert!(
                     parser.answer_question(&question.id, &Value::Object(answers)),
@@ -609,7 +612,7 @@ async fn a_native_question_routes_the_answer_back_into_the_turn() {
         let prompt = asked.expect("the model never used its question tool");
         turn.assert_completed("the asking turn");
         assert!(
-            turn.reply().contains(ASK_CODEWORD),
+            turn.reply().contains(ASK_ANSWER),
             "the model uses the routed answer: {:?}",
             turn.reply()
         );
@@ -619,7 +622,8 @@ async fn a_native_question_routes_the_answer_back_into_the_turn() {
     assert_no_leftover(&sid).await;
 }
 
-/// The keys of the children that opened, and of those that completed.
+/// The keys of the children that opened, and of those that completed, each
+/// sorted: children run side by side and end in any order.
 fn children(native: &[NativeOp]) -> (Vec<&str>, Vec<&str>) {
     let opened = native.iter().filter_map(|op| match op {
         NativeOp::Open { key, .. } => Some(key.as_str()),
@@ -632,7 +636,10 @@ fn children(native: &[NativeOp]) -> (Vec<&str>, Vec<&str>) {
         } => Some(key.as_str()),
         _ => None,
     });
-    (opened.collect(), completed.collect())
+    let mut keys: (Vec<_>, Vec<_>) = (opened.collect(), completed.collect());
+    keys.0.sort_unstable();
+    keys.1.sort_unstable();
+    keys
 }
 
 /// Subagents always run in the background, so the parent answers before
@@ -761,17 +768,17 @@ fn costs(outcome: &TurnOutcome) -> (f64, TurnUsage) {
 #[ignore = "requires the local docker daemon and an OPENROUTER_API_KEY"]
 async fn a_session_resumes_across_both_drives_with_its_history_and_cost() {
     let mut sid = String::new();
-    with_live_session(&LiveEngine::opencode(), FACT_PROMPT, async |live| {
+    with_live_session(&LiveEngine::opencode(), PROJECT_PROMPT, async |live| {
         sid = live.sid.clone();
         author_session_files(live, None);
         let auth = profile_env(live.state.path(), &LiveEngine::opencode());
 
-        let spec = watched_spec(None, FACT_PROMPT);
+        let spec = watched_spec(None, PROJECT_PROMPT);
         let first = run_watched_turn(live, &spec, &auth, "drives-1", no_act).await;
         let session = first.assert_completed("the first watched turn");
         let (_, first_totals) = costs(&first.outcome);
 
-        let mut spec = turn_spec(Some(&session), SECOND_FACT_PROMPT);
+        let mut spec = turn_spec(Some(&session), SUITE_PROMPT);
         spec.usage_baseline = Some(first_totals.clone());
         let engine = OpencodeEngine::new();
         let (_, second) = run_turn_env(&live.driver, &live.sandbox, &engine, &spec, &auth).await;
@@ -779,19 +786,19 @@ async fn a_session_resumes_across_both_drives_with_its_history_and_cost() {
         assert_eq!(second.engine_session.as_deref(), Some(session.as_str()));
         let reply = second.final_text.clone().unwrap_or_default();
         assert!(
-            reply.contains(FACT_CODEWORD),
+            reply.contains(PROJECT_NAME),
             "the run turn remembers the watched one: {reply:?}"
         );
         let (second_cost, second_totals) = costs(&second);
 
-        let mut spec = watched_spec(Some(&session), BOTH_FACTS_PROMPT);
+        let mut spec = watched_spec(Some(&session), BOTH_NAMES_PROMPT);
         spec.usage_baseline = Some(second_totals.clone());
         let third = run_watched_turn(live, &spec, &auth, "drives-3", no_act).await;
         assert_eq!(third.assert_completed("the second watched turn"), session);
-        for codeword in [FACT_CODEWORD, SECOND_FACT_CODEWORD] {
+        for name in [PROJECT_NAME, SUITE_NAME] {
             assert!(
-                third.reply().contains(codeword),
-                "the watched turn remembers {codeword}: {:?}",
+                third.reply().contains(name),
+                "the watched turn remembers {name}: {:?}",
                 third.reply()
             );
         }
@@ -978,7 +985,10 @@ async fn the_engine_keeps_the_behaviors_the_settle_rule_relies_on() {
             }
             assert!(wire.busy(&session).await, "a running turn is busy");
 
-            let steer = format!("Ignore the command. Reply with exactly: {STEER_CODEWORD}");
+            let steer = format!(
+                "The command is no longer needed. Reply with exactly this instead: \
+                 {STEER_CODEWORD}"
+            );
             let steer = json!([{"type": "text", "text": steer}]);
             let steer = json!({"sessionId": session, "prompt": steer});
             let steered = wire.call("_session/steering", &steer).await;

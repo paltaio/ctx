@@ -40,7 +40,7 @@
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ctx::egress::proxy::EgressProxy;
 use ctx::engine::antigravity::AntigravityEngine;
@@ -108,6 +108,10 @@ const OPENCODE_PROMPT: &str = "Your instructions list helper commands with their
 
 const ANSWER: &str = "aurora-shift-9";
 
+/// How many times a model may ask again after its first answer before
+/// the test fails.
+const MAX_REPEATED_QUESTIONS: usize = 5;
+
 fn codeword_schema() -> Value {
     json!({
         "type": "object",
@@ -117,11 +121,19 @@ fn codeword_schema() -> Value {
     })
 }
 
-fn question(events: &[Event]) -> Option<QuestionAsked> {
-    events.iter().find_map(|e| match e {
-        Event::QuestionAsked(q) => Some(q.clone()),
+/// The nth question on the log, counted from 0.
+fn question(events: &[Event], nth: usize) -> Option<QuestionAsked> {
+    let mut asked = events.iter().filter_map(|e| match e {
+        Event::QuestionAsked(q) => Some(q),
         _ => None,
-    })
+    });
+    asked.nth(nth).cloned()
+}
+
+fn completed(events: &[Event]) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
 }
 
 /// One manager-owned live session wired end to end: state dir, store,
@@ -194,6 +206,41 @@ impl LiveRig {
     }
 }
 
+/// Waits for the session to complete once its first question is answered.
+/// A model that asks again gets the same answer, so it never waits on a
+/// question nobody answers. One five-minute deadline covers the whole
+/// wait. Returns the log.
+///
+/// # Panics
+///
+/// When the deadline passes, or when the model asks again more than
+/// [`MAX_REPEATED_QUESTIONS`] times.
+async fn answer_until_completed(store: &FsStore, harness: &HarnessServer, sid: &str) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_mins(5);
+    let mut answered = 1;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let events = wait_until(store, sid, left, |e| {
+            completed(e) || question(e, answered).is_some()
+        })
+        .await;
+        if completed(&events) {
+            return events;
+        }
+        assert!(
+            answered <= MAX_REPEATED_QUESTIONS,
+            "the model asked again more than {MAX_REPEATED_QUESTIONS} times; got: {events:#?}"
+        );
+        let again = question(&events, answered).unwrap();
+        harness
+            .answer_question(&again.question_id, json!(ANSWER))
+            .await
+            .unwrap();
+        eprintln!("question {} asked again and answered", again.question_id);
+        answered += 1;
+    }
+}
+
 async fn prologue_drives_ask_and_result(engine: LiveEngine) {
     let prompt = if engine.id == "opencode" {
         OPENCODE_PROMPT
@@ -251,10 +298,10 @@ async fn prologue_drives_ask_and_result(engine: LiveEngine) {
             .unwrap();
 
         let events = wait_until(store, &sid, Duration::from_mins(5), |e| {
-            question(e).is_some()
+            question(e, 0).is_some()
         })
         .await;
-        let asked = question(&events).unwrap();
+        let asked = question(&events, 0).unwrap();
         assert_eq!(asked.agent_id, "a1");
         let prompts: Vec<&str> = asked.questions.iter().map(|q| q.prompt.as_str()).collect();
         assert!(
@@ -273,12 +320,7 @@ async fn prologue_drives_ask_and_result(engine: LiveEngine) {
             "the answer lands inside the blocking window"
         );
 
-        let events = wait_until(store, &sid, Duration::from_mins(5), |e| {
-            e.iter().any(
-                |ev| matches!(ev, Event::SessionState(s) if s.state == SessionState::Completed),
-            )
-        })
-        .await;
+        let events = answer_until_completed(store, harness, &sid).await;
         let (text, structured) = session_result(&events).expect("a session.result event");
         let structured = structured.expect("the result validated against the schema");
         let codeword = structured["codeword"].as_str().unwrap();

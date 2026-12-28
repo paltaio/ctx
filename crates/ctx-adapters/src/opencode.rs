@@ -639,9 +639,7 @@ impl Engine for OpencodeEngine {
     }
 
     fn guard_verified(&self) -> bool {
-        // No turn of the pinned version has shown a guarded shell command
-        // end to end.
-        false
+        true
     }
 
     fn reserved_env_keys(&self) -> Vec<String> {
