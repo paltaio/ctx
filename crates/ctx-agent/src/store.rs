@@ -37,8 +37,8 @@ pub use index::{IndexEntry, Scan, Unreadable};
 pub use lock::{SupervisorLock, SupervisorMode};
 pub use record::{
     AssistantRecord, Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, Native,
-    NeutralPart, ProviderRef, Queued, Record, Recovery, RecoveryKind, StateRecord, StoredPart,
-    StoredSystem, StoredSystemMode, ToolResultRecord, Totals, UserRecord,
+    NeutralPart, PendingStepNote, ProviderRef, Queued, Record, Recovery, RecoveryKind, StateRecord,
+    StoredPart, StoredSystem, StoredSystemMode, ToolResultRecord, Totals, UserRecord,
 };
 pub use segment::{
     Fold, HistoryInfo, TurnBody, TurnEnd, TurnEnds, Unordered, read_history, read_last_text,

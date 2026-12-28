@@ -33,6 +33,15 @@ pub enum Record {
     ToolResult(ToolResultRecord),
     Clear(Clear),
     Compaction(CompactionRecord),
+    StepOutcome {
+        at: String,
+        turn: u64,
+        step: u64,
+        usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<Stop>,
+        pending: PendingStepNote,
+    },
     TailRepaired {
         at: String,
         discarded_bytes: u64,
@@ -42,6 +51,24 @@ pub enum Record {
         turn: u64,
         kind: RecoveryKind,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingStepNote {
+    CutCall,
+    OutputLimit,
+    EmptyReply,
+}
+
+impl PendingStepNote {
+    pub(crate) fn for_length(stop: Stop, cut_call: bool, has_calls: bool) -> Option<Self> {
+        match stop {
+            Stop::Length if cut_call => Some(Self::CutCall),
+            Stop::Length if !has_calls => Some(Self::OutputLimit),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +324,10 @@ pub struct UserRecord {
     pub turn: u64,
     pub origin: Origin,
     pub content: Vec<StoredPart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub for_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<u32>,
     /// The `queued` records this item consumed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub q: Vec<u64>,
@@ -322,6 +353,8 @@ pub struct AssistantRecord {
     pub parts: Vec<NeutralPart>,
     pub native: Native,
     pub stop: Stop,
+    #[serde(default)]
+    pub cut_call: bool,
     pub usage: Usage,
     /// The credentials entry of the inline binding the step ran with;
     /// absent for a profile binding.
@@ -393,6 +426,11 @@ pub struct CompactionRecord {
     /// when none.
     #[serde(default)]
     pub turn_step: u64,
+    /// Stop of the last completed step, which may precede an overflow resend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_stop: Option<Stop>,
+    #[serde(default)]
+    pub turn_continuations: u32,
     /// The turn's usage when the rewrite was written.
     #[serde(default)]
     pub turn_usage: Usage,
@@ -438,6 +476,7 @@ pub(super) enum Kind {
     ToolResult,
     Clear,
     Compaction,
+    StepOutcome,
     TailRepaired,
     Recovery,
 }
@@ -520,7 +559,7 @@ impl Prefix {
             b"tool_result" => Kind::ToolResult,
             b"compaction" => Kind::Compaction,
             b"header" | b"config" | b"meta" | b"state" | b"queued" | b"clear"
-            | b"tail_repaired" | b"recovery" => {
+            | b"tail_repaired" | b"recovery" | b"step_outcome" => {
                 return (rest.first() == Some(&b'"')).then_some(Self::Other);
             }
             _ => return None,
@@ -552,7 +591,9 @@ impl Record {
 
     pub(super) fn parse_kind(kind: Kind, line: &[u8]) -> Option<Self> {
         let record = match kind {
-            Kind::TailRepaired | Kind::Recovery => serde_json::from_slice(line).ok()?,
+            Kind::TailRepaired | Kind::Recovery | Kind::StepOutcome => {
+                serde_json::from_slice(line).ok()?
+            }
             Kind::Header => Self::Header(serde_json::from_slice(line).ok()?),
             Kind::Config => Self::Config(serde_json::from_slice(line).ok()?),
             Kind::Meta => Self::Meta(serde_json::from_slice(line).ok()?),
@@ -579,18 +620,39 @@ impl Record {
 }
 
 #[derive(Deserialize)]
+struct ScanPart {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
 pub(super) struct ScanAssistant {
+    #[serde(default)]
+    parts: Vec<ScanPart>,
+    pub(super) turn: u64,
     pub(super) id: u64,
     #[serde(default)]
     pub(super) cred: Option<CredId>,
 }
 
-/// A line as the index scan reads it: assistant items keep their id and
-/// `cred`, tool results and compactions only their id, and a `clear`
-/// record nothing.
+impl ScanAssistant {
+    pub(super) fn has_calls(&self) -> bool {
+        self.parts.iter().any(|part| part.kind == "tool_call")
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ScanCompaction {
+    pub(super) id: u64,
+    #[serde(default)]
+    pub(super) turn_continuations: u32,
+}
+
+/// A line as the index scan reads it, without assistant text or tool output.
 pub(super) enum ScanLine {
     Record(Box<Record>),
     Assistant(ScanAssistant),
+    Compaction(ScanCompaction),
     Item(u64),
     Clear,
 }
@@ -602,7 +664,8 @@ impl ScanLine {
         let probe = Probe::read(line)?;
         let scanned = match probe.kind {
             Kind::Assistant => Self::Assistant(serde_json::from_slice(line).ok()?),
-            Kind::ToolResult | Kind::Compaction => Self::Item(probe.id?),
+            Kind::Compaction => Self::Compaction(serde_json::from_slice(line).ok()?),
+            Kind::ToolResult => Self::Item(probe.id?),
             Kind::Clear => Self::Clear,
             kind => Self::Record(Box::new(Record::parse_kind(kind, line)?)),
         };

@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
-use crate::protocol::{SessionState, Stop, Usage};
-use crate::store::{NeutralPart, Record};
+use crate::protocol::{CompactionTrigger, SessionState, Stop, Usage};
+use crate::store::{CompactionRecord, NeutralPart, PendingStepNote, Record};
 
 /// A turn the transcript shows in progress that a resume continues.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,20 +17,67 @@ pub(super) struct OpenTurn {
     /// in queue order: inputs its start took whose user items are not on
     /// disk.
     pub(super) taken: Vec<u64>,
-    /// Its usage before the crash: the sum of its assistant items' usage,
-    /// or, when a compaction of the turn rewrote the segment, the turn's
-    /// usage the compaction item recorded plus the usage of its assistant
-    /// items after it.
+    /// Includes steps with no visible output.
     pub(super) usage: Usage,
-    /// The number of its last step: the highest `step` of its assistant
-    /// items and the step a compaction of the turn recorded, 0 when it has
-    /// neither.
-    pub(super) last_step: u64,
-    /// The stop of its last assistant item.
+    /// Highest step started, including a request being resent after overflow.
+    pub(super) step_cap: u64,
+    /// Minimum number of continuations consumed, even if a note was unreadable.
+    pub(super) continuations: u32,
     pub(super) stop: Option<Stop>,
-    /// The last item of the active segment is its assistant item with no
-    /// tool call: the turn has its final answer and needs no other step.
+    pub(super) pending_note: Option<(u64, PendingStepNote)>,
     pub(super) answered: bool,
+}
+
+struct CompletedStep {
+    number: u64,
+    usage: Usage,
+    stop: Option<Stop>,
+    note: Option<PendingStepNote>,
+    calls: bool,
+    after_snapshot: bool,
+}
+
+fn completed_step(
+    record: &Record,
+    turn: u64,
+    rewrite: Option<&CompactionRecord>,
+) -> Option<CompletedStep> {
+    match record {
+        Record::Assistant(r) if r.turn == turn => {
+            let calls = r
+                .parts
+                .iter()
+                .any(|p| matches!(p, NeutralPart::ToolCall { .. }));
+            Some(CompletedStep {
+                number: r.step,
+                usage: r.usage,
+                stop: Some(r.stop),
+                note: PendingStepNote::for_length(r.stop, r.cut_call, calls),
+                calls,
+                after_snapshot: rewrite.is_none_or(|c| r.id > c.id),
+            })
+        }
+        Record::StepOutcome {
+            turn: t,
+            step,
+            usage,
+            stop,
+            pending,
+            ..
+        } if *t == turn => Some(CompletedStep {
+            number: *step,
+            usage: *usage,
+            stop: *stop,
+            note: Some(*pending),
+            calls: false,
+            // Overflow resends the in-flight step with the same number.
+            after_snapshot: rewrite.is_none_or(|c| {
+                *step > c.turn_step
+                    || (*step == c.turn_step && c.trigger == CompactionTrigger::Overflow)
+            }),
+        }),
+        _ => None,
+    }
 }
 
 /// The turn in progress at the end of `records`, when a resume continues
@@ -68,43 +115,61 @@ pub(super) fn open_turn(records: &[Record], pending: &HashSet<u64>) -> Option<Op
     let mut has_item = false;
     let mut inputs = Vec::new();
     let mut usage = rewrite.map_or_else(Usage::default, |c| c.turn_usage);
-    let mut last_step = rewrite.map_or(0, |c| c.turn_step);
-    let mut stop = None;
+    let mut step_cap = rewrite.map_or(0, |c| c.turn_step);
+    let mut continuations = rewrite.map_or(0, |c| c.turn_continuations);
+    let mut stop = rewrite.and_then(|c| c.turn_stop);
+    let mut latest_completed_step = None;
+    let mut continuation_due = false;
     let mut answered = false;
+    let mut pending_note = None;
     for record in records {
         match record {
-            Record::User(r) => {
-                if r.turn == turn {
-                    has_item = true;
-                    inputs.push(r.id);
-                }
-                answered = false;
-            }
-            Record::Assistant(r) => {
-                answered = false;
-                if r.turn == turn {
-                    has_item = true;
-                    answered = !r
-                        .parts
-                        .iter()
-                        .any(|p| matches!(p, NeutralPart::ToolCall { .. }));
-                    if rewrite.is_none_or(|c| r.id > c.id) {
-                        usage.add(&r.usage);
+            Record::User(r) if r.turn == turn => {
+                has_item = true;
+                inputs.push(r.id);
+                if r.for_step == latest_completed_step {
+                    if continuation_due {
+                        continuations = continuations.saturating_add(1);
+                        continuation_due = false;
                     }
-                    last_step = last_step.max(r.step);
-                    stop = Some(r.stop);
+                    pending_note = None;
                 }
-            }
-            Record::ToolResult(r) => {
-                has_item |= r.turn == turn;
                 answered = false;
             }
-            Record::Compaction(r) => {
-                has_item |= r.turn == turn;
-                answered = false;
-            }
+            Record::ToolResult(r) => has_item |= r.turn == turn,
+            Record::Compaction(r) => has_item |= r.turn == turn,
             _ => {}
         }
+        let Some(completed) = completed_step(record, turn, rewrite) else {
+            continue;
+        };
+        has_item = true;
+        step_cap = step_cap.max(completed.number);
+        if completed.after_snapshot {
+            usage.add(&completed.usage);
+        }
+        if latest_completed_step.is_some_and(|last| completed.number <= last) {
+            continue;
+        }
+        latest_completed_step = Some(completed.number);
+        if completed.after_snapshot {
+            if completed.calls {
+                continuations = 0;
+            } else if continuation_due {
+                // The next step proves consumption when the note was unreadable.
+                continuations = continuations.saturating_add(1);
+            }
+            continuation_due = matches!(
+                completed.note,
+                Some(PendingStepNote::EmptyReply | PendingStepNote::OutputLimit)
+            );
+        }
+        // A copied tail can predate a resolved outcome absent from the tail.
+        if completed.after_snapshot || rewrite.is_none_or(|c| c.turn_stop.is_none()) {
+            stop = completed.stop;
+        }
+        pending_note = completed.note.map(|note| (completed.number, note));
+        answered = !completed.calls && pending_note.is_none();
     }
     let answered = answered && taken.is_empty();
     (!compact && (has_item || !taken.is_empty())).then(|| OpenTurn {
@@ -113,8 +178,10 @@ pub(super) fn open_turn(records: &[Record], pending: &HashSet<u64>) -> Option<Op
         inputs,
         taken,
         usage,
-        last_step,
+        step_cap,
+        continuations,
         stop,
+        pending_note,
         answered,
     })
 }
@@ -124,7 +191,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::protocol::{CompactionTrigger, Dialect, ItemRange, Origin, Stop};
+    use crate::protocol::{Dialect, ItemRange, Origin, Stop};
     use crate::store::{
         AssistantRecord, CompactionRecord, Native, Queued, StateRecord, StoredPart, Totals,
         UserRecord,
@@ -167,6 +234,8 @@ mod tests {
 
     fn user(id: u64, turn: u64, q: Vec<u64>) -> Record {
         Record::User(UserRecord {
+            for_step: None,
+            continuation: None,
             at: String::new(),
             id,
             turn,
@@ -184,6 +253,7 @@ mod tests {
 
     fn assistant(id: u64, turn: u64, step: u64, output_tokens: u64) -> Record {
         Record::Assistant(AssistantRecord {
+            cut_call: false,
             boot_id: None,
             at: String::new(),
             id,
@@ -222,7 +292,9 @@ mod tests {
             tokens_after: 5,
             provider: "fake".into(),
             model: "m".into(),
+            turn_continuations: 0,
             turn_step: 0,
+            turn_stop: None,
             turn_usage: Usage::default(),
         })
     }
@@ -374,7 +446,7 @@ mod tests {
             assistant(7, 1, 4, 9),
         ];
         let open = open_turn(&records, &pending(&[])).expect("continues");
-        assert_eq!(open.last_step, 4);
+        assert_eq!(open.step_cap, 4);
         assert_eq!(open.usage.input_tokens, 110);
         assert_eq!(open.usage.output_tokens, 59);
 
@@ -388,7 +460,7 @@ mod tests {
             running(1),
         ];
         let open = open_turn(&records, &pending(&[])).expect("continues");
-        assert_eq!(open.last_step, 3);
+        assert_eq!(open.step_cap, 3);
         assert_eq!(open.usage, Usage::default());
     }
 
@@ -405,9 +477,174 @@ mod tests {
         ];
         let open = open_turn(&records, &pending(&[])).expect("continues");
         assert!(open.waiting);
-        assert_eq!(open.last_step, 2);
+        assert_eq!(open.step_cap, 2);
         assert_eq!(open.usage.input_tokens, 20);
         assert_eq!(open.usage.output_tokens, 12);
         assert_eq!(open.usage.reasoning_tokens, None);
+    }
+
+    #[test]
+    fn only_a_note_for_the_latest_step_resolves_it() {
+        let Record::User(mut note) = user(5, 1, vec![]) else {
+            unreachable!("user record");
+        };
+        note.origin = Origin::Note;
+        note.for_step = Some(1);
+        let mut records = vec![
+            running(1),
+            with_parts(assistant(2, 1, 1, 3), vec![], Stop::End),
+            with_parts(
+                assistant(3, 1, 2, 5),
+                vec![NeutralPart::Text {
+                    text: "partial".into(),
+                }],
+                Stop::Length,
+            ),
+            Record::Recovery {
+                at: String::new(),
+                turn: 1,
+                kind: crate::store::RecoveryKind::GracefulResume,
+            },
+            Record::TailRepaired {
+                at: String::new(),
+                discarded_bytes: 9,
+            },
+            Record::User(note.clone()),
+        ];
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert!(!open.answered);
+        assert_eq!(open.pending_note, Some((2, PendingStepNote::OutputLimit)));
+        assert_eq!(open.continuations, 0);
+        note.for_step = Some(2);
+        records.push(Record::User(note.clone()));
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert!(!open.answered);
+        assert_eq!(open.pending_note, None);
+        assert_eq!(open.continuations, 1);
+        records.push(Record::User(note));
+        records.push(Record::StepOutcome {
+            at: String::new(),
+            turn: 1,
+            step: 3,
+            usage: Usage {
+                output_tokens: 7,
+                ..Usage::default()
+            },
+            stop: Some(Stop::End),
+            pending: PendingStepNote::EmptyReply,
+        });
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert!(!open.answered);
+        assert_eq!(open.pending_note, Some((3, PendingStepNote::EmptyReply)));
+        assert_eq!(open.continuations, 1);
+        assert_eq!(open.stop, Some(Stop::End));
+        assert_eq!(open.step_cap, 3);
+        assert_eq!(open.usage.output_tokens, 15);
+    }
+
+    #[test]
+    fn an_overflow_resend_keeps_the_note_on_the_completed_step() {
+        let Record::Compaction(mut rewrite) = compaction(6, 1) else {
+            unreachable!("compaction");
+        };
+        rewrite.trigger = CompactionTrigger::Overflow;
+        rewrite.turn_step = 3;
+        let mut records = vec![
+            Record::Compaction(rewrite),
+            with_parts(assistant(4, 1, 2, 5), vec![], Stop::Length),
+            running(1),
+        ];
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert_eq!(open.step_cap, 3);
+        assert_eq!(open.stop, Some(Stop::Length));
+        assert_eq!(open.pending_note, Some((2, PendingStepNote::OutputLimit)));
+        let Record::User(mut note) = user(7, 1, vec![]) else {
+            unreachable!("user record");
+        };
+        note.origin = Origin::Note;
+        note.for_step = Some(2);
+        records.push(Record::User(note));
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert_eq!(open.pending_note, None);
+        assert!(!open.answered);
+    }
+
+    #[test]
+    fn continuation_count_starts_at_the_snapshot_and_resets_on_a_tool_call() {
+        let Record::Compaction(mut rewrite) = compaction(6, 1) else {
+            unreachable!("compaction");
+        };
+        rewrite.trigger = CompactionTrigger::Auto;
+        rewrite.turn_step = 2;
+        rewrite.turn_continuations = 2;
+        rewrite.turn_stop = Some(Stop::End);
+        let Record::User(mut copied) = user(5, 1, vec![]) else {
+            unreachable!("user record");
+        };
+        copied.origin = Origin::Note;
+        copied.for_step = Some(1);
+        copied.continuation = Some(1);
+        let mut records = vec![
+            Record::Compaction(rewrite),
+            with_parts(assistant(4, 1, 1, 5), vec![], Stop::Length),
+            Record::User(copied),
+            running(1),
+        ];
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert_eq!(open.stop, Some(Stop::End));
+        assert_eq!(open.continuations, 2);
+        records.push(with_parts(assistant(7, 1, 3, 5), vec![], Stop::Length));
+        records.push(Record::StepOutcome {
+            at: String::new(),
+            turn: 1,
+            step: 4,
+            usage: Usage::default(),
+            stop: Some(Stop::Length),
+            pending: PendingStepNote::OutputLimit,
+        });
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert_eq!(open.continuations, 3);
+        assert_eq!(open.stop, Some(Stop::Length));
+        let call = NeutralPart::ToolCall {
+            call_id: "c1".into(),
+            name: "shell".into(),
+            args: "{}".into(),
+        };
+        records.push(with_parts(assistant(8, 1, 5, 5), vec![call], Stop::Length));
+        records.push(with_parts(assistant(9, 1, 6, 5), vec![], Stop::Length));
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert_eq!(open.continuations, 0);
+        assert_eq!(open.pending_note, Some((6, PendingStepNote::OutputLimit)));
+    }
+
+    #[test]
+    fn an_outcome_copied_across_compaction_counts_once() {
+        let Record::Compaction(mut rewrite) = compaction(6, 1) else {
+            unreachable!("compaction");
+        };
+        rewrite.turn_step = 2;
+        rewrite.turn_usage.output_tokens = 13;
+        let records = [
+            Record::Compaction(rewrite),
+            assistant(4, 1, 1, 6),
+            running(1),
+            Record::StepOutcome {
+                at: String::new(),
+                turn: 1,
+                step: 2,
+                usage: Usage {
+                    output_tokens: 7,
+                    ..Usage::default()
+                },
+                stop: Some(Stop::Length),
+                pending: PendingStepNote::CutCall,
+            },
+        ];
+        let open = open_turn(&records, &pending(&[])).expect("continues");
+        assert!(!open.answered);
+        assert_eq!(open.step_cap, 2);
+        assert_eq!(open.usage.output_tokens, 13);
+        assert_eq!(open.stop, Some(Stop::Length));
+        assert_eq!(open.pending_note, Some((2, PendingStepNote::CutCall)));
     }
 }

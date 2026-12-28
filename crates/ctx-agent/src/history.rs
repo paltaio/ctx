@@ -630,6 +630,8 @@ mod tests {
         let big = "a".repeat(40_000);
         let small = "b".repeat(30_000);
         let record = UserRecord {
+            for_step: None,
+            continuation: None,
             at: "2026-10-20T14:00:00.000Z".into(),
             id: 3,
             turn: 1,
@@ -673,6 +675,7 @@ mod tests {
             args: args.into(),
         };
         let record = AssistantRecord {
+            cut_call: false,
             boot_id: None,
             at: "2026-10-20T14:00:00.000Z".into(),
             id: 4,

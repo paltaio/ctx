@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use super::credentials::CredId;
 use super::record::{
-    Header, ProviderRef, Record, Recovery, RecoveryKind, ScanLine, StateRecord, StoredPart, Totals,
-    first_text,
+    Header, NeutralPart, ProviderRef, Record, Recovery, RecoveryKind, ScanLine, StateRecord,
+    StoredPart, Totals, first_text,
 };
 use crate::protocol::{
     AgentModel, Effort, Origin, ProviderSpec, Reason, SessionSend, SessionState, Snapshot, count,
@@ -63,6 +63,8 @@ pub struct Summary {
     compaction: bool,
     last_state: Option<StateRecord>,
     recovery: Option<Recovery>,
+    turn_continuations: u32,
+    pending_outcome: Option<Box<Record>>,
     last_item: u64,
     updated: String,
     preview: Option<String>,
@@ -88,6 +90,8 @@ impl Summary {
             compaction: header.compaction,
             last_state: None,
             recovery: header.recovery,
+            turn_continuations: 0,
+            pending_outcome: None,
             last_item: 0,
             updated: header.at.clone(),
             preview: header.preview.clone(),
@@ -126,6 +130,11 @@ impl Summary {
                 if !r.state.in_turn() || self.recovery.is_some_and(|rec| rec.turn != r.turn) {
                     self.recovery = None;
                 }
+                if !r.state.in_turn() || self.last_state.as_ref().is_some_and(|s| s.turn != r.turn)
+                {
+                    self.turn_continuations = 0;
+                    self.pending_outcome = None;
+                }
                 self.last_state = Some(r.clone());
             }
             Record::Queued(r) => {
@@ -149,6 +158,16 @@ impl Summary {
                 }
             }
             Record::User(r) => {
+                // Tail items copied after a compaction predate its counters.
+                if r.id > self.last_item && r.turn == self.turn() {
+                    if let Some(count) = r.continuation {
+                        self.turn_continuations = count;
+                    }
+                    if matches!(self.pending_outcome.as_deref(), Some(Record::StepOutcome { step, .. }) if r.for_step == Some(*step))
+                    {
+                        self.pending_outcome = None;
+                    }
+                }
                 self.item(r.id, &r.at);
                 if let Some(&max) = r.q.iter().max() {
                     self.max_q = self.max_q.max(max);
@@ -157,11 +176,24 @@ impl Summary {
                 self.input(r.origin, r.child.as_deref().zip(r.child_turn), &r.content);
             }
             Record::Assistant(r) => {
-                self.item(r.id, &r.at);
-                self.note_cred(r.cred);
+                self.assistant(
+                    r.id,
+                    &r.at,
+                    r.turn,
+                    r.cred,
+                    r.parts
+                        .iter()
+                        .any(|p| matches!(p, NeutralPart::ToolCall { .. })),
+                );
             }
             Record::ToolResult(r) => self.item(r.id, &r.at),
-            Record::Compaction(r) => self.item(r.id, &r.at),
+            Record::Compaction(r) => self.compacted(r.id, &r.at, r.turn_continuations),
+            Record::StepOutcome { at, turn, .. } => {
+                self.at(at);
+                if self.state().in_turn() && self.turn() == *turn {
+                    self.pending_outcome = Some(Box::new(record.clone()));
+                }
+            }
             Record::Clear(r) => self.at(&r.at),
             Record::TailRepaired { at, .. } => self.at(at),
             Record::Recovery { at, turn, kind } => {
@@ -177,12 +209,40 @@ impl Summary {
         match line {
             ScanLine::Record(record) => self.apply(record),
             ScanLine::Assistant(r) => {
-                self.item(r.id, at);
-                self.note_cred(r.cred);
+                self.assistant(r.id, at, r.turn, r.cred, r.has_calls());
             }
+            ScanLine::Compaction(r) => self.compacted(r.id, at, r.turn_continuations),
             ScanLine::Item(id) => self.item(*id, at),
             ScanLine::Clear => self.at(at),
         }
+    }
+
+    fn assistant(&mut self, id: u64, at: &str, turn: u64, cred: Option<CredId>, has_calls: bool) {
+        if id > self.last_item && turn == self.turn() {
+            self.pending_outcome = None;
+            if has_calls {
+                self.turn_continuations = 0;
+            }
+        }
+        self.item(id, at);
+        self.note_cred(cred);
+    }
+
+    fn compacted(&mut self, id: u64, at: &str, count: u32) {
+        self.item(id, at);
+        self.turn_continuations = count;
+    }
+
+    pub(crate) fn turn_continuations(&self) -> u32 {
+        self.turn_continuations
+    }
+
+    pub(super) fn restore_continuations(&mut self, minimum: u32) {
+        self.turn_continuations = self.turn_continuations.max(minimum);
+    }
+
+    pub(super) fn pending_outcome(&self) -> Option<&Record> {
+        self.pending_outcome.as_deref()
     }
 
     fn at(&mut self, at: &str) {

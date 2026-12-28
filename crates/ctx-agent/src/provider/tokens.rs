@@ -336,6 +336,8 @@ mod tests {
 
     fn user_item(content: Vec<StoredPart>) -> Item {
         Item::User(crate::store::UserRecord {
+            for_step: None,
+            continuation: None,
             at: String::new(),
             id: 2,
             turn: 1,
@@ -424,6 +426,7 @@ mod tests {
     #[test]
     fn an_assistant_item_counts_the_native_output_alone() {
         let assistant = Item::Assistant(crate::store::AssistantRecord {
+            cut_call: false,
             boot_id: None,
             at: String::new(),
             id: 3,

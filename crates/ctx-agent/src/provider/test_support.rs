@@ -100,6 +100,7 @@ pub(crate) fn assistant(
     parts: Vec<NeutralPart>,
 ) -> Message {
     Message::from(AssistantRecord {
+        cut_call: false,
         boot_id: None,
         at: String::new(),
         id: 3,

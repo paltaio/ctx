@@ -28,7 +28,7 @@ use crate::provider::{
     ToolChoice, anthropic, chat, random_draw, request_fields, request_overhead, responses,
 };
 use crate::store::{
-    AssistantRecord, CredId, Item, NeutralPart, StoreError, StoredPart, UserRecord,
+    AssistantRecord, CredId, Item, NeutralPart, PendingStepNote, StoreError, StoredPart, UserRecord,
 };
 
 /// An attempt that receives nothing for this long fails.
@@ -42,6 +42,7 @@ const TEST_IDLE_VAR: &str = "CTX_AGENT_TEST_IDLE_MS";
 const TEST_RETRY_VAR: &str = "CTX_AGENT_TEST_RETRY_MS";
 /// `inflight.text` and `inflight.reasoning` keep this many bytes at most.
 const INFLIGHT_BYTES: usize = 64 << 10;
+const MAX_CONTINUATIONS: u32 = 3;
 /// Sent to the model after a Length stop cut one of its tool calls.
 const CUT_CALL_NOTE: &str =
     "[your last tool call was cut off by the output limit; make smaller calls]";
@@ -821,7 +822,12 @@ impl Worker {
                 self.end_with(&failed(Reason::RateLimited))
             }
             FailureKind::Auth => self.end_with(&failed(Reason::Auth)),
-            FailureKind::Refusal => self.end_with(&failed(Reason::Refusal)),
+            FailureKind::Refusal => {
+                if let Some(turn) = &mut self.turn {
+                    turn.stop = None;
+                }
+                self.end_with(&failed(Reason::Refusal))
+            }
             FailureKind::Other => self.end_with(&failed(Reason::Provider)),
         }
     }
@@ -985,13 +991,15 @@ impl Worker {
         })
     }
 
-    /// The step's stream completed: its output is stored, and the turn ends
-    /// or goes on to the next step. Output that ends at the length limit
-    /// with nothing in it is an overflow.
+    /// Stores the step and handles its stop before the next request.
     fn step_done(&mut self, output: StepOutput) -> Result<(), StoreError> {
         if output.is_length_overflow() {
             let discard = self.take_live().is_some_and(|live| live.emitted);
             return self.step_failed(&Failure::length_overflow(), discard);
+        }
+        let stored = output.stop.stored();
+        if let Some(turn) = &mut self.turn {
+            turn.stop = stored;
         }
         let Some(live) = self.take_live() else {
             return Ok(());
@@ -1012,7 +1020,7 @@ impl Worker {
         };
         if let Some((reason, message)) = failed {
             let end = End::failed(reason, message.clone());
-            self.step_usage(&binding, usage, estimated);
+            self.step_usage(&binding, usage, estimated, false);
             return self.end_with(&end);
         }
         let cut_call = matches!(output.stop, StepStop::Length { cut_call: true });
@@ -1033,8 +1041,21 @@ impl Worker {
                 _ => None,
             })
             .collect();
-        if let (false, Some(stop)) = (output.is_empty(), output.stop.stored()) {
+        let stop = stored.expect("only refusals and errors have no stored stop");
+        let length_note = PendingStepNote::for_length(stop, cut_call, !calls.is_empty());
+        let empty = output.is_empty();
+        let pending = length_note.or(empty.then_some(PendingStepNote::EmptyReply));
+        if empty {
+            self.session.append_step_outcome(
+                turn_number,
+                number,
+                usage,
+                stored,
+                pending.expect("an empty step needs a note"),
+            )?;
+        } else {
             let item = self.append(Item::Assistant(AssistantRecord {
+                cut_call,
                 boot_id: None,
                 at: String::new(),
                 id: 0,
@@ -1050,13 +1071,11 @@ impl Worker {
                 usage,
                 cred: binding.cred,
             }))?;
-            if let Some(turn) = &mut self.turn {
-                turn.stop = Some(stop);
-            }
             self.emit_item(item);
         }
-        self.step_usage(&binding, usage, estimated);
+        self.step_usage(&binding, usage, estimated, !empty);
         if !calls.is_empty() {
+            crate::store::test_crash_after("assistant_calls");
             if let Some(step) = self.step_mut() {
                 step.calls = Some(Box::new(Calls::new(turn_number, number, calls, cut_call)));
             }
@@ -1065,21 +1084,66 @@ impl Worker {
         if let Some(turn) = &mut self.turn {
             turn.step = None;
         }
-        if cut_call {
-            return self.note_cut_call(turn_number);
+        if let Some(note) = pending {
+            crate::store::test_crash_after(&format!("step_{number}"));
+            return self.finish_step_note(turn_number, number, note);
         }
         self.end_with(&End::Completed)
     }
 
-    /// Tells the model its last call was cut off; the next step follows.
     pub(super) fn note_cut_call(&mut self, turn: u64) -> Result<(), StoreError> {
+        let active = self.turn.as_ref().expect("calls belong to a turn");
+        let step = active.next_step - 1;
+        self.session.sync_before_effect("cut_call_note")?;
+        crate::store::test_crash_after(&format!("step_{step}"));
+        self.finish_step_note(turn, step, PendingStepNote::CutCall)
+    }
+
+    pub(super) fn finish_step_note(
+        &mut self,
+        turn: u64,
+        step: u64,
+        note: PendingStepNote,
+    ) -> Result<(), StoreError> {
+        let (text, failure) = match note {
+            PendingStepNote::CutCall => (CUT_CALL_NOTE, None),
+            PendingStepNote::OutputLimit => (
+                "Your previous response hit the output token limit before finishing. Continue from where it stopped.",
+                Some((
+                    Reason::OutputLimit,
+                    "the response hit the output limit after three continuations",
+                )),
+            ),
+            PendingStepNote::EmptyReply => (
+                "Your previous response was empty. Continue the task or provide your final answer.",
+                Some((
+                    Reason::EmptyReply,
+                    "the provider returned an empty reply after three continuations",
+                )),
+            ),
+        };
+        let continuation = if let Some((reason, message)) = failure {
+            let count = self
+                .session
+                .summary()
+                .turn_continuations()
+                .saturating_add(1);
+            if count > MAX_CONTINUATIONS {
+                return self.end_with(&End::failed(reason, message));
+            }
+            Some(count)
+        } else {
+            None
+        };
         let item = self.append(Item::User(UserRecord {
             at: String::new(),
             id: 0,
             turn,
             origin: Origin::Note,
+            for_step: Some(step),
+            continuation,
             content: vec![StoredPart::Text {
-                text: CUT_CALL_NOTE.to_owned(),
+                text: text.to_owned(),
             }],
             q: Vec::new(),
             child: None,
@@ -1116,11 +1180,8 @@ impl Worker {
         self.emit(&Event::ItemAdded(ItemAdded { item }));
     }
 
-    /// Reports a step's usage and the context size after it, and adds the
-    /// usage to the turn's. On a server that drops old messages silently,
-    /// the context size is at least the estimate of the history held, the
-    /// step's output included.
-    fn step_usage(&mut self, binding: &Resolved, usage: Usage, estimated: bool) {
+    /// Reports all usage. Only stored output contributes to the next request.
+    fn step_usage(&mut self, binding: &Resolved, usage: Usage, estimated: bool, stored: bool) {
         if let Some(turn) = &mut self.turn {
             turn.usage.add(&usage);
         }
@@ -1135,7 +1196,15 @@ impl Worker {
             .caps(binding)
             .silent_truncation
             .then(|| self.request_estimate(binding.provider.dialect).tokens());
-        self.accounting.step(&usage, estimated, held);
+        let retained = if stored {
+            usage
+        } else {
+            Usage {
+                output_tokens: 0,
+                ..usage
+            }
+        };
+        self.accounting.step(&retained, estimated, held);
         self.counted = Some(binding.key());
         let context = self.context_usage(binding, self.projected(binding));
         self.report_context(context);

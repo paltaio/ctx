@@ -28,6 +28,8 @@ pub(super) struct Entry {
     pub(super) id: u64,
     pub(super) kind: Kind,
     pub(super) turn: u64,
+    /// A result moved ahead of this input. Compaction keeps both together.
+    crossed: bool,
     /// Where the item's line is in the active segment.
     pub(super) line: Line,
     /// The item's estimate as requests render it.
@@ -41,7 +43,7 @@ pub(super) struct Entry {
 pub(super) struct Conversation {
     /// The session directory attachment paths are relative to.
     dir: PathBuf,
-    /// The items of the active segment in file order.
+    /// The items of the active segment in request order.
     entries: Vec<Entry>,
     /// Each item as requests render it.
     messages: Vec<Message>,
@@ -90,7 +92,7 @@ impl Conversation {
             if let Item::Compaction(r) = &item {
                 conversation.rewrites.push((r.replaces.from, r.id));
             }
-            conversation.push(item, line);
+            conversation.add(item, line);
         }
         conversation.mark_rewritten();
         conversation
@@ -167,12 +169,7 @@ impl Conversation {
 
     /// Adds an item appended to the transcript at `line` and returns its
     /// estimate.
-    pub(super) fn add(&mut self, item: Item, line: Line) -> Estimate {
-        self.push(item, line);
-        self.estimate(self.entries.len() - 1)
-    }
-
-    fn push(&mut self, mut item: Item, line: Line) {
+    pub(super) fn add(&mut self, mut item: Item, line: Line) -> Estimate {
         if let Item::User(r) = &mut item
             && r.origin == Origin::Event
         {
@@ -207,15 +204,51 @@ impl Conversation {
         if cleared && let Message::ToolResult(result) = &mut message {
             result.content = placeholder();
         }
-        self.entries.push(Entry {
+        let index = match &message {
+            Message::ToolResult(r) => self.result_position(turn, &r.call_id, &r.name),
+            _ => self.entries.len(),
+        };
+        let entry = Entry {
             id,
             kind,
             turn,
+            crossed: false,
             line,
             estimate,
             cleared: cleared_estimate,
-        });
-        self.messages.push(message);
+        };
+        self.entries.insert(index, entry);
+        self.messages.insert(index, message);
+        estimate
+    }
+
+    /// A repair can be appended after the next step's input. Keep it with
+    /// the other results from the same assistant in the request.
+    fn result_position(&mut self, turn: u64, id: &str, name: &str) -> usize {
+        let end = self.entries.len();
+        if !self.entries.last().is_some_and(|e| e.kind == Kind::User) {
+            return end;
+        }
+        let Some(call) = self.last_assistant() else {
+            return end;
+        };
+        let Message::Assistant(assistant) = &self.messages[call] else {
+            return end;
+        };
+        if self.entries[call].turn != turn
+            || !assistant.parts.iter().any(|part| {
+                matches!(part, NeutralPart::ToolCall { call_id, name: tool, .. }
+                    if call_id == id && tool == name)
+            })
+        {
+            return end;
+        }
+        let mut index = end;
+        while index > call + 1 && self.entries[index - 1].kind == Kind::User {
+            index -= 1;
+            self.entries[index].crossed = true;
+        }
+        index
     }
 
     /// Applies a `clear` record: its results render as the placeholder,
@@ -270,7 +303,7 @@ impl Conversation {
         for clear in clears {
             self.note_clear(clear);
         }
-        self.push(Item::Compaction(compaction), compaction_line);
+        self.add(Item::Compaction(compaction), compaction_line);
         for ((mut entry, message), line) in entries.into_iter().zip(messages).zip(lines) {
             entry.line = line;
             self.entries.push(entry);
@@ -280,7 +313,15 @@ impl Conversation {
     }
 
     fn mark_rewritten(&mut self) {
-        for (entry, message) in self.entries.iter().zip(&mut self.messages) {
+        // A copied tail can already be in request order. The ids still
+        // show which inputs were written before the repair.
+        let mut last_result = 0;
+        for (entry, message) in self.entries.iter_mut().zip(&mut self.messages) {
+            match entry.kind {
+                Kind::Assistant | Kind::Compaction => last_result = 0,
+                Kind::ToolResult => last_result = entry.id,
+                Kind::User => entry.crossed |= entry.id < last_result,
+            }
             if let Message::Assistant(assistant) = message {
                 assistant.drop_thinking = self
                     .rewrites
@@ -290,27 +331,18 @@ impl Conversation {
         }
     }
 
-    /// The item ranges compaction cuts between, in file order after the
-    /// context item: an assistant item with the tool results of its calls,
-    /// a single user item, or a compaction item. A tool result joins the
-    /// group of the latest assistant item before it, with every item
-    /// between them. Every result is written before the next assistant
-    /// item, so that group holds its call and a cut never separates them.
+    /// Compaction keeps each assistant with its results and any inputs
+    /// written between them. A cut must also be a boundary on disk.
     pub(super) fn groups(&self) -> Vec<Range<usize>> {
         let mut groups: Vec<Range<usize>> = Vec::new();
         for (index, entry) in self.entries.iter().enumerate().skip(1) {
-            let joins = match entry.kind {
-                Kind::ToolResult => groups
-                    .iter()
-                    .rposition(|g| self.entries[g.start].kind == Kind::Assistant),
-                Kind::User | Kind::Assistant | Kind::Compaction => None,
-            };
-            match joins {
-                Some(at) => {
-                    groups.truncate(at + 1);
-                    groups[at].end = index + 1;
-                }
-                None => groups.push(index..index + 1),
+            if (entry.kind == Kind::ToolResult || entry.crossed)
+                && let Some(group) = groups.last_mut()
+                && self.entries[group.start].kind == Kind::Assistant
+            {
+                group.end = index + 1;
+            } else {
+                groups.push(index..index + 1);
             }
         }
         groups
@@ -359,6 +391,8 @@ pub(super) mod tests {
 
     fn user(id: u64, text: &str) -> Record {
         Record::User(UserRecord {
+            for_step: None,
+            continuation: None,
             at: String::new(),
             id,
             turn: 1,
@@ -387,6 +421,7 @@ pub(super) mod tests {
 
     pub(in crate::worker) fn assistant(id: u64, calls: &[u64]) -> Record {
         Record::Assistant(AssistantRecord {
+            cut_call: false,
             boot_id: None,
             at: String::new(),
             id,
@@ -438,6 +473,8 @@ pub(super) mod tests {
             tokens_after: 2,
             provider: "p".into(),
             model: "m".into(),
+            turn_continuations: 0,
+            turn_stop: None,
             turn_step: 0,
             turn_usage: Usage::default(),
         })
@@ -506,6 +543,42 @@ pub(super) mod tests {
         ];
         let conversation = conversation(&records);
         assert_eq!(conversation.groups(), [1..2, 2..6, 6..7, 7..8]);
+        assert_eq!(conversation.clear_candidates(1..8), [3, 4]);
+        assert_eq!(text(&conversation.messages()[5]), "note");
+    }
+
+    #[test]
+    fn late_results_keep_their_estimates_and_compaction_boundaries() {
+        let mut records = [
+            user(1, "context"),
+            assistant(2, &[3, 6]),
+            result(3, 10),
+            user(4, "first"),
+            user(5, "second"),
+            result(6, 500),
+            user(7, "later"),
+            assistant(8, &[]),
+        ];
+        let mut loaded = conversation(&records);
+        records[3..6].rotate_right(1);
+        let ordered = conversation(&records);
+        assert_eq!(loaded.entries(), ordered.entries());
+        assert_eq!(loaded.messages(), ordered.messages());
+        assert_eq!(loaded.total(), ordered.total());
+        assert_eq!(loaded.groups(), [1..6, 6..7, 7..8]);
+        assert_eq!(loaded.groups(), ordered.groups());
+        assert_eq!(loaded.entries()[3].id, 6);
+        assert_eq!(loaded.estimate(3), ordered.estimate(3));
+        loaded.clear(Clear {
+            at: String::new(),
+            rewrite: 9,
+            first: 6,
+            items: vec![6],
+        });
+        assert_eq!(text(&loaded.messages()[3]), CLEARED_RESULT);
+        assert_eq!(loaded.estimate(3), ordered.cleared_estimate(3));
+        assert_eq!(text(&loaded.messages()[4]), "first");
+        assert_eq!(text(&loaded.messages()[5]), "second");
     }
 
     #[test]
@@ -675,6 +748,8 @@ pub(super) mod tests {
                     tokens_after: 2,
                     provider: "p".into(),
                     model: "m".into(),
+                    turn_continuations: 0,
+                    turn_stop: None,
                     turn_step: 0,
                     turn_usage: Usage::default(),
                 },

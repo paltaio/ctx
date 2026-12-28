@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use super::credentials::{self, CredId, Credentials};
 use super::lock::{SessionLock, SupervisorLock};
 use super::record::{
-    Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, NeutralPart, Prefix,
-    ProviderRef, Queued, Record, Recovery, RecoveryKind, StateRecord, StoredPart, StoredSystem,
-    ToolResultRecord, UserRecord, item_id,
+    Clear, CompactionRecord, ConfigRecord, Header, InlineRef, Item, Meta, NeutralPart,
+    PendingStepNote, Prefix, ProviderRef, Queued, Record, Recovery, RecoveryKind, StateRecord,
+    StoredPart, StoredSystem, ToolResultRecord, UserRecord, item_id,
 };
 use super::segment::{self, archive_name};
 use super::summary::{self, Summary};
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::protocol::{
     CallbackTool, CompactionTrigger, Effort, InlineProvider, ItemRange, Origin, Reason,
-    SessionState, TurnStatus, Usage,
+    SessionState, Stop, TurnStatus, Usage,
 };
 
 /// A binding as a request gives it.
@@ -173,10 +173,11 @@ fn marker_boundary(kind: RecoveryKind) -> &'static str {
     }
 }
 
-fn sync_input(record: &Record) -> bool {
+fn needs_sync(record: &Record) -> bool {
     match record {
-        Record::Queued(_) => true,
-        Record::User(u) => u.origin == Origin::Event && u.q.is_empty(),
+        Record::Queued(_) | Record::StepOutcome { .. } => true,
+        Record::Assistant(a) => a.stop == Stop::Length,
+        Record::User(u) => u.for_step.is_some() || (u.origin == Origin::Event && u.q.is_empty()),
         _ => false,
     }
 }
@@ -297,7 +298,7 @@ impl Writer {
             Record::State(s) if !s.state.in_turn() => None,
             _ => {
                 write_once(&mut self.file, line)?;
-                if sync_input(record) {
+                if needs_sync(record) {
                     self.file.sync_data()?;
                 }
                 return self.file.stream_position();
@@ -545,6 +546,8 @@ pub struct NewCompaction {
     pub provider: String,
     pub model: String,
     pub turn_step: u64,
+    pub turn_stop: Option<Stop>,
+    pub turn_continuations: u32,
     pub turn_usage: Usage,
 }
 
@@ -576,10 +579,15 @@ impl WorkerSession {
             queued,
         };
         let (mut records, mut lines) = (loaded.records, loaded.lines);
-        for result in interrupted_calls(&records, loaded.skipped.is_empty()) {
+        let interrupted = interrupted_calls(&records, loaded.skipped.is_empty());
+        let repaired = !interrupted.is_empty();
+        for result in interrupted {
             let item = session.append_item(Item::ToolResult(result))?;
             records.push(item.into());
             lines.push(session.last_line());
+        }
+        if repaired {
+            session.sync_before_effect("interrupted_calls")?;
         }
         Ok((
             session,
@@ -611,6 +619,10 @@ impl WorkerSession {
 
     pub fn summary(&self) -> &Summary {
         &self.w.summary
+    }
+
+    pub(crate) fn restore_continuations(&mut self, minimum: u32) {
+        self.w.summary.restore_continuations(minimum);
     }
 
     /// An earlier write failed; the handle writes nothing more.
@@ -648,6 +660,24 @@ impl WorkerSession {
         Ok(())
     }
 
+    pub(crate) fn append_step_outcome(
+        &mut self,
+        turn: u64,
+        number: u64,
+        usage: Usage,
+        stop: Option<Stop>,
+        pending: PendingStepNote,
+    ) -> Result<(), StoreError> {
+        self.append(&Record::StepOutcome {
+            at: now(),
+            turn,
+            step: number,
+            usage,
+            stop,
+            pending,
+        })
+    }
+
     /// Appends an item with the next id and the current time, and returns
     /// it as written.
     pub fn append_item(&mut self, item: Item) -> Result<Item, StoreError> {
@@ -673,6 +703,8 @@ impl WorkerSession {
         let content = self.w.store_parts(&id.to_string(), parts)?;
         let (child, child_turn) = wake.unzip();
         self.append_item(Item::User(UserRecord {
+            for_step: None,
+            continuation: None,
             at: String::new(),
             id,
             turn,
@@ -693,11 +725,13 @@ impl WorkerSession {
     ) -> Result<Item, StoreError> {
         let id = self.w.summary.next_item_id();
         let content = self.w.store_parts(&id.to_string(), parts)?;
-        self.append_item(Item::ToolResult(ToolResultRecord {
+        let item = self.append_item(Item::ToolResult(ToolResultRecord {
             id,
             content,
             ..result
-        }))
+        }))?;
+        super::test_crash_after("tool_result");
+        Ok(item)
     }
 
     /// Records an input as `queued`: credentials and attachments first.
@@ -749,12 +783,11 @@ impl WorkerSession {
         Ok(clear)
     }
 
-    /// Rotates the active segment. The new segment holds, in order: the
-    /// header with the current binding, title, compaction flag, preview,
-    /// highest `q` and delivered wake-ups; the context item; the
-    /// compaction item with the next id; `tail`, each item line copied
-    /// from the active segment; the latest `state` record; the pending
-    /// `queued` records. It is written and synced as
+    /// Rotates the active segment. The header carries the current binding,
+    /// title, compaction flag, preview, highest `q` and delivered wake-ups.
+    /// The context and compaction items precede the copied `tail` lines,
+    /// the latest state, any unresolved step outcome and pending inputs.
+    /// The new segment is written and synced as
     /// `transcript.jsonl.tmp`, the active segment is renamed to
     /// `transcript.<s>.jsonl` (its header `segment`), and the temp file
     /// becomes the active segment. A tail line that does not hold its item
@@ -780,6 +813,8 @@ impl WorkerSession {
             provider: compaction.provider,
             model: compaction.model,
             turn_step: compaction.turn_step,
+            turn_stop: compaction.turn_stop,
+            turn_continuations: compaction.turn_continuations,
             turn_usage: compaction.turn_usage,
         };
         let old = summary.header();
@@ -820,6 +855,9 @@ impl WorkerSession {
             }
             if let Some(state) = &last_state {
                 push_line(&mut text, state)?;
+            }
+            if let Some(outcome) = w.summary.pending_outcome() {
+                push_line(&mut text, outcome)?;
             }
             for input in queued {
                 push_line(&mut text, &Record::Queued(input.clone()))?;
@@ -1173,6 +1211,8 @@ impl SupervisorLock {
         );
         w.write(&Record::Header(header))?;
         w.append_item(Item::User(UserRecord {
+            for_step: None,
+            continuation: None,
             at: String::new(),
             id: 1,
             turn: 0,

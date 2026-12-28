@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -76,7 +77,7 @@ const TOOL_NAMES: [&str; 8] = [
 /// A state directory with one session in it.
 struct Setup {
     tmp: TempDir,
-    _lock: SupervisorLock,
+    lock: Option<SupervisorLock>,
     state: StateDir,
     sid: String,
 }
@@ -141,7 +142,7 @@ fn setup_with_tools(
     let sid = created.summary.session().to_owned();
     Setup {
         tmp,
-        _lock: lock,
+        lock: Some(lock),
         state,
         sid,
     }
@@ -283,7 +284,7 @@ fn step_usage() -> Value {
     json!({"input_tokens": 10, "output_tokens": 4, "cache_read_tokens": 0, "cache_write_tokens": 0})
 }
 
-/// A running `ctx-agent worker` and the frames it writes.
+/// A running process and the frames it writes.
 struct Worker {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -300,12 +301,17 @@ fn spawn_with(setup: &Setup, configure: impl FnOnce(&mut Command)) -> Worker {
         .arg("worker")
         .arg("--state-dir")
         .arg(setup.state.path())
-        .args(["--session", &setup.sid, "--log-level", "debug"])
+        .args(["--session", &setup.sid, "--log-level", "debug"]);
+    configure(&mut command);
+    piped(command)
+}
+
+fn piped(mut command: Command) -> Worker {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    configure(&mut command);
-    let mut child = command.spawn().expect("worker starts");
+        .spawn()
+        .expect("process starts");
     let stdout = child.stdout.take().expect("stdout is piped");
     let (tx, frames) = mpsc::channel();
     thread::spawn(move || {
@@ -1193,6 +1199,8 @@ fn queue_text(setup: &Setup, text: &str) {
 
 fn user_item(turn: u64, q: Vec<u64>) -> Item {
     Item::User(UserRecord {
+        for_step: None,
+        continuation: None,
         at: String::new(),
         id: 0,
         turn,
@@ -1387,6 +1395,7 @@ fn a_resumed_turn_counts_the_usage_of_steps_stored_before() {
     append_item(
         &setup,
         Item::Assistant(AssistantRecord {
+            cut_call: false,
             boot_id: None,
             at: String::new(),
             id: 0,
@@ -1918,6 +1927,56 @@ fn errors_that_are_not_retried_end_the_turn_by_class() {
 }
 
 #[test]
+fn a_moderation_refusal_after_a_tool_call_has_no_stop() {
+    let body = json!({"type": "error", "error": {"code": 403, "message": "flagged",
+        "metadata": {"error_type": "content_policy_violation"}}});
+    check_tool_then_refusal(Reply::json(403, &body), Some(403));
+}
+
+#[test]
+fn a_stream_refusal_after_a_tool_call_has_no_stop() {
+    let mut frames = anthropic_stream(
+        &[Block::call(
+            "extra",
+            "shell",
+            &[r#"{"command":"touch unexpected"}"#],
+        )],
+        "tool_use",
+        TOKENS,
+    );
+    frames.truncate(frames.len() - 2);
+    frames.push(Frame::event(
+        "error",
+        &json!({"type": "error", "error_type": "refusal", "error": {"message": "flagged"}}),
+    ));
+    check_tool_then_refusal(Reply::sse(frames), None);
+}
+
+fn check_tool_then_refusal(reply: Reply, status: Option<u16>) {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([
+        shell_step("first", "printf ran", 10),
+        reply,
+        text("unexpected"),
+    ]);
+    let (finished, frames) = run_turn(&setup, &init_for(&setup, &fake));
+    let data = &finished["data"];
+    assert_eq!(data["status"], "failed");
+    assert_eq!(data["error"]["kind"], "refusal");
+    assert_eq!(data["error"]["message"], "flagged");
+    let http_status = status.map(Value::from);
+    assert_eq!(data["error"].get("http_status"), http_status.as_ref());
+    assert!(data.get("stop").is_none(), "{data}");
+    assert!(retry_events(&frames).is_empty());
+    assert_eq!(fake.requests().len(), 2);
+    assert_eq!(setup.records_of("assistant").len(), 1);
+    let results = setup.records_of("tool_result");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["call_id"], "first");
+    assert!(!setup.tmp.path().join("unexpected").exists());
+}
+
+#[test]
 fn a_refused_step_still_reports_its_usage() {
     let setup = setup(Some("go"));
     let fake = FakeProvider::start([Reply::sse(anthropic_stream(&[], "refusal", TOKENS))]);
@@ -2353,6 +2412,435 @@ fn a_step_over_64_kib_shows_its_tail_and_the_bytes_left_out() {
     assert_eq!(item_text(&added["data"]["item"]), whole);
 }
 
+const EMPTY_NOTE: &str =
+    "Your previous response was empty. Continue the task or provide your final answer.";
+const LENGTH_NOTE: &str = "Your previous response hit the output token limit before finishing. Continue from where it stopped.";
+const CUT_NOTE: &str = "[your last tool call was cut off by the output limit; make smaller calls]";
+
+fn notes(setup: &Setup) -> Vec<Value> {
+    setup
+        .records_of("user")
+        .into_iter()
+        .filter(|r| r["origin"] == "note")
+        .collect()
+}
+
+fn check_continuation_cap(reply: Reply, reason: &str, stop: &str, note: &str) {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start(vec![reply; 4]);
+    fake.push(text("unexpected fifth request"));
+    let (finished, _) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "failed");
+    assert_eq!(finished["data"]["error"]["kind"], reason);
+    assert_eq!(finished["data"]["stop"], stop);
+    assert_eq!(finished["data"]["usage"]["output_tokens"], 16);
+    assert_eq!(setup.last_state()["reason"], reason);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4);
+    let notes = notes(&setup);
+    assert_eq!(notes.len(), 3);
+    for (i, row) in notes.iter().enumerate() {
+        assert_eq!(row["for_step"], i + 1);
+        assert_eq!(row["continuation"], i + 1);
+        assert_eq!(item_text(row), note);
+        let sent = messages(&requests[i + 1].json());
+        let last = sent.last().expect("continuation");
+        assert_eq!(last["role"], "user");
+        assert!(message_text(last).ends_with(note));
+    }
+}
+
+fn empty_reply() -> Reply {
+    Reply::sse(anthropic_stream(&[], "end_turn", TOKENS))
+}
+
+fn length(blocks: &[Block]) -> Reply {
+    Reply::sse(anthropic_stream(blocks, "max_tokens", TOKENS))
+}
+
+fn complete_call() -> Block {
+    Block::call("whole", "shell", &[r#"{"command":"printf ran"}"#])
+}
+
+#[test]
+fn empty_reply_fails_after_three_continuations() {
+    check_continuation_cap(empty_reply(), "empty_reply", "end", EMPTY_NOTE);
+    for (dialect, first, failed, reason) in [
+        (
+            Dialect::Anthropic,
+            anthropic_stream(&[complete_call()], "tool_use", TOKENS),
+            anthropic_stream(&[], "refusal", TOKENS),
+            "refusal",
+        ),
+        (
+            Dialect::Chat,
+            chat_stream(&[complete_call()], "tool_calls", TOKENS),
+            chat_stream(
+                &[
+                    Block::text(&["partial"]),
+                    Block::call("error", "shell", &[r#"{"command":"touch unexpected"}"#]),
+                ],
+                "error",
+                TOKENS,
+            ),
+            "provider",
+        ),
+    ] {
+        let setup = setup(Some("go"));
+        let fake = FakeProvider::start([Reply::sse(first), Reply::sse(failed), text("unexpected")]);
+        let provider = profile_on(&fake.base_url(), dialect);
+        let (finished, _) = run_turn(&setup, &init_frame(&setup, Some(provider), None, limits()));
+        assert_eq!(finished["data"]["status"], "failed");
+        assert_eq!(finished["data"]["error"]["kind"], reason);
+        assert!(finished["data"].get("stop").is_none());
+        assert_eq!(fake.requests().len(), 2);
+        assert!(notes(&setup).is_empty());
+        assert_eq!(setup.records_of("assistant").len(), 1);
+        assert_eq!(setup.records_of("tool_result").len(), 1);
+        assert!(!setup.tmp.path().join("unexpected").exists());
+    }
+}
+
+#[test]
+fn output_limit_fails_after_three_continuations() {
+    for block in [
+        Block::thinking(&["thinking"], "sig"),
+        Block::text(&["partial"]),
+    ] {
+        check_continuation_cap(length(&[block]), "output_limit", "length", LENGTH_NOTE);
+    }
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([
+        empty_reply(),
+        length(&[complete_call()]),
+        empty_reply(),
+        text("done"),
+    ]);
+    let (finished, _) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "completed");
+    let notes = notes(&setup);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["for_step"], 1);
+    assert_eq!(notes[1]["for_step"], 3);
+    assert_eq!(notes[1]["continuation"], 1);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(sent_result(&requests[2].json(), "whole").contains("ran"));
+}
+
+fn crash_step(setup: &Setup, fake: &FakeProvider, boundary: &str) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut worker = spawn_with(setup, |cmd| {
+        cmd.env("CTX_AGENT_TEST_CRASH_AFTER", boundary);
+    });
+    worker.send(&init_for(setup, fake));
+    assert_eq!(worker.wait_exit().signal(), Some(9), "{boundary}");
+    assert_eq!(setup.last_state()["state"], "running");
+}
+
+fn recover_with_supervisor(setup: &mut Setup, fake: &FakeProvider, pause: bool) {
+    drop(setup.lock.take());
+    let config = setup.tmp.path().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            r#"default_provider = "fake"
+[providers.fake]
+dialect = "anthropic"
+base_url = "{}"
+default_model = "fake-model"
+"#,
+            fake.base_url()
+        ),
+    )
+    .expect("config");
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("private config");
+    let requests = fake.requests().len();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ctx-agent"));
+    cmd.args(["serve", "--listen", "127.0.0.1:0", "--config"])
+        .arg(config)
+        .arg("--state-dir")
+        .arg(setup.state.path())
+        .env("HOME", setup.tmp.path());
+    let mut supervisor = piped(cmd);
+    if pause {
+        assert_eq!(fake.wait_requests(requests + 1, WAIT).len(), requests + 1);
+    } else {
+        let deadline = Instant::now() + WAIT;
+        while setup.last_state()["state"] == "running" {
+            assert!(supervisor.child.try_wait().expect("status").is_none());
+            assert!(Instant::now() < deadline, "turn did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let pid = Pid::from_raw(supervisor.child.id().try_into().expect("pid"));
+    kill(pid, Signal::SIGTERM).expect("stop supervisor");
+    assert!(supervisor.wait_exit().success());
+}
+
+fn check_recovered_note(reply: Reply, boundary: &str, note: Option<&str>, has_call: bool) {
+    let mut setup = setup(Some("go"));
+    let fake = FakeProvider::start([reply, held(LONG), text("done")]);
+    crash_step(&setup, &fake, boundary);
+    assert_eq!(fake.requests().len(), 1);
+    assert!(notes(&setup).is_empty());
+    let before = setup.records();
+    let last = before.last().expect("step");
+    if has_call && boundary != "assistant_calls" {
+        assert_eq!(last["k"], "tool_result");
+        assert_eq!(last["ok"], true);
+    } else {
+        assert_eq!(last["step"], 1);
+        if last["k"] == "step_outcome" {
+            let pending = match note {
+                Some(CUT_NOTE) => "cut_call",
+                Some(LENGTH_NOTE) => "output_limit",
+                _ => "empty_reply",
+            };
+            assert_eq!(last["pending"], pending);
+            assert_eq!(last["usage"], step_usage());
+        } else {
+            assert_eq!(last["k"], "assistant");
+            assert_eq!(last["cut_call"], note == Some(CUT_NOTE));
+        }
+    }
+    recover_with_supervisor(&mut setup, &fake, true);
+    assert_eq!(setup.records_of("recovery")[0]["kind"], "attempt");
+    let first = notes(&setup);
+    assert_eq!(first.len(), usize::from(note.is_some()));
+    if let Some(text) = note {
+        assert_eq!(item_text(&first[0]), text);
+        assert_eq!(first[0]["for_step"], 1);
+        if text == CUT_NOTE {
+            assert!(first[0].get("continuation").is_none());
+        } else {
+            assert_eq!(first[0]["continuation"], 1);
+        }
+    }
+    if has_call {
+        let results = setup.records_of("tool_result");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["call_id"], "whole");
+        if boundary == "assistant_calls" {
+            assert_eq!(item_text(&results[0]), INTERRUPTED_CALL);
+        }
+        if let Some(note) = first.first() {
+            assert!(results[0]["id"].as_u64() < note["id"].as_u64());
+        }
+    }
+    recover_with_supervisor(&mut setup, &fake, false);
+    assert_eq!(setup.records_of("recovery")[1]["kind"], "graceful_stop");
+    assert_eq!(setup.records_of("recovery")[2]["kind"], "graceful_resume");
+    assert_eq!(notes(&setup), first);
+    assert_eq!(setup.last_state()["state"], "completed");
+    assert_eq!(setup.last_state()["usage"]["output_tokens"], 8);
+    assert_eq!(
+        setup.records_of("assistant").last().expect("answer")["step"],
+        2
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        let body = request.json();
+        let sent = messages(&body);
+        let last = sent.last().expect("resumed prompt");
+        assert_eq!(last["role"], "user");
+        if let Some(text) = note {
+            assert!(message_text(last).ends_with(text));
+        }
+        if has_call {
+            assert!(results_follow_their_calls(&body));
+            assert!(!sent_result(&body, "whole").is_empty());
+        }
+    }
+}
+
+#[test]
+fn resume_after_truncated_length_and_cut_call_recovery() {
+    let cut = Block::call("cut", "write", &[r#"{"path":"unfinished"#]);
+    for (blocks, has_call) in [
+        (vec![cut.clone()], false),
+        (vec![Block::text(&["Writing it."]), cut.clone()], false),
+        (vec![complete_call(), cut.clone()], true),
+    ] {
+        check_recovered_note(length(&blocks), "step_1", Some(CUT_NOTE), has_call);
+    }
+    check_recovered_note(
+        length(&[complete_call(), cut]),
+        "assistant_calls",
+        Some(CUT_NOTE),
+        true,
+    );
+    check_recovered_note(length(&[complete_call()]), "assistant_calls", None, true);
+    check_recovered_note(length(&[complete_call()]), "tool_result", None, true);
+    for (reply, note, reason) in [
+        (
+            length(&[Block::text(&["partial"])]),
+            LENGTH_NOTE,
+            "output_limit",
+        ),
+        (
+            length(&[Block::thinking(&["thinking"], "sig")]),
+            LENGTH_NOTE,
+            "output_limit",
+        ),
+        (empty_reply(), EMPTY_NOTE, "empty_reply"),
+    ] {
+        check_recovered_note(reply.clone(), "step_1", Some(note), false);
+        for damaged in [false, true] {
+            let mut setup = setup(Some("go"));
+            let fake = FakeProvider::start(vec![reply.clone(); 4]);
+            fake.push(text("unexpected fifth request"));
+            crash_step(&setup, &fake, "step_4");
+            assert_eq!(setup.records().last().expect("step")["step"], 4);
+            assert_eq!(notes(&setup).len(), 3);
+            if damaged {
+                let path = setup.dir().join("transcript.jsonl");
+                let original = fs::read_to_string(&path).expect("transcript");
+                let corrupt = original.replace(r#""continuation":3"#, r#""continuation":"bad""#);
+                assert_ne!(original, corrupt);
+                fs::write(path, corrupt).expect("damage the third note");
+            }
+            recover_with_supervisor(&mut setup, &fake, false);
+            assert_eq!(setup.records_of("recovery")[0]["kind"], "attempt");
+            assert_eq!(fake.requests().len(), 4, "{reason}, damaged={damaged}");
+            assert_eq!(setup.last_state()["reason"], reason);
+            assert_eq!(setup.last_state()["usage"]["output_tokens"], 16);
+            assert_eq!(notes(&setup).len(), 3);
+        }
+    }
+}
+
+#[test]
+fn recovery_counts_a_step_note_even_when_its_continuation_regresses() {
+    let mut setup = setup(Some("go"));
+    let fake = FakeProvider::start([
+        empty_reply(),
+        empty_reply(),
+        empty_reply(),
+        held(LONG),
+        empty_reply(),
+        text("unexpected fifth step"),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    assert_eq!(fake.wait_requests(4, WAIT).len(), 4);
+    worker.kill();
+
+    let path = setup.dir().join("transcript.jsonl");
+    let original = fs::read_to_string(&path).expect("transcript");
+    let damaged = original.replace(r#""continuation":3"#, r#""continuation":2"#);
+    assert_ne!(original, damaged);
+    fs::write(path, damaged).expect("lower the third count");
+    let before = notes(&setup);
+    assert_eq!(before[2]["for_step"], 3);
+    assert_eq!(before[2]["continuation"], 2);
+
+    recover_with_supervisor(&mut setup, &fake, false);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 5, "only the interrupted request is retried");
+    assert_eq!(
+        requests[3].json()["messages"],
+        requests[4].json()["messages"]
+    );
+    assert_eq!(setup.last_state()["reason"], "empty_reply");
+    assert_eq!(setup.last_state()["status"], "failed");
+    assert_eq!(setup.records_of("step_outcome").len(), 4);
+    assert_eq!(notes(&setup), before);
+}
+
+#[test]
+fn recovery_sends_a_repaired_result_before_a_surviving_note() {
+    let mut setup = setup(Some("go"));
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(&[complete_call()], "tool_use", TOKENS)),
+        empty_reply(),
+        held(LONG),
+        held(LONG),
+        text("done"),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    assert_eq!(fake.wait_requests(3, WAIT).len(), 3);
+    worker.kill();
+
+    let before = notes(&setup);
+    assert_eq!(before[0]["for_step"], 2);
+    let path = setup.dir().join("transcript.jsonl");
+    let original = fs::read_to_string(&path).expect("transcript");
+    let damaged = original.replace(r#""ok":true"#, r#""ok":null"#);
+    assert_ne!(original, damaged);
+    fs::write(&path, &damaged).expect("damage the tool result");
+
+    recover_with_supervisor(&mut setup, &fake, true);
+    recover_with_supervisor(&mut setup, &fake, false);
+    assert_eq!(setup.last_state()["state"], "completed");
+    assert!(
+        fs::read_to_string(path)
+            .expect("transcript")
+            .starts_with(&damaged)
+    );
+    assert_eq!(notes(&setup), before);
+    let results = setup.records_of("tool_result");
+    assert_eq!(results.len(), 2);
+    assert_eq!(item_text(&results[1]), INTERRUPTED_CALL);
+    assert!(results[1]["id"].as_u64() > before[0]["id"].as_u64());
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 5);
+    for request in &requests[3..] {
+        let sent = messages(&request.json());
+        let [call, result, note] = sent.last_chunk().expect("tool exchange and note");
+        assert_eq!(call["role"], "assistant");
+        assert_eq!(call["content"][0]["type"], "tool_use");
+        assert_eq!(call["content"][0]["id"], "whole");
+        assert_eq!(result["role"], "user");
+        assert_eq!(result["content"][0]["type"], "tool_result");
+        assert_eq!(result["content"][0]["tool_use_id"], "whole");
+        assert_eq!(result["content"][0]["is_error"], true);
+        assert_eq!(message_text(result), INTERRUPTED_CALL);
+        assert_eq!(note["role"], "user");
+        assert_eq!(message_text(note), EMPTY_NOTE);
+    }
+}
+
+#[test]
+fn a_cut_call_waits_for_durable_results_before_retrying() {
+    for boundary in ["cut_call_note", "interrupted_calls"] {
+        let setup = setup(Some("go"));
+        let cut = Block::call("cut", "write", &["{"]);
+        let fake = FakeProvider::start([length(&[complete_call(), cut]), text("done")]);
+        let provider = profile(&fake.base_url());
+        let interrupted = boundary == "interrupted_calls";
+        if interrupted {
+            crash_step(&setup, &fake, "assistant_calls");
+        }
+        let mut worker = spawn_with(&setup, |cmd| {
+            cmd.env("CTX_AGENT_TEST_SYNC_EIO", boundary);
+        });
+        if interrupted {
+            worker.send(&resume_frame(&setup, provider.clone()));
+            let (init, _) = worker.until("init failure", is_res("w0"));
+            assert_eq!(init["ok"], false);
+            assert!(!worker.wait_exit().success());
+        } else {
+            worker.init(&init_for(&setup, &fake));
+            let (end, _) = worker.until("storage failure", is_event("turn.finished"));
+            assert_eq!(end["data"]["error"]["kind"], "storage");
+            assert!(worker.wait_exit().success());
+        }
+        assert!(notes(&setup).is_empty());
+        assert_eq!(fake.requests().len(), 1);
+        assert_eq!(setup.records_of("tool_result").len(), 1);
+        let (end, _) = run_turn(&setup, &resume_frame(&setup, provider));
+        assert_eq!(end["data"]["status"], "completed");
+        assert_eq!(setup.records_of("tool_result").len(), 1);
+        assert_eq!(notes(&setup).len(), 1);
+        assert_eq!(item_text(&notes(&setup)[0]), CUT_NOTE);
+        assert_eq!(fake.requests().len(), 2);
+    }
+}
+
 /// A step that writes `text`, then a tool call the output limit cuts.
 fn cut_call(text: &str) -> Reply {
     let event = |data: Value| Frame::event(data["type"].as_str().unwrap_or_default(), &data);
@@ -2399,7 +2887,7 @@ fn a_cut_call_runs_another_step_and_the_step_cap_holds_across_a_kill() {
     });
     assert_eq!(
         note["data"]["item"]["content"],
-        json!([{"type": "text", "text": "[your last tool call was cut off by the output limit; make smaller calls]"}])
+        json!([{"type": "text", "text": CUT_NOTE}])
     );
     first.streaming();
     first.request("w1", "session.attach", &json!({"session": setup.sid}));
@@ -4085,6 +4573,7 @@ fn polling_a_build_whose_output_changes_does_not_end_the_turn() {
 #[expect(clippy::similar_names, reason = "step and stop name the record fields")]
 fn assistant_item(turn: u64, step: u64, parts: Vec<NeutralPart>, stop: Stop) -> Item {
     Item::Assistant(AssistantRecord {
+        cut_call: false,
         boot_id: None,
         at: String::new(),
         id: 0,
@@ -4451,6 +4940,41 @@ fn data_of<'a>(frames: &'a [Value], wire_type: &str) -> Vec<&'a Value> {
         .filter(|f| f["type"] == wire_type)
         .map(|f| &f["data"])
         .collect()
+}
+
+#[test]
+fn thinking_only_output_counts_toward_usage_but_keeps_tool_results() {
+    let setup = setup(Some("go"));
+    finished_turn(&setup, 1, &[30_000, 2_000]);
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(
+            &[Block::thinking(&["thinking"], "sig")],
+            "max_tokens",
+            usage_of(14_000, 8192),
+        )),
+        text("done"),
+        text("unexpected"),
+    ]);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    let compaction = Compaction {
+        keep_tool_results: 0,
+        ..Compaction::default()
+    };
+    let (finished, frames) = run_turn(&setup, &init_compaction(&setup, provider, &compaction));
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(data_of(&frames, "usage")[0]["output_tokens"], 8192);
+    assert_eq!(finished["data"]["usage"]["output_tokens"], 8196);
+    assert!(data_of(&frames, "agent.compacted").is_empty());
+    assert!(setup.records_of("clear").is_empty());
+    assert!(setup.records_of("compaction").is_empty());
+    let context = data_of(&frames, "context.usage");
+    assert_eq!(context[0]["ceiling"], CEILING_32K);
+    assert_eq!(context[0]["tokens"], 14_000);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].json();
+    assert_eq!(sent_result(&second, "t1c1"), "a".repeat(30_000));
+    assert!(message_text(messages(&second).last().expect("note")).ends_with(LENGTH_NOTE));
 }
 
 #[test]
@@ -5122,6 +5646,110 @@ fn a_length_stop_with_no_output_summarizes_and_resends_with_compaction_on() {
         .map(|a| a["step"].clone())
         .collect();
     assert_eq!(steps.last(), Some(&json!(1)));
+}
+
+#[test]
+fn overflow_resend_preserves_the_step_cap_and_last_tool_stop_after_a_crash() {
+    for overflow in [
+        too_long(),
+        Reply::sse(anthropic_stream(&[], "max_tokens", usage_of(30, 0))),
+    ] {
+        let setup = setup(Some("go"));
+        answered_turns(&setup, 2);
+        let fake = FakeProvider::start([
+            shell_step("first", "printf ran", 10),
+            overflow,
+            answer("SUMMARY", 300),
+            held(LONG),
+            text("unexpected"),
+        ]);
+        let provider = profile(&fake.base_url());
+        let limits = Limits {
+            max_steps_per_turn: 2,
+            ..limits()
+        };
+        let mut init = init_frame(&setup, Some(provider.clone()), None, limits.clone());
+        init["data"]["config"]["compaction"] = json!(keep_nothing());
+        let mut first = spawn(&setup);
+        first.init(&init);
+        assert_eq!(fake.wait_requests(4, WAIT).len(), 4);
+        first.kill();
+        let compaction = &setup.records_of("compaction")[0];
+        assert_eq!(compaction["trigger"], "overflow");
+        assert_eq!(compaction["turn_step"], 2);
+        let (finished, _) = run_turn(&setup, &resume_frame_with(&setup, provider, limits));
+        assert_eq!(finished["data"]["error"]["kind"], "step_limit");
+        assert_eq!(finished["data"]["stop"], "tool_use");
+        assert_eq!(fake.requests().len(), 4);
+    }
+}
+
+#[test]
+fn automatic_compaction_preserves_a_thinking_only_stop_on_resume_and_interrupt() {
+    let setup = setup(Some("go"));
+    answered_turns(&setup, 2);
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(
+            &[Block::thinking(&["thinking"], "sig")],
+            "max_tokens",
+            usage_of(21_000, 20),
+        )),
+        answer("SUMMARY", 300),
+        text("late").delay(LONG),
+        text("late").delay(LONG),
+    ]);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    let mut first = spawn(&setup);
+    first.init(&init_compaction(&setup, provider.clone(), &keep_nothing()));
+    assert_eq!(fake.wait_requests(3, WAIT).len(), 3);
+    first.kill();
+    let compaction = &setup.records_of("compaction")[0];
+    assert_eq!(compaction["trigger"], "auto");
+    assert_eq!(compaction["turn_continuations"], 1);
+    assert!(setup.records_of("step_outcome").is_empty());
+    let mut worker = spawn(&setup);
+    worker.init(&resume_frame(&setup, provider));
+    assert_eq!(fake.wait_requests(4, WAIT).len(), 4);
+    worker.request("w1", "session.interrupt", &json!({"session": setup.sid}));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "interrupted");
+    assert_eq!(finished["data"]["stop"], "length");
+    assert_eq!(compaction["turn_stop"], "length");
+    assert_eq!(notes(&setup).len(), 1);
+}
+
+#[test]
+fn resume_counts_an_empty_step_resent_after_overflow() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let setup = setup(Some("go"));
+    answered_turns(&setup, 2);
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(&[], "max_tokens", usage_of(30, 0))),
+        answer("SUMMARY", 300),
+        empty_reply(),
+        text("done"),
+    ]);
+    let mut worker = spawn_with(&setup, |cmd| {
+        cmd.env("CTX_AGENT_TEST_CRASH_AFTER", "step_1");
+    });
+    worker.send(&init_compaction(
+        &setup,
+        profile(&fake.base_url()),
+        &keep_nothing(),
+    ));
+    assert_eq!(worker.wait_exit().signal(), Some(9));
+    let compaction = &setup.records_of("compaction")[0];
+    assert_eq!(compaction["turn_step"], 1);
+    assert_eq!(setup.records_of("step_outcome")[0]["step"], 1);
+    let (finished, _) = run_turn(&setup, &resume_frame(&setup, profile(&fake.base_url())));
+    assert_eq!(finished["data"]["status"], "completed");
+    let before = compaction["turn_usage"]["output_tokens"]
+        .as_u64()
+        .expect("usage");
+    assert_eq!(finished["data"]["usage"]["output_tokens"], before + 8);
+    assert_eq!(notes(&setup).len(), 1);
+    assert_eq!(fake.requests().len(), 4);
 }
 
 #[test]

@@ -570,6 +570,7 @@ impl Worker {
         };
         let (number, turn_step, turn_usage) =
             (turn.number, turn.next_step.saturating_sub(1), turn.usage);
+        let last_stop = turn.stop;
         let entries = self.conversation.entries();
         let ids = summarize
             .span
@@ -607,6 +608,8 @@ impl Worker {
                 provider: binding.name.clone(),
                 model: binding.model.clone(),
                 turn_step,
+                turn_stop: last_stop,
+                turn_continuations: self.session.summary().turn_continuations(),
                 turn_usage,
             },
             records,
@@ -692,6 +695,8 @@ mod tests {
 
     fn user(id: u64, text: &str) -> Record {
         Record::User(UserRecord {
+            for_step: None,
+            continuation: None,
             at: String::new(),
             id,
             turn: 1,
@@ -953,6 +958,8 @@ mod tests {
             tokens_after: 1,
             provider: "p".into(),
             model: "m".into(),
+            turn_continuations: 0,
+            turn_stop: None,
             turn_step: 0,
             turn_usage: Usage::default(),
         });

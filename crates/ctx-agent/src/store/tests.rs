@@ -155,6 +155,8 @@ fn inline(base_url: &str, key: &str) -> NewProvider {
 
 fn user(turn: u64, text: &str, q: Vec<u64>) -> Item {
     Item::User(UserRecord {
+        for_step: None,
+        continuation: None,
         at: String::new(),
         id: 0,
         turn,
@@ -168,6 +170,7 @@ fn user(turn: u64, text: &str, q: Vec<u64>) -> Item {
 
 fn assistant(turn: u64, calls: &[&str]) -> Item {
     Item::Assistant(AssistantRecord {
+        cut_call: false,
         boot_id: None,
         at: String::new(),
         id: 0,
@@ -235,6 +238,8 @@ fn compaction(turn: u64, from: u64, to: u64) -> NewCompaction {
         tokens_after: 100,
         provider: "anthropic".into(),
         model: "claude-sonnet-5-5".into(),
+        turn_continuations: 0,
+        turn_stop: None,
         turn_step: 0,
         turn_usage: Usage::default(),
     }
@@ -987,6 +992,8 @@ fn rewrite_carries_delivered_and_preview() {
         .expect("wake-up item");
     worker
         .append_item(Item::User(UserRecord {
+            for_step: None,
+            continuation: None,
             at: String::new(),
             id: 0,
             turn: 1,
@@ -3327,4 +3334,111 @@ fn a_rewrite_keeps_the_open_turns_attempts_and_latest_stop() {
         .expect("new turn");
     assert_eq!(worker.summary().recovery(), None);
     assert_eq!(start_row(&sup, &sid).recovery(), None);
+}
+
+#[test]
+fn rewrite_keeps_only_the_open_steps_unresolved_outcome() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("open");
+    worker
+        .append_state(state(SessionState::Running, 1))
+        .expect("start");
+    let Item::User(mut note) = user(1, "continue", vec![]) else {
+        unreachable!("user item");
+    };
+    note.origin = Origin::Note;
+    note.for_step = Some(1);
+    note.continuation = Some(1);
+    worker
+        .append_item(Item::User(note.clone()))
+        .expect("first note");
+    let usage = Usage {
+        output_tokens: 7,
+        ..Usage::default()
+    };
+    worker
+        .append_step_outcome(1, 2, usage, Some(Stop::End), PendingStepNote::EmptyReply)
+        .expect("outcome");
+    let mut rewrite = compaction(1, 2, 2);
+    rewrite.turn_step = 2;
+    rewrite.turn_usage = usage;
+    rewrite.turn_continuations = worker.summary().turn_continuations();
+    worker.rewrite(rewrite.clone(), vec![]).expect("rotate");
+    assert_eq!(worker.summary().turn_continuations(), 1);
+    assert_eq!(
+        worker.summary().pending_outcome(),
+        start_row(&sup, &sid).pending_outcome()
+    );
+    drop(worker);
+    let (mut worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("reopen");
+    assert_matches!(loaded.records.last(), Some(Record::StepOutcome {
+        step: 2, turn: 1, pending: PendingStepNote::EmptyReply, stop: Some(Stop::End), usage: spent, ..
+    }) if *spent == usage);
+    assert_eq!(worker.summary().turn_continuations(), 1);
+    note.for_step = Some(2);
+    note.continuation = Some(2);
+    worker.append_item(Item::User(note)).expect("second note");
+    rewrite.turn_continuations = worker.summary().turn_continuations();
+    worker.rewrite(rewrite, vec![]).expect("rotate again");
+    assert_eq!(worker.summary().turn_continuations(), 2);
+    assert!(
+        !lines(&transcript(&sup, &sid))
+            .iter()
+            .any(|r| r["k"] == "step_outcome")
+    );
+    worker.append_item(assistant(1, &["a"])).expect("calls");
+    assert_eq!(worker.summary().turn_continuations(), 0);
+    assert_eq!(start_row(&sup, &sid).turn_continuations(), 0);
+}
+
+#[test]
+fn failed_note_append_leaves_the_outcome_unresolved() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("open");
+    worker
+        .append_state(state(SessionState::Running, 1))
+        .expect("start");
+    worker
+        .append_step_outcome(
+            1,
+            1,
+            Usage::default(),
+            Some(Stop::Length),
+            PendingStepNote::CutCall,
+        )
+        .expect("outcome");
+    worker.redirect_appends(Path::new("/dev/full"));
+    let Item::User(mut note) = user(1, "smaller calls", vec![]) else {
+        unreachable!("user item");
+    };
+    note.origin = Origin::Note;
+    note.for_step = Some(1);
+    assert!(worker.append_item(Item::User(note.clone())).is_err());
+    assert!(worker.is_stopped());
+    drop(worker);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("reopen");
+    assert_matches!(
+        worker.summary().pending_outcome(),
+        Some(Record::StepOutcome {
+            pending: PendingStepNote::CutCall,
+            ..
+        })
+    );
+    worker.append_item(Item::User(note)).expect("retry");
+    assert_eq!(worker.summary().pending_outcome(), None);
+    assert_eq!(worker.summary().turn_continuations(), 0);
+}
+
+#[test]
+fn older_items_default_to_no_continuation() {
+    let records = [
+        r#"{"k":"user","at":"","id":2,"turn":1,"origin":"client","content":[]}"#,
+        r#"{"k":"assistant","at":"","id":3,"turn":1,"step":1,"provider":"fake","dialect":"chat","base_url":"","model":"m","parts":[],"native":{"dialect":"chat","json":{}},"stop":"end","usage":{"input_tokens":1,"output_tokens":1,"cache_read_tokens":0,"cache_write_tokens":0}}"#,
+        r#"{"k":"compaction","at":"","id":4,"turn":1,"replaces":{"from":2,"to":3},"summary":"s","trigger":"manual","tokens_before":2,"tokens_after":1,"provider":"fake","model":"m"}"#,
+    ];
+    assert_matches!(Record::parse(records[0].as_bytes()), Some(Record::User(r)) if r.for_step.is_none() && r.continuation.is_none());
+    assert_matches!(Record::parse(records[1].as_bytes()), Some(Record::Assistant(r)) if !r.cut_call);
+    assert_matches!(Record::parse(records[2].as_bytes()), Some(Record::Compaction(r)) if r.turn_continuations == 0 && r.turn_stop.is_none());
 }

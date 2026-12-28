@@ -168,7 +168,7 @@ struct Turn {
     next_step: u64,
     /// When the turn times out.
     deadline: Instant,
-    /// The stop of the last assistant item the turn stored.
+    /// The latest provider step's stop.
     stop: Option<Stop>,
     /// The provider the turn runs with, once resolved.
     binding: Option<Resolved>,
@@ -881,7 +881,8 @@ impl Worker {
             TurnCause::Input
         };
         let inputs = users.iter().map(|u| u.id).collect();
-        self.run_turn(number, cause, inputs, users, None)
+        self.announce_turn(number, cause, inputs, users);
+        self.bind_turn(None)
     }
 
     /// Writes the `running` record that opens the next turn, whose number it
@@ -908,9 +909,10 @@ impl Worker {
         open: OpenTurn,
         binding_error: Option<String>,
     ) -> Result<(), StoreError> {
+        self.session.restore_continuations(open.continuations);
         self.turn = Some(Turn {
             usage: open.usage,
-            next_step: open.last_step + 1,
+            next_step: open.step_cap.saturating_add(1),
             stop: open.stop,
             resumed: true,
             ..Turn::new(open.turn, self.limits.turn_max_s)
@@ -931,32 +933,26 @@ impl Worker {
         let users = self.append_inputs(open.turn, pending, None)?;
         let mut inputs = open.inputs;
         inputs.extend(users.iter().map(|u| u.id));
+        self.announce_turn(open.turn, TurnCause::Resume, inputs, users);
         if open.answered {
-            self.emit(&Event::TurnStarted(TurnStarted {
-                agent_id: self.sid.clone(),
-                turn: open.turn,
-                cause: TurnCause::Resume,
-                inputs,
-            }));
-            self.end_turn(&End::Completed)?;
-            self.after_turn();
-            return Ok(());
+            return self.end_with(&End::Completed);
         }
-        self.run_turn(open.turn, TurnCause::Resume, inputs, users, binding_error)
+        if let Some((step, note)) = open.pending_note {
+            self.finish_step_note(open.turn, step, note)?;
+            if self.turn.is_none() {
+                return Ok(());
+            }
+        }
+        self.bind_turn(binding_error)
     }
 
-    /// Announces turn `number` with its new user items and resolves the
-    /// provider its steps run with; the main loop starts the steps. With
-    /// `binding_error`, or a binding that cannot run, the turn fails
-    /// instead.
-    fn run_turn(
+    fn announce_turn(
         &mut self,
         number: u64,
         cause: TurnCause,
         inputs: Vec<u64>,
         users: Vec<UserRecord>,
-        binding_error: Option<String>,
-    ) -> Result<(), StoreError> {
+    ) {
         self.emit(&Event::TurnStarted(TurnStarted {
             agent_id: self.sid.clone(),
             turn: number,
@@ -966,6 +962,9 @@ impl Worker {
         for user in users {
             self.emit_item(Item::User(user));
         }
+    }
+
+    fn bind_turn(&mut self, binding_error: Option<String>) -> Result<(), StoreError> {
         let binding = match binding_error {
             Some(message) => Err(message),
             None => self.resolve_binding(),
@@ -1006,6 +1005,8 @@ impl Worker {
         let mut items = Vec::new();
         for queued in pending {
             items.push(self.append(Item::User(UserRecord {
+                for_step: None,
+                continuation: None,
                 at: String::new(),
                 id: 0,
                 turn: number,

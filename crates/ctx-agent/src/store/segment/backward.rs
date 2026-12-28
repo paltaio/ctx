@@ -81,6 +81,7 @@ impl Seen {
             | Kind::Meta
             | Kind::Queued
             | Kind::Clear
+            | Kind::StepOutcome
             | Kind::Recovery
             | Kind::TailRepaired => Self::Other,
         })
