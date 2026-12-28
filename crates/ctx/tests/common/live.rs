@@ -276,7 +276,7 @@ impl LiveEngine {
         });
         Self {
             id: "antigravity",
-            model: "claude-sonnet-5-5-low",
+            model: "gemini-helium-low",
             domains: AntigravityEngine::new().provider_domains(),
             shadow: AntigravityEngine::new().shadow_entries(),
             pin: ANTIGRAVITY_PIN,
