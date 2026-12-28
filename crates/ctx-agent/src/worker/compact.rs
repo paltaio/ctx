@@ -72,10 +72,18 @@ impl Summarize {
     fn sent(&self) -> &[Range<usize>] {
         self.span.get(self.dropped..).unwrap_or_default()
     }
+
+    /// Recount only the groups still in the summary request.
+    pub(super) fn reduce(&mut self, conversation: &Conversation) {
+        let costs = sums(self.sent(), |group| {
+            conversation.group_estimate(group.clone(), &self.cost.cleared, true)
+        });
+        self.cost.from[self.dropped..].copy_from_slice(&costs);
+    }
 }
 
 /// A summary span's cleared results and group estimates, oldest first,
-/// made once per summarize.
+/// made once per projection.
 #[derive(Debug)]
 struct SpanCost {
     /// The span's tool results the request clears.
@@ -100,7 +108,9 @@ impl SpanCost {
     fn new(conversation: &Conversation, span: &[Range<usize>], keep: usize) -> Self {
         let range = span.first().map_or(0, |g| g.start)..span.last().map_or(0, |g| g.end);
         let cleared: HashSet<usize> = clearable(conversation, range, keep).into_iter().collect();
-        let from = sums(span, |group| group_estimate(conversation, group, &cleared));
+        let from = sums(span, |group| {
+            conversation.group_estimate(group.clone(), &cleared, false)
+        });
         Self { cleared, from }
     }
 
@@ -160,24 +170,6 @@ fn clearable(conversation: &Conversation, range: Range<usize>, keep: usize) -> V
     candidates
 }
 
-/// A span group's estimate as a summary request renders it, with the
-/// results in `cleared` cleared.
-fn group_estimate(
-    conversation: &Conversation,
-    group: &Range<usize>,
-    cleared: &HashSet<usize>,
-) -> Estimate {
-    let mut estimate = Estimate::default();
-    for index in group.clone() {
-        estimate.add(if cleared.contains(&index) {
-            conversation.cleared_estimate(index)
-        } else {
-            conversation.estimate(index)
-        });
-    }
-    estimate
-}
-
 /// The estimate of a summary request without its span groups: the
 /// overhead, the context item and the summary prompt.
 fn rest_estimate(
@@ -234,7 +226,11 @@ fn plan(
             .unwrap_or(groups.len().saturating_sub(1)),
     };
     let none = HashSet::new();
-    let tokens = |g: &Range<usize>| group_estimate(conversation, g, &none).tokens();
+    let tokens = |g: &Range<usize>| {
+        conversation
+            .group_estimate(g.clone(), &none, false)
+            .tokens()
+    };
     let mut start = kept;
     if !open_exchange {
         let mut used: u64 = groups[kept..].iter().map(tokens).sum();
@@ -259,12 +255,23 @@ fn plan(
 }
 
 impl Worker {
+    fn configure_attachments(&mut self, binding: &Resolved) {
+        let pdf = self
+            .caps(binding)
+            .pdf_input
+            .then_some(binding.provider.dialect);
+        if self.conversation.set_pdf_input(pdf) {
+            self.accounting.reset();
+        }
+    }
+
     /// The compaction pass before a step. Returns whether the step starts
     /// now; otherwise a summarize runs first and starts it.
     pub(super) fn before_step(&mut self) -> Result<bool, StoreError> {
         let Some(binding) = self.binding().cloned() else {
             return Ok(true);
         };
+        self.configure_attachments(&binding);
         if !self.session.summary().compaction() {
             return Ok(true);
         }
@@ -441,7 +448,7 @@ impl Worker {
             cache_ttl: self.config.cache_ttl,
             dir: self.session.dir(),
         };
-        let http = encode(&input);
+        let http = encode(&input, &self.conversation, summarize.attempts.reduced());
         let step = StepId { turn, step: 0 };
         self.launch(http, binding.provider.dialect, step, tokens)
     }
@@ -674,6 +681,7 @@ impl Worker {
             }
         };
         self.bind(binding.clone());
+        self.configure_attachments(&binding);
         let tokens_before = self.projected(&binding).tokens;
         self.summarize(
             CompactionTrigger::Manual,

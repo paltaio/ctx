@@ -8,6 +8,7 @@
 //! model, provider or key switch.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::Path;
@@ -16,6 +17,7 @@ use std::sync::OnceLock;
 use serde_json::{Map, Value, json};
 
 use super::capability::CapabilitySet;
+use super::tokens::Estimate;
 use crate::config::CacheTtl;
 use crate::hex::push_hex;
 use crate::protocol::{Dialect, InlineProvider, ItemRange, Stop, Usage};
@@ -92,6 +94,9 @@ pub enum Sent<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct Messages<'a> {
     all: &'a [Message],
+    stripped: &'a [bool],
+    /// Set only for content that reaches the wire.
+    strippable: Option<&'a Cell<bool>>,
     /// `None` sends every message of `all`.
     summary: Option<Summary<'a>>,
 }
@@ -111,7 +116,12 @@ struct Summary<'a> {
 impl<'a> Messages<'a> {
     /// Every message of `all`, in order.
     pub fn new(all: &'a [Message]) -> Self {
-        Self { all, summary: None }
+        Self {
+            all,
+            summary: None,
+            stripped: &[],
+            strippable: None,
+        }
     }
 
     /// The first message of `all`, then the messages at the indices of
@@ -124,37 +134,60 @@ impl<'a> Messages<'a> {
         last: &'a [StoredPart],
     ) -> Self {
         Self {
-            all,
             summary: Some(Summary {
                 groups,
                 cleared,
                 last,
             }),
+            ..Self::new(all)
+        }
+    }
+
+    pub(crate) fn project(mut self, stripped: &'a [bool], strippable: &'a Cell<bool>) -> Self {
+        self.stripped = stripped;
+        self.strippable = Some(strippable);
+        self
+    }
+
+    pub(super) fn note_strippable(self) {
+        if let Some(sent) = self.strippable {
+            sent.set(true);
         }
     }
 
     /// The messages in the order they are sent.
     pub fn iter(self) -> impl Iterator<Item = Sent<'a>> + Clone + 'a {
+        self.projected().map(|(message, _)| message)
+    }
+
+    /// Each message and whether its history is reduced. Summary groups use
+    /// the original conversation indices, even when earlier groups are skipped.
+    pub(super) fn projected(self) -> impl Iterator<Item = (Sent<'a>, bool)> + Clone + 'a {
         let all = self.all;
         let (head, groups) = match self.summary {
             None => (all.len(), &[][..]),
             Some(summary) => (all.len().min(1), summary.groups),
         };
         let cleared = self.summary.map(|summary| summary.cleared);
-        let last = self.summary.map(|summary| Sent::User(summary.last));
+        let last = self
+            .summary
+            .map(|summary| (Sent::User(summary.last), false));
         (0..head)
             .chain(groups.iter().flat_map(Range::clone))
-            .map(move |index| match &all[index] {
-                Message::User(parts) => Sent::User(parts),
-                Message::Assistant(assistant) => Sent::Assistant(assistant),
-                Message::ToolResult(result) => {
-                    let content = if cleared.is_some_and(|cleared| cleared.contains(&index)) {
-                        cleared_content()
-                    } else {
-                        &result.content
-                    };
-                    Sent::ToolResult(result, content)
-                }
+            .map(move |index| {
+                let message = match &all[index] {
+                    Message::User(parts) => Sent::User(parts),
+                    Message::Assistant(assistant) => Sent::Assistant(assistant),
+                    Message::ToolResult(result) => {
+                        let content = if cleared.is_some_and(|cleared| cleared.contains(&index)) {
+                            cleared_content()
+                        } else {
+                            &result.content
+                        };
+                        Sent::ToolResult(result, content)
+                    }
+                };
+                (message, self.stripped.get(index).copied().unwrap_or(false))
             })
             .chain(last)
     }
@@ -350,6 +383,59 @@ impl AssistantMessage {
             json: &self.native.json,
             keep_thinking: !(self.drop_thinking && binding && to.dialect == Dialect::Anthropic),
         }
+    }
+}
+
+impl Message {
+    pub(crate) fn estimate(
+        &self,
+        dir: &Path,
+        original: Estimate,
+        pdf: Option<Dialect>,
+        stripped: bool,
+    ) -> Estimate {
+        let content = match self {
+            Self::Assistant(_) if !stripped => return original,
+            Self::Assistant(assistant) => {
+                let mut estimate = Estimate::default();
+                let native = &assistant.native;
+                match &native.json {
+                    Value::Array(items) => {
+                        let kept: Vec<_> = items
+                            .iter()
+                            .filter(|item| match native.dialect {
+                                Dialect::Anthropic => !super::anthropic::is_thinking(item),
+                                Dialect::Responses => item["type"] != "reasoning",
+                                Dialect::Chat => true,
+                            })
+                            .collect();
+                        if kept.len() == items.len() {
+                            return original;
+                        }
+                        estimate.json(&kept);
+                    }
+                    Value::Object(fields) if native.dialect == Dialect::Chat => {
+                        let kept: std::collections::BTreeMap<_, _> = fields
+                            .iter()
+                            .filter(|(name, _)| {
+                                !super::chat::REASONING_FIELDS.contains(&name.as_str())
+                            })
+                            .collect();
+                        if kept.len() == fields.len() {
+                            return original;
+                        }
+                        estimate.json(&kept);
+                    }
+                    _ => return original,
+                }
+                return estimate;
+            }
+            Self::User(parts) => parts,
+            Self::ToolResult(result) => &result.content,
+        };
+        let mut estimate = original;
+        estimate.attachments(dir, content, pdf.into(), stripped);
+        estimate
     }
 }
 
@@ -556,6 +642,40 @@ mod tests {
     use std::assert_matches;
 
     use super::*;
+
+    #[test]
+    fn only_reasoning_in_the_sent_history_allows_a_reduction() {
+        use crate::provider::test_support::{self, body, codec};
+
+        let dialect = Dialect::Responses;
+        let (_, model) = codec(dialect);
+        let item = |model, encrypted| {
+            test_support::assistant(
+                dialect,
+                "https://example.com/v1",
+                model,
+                json!([{"type":"reasoning","encrypted_content":encrypted}]),
+                vec![],
+            )
+        };
+        let all = [
+            test_support::user("context"),
+            item(model, "secret"),
+            item(model, ""),
+            item("other", "hidden"),
+        ];
+        let sent = Cell::new(false);
+        let _ = body(dialect, Messages::new(&all).project(&[], &sent));
+        assert!(sent.replace(false));
+        let _ = body(dialect, Messages::new(&all).project(&[false, true], &sent));
+        assert!(!sent.get());
+        let prompt = [test_support::text("summarize")];
+        let groups = [2..3, 3..4];
+        let cleared = HashSet::new();
+        let summary = Messages::summary(&all, &groups, &cleared, &prompt);
+        let _ = body(dialect, summary.project(&[], &sent));
+        assert!(!sent.get());
+    }
 
     #[test]
     fn every_line_of_an_event_is_quoted() {

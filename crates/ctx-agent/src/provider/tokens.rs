@@ -15,7 +15,7 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::Value;
 
-use super::attachment::{PDF, inline_text_bytes, pdf_bytes};
+use super::attachment::{PDF, PdfMode, inline_text_bytes, native_pdf_bytes, omitted};
 use super::capability::CapabilitySet;
 use super::effort::sent_max_tokens;
 use super::message::{CLEARED_RESULT, ToolDef, compaction_text};
@@ -71,7 +71,7 @@ impl Estimate {
     }
 }
 
-/// The estimate of an item as requests render it: the JSON of its stored
+/// The estimate of an item with native PDF input. It counts the JSON of its stored
 /// record, or the provider's native output of an assistant item, with
 /// attachments named by their stored path, plus a fixed count per image,
 /// the PDF rate per PDF file whose bytes start like one, and the size of
@@ -80,47 +80,75 @@ impl Estimate {
 /// rendered text. `dir` is the session directory the stored paths are
 /// relative to.
 pub fn item_estimate(dir: &Path, item: &Item, cleared: bool) -> Estimate {
-    let mut estimate = Estimate::default();
+    let mut estimate = Estimate::record(item, cleared);
     let content = match item {
-        Item::Compaction(r) => {
-            estimate.bytes(compaction_text(r.replaces, &r.summary).len() as u64);
-            return estimate;
-        }
-        Item::ToolResult(r) if cleared => {
-            let mut r = r.clone();
-            r.content = vec![StoredPart::Text {
-                text: CLEARED_RESULT.to_owned(),
-            }];
-            estimate.json(&Record::ToolResult(r));
-            return estimate;
-        }
-        Item::User(r) => r.content.as_slice(),
-        Item::ToolResult(r) => r.content.as_slice(),
-        Item::Assistant(r) => {
-            estimate.json(&r.native.json);
-            return estimate;
-        }
+        Item::User(r) => &r.content,
+        Item::ToolResult(r) if !cleared => &r.content,
+        _ => return estimate,
     };
-    estimate.json(&Record::from(item.clone()));
-    for part in content {
-        match part {
-            StoredPart::Text { .. } => {}
-            StoredPart::Image { .. } => estimate.image(),
-            StoredPart::File {
-                media_type, file, ..
-            } => {
-                let path = dir.join(file);
-                if media_type == PDF
-                    && let Some(bytes) = pdf_bytes(&path)
-                {
-                    estimate.pdf(bytes);
-                } else if let Some(bytes) = inline_text_bytes(&path) {
-                    estimate.bytes(bytes);
+    estimate.attachments(dir, content, PdfMode::Native, false);
+    estimate
+}
+
+impl Estimate {
+    /// The part of the estimate independent of attachment rendering.
+    pub(crate) fn record(item: &Item, cleared: bool) -> Self {
+        let mut estimate = Self::default();
+        match item {
+            Item::Compaction(r) => {
+                estimate.bytes(compaction_text(r.replaces, &r.summary).len() as u64);
+            }
+            Item::ToolResult(r) if cleared => {
+                let mut r = r.clone();
+                r.content = vec![StoredPart::Text {
+                    text: CLEARED_RESULT.to_owned(),
+                }];
+                estimate.json(&Record::ToolResult(r));
+            }
+            Item::Assistant(r) => estimate.json(&r.native.json),
+            Item::User(_) | Item::ToolResult(_) => estimate.json(&Record::from(item.clone())),
+        }
+        estimate
+    }
+
+    pub(super) fn attachments(
+        &mut self,
+        dir: &Path,
+        content: &[StoredPart],
+        pdf: PdfMode,
+        stripped: bool,
+    ) {
+        for part in content {
+            match part {
+                StoredPart::Text { .. } => {}
+                StoredPart::Image { media_type, .. } if stripped => {
+                    self.json(&omitted("", media_type));
+                }
+                StoredPart::Image { .. } => self.image(),
+                StoredPart::File {
+                    name,
+                    media_type,
+                    file,
+                } => {
+                    let path = dir.join(file);
+                    if media_type == PDF && pdf == PdfMode::Note {
+                        continue;
+                    }
+                    if media_type == PDF
+                        && let Some(bytes) = native_pdf_bytes(&path, pdf)
+                    {
+                        if stripped {
+                            self.json(&omitted(name, media_type));
+                        } else {
+                            self.pdf(bytes);
+                        }
+                    } else if let Some(bytes) = inline_text_bytes(&path) {
+                        self.bytes(bytes);
+                    }
                 }
             }
         }
     }
-    estimate
 }
 
 /// The estimate of what every request of a binding on `dialect` sends

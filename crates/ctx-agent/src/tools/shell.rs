@@ -281,7 +281,7 @@ impl Capture {
     /// the session directory.
     pub(crate) fn render(&self, spill: &Spill) -> (String, Option<String>) {
         if matches!(self.spill, SpillState::None) {
-            return (String::from_utf8_lossy(&self.head).into_owned(), None);
+            return (output_text(&self.head), None);
         }
         let head = cut_back(&self.head[..self.head.len().min(PART_BYTES)]);
         let tail: Vec<u8> = self.tail.iter().copied().collect();
@@ -310,13 +310,17 @@ impl Capture {
                 false,
             ),
         };
-        let mut text = String::from_utf8_lossy(head).into_owned();
+        let mut text = output_text(head);
         end_line(&mut text);
         text.push_str(&marker);
         text.push('\n');
-        text.push_str(&String::from_utf8_lossy(tail));
+        text.push_str(&output_text(tail));
         (text, kept.then(|| format!("spill/{}", self.name)))
     }
+}
+
+fn output_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\0', "\u{fffd}")
 }
 
 /// Ends `text` with a newline unless it is empty or has one.
@@ -426,12 +430,11 @@ impl LiveTail {
             return None;
         }
         let bytes = std::mem::take(&mut self.unsent);
-        let chunk = String::from_utf8_lossy(cut_forward(&bytes)).into_owned();
+        let mut chunk = output_text(cut_forward(&bytes));
+        trim_live_tail(&mut chunk);
         self.last_sent = Some(now);
         self.sent_tail.push_str(&chunk);
-        let over = self.sent_tail.len().saturating_sub(LIVE_BYTES);
-        let cut = self.sent_tail.ceil_char_boundary(over);
-        self.sent_tail.drain(..cut);
+        trim_live_tail(&mut self.sent_tail);
         Some(chunk)
     }
 
@@ -439,6 +442,11 @@ impl LiveTail {
     pub(crate) fn sent_tail(&self) -> &str {
         &self.sent_tail
     }
+}
+
+fn trim_live_tail(text: &mut String) {
+    let over = text.len().saturating_sub(LIVE_BYTES);
+    text.drain(..text.ceil_char_boundary(over));
 }
 
 /// The bytes of shell output a worker's readers queued and its main loop
@@ -529,6 +537,37 @@ fn read_pipe(
             }
         }
     }
+}
+
+#[test]
+fn nul_in_the_head_and_tail_is_replaced_only_in_rendered_output() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut spill = Spill::new(
+        dir.path(),
+        SpillCaps {
+            per_session: 1 << 20,
+            per_file: 1 << 20,
+        },
+    );
+    let mut capture = Capture::new(1, 1, 1);
+    capture.add(b"\0start", &mut spill);
+    assert_eq!(capture.render(&spill).0, "\u{fffd}start");
+    capture.add(&vec![b'x'; INLINE_BYTES], &mut spill);
+    capture.add(b"end\0", &mut spill);
+    let (text, path) = capture.render(&spill);
+    assert!(text.starts_with("\u{fffd}start") && text.ends_with("end\u{fffd}"));
+    let raw = fs::read(dir.path().join(path.expect("spill"))).expect("bytes");
+    assert!(raw.starts_with(b"\0start") && raw.ends_with(b"end\0"));
+}
+
+#[test]
+fn live_output_caps_sanitized_bytes_at_a_character_boundary() {
+    let mut live = LiveTail::default();
+    live.add(&[0; 4096]);
+    let chunk = live.take(Instant::now(), true).expect("live output");
+    assert!(chunk.len() <= 4096, "{} bytes", chunk.len());
+    assert_eq!(chunk, "\u{fffd}".repeat(4096 / 3));
+    assert_eq!(live.sent_tail(), chunk);
 }
 
 #[cfg(test)]

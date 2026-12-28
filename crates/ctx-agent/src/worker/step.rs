@@ -5,12 +5,14 @@
 //! Everything here runs on the worker's main thread, between frames taken
 //! off its queue; nothing blocks on a provider socket.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::calls::{Calls, PendingCall};
 use super::compact::After;
+use super::conversation::Conversation;
 use super::link::Msg;
 use super::turn::End;
 use super::{Flow, Worker};
@@ -160,13 +162,42 @@ impl ThinkingCache {
     }
 }
 
-/// The request of `input` in its dialect.
-pub(super) fn encode(input: &RequestInput<'_>) -> HttpRequest {
-    match input.provider.dialect {
-        Dialect::Anthropic => anthropic::request(input),
-        Dialect::Responses => responses::request(input),
-        Dialect::Chat => chat::request(input),
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum History {
+    Plain,
+    Strippable,
+    Reduced,
+}
+
+pub(super) struct Encoded {
+    request: HttpRequest,
+    history: History,
+}
+
+pub(super) fn encode(
+    input: &RequestInput<'_>,
+    conversation: &Conversation,
+    reduced: bool,
+) -> Encoded {
+    let stripped = conversation.stripped(reduced);
+    let strippable = Cell::new(false);
+    let input = RequestInput {
+        messages: input.messages.project(&stripped, &strippable),
+        ..*input
+    };
+    let request = match input.provider.dialect {
+        Dialect::Anthropic => anthropic::request(&input),
+        Dialect::Responses => responses::request(&input),
+        Dialect::Chat => chat::request(&input),
+    };
+    let history = if reduced {
+        History::Reduced
+    } else if strippable.get() {
+        History::Strippable
+    } else {
+        History::Plain
+    };
+    Encoded { request, history }
 }
 
 /// One assistant response of a turn and every attempt to get it.
@@ -195,6 +226,7 @@ pub(super) struct Attempts {
     failure: Option<String>,
     /// The changes to its thinking the request was sent again with.
     thinking_tried: Vec<ThinkingFix>,
+    history: History,
     phase: Phase,
 }
 
@@ -225,6 +257,7 @@ struct Live {
     emitted: bool,
     /// The estimate of the request's input tokens.
     input_tokens: u64,
+    stripped_through: Option<u64>,
 }
 
 impl Attempts {
@@ -236,8 +269,13 @@ impl Attempts {
             output: false,
             failure: None,
             thinking_tried: Vec::new(),
+            history: History::Plain,
             phase: Phase::Settling,
         }
+    }
+
+    pub(super) fn reduced(&self) -> bool {
+        self.history == History::Reduced
     }
 
     /// Shuts the running attempt's socket down.
@@ -296,6 +334,25 @@ pub(super) fn response_usage(input_tokens: u64, output: &StepOutput) -> (Usage, 
         ..Usage::default()
     };
     (usage, true)
+}
+
+fn pending_calls(parts: &[NeutralPart]) -> Vec<PendingCall> {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            NeutralPart::ToolCall {
+                call_id,
+                name,
+                args,
+                ..
+            } => Some(PendingCall {
+                call_id: call_id.clone(),
+                name: name.clone(),
+                args: args.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 enum Due {
@@ -409,8 +466,11 @@ impl Worker {
                 self.end_with(&End::Timeout { limit_s, cause })
             }
             Some(Due::Idle { idle, emitted }) => {
-                self.take_live();
-                self.step_failed(&Failure::idle(idle), emitted)
+                let failure = self
+                    .take_live()
+                    .and_then(|live| live.response.http_error())
+                    .unwrap_or_else(|| Failure::idle(idle));
+                self.step_failed(&failure, emitted)
             }
             Some(Due::Send) => self.send_attempt(),
         };
@@ -616,6 +676,7 @@ impl Worker {
                 message,
             }));
         }
+        let reduced = self.attempts_mut().is_some_and(|a| a.reduced());
         let system = self.system();
         let input = RequestInput {
             provider: &binding.provider,
@@ -632,8 +693,10 @@ impl Worker {
             cache_ttl: self.config.cache_ttl,
             dir: self.session.dir(),
         };
-        let request = encode(&input);
-        let input_tokens = self.request_estimate(binding.provider.dialect).tokens();
+        let request = encode(&input, &self.conversation, reduced);
+        let input_tokens = self
+            .request_estimate(binding.provider.dialect, reduced)
+            .tokens();
         self.launch(request, binding.provider.dialect, step_id, input_tokens)
     }
 
@@ -642,9 +705,9 @@ impl Worker {
     }
 
     /// The estimate of the next step's whole request on `dialect`.
-    pub(super) fn request_estimate(&self, dialect: Dialect) -> Estimate {
+    fn request_estimate(&self, dialect: Dialect, reduced: bool) -> Estimate {
         let mut estimate = request_overhead(dialect, &self.system(), &self.tools);
-        estimate.add(self.conversation.total());
+        estimate.add(self.conversation.total(reduced));
         estimate
     }
 
@@ -653,11 +716,13 @@ impl Worker {
     /// estimate, the input of a response that reports no usage.
     pub(super) fn launch(
         &mut self,
-        request: HttpRequest,
+        encoded: Encoded,
         dialect: Dialect,
         step_id: StepId,
         input_tokens: u64,
     ) -> Result<(), StoreError> {
+        let Encoded { request, history } = encoded;
+        let reduced = history == History::Reduced;
         self.attempts += 1;
         let id = self.attempts;
         let tx = self.tx.clone();
@@ -672,7 +737,17 @@ impl Worker {
                 return self.end_with(&End::failed(Reason::Internal, message));
             }
         };
+        let stripped_through = if reduced && !self.compacting() {
+            self.conversation
+                .entries()
+                .iter()
+                .map(|entry| entry.id)
+                .max()
+        } else {
+            None
+        };
         if let Some(attempts) = self.attempts_mut() {
+            attempts.history = history;
             attempts.attempt += 1;
             attempts.phase = Phase::Live(Box::new(Live {
                 id,
@@ -684,6 +759,7 @@ impl Worker {
                 output: false,
                 emitted: false,
                 input_tokens,
+                stripped_through,
             }));
         } else {
             attempt.abandon();
@@ -720,7 +796,7 @@ impl Worker {
                 }
                 Some(Err(failure)) => {
                     self.take_live();
-                    self.summary_failed(&failure)
+                    self.step_failed(&failure, false)
                 }
             };
         }
@@ -798,14 +874,36 @@ impl Worker {
     /// An attempt failed. `discard`: it had sent text or reasoning, which
     /// clients drop.
     fn step_failed(&mut self, failure: &Failure, discard: bool) -> Result<(), StoreError> {
-        if self.compacting() {
-            return self.summary_failed(failure);
-        }
         let failed = |kind| End::Failed {
             kind,
             message: failure.message.clone(),
             http_status: failure.status,
         };
+        if failure.status == Some(400)
+            && failure.kind == FailureKind::Other
+            && let Some(attempts) = self.attempts_mut()
+            && attempts.history == History::Strippable
+        {
+            attempts.history = History::Reduced;
+            let next = attempts.attempt + 1;
+            if let Some(summary) = self.turn.as_mut().and_then(|t| t.compaction.as_mut()) {
+                summary.reduce(&self.conversation);
+            }
+            self.emit_retrying(next, Duration::ZERO, RetryReason::Server, failure, discard);
+            return self.send_attempt();
+        }
+        if !self.compacting()
+            && failure.kind == FailureKind::Refusal
+            && let Some(turn) = &mut self.turn
+        {
+            turn.stop = None;
+        }
+        if failure.status == Some(400) && self.attempts_mut().is_some_and(|a| a.reduced()) {
+            return self.end_with(&failed(Reason::Provider));
+        }
+        if self.compacting() {
+            return self.summary_failed(failure);
+        }
         match failure.kind.clone() {
             FailureKind::Retryable(reason) => self.retry(failure, reason, discard),
             FailureKind::Unreached => self.retry(failure, RetryReason::Network, discard),
@@ -822,12 +920,7 @@ impl Worker {
                 self.end_with(&failed(Reason::RateLimited))
             }
             FailureKind::Auth => self.end_with(&failed(Reason::Auth)),
-            FailureKind::Refusal => {
-                if let Some(turn) = &mut self.turn {
-                    turn.stop = None;
-                }
-                self.end_with(&failed(Reason::Refusal))
-            }
+            FailureKind::Refusal => self.end_with(&failed(Reason::Refusal)),
             FailureKind::Other => self.end_with(&failed(Reason::Provider)),
         }
     }
@@ -895,7 +988,7 @@ impl Worker {
         let Some(dialect) = self.binding().map(|b| b.provider.dialect) else {
             return Ok(());
         };
-        let tokens_before = self.request_estimate(dialect).tokens();
+        let tokens_before = self.request_estimate(dialect, false).tokens();
         self.summarize(
             CompactionTrigger::Overflow,
             None,
@@ -1020,27 +1113,19 @@ impl Worker {
         };
         if let Some((reason, message)) = failed {
             let end = End::failed(reason, message.clone());
-            self.step_usage(&binding, usage, estimated, false);
+            let retained = live.stripped_through.is_none().then_some(Usage {
+                output_tokens: 0,
+                ..usage
+            });
+            self.step_usage(&binding, usage, estimated, retained);
             return self.end_with(&end);
         }
+        if let Some(id) = live.stripped_through {
+            self.session.append_stripped(id)?;
+            self.conversation.strip_through(id);
+        }
         let cut_call = matches!(output.stop, StepStop::Length { cut_call: true });
-        let calls: Vec<PendingCall> = output
-            .parts
-            .iter()
-            .filter_map(|part| match part {
-                NeutralPart::ToolCall {
-                    call_id,
-                    name,
-                    args,
-                    ..
-                } => Some(PendingCall {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    args: args.clone(),
-                }),
-                _ => None,
-            })
-            .collect();
+        let calls = pending_calls(&output.parts);
         let stop = stored.expect("only refusals and errors have no stored stop");
         let length_note = PendingStepNote::for_length(stop, cut_call, !calls.is_empty());
         let empty = output.is_empty();
@@ -1073,7 +1158,13 @@ impl Worker {
             }))?;
             self.emit_item(item);
         }
-        self.step_usage(&binding, usage, estimated, !empty);
+        let mut retained = usage;
+        if empty {
+            retained.output_tokens = 0;
+        }
+        // Round the whole reduced history once, as on reopen.
+        let retain = !estimated || live.stripped_through.is_none();
+        self.step_usage(&binding, usage, estimated, retain.then_some(retained));
         if !calls.is_empty() {
             crate::store::test_crash_after("assistant_calls");
             if let Some(step) = self.step_mut() {
@@ -1180,8 +1271,15 @@ impl Worker {
         self.emit(&Event::ItemAdded(ItemAdded { item }));
     }
 
-    /// Reports all usage. Only stored output contributes to the next request.
-    fn step_usage(&mut self, binding: &Resolved, usage: Usage, estimated: bool, stored: bool) {
+    /// A failed reduction leaves the full history in place. Its input count
+    /// applies to this turn's usage alone.
+    fn step_usage(
+        &mut self,
+        binding: &Resolved,
+        usage: Usage,
+        estimated: bool,
+        retained: Option<Usage>,
+    ) {
         if let Some(turn) = &mut self.turn {
             turn.usage.add(&usage);
         }
@@ -1192,19 +1290,15 @@ impl Worker {
             model: binding.model.clone(),
             estimated,
         }));
-        let held = self
-            .caps(binding)
-            .silent_truncation
-            .then(|| self.request_estimate(binding.provider.dialect).tokens());
-        let retained = if stored {
-            usage
+        if let Some(retained) = retained {
+            let held = self.caps(binding).silent_truncation.then(|| {
+                self.request_estimate(binding.provider.dialect, false)
+                    .tokens()
+            });
+            self.accounting.step(&retained, estimated, held);
         } else {
-            Usage {
-                output_tokens: 0,
-                ..usage
-            }
-        };
-        self.accounting.step(&retained, estimated, held);
+            self.accounting.reset();
+        }
         self.counted = Some(binding.key());
         let context = self.context_usage(binding, self.projected(binding));
         self.report_context(context);
@@ -1213,7 +1307,7 @@ impl Worker {
     /// The projected size of the next request on `binding`.
     pub(super) fn projected(&self, binding: &Resolved) -> Projection {
         self.accounting
-            .projected(|| self.request_estimate(binding.provider.dialect))
+            .projected(|| self.request_estimate(binding.provider.dialect, false))
     }
 
     /// The context usage of `projection` on `binding`.

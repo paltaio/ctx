@@ -195,10 +195,10 @@ impl Scan {
 /// `LINE_CHARS` characters.
 fn text(line: &[u8]) -> String {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let decoded = String::from_utf8_lossy(line);
+    let decoded = String::from_utf8_lossy(line).replace('\0', "\u{fffd}");
     match decoded.char_indices().nth(LINE_CHARS) {
         Some((cut, _)) => format!("{} [line truncated]", &decoded[..cut]),
-        None => decoded.into_owned(),
+        None => decoded,
     }
 }
 
@@ -316,6 +316,26 @@ mod tests {
         assert_eq!(
             scan.render("big.log"),
             Ok("     1\tfirst\n[PARTIAL: lines 1-1 of ?. Read more with offset=2.]".into())
+        );
+    }
+
+    #[test]
+    fn nul_at_the_first_byte_after_the_binary_check_is_text() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("sample");
+        let mut data = b"abc\n".repeat(2048);
+        data.extend_from_slice(b"\0last");
+        fs::write(&path, &data).expect("file");
+        assert_eq!(
+            read(dir.path(), "sample", 2049, 1).expect("text"),
+            "  2049\t\u{fffd}last"
+        );
+        data[8191] = 0;
+        fs::write(path, data).expect("file");
+        assert!(
+            read(dir.path(), "sample", 2049, 1)
+                .expect_err("binary")
+                .contains("looks binary")
         );
     }
 

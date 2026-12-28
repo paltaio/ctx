@@ -63,6 +63,7 @@ pub struct Summary {
     compaction: bool,
     last_state: Option<StateRecord>,
     recovery: Option<Recovery>,
+    stripped_through: u64,
     turn_continuations: u32,
     pending_outcome: Option<Box<Record>>,
     last_item: u64,
@@ -90,6 +91,7 @@ impl Summary {
             compaction: header.compaction,
             last_state: None,
             recovery: header.recovery,
+            stripped_through: 0,
             turn_continuations: 0,
             pending_outcome: None,
             last_item: 0,
@@ -101,6 +103,24 @@ impl Summary {
             pending: Vec::new(),
             header,
         }
+    }
+
+    /// The rotation assigns the compaction id after all copied tail items.
+    pub(super) fn apply_header_watermark(&mut self, rotation: Option<u64>) -> bool {
+        let through = self.header.stripped_through;
+        if through == 0 {
+            return true;
+        }
+        if self.header.segment > 1 && rotation.is_some_and(|id| through < id) {
+            self.stripped_through = self.stripped_through.max(through);
+            return true;
+        }
+        self.header.stripped_through = 0;
+        false
+    }
+
+    pub(super) fn accepts(&self, record: &Record) -> bool {
+        !matches!(record, Record::Stripped { stripped_through, .. } if *stripped_through > self.last_item)
     }
 
     pub(super) fn apply(&mut self, record: &Record) {
@@ -176,15 +196,11 @@ impl Summary {
                 self.input(r.origin, r.child.as_deref().zip(r.child_turn), &r.content);
             }
             Record::Assistant(r) => {
-                self.assistant(
-                    r.id,
-                    &r.at,
-                    r.turn,
-                    r.cred,
-                    r.parts
-                        .iter()
-                        .any(|p| matches!(p, NeutralPart::ToolCall { .. })),
-                );
+                let has_calls = r
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, NeutralPart::ToolCall { .. }));
+                self.assistant(r.id, &r.at, r.turn, r.cred, has_calls);
             }
             Record::ToolResult(r) => self.item(r.id, &r.at),
             Record::Compaction(r) => self.compacted(r.id, &r.at, r.turn_continuations),
@@ -195,6 +211,13 @@ impl Summary {
                 }
             }
             Record::Clear(r) => self.at(&r.at),
+            Record::Stripped {
+                at,
+                stripped_through,
+            } => {
+                self.at(at);
+                self.stripped_through = self.stripped_through.max(*stripped_through);
+            }
             Record::TailRepaired { at, .. } => self.at(at),
             Record::Recovery { at, turn, kind } => {
                 self.at(at);
@@ -205,9 +228,14 @@ impl Summary {
         }
     }
 
-    pub(super) fn apply_scan(&mut self, line: &ScanLine, at: &str) {
+    pub(super) fn apply_scan(&mut self, line: &ScanLine, at: &str) -> bool {
         match line {
-            ScanLine::Record(record) => self.apply(record),
+            ScanLine::Record(record) => {
+                if !self.accepts(record) {
+                    return false;
+                }
+                self.apply(record);
+            }
             ScanLine::Assistant(r) => {
                 self.assistant(r.id, at, r.turn, r.cred, r.has_calls());
             }
@@ -215,6 +243,7 @@ impl Summary {
             ScanLine::Item(id) => self.item(*id, at),
             ScanLine::Clear => self.at(at),
         }
+        true
     }
 
     fn assistant(&mut self, id: u64, at: &str, turn: u64, cred: Option<CredId>, has_calls: bool) {
@@ -342,6 +371,10 @@ impl Summary {
     /// The turn of the last `state` record; 0 before the first turn.
     pub fn turn(&self) -> u64 {
         self.last_state.as_ref().map_or(0, |s| s.turn)
+    }
+
+    pub fn stripped_through(&self) -> u64 {
+        self.stripped_through
     }
 
     pub fn recovery(&self) -> Option<Recovery> {

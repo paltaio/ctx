@@ -867,6 +867,36 @@ fn item_ids_and_q_survive_reload_and_rewrite() {
 }
 
 #[test]
+fn stripped_history_survives_an_incomplete_append_and_rotation() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    assert_eq!(loaded.stripped_through, 0);
+    worker.append_item(user(1, "first", vec![])).expect("user");
+    worker.append_stripped(2).expect("watermark");
+    worker.append_item(user(1, "second", vec![])).expect("user");
+    drop(worker);
+    let path = dir(&sup, &sid).join(TRANSCRIPT);
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("transcript")
+        .write_all(br#"{"k":"stripped","stripped_through":3"#)
+        .expect("partial line");
+    let (mut worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("repair");
+    assert_eq!(loaded.stripped_through, 2);
+    assert_eq!(worker.summary().stripped_through(), 2);
+    worker
+        .rewrite(compaction(1, 2, 3), vec![])
+        .expect("rewrite");
+    drop(worker);
+    assert_eq!(lines(&path)[0]["stripped_through"], 2);
+    let (worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("reload");
+    assert_eq!(worker.summary().stripped_through(), 2);
+    assert_eq!(loaded.stripped_through, 2);
+}
+
+#[test]
 fn rewrite_writes_a_self_describing_segment() {
     let (_tmp, sup) = serve();
     let sid = create(&sup, Some("go"));
@@ -3441,4 +3471,70 @@ fn older_items_default_to_no_continuation() {
     assert_matches!(Record::parse(records[0].as_bytes()), Some(Record::User(r)) if r.for_step.is_none() && r.continuation.is_none());
     assert_matches!(Record::parse(records[1].as_bytes()), Some(Record::Assistant(r)) if !r.cut_call);
     assert_matches!(Record::parse(records[2].as_bytes()), Some(Record::Compaction(r)) if r.turn_continuations == 0 && r.turn_stop.is_none());
+}
+
+#[test]
+fn inflated_watermark_records_are_skipped_at_their_position() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker.append_item(user(1, "first", vec![])).expect("user");
+    worker.append_stripped(2).expect("valid watermark");
+    let mut row = worker.summary().clone();
+    drop(worker);
+    let path = transcript(&sup, &sid);
+    append_raw(
+        &path,
+        "{\"k\":\"stripped\",\"at\":\"2026-01-01T00:00:00Z\",\"stripped_through\":3}\n",
+    );
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker.append_item(user(1, "second", vec![])).expect("user");
+    drop(worker);
+    let skips = read_on(&sup, &sid, &mut row);
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skips[0].at, LineAt::Number(5));
+    assert_eq!(row.stripped_through(), 2);
+    let (mut worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("reload");
+    assert_eq!(loaded.skipped, skips);
+    assert_eq!(loaded.stripped_through, 2);
+    assert_eq!(worker.summary().last_item(), 3);
+    assert!(worker.append_stripped(9).is_err());
+    assert_eq!(lines(&path).len(), 6);
+    worker.rewrite(compaction(1, 2, 3), vec![]).expect("rotate");
+    assert_eq!(lines(&path)[0]["stripped_through"], 2);
+}
+
+#[test]
+fn inflated_watermark_headers_are_bounded_by_the_rotation_id() {
+    let (_tmp, sup) = serve();
+    let sid = create(&sup, None);
+    let (mut worker, _) = WorkerSession::open(sup.state(), &sid).expect("worker");
+    worker.append_item(user(1, "first", vec![])).expect("user");
+    worker.append_item(user(1, "tail", vec![])).expect("tail");
+    let tail = TailRecord::Item {
+        id: 3,
+        line: worker.last_line(),
+    };
+    worker.append_stripped(3).expect("valid watermark");
+    worker
+        .rewrite(compaction(1, 2, 2), vec![tail])
+        .expect("rotate");
+    worker.append_item(user(2, "later", vec![])).expect("later");
+    drop(worker);
+    let mut row = start_row(&sup, &sid);
+    assert_eq!(row.stripped_through(), 3);
+    let path = transcript(&sup, &sid);
+    edit_lines(&path, |lines| {
+        lines[0] = lines[0].replace(r#""stripped_through":3"#, r#""stripped_through":4"#);
+    });
+    let scan = sup.scan().expect("scan");
+    assert_eq!(scan.skipped.len(), 1);
+    assert_eq!(scan.skipped[0].at, LineAt::Number(1));
+    assert_eq!(scan.entries[0].summary.stripped_through(), 0);
+    assert_eq!(read_on(&sup, &sid, &mut row), scan.skipped);
+    let (worker, loaded) = WorkerSession::open(sup.state(), &sid).expect("reload");
+    assert_eq!(loaded.skipped, scan.skipped);
+    assert_eq!(loaded.stripped_through, 0);
+    assert_eq!(worker.summary().header().stripped_through, 0);
+    assert_eq!(worker.summary().last_item(), 5);
 }

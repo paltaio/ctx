@@ -126,7 +126,7 @@ impl Serialize for Items<'_> {
                 r#type: "message",
             })?;
         }
-        for message in self.messages.iter() {
+        for (message, stripped) in self.messages.projected() {
             match message {
                 Sent::User(parts) => out.serialize_element(&UserItem {
                     content: UserContent {
@@ -139,9 +139,13 @@ impl Serialize for Items<'_> {
                 Sent::Assistant(assistant) => match assistant.replay(self.to, false) {
                     Replay::Native { json, .. } => {
                         for item in json.as_array().into_iter().flatten() {
-                            if replayable(item) {
-                                out.serialize_element(item)?;
+                            if item["type"] == "reasoning" {
+                                if stripped || !has_encrypted_content(item) {
+                                    continue;
+                                }
+                                self.messages.note_strippable();
                             }
+                            out.serialize_element(item)?;
                         }
                     }
                     Replay::Neutral(parts) => {
@@ -167,11 +171,10 @@ impl Serialize for Items<'_> {
     }
 }
 
-fn replayable(item: &Value) -> bool {
-    item["type"].as_str() != Some("reasoning")
-        || item["encrypted_content"]
-            .as_str()
-            .is_some_and(|content| !content.is_empty())
+fn has_encrypted_content(item: &Value) -> bool {
+    item["encrypted_content"]
+        .as_str()
+        .is_some_and(|content| !content.is_empty())
 }
 
 #[derive(Serialize)]

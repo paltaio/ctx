@@ -317,10 +317,15 @@ impl Reply {
 
     /// A reply with `status` and a JSON body, such as a provider error.
     pub(crate) fn json(status: u16, body: &Value) -> Self {
+        Self::fixed(status, [Frame::raw(body.to_string())])
+    }
+
+    /// A fixed-length response whose body can pause between writes.
+    pub(crate) fn fixed(status: u16, frames: impl IntoIterator<Item = Frame>) -> Self {
         Self {
             status,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: vec![Piece::Bytes(body.to_string().into_bytes())],
+            body: frames.into_iter().map(|frame| frame.0).collect(),
             chunked: false,
             delay: Duration::ZERO,
             cut_after: None,

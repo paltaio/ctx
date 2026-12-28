@@ -275,6 +275,12 @@ impl Writer {
     /// moves past the line only when the summary had read every line
     /// before it.
     fn write(&mut self, record: &Record) -> Result<(), StoreError> {
+        if !self.summary.accepts(record) {
+            return Err(io_error(&self.dir.join(TRANSCRIPT))(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stripped_through exceeds the last assigned item id",
+            )));
+        }
         self.guarded(|w| {
             let mut line = serde_json::to_vec(record).map_err(StoreErrorKind::Encode)?;
             line.push(b'\n');
@@ -293,9 +299,10 @@ impl Writer {
     }
 
     fn append_record(&mut self, record: &Record, line: &[u8]) -> io::Result<u64> {
-        let marker = match record {
-            Record::Recovery { kind, .. } => Some(*kind),
-            Record::State(s) if !s.state.in_turn() => None,
+        let (marker, boundary) = match record {
+            Record::Recovery { kind, .. } => (Some(*kind), marker_boundary(*kind)),
+            Record::State(s) if !s.state.in_turn() => (None, "state"),
+            Record::Stripped { .. } => (None, "stripped"),
             _ => {
                 write_once(&mut self.file, line)?;
                 if needs_sync(record) {
@@ -308,8 +315,8 @@ impl Writer {
         let before = self.file.metadata()?.len();
         write_once(&mut self.file, line)?;
         let synced = match marker {
-            Some(kind) => sync_transcript(&self.file, marker_boundary(kind)),
-            None => check_sync("state").and_then(|()| self.file.sync_data()),
+            Some(_) => sync_transcript(&self.file, boundary),
+            None => check_sync(boundary).and_then(|()| self.file.sync_data()),
         };
         if let Err(error) = synced {
             self.rollback(before, marker)?;
@@ -498,6 +505,7 @@ pub struct Loaded {
     pub lines: Vec<Line>,
     /// The tool results the `clear` records list.
     pub cleared: HashSet<u64>,
+    pub stripped_through: u64,
     pub skipped: Vec<SkippedLine>,
 }
 
@@ -589,9 +597,11 @@ impl WorkerSession {
         if repaired {
             session.sync_before_effect("interrupted_calls")?;
         }
+        let stripped_through = session.summary().stripped_through();
         Ok((
             session,
             Loaded {
+                stripped_through,
                 records,
                 lines,
                 cleared: loaded.cleared,
@@ -783,6 +793,13 @@ impl WorkerSession {
         Ok(clear)
     }
 
+    pub(crate) fn append_stripped(&mut self, stripped_through: u64) -> Result<(), StoreError> {
+        self.append(&Record::Stripped {
+            at: now(),
+            stripped_through,
+        })
+    }
+
     /// Rotates the active segment. The header carries the current binding,
     /// title, compaction flag, preview, highest `q` and delivered wake-ups.
     /// The context and compaction items precede the copied `tail` lines,
@@ -830,6 +847,7 @@ impl WorkerSession {
             q: summary.max_q(),
             delivered: summary.delivered().clone(),
             recovery: summary.recovery(),
+            stripped_through: summary.stripped_through(),
             ..old.clone()
         };
         let last_state = summary.last_state().cloned().map(Record::State);
@@ -1194,6 +1212,7 @@ impl SupervisorLock {
             q: 0,
             delivered: BTreeMap::new(),
             recovery: None,
+            stripped_through: 0,
         };
         let path = dir.join(TRANSCRIPT);
         let file = OpenOptions::new()

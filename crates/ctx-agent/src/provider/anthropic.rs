@@ -118,7 +118,7 @@ impl Serialize for Conversation<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut out = serializer.serialize_seq(None)?;
         let mut run: Vec<(&ToolResultMessage, &[StoredPart])> = Vec::new();
-        for message in self.messages.iter() {
+        for (message, stripped) in self.messages.projected() {
             if !run.is_empty() && !matches!(message, Sent::ToolResult(..)) {
                 out.serialize_element(&self.results(&run))?;
                 run.clear();
@@ -130,9 +130,8 @@ impl Serialize for Conversation<'_> {
                     role: "user",
                 })?,
                 Sent::Assistant(assistant) => {
-                    if let Some(content) =
-                        assistant_content(assistant.replay(self.to, self.binding))
-                    {
+                    let replay = assistant.replay(self.to, self.binding);
+                    if let Some(content) = assistant_content(replay, stripped, self.messages) {
                         out.serialize_element(&Entry {
                             content,
                             role: "assistant",
@@ -187,13 +186,21 @@ struct ToolResult<'a, C> {
 }
 
 /// An assistant message's content: `None` when it has no block.
-fn assistant_content(replay: Replay<'_>) -> Option<AssistantContent<'_>> {
+fn assistant_content<'a>(
+    replay: Replay<'a>,
+    stripped: bool,
+    messages: Messages<'_>,
+) -> Option<AssistantContent<'a>> {
     match replay {
         Replay::Native {
             json,
             keep_thinking,
         } => {
             let blocks = json.as_array()?;
+            let keep_thinking = keep_thinking && !stripped;
+            if keep_thinking && blocks.iter().any(is_thinking) {
+                messages.note_strippable();
+            }
             blocks
                 .iter()
                 .any(|block| keep_thinking || !is_thinking(block))
@@ -210,7 +217,7 @@ fn assistant_content(replay: Replay<'_>) -> Option<AssistantContent<'_>> {
 }
 
 /// Whether a content block is a thinking block.
-fn is_thinking(block: &Value) -> bool {
+pub(super) fn is_thinking(block: &Value) -> bool {
     matches!(
         block["type"].as_str(),
         Some("thinking" | "redacted_thinking")

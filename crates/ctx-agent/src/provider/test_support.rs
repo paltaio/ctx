@@ -327,7 +327,7 @@ pub(crate) fn body(dialect: Dialect, messages: Messages<'_>) -> Vec<u8> {
 }
 
 /// [`build`] for a [`Messages`] view.
-fn send(
+pub(super) fn send(
     request: Request,
     provider: &InlineProvider,
     model: &str,

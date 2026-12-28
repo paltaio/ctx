@@ -5837,3 +5837,802 @@ fn a_compact_without_a_grant_waits_for_a_slot() {
     assert!(fake.requests().is_empty());
     assert!(setup.records_of("compaction").is_empty());
 }
+
+#[test]
+fn nul_sanitization_shell_and_read() {
+    let setup = setup(Some("inspect the files"));
+    let dir = setup.tmp.path();
+    fs::write(dir.join("binary"), b"bad\0data").expect("binary file");
+    let line = format!("{}\n", "a".repeat(1023));
+    let long = format!("{}\0after\n{}", line.repeat(12), line.repeat(5));
+    fs::write(dir.join("long"), long).expect("text file");
+    let fake = FakeProvider::start([
+        tool_step(&[
+            ("out", "shell", r#"{"command":"printf 'before\\000after'"}"#),
+            ("bin", "read", r#"{"path":"binary"}"#),
+            ("txt", "read", r#"{"path":"long"}"#),
+        ]),
+        text("done"),
+    ]);
+    let (finished, frames) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(finished["data"]["status"], "completed");
+    let results = result_texts(&setup);
+    assert_eq!(results.len(), 3);
+    assert!(results[0].1 && results[0].2.contains("before\u{fffd}after"));
+    assert!(!results[1].1 && results[1].2.contains("looks binary"));
+    assert!(results[2].1 && results[2].2.contains("13\t\u{fffd}after"));
+    let body = fake.requests()[1].json();
+    for (id, _, text) in &results {
+        assert!(!text.contains('\0'));
+        assert!(sent_result(&body, id).contains(text));
+    }
+    let chunks: String = data_of(&frames, "tool.output")
+        .iter()
+        .filter_map(|data| data["chunk"].as_str())
+        .collect();
+    assert_eq!(chunks, "before\u{fffd}after");
+}
+
+fn rejection(status: u16, message: &str) -> Reply {
+    Reply::json(status, &anthropic_error("invalid_request_error", message))
+}
+
+fn check_reasoning_retry(dialect: Dialect, binding: bool) {
+    let setup = setup(Some("continue"));
+    let (native, reply) = match dialect {
+        Dialect::Anthropic => (
+            json!([
+                {"type":"thinking","thinking":"plan","signature":"sig"},
+                {"type":"redacted_thinking","data":"hidden"},
+                {"type":"text","text":"answer"}
+            ]),
+            text("done"),
+        ),
+        Dialect::Responses => (
+            json!([
+                {"type":"reasoning","encrypted_content":"opaque"},
+                {"type":"message","role":"assistant","content":"answer"}
+            ]),
+            Reply::sse(responses_stream(&[Block::text(&["done"])], TOKENS)),
+        ),
+        Dialect::Chat => (
+            json!({"role":"assistant","content":"answer",
+            "reasoning_content":"plan","reasoning":"plan","reasoning_details":[{"text":"plan"}]}),
+            Reply::sse(chat_stream(&[Block::text(&["done"])], "stop", TOKENS)),
+        ),
+    };
+    let fake = FakeProvider::start([
+        rejection(400, "invalid history"),
+        rejection(500, "busy"),
+        reply,
+    ]);
+    let mut provider = profile_on(&fake.base_url(), dialect);
+    provider.provider.capabilities = Some(Capabilities {
+        binding: Some(binding),
+        reasoning_echo: Some(ctx_agent::protocol::ReasoningEcho::ReasoningContent),
+        reasoning_required: Some(true),
+        ..Capabilities::default()
+    });
+    let Item::Assistant(mut prior) = assistant_item(1, 1, vec![text_part("answer")], Stop::End)
+    else {
+        unreachable!()
+    };
+    prior.dialect = dialect;
+    prior.base_url = fake.base_url();
+    prior.native = Native {
+        dialect,
+        json: native.clone(),
+    };
+    append_item(&setup, Item::Assistant(prior));
+    let mut worker = spawn_with(&setup, quick_retries(1));
+    worker.init(&init_frame(&setup, Some(provider), None, limits()));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(finished["data"]["status"], "completed", "{finished}");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].body, requests[2].body);
+    let first = requests[0].json();
+    let reduced = requests[1].json();
+    let assistant = |body: &Value| {
+        messages(body)
+            .into_iter()
+            .find(|m| m["role"] == "assistant")
+            .expect("assistant")
+    };
+    match dialect {
+        Dialect::Anthropic => {
+            assert_eq!(assistant(&first)["content"], native);
+            assert_eq!(
+                assistant(&reduced)["content"],
+                json!([{"type":"text","text":"answer"}])
+            );
+        }
+        Dialect::Responses => {
+            assert!(sends_reasoning(&first));
+            assert!(!sends_reasoning(&reduced));
+            assert!(
+                reduced["input"]
+                    .as_array()
+                    .expect("items")
+                    .contains(&native[1])
+            );
+        }
+        Dialect::Chat => {
+            assert_eq!(assistant(&first)["reasoning_content"], "plan");
+            assert_eq!(
+                assistant(&reduced),
+                json!({"role":"assistant","content":"answer","reasoning_content":""})
+            );
+        }
+    }
+    assert_eq!(setup.records_of("assistant")[0]["native"]["json"], native);
+    assert_eq!(setup.records_of("stripped")[0]["stripped_through"], 3);
+}
+
+fn input_image() -> InputPart {
+    InputPart::Image {
+        media_type: "image/png".into(),
+        file: ctx_agent::store::Attachment {
+            n: 1,
+            name: "image.png".into(),
+            data: b"\x89PNG\r\n\x1a\n".to_vec(),
+        },
+    }
+}
+
+fn append_parts(setup: &Setup, parts: Vec<InputPart>) -> u64 {
+    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("session");
+    session
+        .append_input(1, Origin::Client, parts, None)
+        .expect("input")
+        .id()
+}
+
+fn viewing(fake: &FakeProvider, dialect: Dialect) -> ResolvedProvider {
+    let mut provider = profile_on(&fake.base_url(), dialect);
+    provider.provider.capabilities = Some(Capabilities {
+        image_input: Some(true),
+        pdf_input: Some(true),
+        ..Capabilities::default()
+    });
+    provider
+}
+
+const OMITTED_IMAGE: &str = "[attachment omitted after provider 400: image/png]";
+
+fn check_native_media_retry() {
+    for (dialect, reply) in [
+        (Dialect::Anthropic, text("done")),
+        (
+            Dialect::Responses,
+            Reply::sse(responses_stream(&[Block::text(&["done"])], TOKENS)),
+        ),
+        (
+            Dialect::Chat,
+            Reply::sse(chat_stream(&[Block::text(&["done"])], "stop", TOKENS)),
+        ),
+    ] {
+        let setup = setup(Some("look"));
+        append_parts(&setup, vec![input_image()]);
+        let fake =
+            FakeProvider::start([rejection(400, "bad image"), reply, rejection(400, "again")]);
+        let init = init_frame(&setup, Some(viewing(&fake, dialect)), None, limits());
+        let (finished, _) = run_turn(&setup, &init);
+        assert_eq!(finished["data"]["status"], "completed");
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].json().to_string().contains(PNG_BASE64));
+        let reduced = requests[1].json().to_string();
+        assert!(reduced.contains(OMITTED_IMAGE) && !reduced.contains(PNG_BASE64));
+        queue_text(&setup, "continue");
+        let (failed, _) = run_turn(&setup, &init);
+        assert_eq!(
+            failed["data"]["error"],
+            json!({"kind":"provider","message":"again","http_status":400})
+        );
+        assert_eq!(fake.requests().len(), 3);
+        assert!(
+            fake.requests()[2]
+                .json()
+                .to_string()
+                .contains(OMITTED_IMAGE)
+        );
+    }
+}
+
+fn check_terminal_rejections() {
+    let inline = InputPart::File {
+        name: "notes.txt".into(),
+        media_type: "text/plain".into(),
+        file: ctx_agent::store::Attachment {
+            n: 1,
+            name: "notes.txt".into(),
+            data: b"inline text".to_vec(),
+        },
+    };
+    for (parts, visible, status, attempts) in [
+        (vec![inline], "inline text", 400, 1),
+        (vec![InputPart::Text("plain".into())], "plain", 400, 1),
+        (vec![input_image()], PNG_BASE64, 404, 1),
+        (vec![input_image()], PNG_BASE64, 400, 2),
+    ] {
+        let setup = setup(Some("inspect"));
+        append_parts(&setup, parts);
+        let mut replies = Vec::new();
+        if attempts == 2 {
+            replies.push(rejection(400, "first rejection"));
+        }
+        replies.push(rejection(status, "terminal rejection"));
+        replies.push(text("unexpected retry"));
+        let fake = FakeProvider::start(replies);
+        let init = init_frame(
+            &setup,
+            Some(viewing(&fake, Dialect::Anthropic)),
+            None,
+            limits(),
+        );
+        let (finished, _) = run_turn(&setup, &init);
+        assert_eq!(
+            finished["data"]["error"],
+            json!({"kind":"provider","message":"terminal rejection","http_status":status})
+        );
+        let requests = fake.requests();
+        assert_eq!(requests.len(), attempts);
+        assert!(requests[0].json().to_string().contains(visible));
+        assert!(setup.records_of("stripped").is_empty());
+    }
+}
+
+fn check_synthetic_error_and_rejected_summary() {
+    let setup = setup(Some("inspect"));
+    append_parts(&setup, vec![input_image()]);
+    let fake = FakeProvider::start([
+        rejection(200, "stream error"),
+        rejection(400, "rejected"),
+        rejection(400, "still rejected"),
+        text("unexpected retry"),
+    ]);
+    let init = init_compaction(&setup, viewing(&fake, Dialect::Anthropic), &keep_nothing());
+    let (failed, _) = run_turn(&setup, &init);
+    assert_eq!(
+        failed["data"]["error"],
+        json!({"kind":"provider","message":"stream error"})
+    );
+    assert_eq!(fake.requests().len(), 1);
+    finished_turn(&setup, 2, &[]);
+    let frames = compact_turn(&setup, &init, None);
+    let end = frames.last().expect("turn end");
+    assert_eq!(
+        end["data"]["error"],
+        json!({"kind":"provider","message":"still rejected","http_status":400})
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].json().to_string().contains(PNG_BASE64));
+    assert!(requests[2].json().to_string().contains(OMITTED_IMAGE));
+    assert!(setup.records_of("stripped").is_empty());
+    assert!(setup.records_of("compaction").is_empty());
+}
+
+fn check_summary_watermark() {
+    let setup = setup(Some("review"));
+    append_parts(&setup, vec![InputPart::Text("early".repeat(3000))]);
+    append_parts(&setup, vec![input_image()]);
+    let fake = FakeProvider::start([
+        rejection(400, "image rejected"),
+        Reply::sse(anthropic_stream(
+            &[
+                Block::thinking(&["plan"], "fresh"),
+                Block::text(&["answer"]),
+            ],
+            "end_turn",
+            TOKENS,
+        )),
+        text("first summary"),
+        rejection(400, "history rejected"),
+        text("second summary"),
+        text("done"),
+    ]);
+    let provider = viewing(&fake, Dialect::Anthropic);
+    let init = init_compaction(&setup, provider.clone(), &keep_nothing());
+    let (finished, _) = run_turn(&setup, &init);
+    assert_eq!(finished["data"]["status"], "completed");
+    assert_eq!(setup.records_of("stripped")[0]["stripped_through"], 4);
+    let tail = append_parts(&setup, vec![input_image()]);
+    let keep = Compaction {
+        keep_recent_tokens: 2000,
+        ..Compaction::default()
+    };
+    let first = compact_turn(&setup, &init_compaction(&setup, provider, &keep), None);
+    assert_eq!(data_of(&first, "agent.compacted").len(), 1);
+    assert_eq!(setup.records()[0]["stripped_through"], 4);
+    assert!(
+        setup.records_of("compaction")[0]["id"]
+            .as_u64()
+            .expect("id")
+            > tail
+    );
+    let second = compact_turn(&setup, &init, None);
+    assert_eq!(data_of(&second, "agent.compacted").len(), 1);
+    let active = setup.records();
+    assert_eq!(active[0]["segment"], 3);
+    assert_eq!(active[0]["stripped_through"], 4);
+    assert!(
+        active
+            .iter()
+            .any(|r| r["id"] == tail && r["content"][0]["type"] == "image")
+    );
+    queue_text(&setup, "continue");
+    let (finished, _) = run_turn(&setup, &init);
+    assert_eq!(finished["data"]["status"], "completed");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 6);
+    for request in &requests[2..5] {
+        assert!(is_summary(&request.json()));
+        assert!(!request.json().to_string().contains(PNG_BASE64));
+    }
+    let rejected = requests[3].json();
+    assert!(rejected.to_string().contains(OMITTED_IMAGE));
+    assert_eq!(signatures(&rejected), ["fresh"]);
+    assert!(signatures(&requests[4].json()).is_empty());
+    let live = requests[5].json();
+    assert!(!is_summary(&live));
+    assert!(live.to_string().contains("second summary"));
+    assert!(live.to_string().contains(PNG_BASE64));
+}
+
+#[test]
+fn unknown_400_dialect_stripping_watermark_and_summary() {
+    check_reasoning_retry(Dialect::Anthropic, false);
+    check_reasoning_retry(Dialect::Anthropic, true);
+    check_reasoning_retry(Dialect::Responses, false);
+    check_reasoning_retry(Dialect::Chat, false);
+    check_native_media_retry();
+    check_terminal_rejections();
+    check_synthetic_error_and_rejected_summary();
+    check_summary_watermark();
+}
+
+#[test]
+fn a_summary_rejection_fails_compaction() {
+    for status in [404, 400] {
+        let setup = setup(None);
+        answered_turns(&setup, 2);
+        let fake = FakeProvider::start([rejection(status, "summary rejected")]);
+        let init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+        let frames = compact_turn(&setup, &init, None);
+        assert_eq!(
+            frames.last().expect("turn end")["data"]["error"],
+            json!({"kind":"compaction_failed","message":"summary rejected","http_status":status})
+        );
+        assert_eq!(fake.requests().len(), 1);
+        assert!(is_summary(&fake.requests()[0].json()));
+        assert!(setup.records_of("compaction").is_empty());
+    }
+}
+
+#[test]
+fn a_reduced_moderation_rejection_clears_the_tool_stop() {
+    let setup = setup(Some("inspect"));
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(
+            &[
+                Block::thinking(&["plan"], "sig"),
+                Block::call("first", "shell", &[r#"{"command":"printf ran"}"#]),
+            ],
+            "tool_use",
+            TOKENS,
+        )),
+        rejection(400, "bad history"),
+        Reply::json(
+            400,
+            &json!({"error_type":"refusal","error":{"message":"flagged"}}),
+        ),
+    ]);
+    let (finished, _) = run_turn(&setup, &init_for(&setup, &fake));
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind":"provider","message":"flagged","http_status":400})
+    );
+    assert!(finished["data"].get("stop").is_none(), "{finished}");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(signatures(&requests[1].json()), ["sig"]);
+    assert!(signatures(&requests[2].json()).is_empty());
+}
+
+fn check_broken_error_body(status: u16, reply: Reply, message: &str) {
+    let setup = setup(Some("inspect"));
+    append_parts(&setup, vec![input_image()]);
+    let mut replies = Vec::new();
+    if status == 400 {
+        replies.push(rejection(400, "bad image"));
+    }
+    replies.extend([reply, text("unexpected retry")]);
+    let fake = FakeProvider::start(replies);
+    let mut worker = spawn_with(&setup, |command| {
+        quick_retries(1)(command);
+        command.env("CTX_AGENT_TEST_IDLE_MS", "300");
+    });
+    worker.init(&init_frame(
+        &setup,
+        Some(viewing(&fake, Dialect::Anthropic)),
+        None,
+        limits(),
+    ));
+    let (finished, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(
+        finished["data"]["error"],
+        json!({"kind":"provider","message":message,"http_status":status})
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), if status == 400 { 2 } else { 1 });
+    assert!(requests[0].json().to_string().contains(PNG_BASE64));
+    if status == 400 {
+        assert!(requests[1].json().to_string().contains(OMITTED_IMAGE));
+    }
+    assert!(setup.records_of("stripped").is_empty());
+}
+
+#[test]
+fn a_truncated_404_keeps_the_status_and_body_prefix() {
+    check_broken_error_body(404, Reply::json(404, &json!(12345)).cut_after(4), "1234");
+}
+
+#[test]
+fn a_truncated_second_400_ends_the_reduced_attempt() {
+    check_broken_error_body(400, Reply::json(400, &json!(12345)).cut_after(4), "1234");
+}
+
+#[test]
+fn a_stalled_error_body_keeps_the_status() {
+    check_broken_error_body(
+        404,
+        Reply::fixed(
+            404,
+            [Frame::raw("1234"), Frame::pause(LONG), Frame::raw("5")],
+        ),
+        "1234",
+    );
+}
+
+#[test]
+fn a_failed_watermark_sync_prevents_tool_effects_and_preserves_media() {
+    let setup = setup(Some("inspect"));
+    append_parts(&setup, vec![input_image()]);
+    let fake = FakeProvider::start([
+        rejection(400, "bad image"),
+        shell_step("write", "printf ran > effect", 10),
+        text("done"),
+    ]);
+    let init = init_frame(
+        &setup,
+        Some(viewing(&fake, Dialect::Anthropic)),
+        None,
+        limits(),
+    );
+    let mut worker = spawn_with(&setup, |cmd| {
+        cmd.env("CTX_AGENT_TEST_SYNC_EIO", "stripped");
+    });
+    worker.init(&init);
+    let (end, frames) = worker.until("storage failure", is_event("turn.finished"));
+    assert_eq!(end["data"]["error"]["kind"], "storage");
+    assert!(worker.wait_exit().success());
+    assert!(!has_type(&frames, "tool.started"));
+    assert!(!setup.tmp.path().join("effect").exists());
+    for kind in ["assistant", "tool_result", "stripped"] {
+        assert!(setup.records_of(kind).is_empty(), "{kind}");
+    }
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].json().to_string().contains(OMITTED_IMAGE));
+    let (session, loaded) = WorkerSession::open(&setup.state, &setup.sid).expect("reopen");
+    assert_eq!(loaded.stripped_through, 0);
+    assert_eq!(session.summary().stripped_through(), 0);
+    drop(session);
+
+    let mut worker = spawn(&setup);
+    worker.init(&init);
+    let (closed, _) = worker.until("interrupted turn", is_event("turn.finished"));
+    assert_eq!(closed["data"]["status"], "interrupted");
+    run_send(
+        &mut worker,
+        "w1",
+        json!({"session":setup.sid, "content":[
+            {"type":"text","text":"again"},
+            {"type":"image","media_type":"image/png","data":PNG_BASE64}
+        ]}),
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    let body = requests[2].json().to_string();
+    assert_eq!(body.matches(PNG_BASE64).count(), 2);
+    assert!(!body.contains(OMITTED_IMAGE));
+}
+
+fn escaped_attachment() -> InputPart {
+    InputPart::File {
+        name: "lines.txt".into(),
+        media_type: "text/plain".into(),
+        file: ctx_agent::store::Attachment {
+            n: 2,
+            name: "lines.txt".into(),
+            data: vec![b'\n'; 44 << 10],
+        },
+    }
+}
+
+fn after_successful_reduction(reopen: bool, extra: usize) -> (u64, bool) {
+    let setup = setup(Some("inspect"));
+    append_parts(&setup, vec![input_image(), escaped_attachment()]);
+    let fake = FakeProvider::start([
+        rejection(400, "bad image"),
+        chat_without_usage(),
+        chat_without_usage(),
+        chat_without_usage(),
+    ]);
+    let mut provider = viewing(&fake, Dialect::Chat);
+    let caps = provider.provider.capabilities.as_mut().expect("caps");
+    caps.window = Some(32_768);
+    caps.max_tokens = Some(8192);
+    let init = init_compaction(&setup, provider, &keep_nothing());
+    let mut worker = spawn(&setup);
+    worker.init(&init);
+    let (end, frames) = worker.until("reduced turn", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "completed");
+    let usage = data_of(&frames, "usage")[0];
+    assert_eq!(usage["estimated"], true);
+    let input = usage["input_tokens"].as_u64().expect("input");
+    assert!((11_264..CEILING_32K).contains(&input), "{input}");
+    if reopen {
+        drop(worker);
+        worker = spawn(&setup);
+        worker.init(&init);
+        worker.idle(1);
+    }
+    let frames = run_send(
+        &mut worker,
+        "w1",
+        json!({"session":setup.sid,"text":"x".repeat(extra)}),
+    );
+    let requests = fake.requests();
+    assert!(requests[0].json().to_string().contains(PNG_BASE64));
+    for request in &requests[1..=2] {
+        assert!(request.json().to_string().contains(OMITTED_IMAGE));
+    }
+    let compacted = data_of(&frames, "agent.compacted");
+    let tokens = if let Some(event) = compacted.first() {
+        assert_eq!(event["trigger"], "auto");
+        &event["tokens_before"]
+    } else {
+        &data_of(&frames, "usage")[0]["input_tokens"]
+    };
+    (tokens.as_u64().expect("projection"), !compacted.is_empty())
+}
+
+#[test]
+fn a_reduced_request_without_usage_projects_the_same_after_reopen() {
+    for extra in [1, 40 << 10] {
+        let reopened = after_successful_reduction(true, extra);
+        assert_eq!(reopened.1, extra > 1);
+        assert_eq!(after_successful_reduction(false, extra), reopened);
+    }
+}
+
+#[test]
+fn a_reduced_summary_counts_inline_bytes_before_json_escaping() {
+    let setup = setup(None);
+    append_parts(&setup, vec![input_image(), escaped_attachment()]);
+    finished_turn(&setup, 1, &[]);
+    let fake = FakeProvider::start([rejection(400, "bad image"), chat_without_usage()]);
+    let init = init_compaction(&setup, viewing(&fake, Dialect::Chat), &keep_nothing());
+    let frames = compact_turn(&setup, &init, None);
+    assert_eq!(data_of(&frames, "agent.compacted").len(), 1);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].json().to_string().contains(OMITTED_IMAGE));
+    let usage = data_of(&frames, "usage")[0];
+    assert_eq!(usage["estimated"], true);
+    let input = usage["input_tokens"].as_u64().expect("input");
+    assert!((11_264..CEILING_32K).contains(&input), "{input}");
+}
+
+fn utf8_pdf() -> InputPart {
+    let mut data = b"%PDF-plain text".to_vec();
+    data.resize(200 << 10, b'x');
+    InputPart::File {
+        name: "doc.pdf".into(),
+        media_type: "application/pdf".into(),
+        file: ctx_agent::store::Attachment {
+            n: 2,
+            name: "doc.pdf".into(),
+            data,
+        },
+    }
+}
+
+#[test]
+fn reloading_pdf_input_recalculates_the_compaction_projection() {
+    let setup = setup(Some("inspect"));
+    append_parts(&setup, vec![utf8_pdf()]);
+    let reply = || Reply::sse(chat_stream(&[Block::text(&["done"])], "stop", TOKENS));
+    let fake = FakeProvider::start([reply(), reply(), reply()]);
+    let mut provider = viewing(&fake, Dialect::Chat);
+    let caps = provider.provider.capabilities.as_mut().expect("caps");
+    caps.window = Some(131_072);
+    caps.compact_at = Some(CEILING_32K);
+    let mut worker = spawn(&setup);
+    worker.init(&init_compaction(&setup, provider.clone(), &keep_nothing()));
+    let (end, _) = worker.until("first turn", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "completed");
+    provider
+        .provider
+        .capabilities
+        .as_mut()
+        .expect("caps")
+        .pdf_input = Some(false);
+    let frames = run_send(
+        &mut worker,
+        "w1",
+        json!({"session":setup.sid,"text":"again","model":"fake-model",
+               "provider":"fake","resolved":provider}),
+    );
+    let requests = fake.requests();
+    assert!(!requests[0].json().to_string().contains("%PDF-plain text"));
+    assert!(requests[1].json().to_string().contains("%PDF-plain text"));
+    let compacted = data_of(&frames, "agent.compacted");
+    assert_eq!(compacted.len(), 1);
+    assert_eq!(compacted[0]["trigger"], "auto");
+    assert!(compacted[0]["tokens_before"].as_u64() >= Some(51_200));
+    assert_eq!(requests.len(), 3);
+}
+
+fn chat_without_usage() -> Reply {
+    let mut stream = chat_stream(&[Block::text(&["seen"])], "stop", TOKENS);
+    stream.remove(stream.len() - 2);
+    Reply::sse(stream)
+}
+
+#[test]
+fn a_pdf_sent_as_inline_text_keeps_its_cost_after_reduction_and_reload() {
+    let setup = setup(Some("inspect"));
+    append_parts(&setup, vec![input_image(), utf8_pdf()]);
+    let fake = FakeProvider::start([
+        rejection(400, "bad image"),
+        chat_without_usage(),
+        chat_without_usage(),
+    ]);
+    let mut provider = viewing(&fake, Dialect::Chat);
+    provider
+        .provider
+        .capabilities
+        .as_mut()
+        .expect("caps")
+        .pdf_input = Some(false);
+    let init = init_frame(&setup, Some(provider), None, limits());
+    let (finished, _) = run_turn(&setup, &init);
+    assert_eq!(finished["data"]["status"], "completed");
+    queue_text(&setup, "again");
+    let (_, frames) = run_turn(&setup, &init);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        let body = request.json().to_string();
+        assert!(body.contains("%PDF-plain text") && body.contains(OMITTED_IMAGE));
+    }
+    let usage = data_of(&frames, "usage")[0];
+    assert_eq!(usage["estimated"], true);
+    assert!(usage["input_tokens"].as_u64() >= Some(51_200), "{usage}");
+}
+
+fn after_failed_reduction(stop: &str, reopen: bool) -> u64 {
+    let setup = setup(Some("inspect"));
+    for _ in 0..8 {
+        append_parts(&setup, vec![input_image()]);
+    }
+    finished_turn(&setup, 1, &[]);
+    let answer = || Reply::sse(chat_stream(&[Block::text(&["done"])], "stop", TOKENS));
+    let fake = FakeProvider::start([
+        rejection(400, "bad image"),
+        Reply::sse(chat_stream(&[], stop, TOKENS)),
+        answer(),
+        answer(),
+    ]);
+    let mut provider = viewing(&fake, Dialect::Chat);
+    let caps = provider.provider.capabilities.as_mut().expect("caps");
+    caps.window = Some(32_768);
+    caps.max_tokens = Some(8192);
+    let init = init_compaction(&setup, provider, &keep_nothing());
+    let mut worker = spawn(&setup);
+    worker.init(&init);
+    let (failed, frames) = worker.until("failed reduction", is_event("turn.finished"));
+    let reason = if stop == "error" {
+        "provider"
+    } else {
+        "refusal"
+    };
+    assert_eq!(failed["data"]["error"]["kind"], reason);
+    let usage = data_of(&frames, "usage")[0];
+    for (name, count) in [
+        ("input_tokens", TOKENS.input),
+        ("output_tokens", TOKENS.output),
+    ] {
+        assert_eq!(failed["data"]["usage"][name], count);
+        assert_eq!(usage[name], count);
+    }
+    assert!(setup.records_of("stripped").is_empty());
+    if reopen {
+        drop(worker);
+        worker = spawn(&setup);
+        worker.init(&init);
+        worker.idle(1);
+    }
+    let frames = run_send(
+        &mut worker,
+        "w1",
+        json!({"session":setup.sid, "text":"x".repeat(32_768)}),
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1].json().to_string().contains(OMITTED_IMAGE));
+    assert!(requests[2].json().to_string().contains(PNG_BASE64));
+    let compacted = data_of(&frames, "agent.compacted");
+    assert_eq!(compacted[0]["trigger"], "auto");
+    compacted[0]["tokens_before"].as_u64().expect("projection")
+}
+
+#[test]
+fn failed_reduced_steps_restore_the_full_projection() {
+    for stop in ["content_filter", "error"] {
+        let reopened = after_failed_reduction(stop, true);
+        assert!(reopened > CEILING_32K);
+        assert_eq!(after_failed_reduction(stop, false), reopened);
+    }
+}
+
+#[test]
+fn inflated_watermarks_cannot_strip_new_media_across_rotation() {
+    for rotated in [false, true] {
+        let setup = setup(None);
+        answered_turns(&setup, 2);
+        let fake = FakeProvider::start([]);
+        let init = init_compaction(&setup, viewing(&fake, Dialect::Anthropic), &keep_nothing());
+        let path = setup.dir().join("transcript.jsonl");
+        if rotated {
+            fake.push(text("first summary"));
+            compact_turn(&setup, &init, None);
+            let segment = fs::read_to_string(&path).expect("segment");
+            let inflated =
+                segment.replacen(r#""stripped_through":0"#, r#""stripped_through":99"#, 1);
+            assert_ne!(inflated, segment);
+            fs::write(&path, inflated).expect("damaged header");
+        } else {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("segment");
+            writeln!(
+                file,
+                "{}",
+                json!({"k":"stripped", "at":"2026-01-01T00:00:00Z", "stripped_through":99})
+            )
+            .expect("damaged watermark");
+        }
+        append_parts(&setup, vec![input_image()]);
+        fake.push(text("next summary"));
+        let frames = compact_turn(&setup, &init, None);
+        assert_eq!(data_of(&frames, "agent.compacted").len(), 1);
+        assert_eq!(setup.records()[0]["stripped_through"], 0);
+        queue_text(&setup, "inspect");
+        fake.push(text("seen"));
+        let (finished, _) = run_turn(&setup, &init);
+        assert_eq!(finished["data"]["status"], "completed");
+        let live = fake
+            .requests()
+            .pop()
+            .expect("live request")
+            .json()
+            .to_string();
+        assert!(live.contains(PNG_BASE64) && !live.contains(OMITTED_IMAGE));
+    }
+}

@@ -150,7 +150,9 @@ impl Response {
                 kind: FailureKind::Unreached,
                 ..Failure::network(message)
             })),
-            AttemptEvent::Failed(message) => Some(Err(Failure::network(message))),
+            AttemptEvent::Failed(message) => Some(Err(self
+                .http_error()
+                .unwrap_or_else(|| Failure::network(message)))),
         };
         if outcome.is_some()
             && let Body::Stream { decoder, .. } = std::mem::replace(&mut self.body, Body::Done)
@@ -195,29 +197,34 @@ impl Response {
         }
     }
 
-    fn end(&mut self, out: &mut Vec<Emit>) -> Outcome {
-        match std::mem::take(&mut self.body) {
-            Body::Stream { decoder, .. } => {
-                let outcome = decoder.end_of_body(out);
-                self.decoder = Some(decoder);
-                outcome
+    /// The status remains authoritative if the error body ends early or stalls.
+    pub(crate) fn http_error(&self) -> Option<Failure> {
+        let Body::Error { head, body } = &self.body else {
+            return None;
+        };
+        Some(Failure::http(
+            head.status,
+            body,
+            head.retry_after.as_deref(),
+            SystemTime::now(),
+        ))
+    }
+
+    fn end(&self, out: &mut Vec<Emit>) -> Outcome {
+        match &self.body {
+            Body::Stream { decoder, .. } => decoder.end_of_body(out),
+            Body::Waiting | Body::Done | Body::Error { .. } => {
+                Err(self.http_error().unwrap_or_else(incomplete))
             }
-            Body::Waiting | Body::Done => Err(incomplete()),
             Body::Json(body) => {
-                let json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let json: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
                 if json.get("error").is_some_and(|e| !e.is_null()) {
                     return Err(Failure::from_error_body(&json));
                 }
-                let mut failure = Failure::http(200, &body, None, SystemTime::now());
+                let mut failure = Failure::http(200, body, None, SystemTime::now());
                 "the provider answered without an event stream".clone_into(&mut failure.message);
                 Err(failure)
             }
-            Body::Error { head, body } => Err(Failure::http(
-                head.status,
-                &body,
-                head.retry_after.as_deref(),
-                SystemTime::now(),
-            )),
         }
     }
 

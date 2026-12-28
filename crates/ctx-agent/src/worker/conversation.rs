@@ -7,10 +7,8 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::protocol::Origin;
-use crate::provider::{
-    CLEARED_RESULT, Estimate, Message, compaction_text, event_text, item_estimate,
-};
+use crate::protocol::{Dialect, Origin};
+use crate::provider::{CLEARED_RESULT, Estimate, Message, compaction_text, event_text};
 use crate::store::{Clear, Item, Line, Loaded, NeutralPart, Record, Rewritten, StoredPart};
 
 /// The kind of an item.
@@ -32,10 +30,11 @@ pub(super) struct Entry {
     crossed: bool,
     /// Where the item's line is in the active segment.
     pub(super) line: Line,
+    /// The record before the binding determines attachment costs.
+    record: Estimate,
     /// The item's estimate as requests render it.
     estimate: Estimate,
-    /// Its estimate with its content replaced by the clear placeholder; the
-    /// same as `estimate` for an item that is not a tool result.
+    /// The cost of a tool result with its content cleared.
     cleared: Estimate,
 }
 
@@ -47,6 +46,9 @@ pub(super) struct Conversation {
     entries: Vec<Entry>,
     /// Each item as requests render it.
     messages: Vec<Message>,
+    stripped_through: u64,
+    /// The dialect for PDF input, or None for the inline text fallback.
+    pdf: Option<Dialect>,
     /// The tool results a `clear` record lists.
     cleared: HashSet<u64>,
     clears: Vec<Clear>,
@@ -77,6 +79,8 @@ impl Conversation {
             dir: dir.to_owned(),
             entries: Vec::new(),
             messages: Vec::new(),
+            stripped_through: loaded.stripped_through,
+            pdf: None,
             cleared,
             clears: Vec::new(),
             rewrites: Vec::new(),
@@ -96,6 +100,46 @@ impl Conversation {
         }
         conversation.mark_rewritten();
         conversation
+    }
+
+    pub(super) fn stripped(&self, reduced: bool) -> Vec<bool> {
+        if !reduced && self.stripped_through == 0 {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .map(|entry| reduced || entry.id <= self.stripped_through)
+            .collect()
+    }
+
+    pub(super) fn set_pdf_input(&mut self, pdf: Option<Dialect>) -> bool {
+        if self.pdf == pdf {
+            return false;
+        }
+        self.pdf = pdf;
+        for (entry, message) in self.entries.iter_mut().zip(&self.messages) {
+            if matches!(entry.kind, Kind::User | Kind::ToolResult) {
+                entry.estimate = message.estimate(
+                    &self.dir,
+                    entry.record,
+                    pdf,
+                    entry.id <= self.stripped_through,
+                );
+            }
+        }
+        true
+    }
+
+    pub(super) fn strip_through(&mut self, id: u64) {
+        if id <= self.stripped_through {
+            return;
+        }
+        for (entry, message) in self.entries.iter_mut().zip(&self.messages) {
+            if entry.id > self.stripped_through && entry.id <= id {
+                entry.estimate = message.estimate(&self.dir, entry.record, self.pdf, true);
+            }
+        }
+        self.stripped_through = id;
     }
 
     pub(super) fn messages(&self) -> &[Message] {
@@ -150,10 +194,27 @@ impl Conversation {
     }
 
     /// The estimate of every item.
-    pub(super) fn total(&self) -> Estimate {
+    pub(super) fn total(&self, reduced: bool) -> Estimate {
+        self.group_estimate(0..self.entries.len(), &HashSet::new(), reduced)
+    }
+
+    /// Estimate the selected items without changing the live watermark.
+    pub(super) fn group_estimate(
+        &self,
+        indices: Range<usize>,
+        cleared: &HashSet<usize>,
+        reduced: bool,
+    ) -> Estimate {
         let mut total = Estimate::default();
-        for entry in &self.entries {
-            total.add(entry.estimate);
+        for index in indices {
+            let entry = &self.entries[index];
+            total.add(if cleared.contains(&index) {
+                entry.cleared
+            } else if !reduced || entry.id <= self.stripped_through {
+                entry.estimate
+            } else {
+                self.messages[index].estimate(&self.dir, entry.record, self.pdf, true)
+            });
         }
         total
     }
@@ -163,7 +224,13 @@ impl Conversation {
     pub(super) fn cleared_estimate(&self, index: usize) -> Estimate {
         self.entries
             .get(index)
-            .map(|e| e.cleared)
+            .map(|e| {
+                if e.kind == Kind::ToolResult {
+                    e.cleared
+                } else {
+                    e.estimate
+                }
+            })
             .unwrap_or_default()
     }
 
@@ -181,17 +248,13 @@ impl Conversation {
         }
         let id = item.id();
         let cleared = self.cleared.contains(&id);
-        let estimate = item_estimate(&self.dir, &item, cleared);
+        let record = Estimate::record(&item, cleared);
         let (kind, turn, cleared_estimate) = match &item {
-            Item::User(r) => (Kind::User, r.turn, estimate),
-            Item::Assistant(r) => (Kind::Assistant, r.turn, estimate),
-            Item::ToolResult(r) if cleared => (Kind::ToolResult, r.turn, estimate),
-            Item::ToolResult(r) => (
-                Kind::ToolResult,
-                r.turn,
-                item_estimate(&self.dir, &item, true),
-            ),
-            Item::Compaction(r) => (Kind::Compaction, r.turn, estimate),
+            Item::User(r) => (Kind::User, r.turn, record),
+            Item::Assistant(r) => (Kind::Assistant, r.turn, record),
+            Item::ToolResult(r) if cleared => (Kind::ToolResult, r.turn, record),
+            Item::ToolResult(r) => (Kind::ToolResult, r.turn, Estimate::record(&item, true)),
+            Item::Compaction(r) => (Kind::Compaction, r.turn, record),
         };
         let mut message = match item {
             Item::User(r) => Message::from(r),
@@ -208,8 +271,10 @@ impl Conversation {
             Message::ToolResult(r) => self.result_position(turn, &r.call_id, &r.name),
             _ => self.entries.len(),
         };
+        let estimate = message.estimate(&self.dir, record, self.pdf, id <= self.stripped_through);
         let entry = Entry {
             id,
+            record,
             kind,
             turn,
             crossed: false,
@@ -261,6 +326,7 @@ impl Conversation {
                 && ids.contains(&entry.id)
                 && !self.cleared.contains(&entry.id)
             {
+                entry.record = entry.cleared;
                 entry.estimate = entry.cleared;
                 if let Message::ToolResult(result) = message {
                     result.content = placeholder();
@@ -494,6 +560,7 @@ pub(super) mod tests {
         let loaded = Loaded {
             records: records.to_vec(),
             lines: vec![Line::default(); records.len()],
+            stripped_through: 0,
             cleared,
             skipped: Vec::new(),
         };
@@ -527,6 +594,54 @@ pub(super) mod tests {
         assert_eq!(text(&messages[4]), "next");
         assert_eq!(conversation.estimate(2), conversation.cleared_estimate(2));
         assert_ne!(conversation.estimate(3), conversation.cleared_estimate(3));
+    }
+
+    #[test]
+    fn a_live_reduction_counts_only_the_older_image_as_text() {
+        let image = |id| {
+            let Record::User(mut record) = user(id, "") else {
+                unreachable!()
+            };
+            record.content = vec![StoredPart::Image {
+                media_type: "image/png".into(),
+                file: format!("{id}.png"),
+            }];
+            Record::User(record)
+        };
+        let mut history = conversation(&[user(1, "context"), compaction(7), image(5), image(6)]);
+        let before = history.total(false).tokens();
+        history.strip_through(5);
+        assert!(history.total(false).tokens() < before);
+        assert!(history.estimate(2).tokens() < history.estimate(3).tokens());
+        assert_eq!(history.stripped(false), [true, false, true, false]);
+    }
+
+    #[test]
+    fn switching_pdf_input_recounts_inline_text_even_after_stripping() {
+        let dir = tempfile::tempdir().expect("session");
+        let mut bytes = b"%PDF-".to_vec();
+        bytes.resize(200 << 10, b'x');
+        std::fs::write(dir.path().join("doc"), bytes).expect("file");
+        let Record::User(mut input) = user(2, "inspect") else {
+            unreachable!()
+        };
+        input.content.push(StoredPart::File {
+            file: "doc".into(),
+            media_type: "application/pdf".into(),
+            name: "doc.pdf".into(),
+        });
+        let mut history = conversation(&[user(1, "context")]);
+        history.dir = dir.path().to_owned();
+        history.add(Item::User(input), Line::default());
+        let inline = history.total(false).tokens();
+        assert!(inline >= 51_200);
+        history.set_pdf_input(Some(Dialect::Anthropic));
+        let native = history.total(false).tokens();
+        assert!(native < inline);
+        history.strip_through(2);
+        assert!(history.total(false).tokens() < native);
+        history.set_pdf_input(None);
+        assert_eq!(history.total(false).tokens(), inline);
     }
 
     #[test]
@@ -564,7 +679,7 @@ pub(super) mod tests {
         let ordered = conversation(&records);
         assert_eq!(loaded.entries(), ordered.entries());
         assert_eq!(loaded.messages(), ordered.messages());
-        assert_eq!(loaded.total(), ordered.total());
+        assert_eq!(loaded.total(false), ordered.total(false));
         assert_eq!(loaded.groups(), [1..6, 6..7, 7..8]);
         assert_eq!(loaded.groups(), ordered.groups());
         assert_eq!(loaded.entries()[3].id, 6);

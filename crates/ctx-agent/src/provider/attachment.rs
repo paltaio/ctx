@@ -45,6 +45,23 @@ pub(crate) enum Rendered {
     Text(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PdfMode {
+    Native,
+    Note,
+    Inline,
+}
+
+impl From<Option<Dialect>> for PdfMode {
+    fn from(input: Option<Dialect>) -> Self {
+        match input {
+            Some(Dialect::Anthropic | Dialect::Responses) => Self::Native,
+            Some(Dialect::Chat) => Self::Note,
+            None => Self::Inline,
+        }
+    }
+}
+
 /// The attachments of one request: which go out as native blocks and
 /// what the others are sent as.
 #[derive(Debug)]
@@ -52,11 +69,11 @@ pub(crate) struct Attachments<'a> {
     /// The session directory the stored paths are relative to.
     dir: &'a Path,
     image_input: bool,
-    pdf_input: bool,
-    /// The dialect has a PDF block.
-    pdf_block: bool,
+    pdf: PdfMode,
     /// Files sent as native blocks.
     native: HashSet<&'a str>,
+    omitted: HashSet<&'a str>,
+    messages: Messages<'a>,
     /// Files that would be native blocks but are past the request's
     /// bounds, with their sizes.
     left_out: HashMap<&'a str, u64>,
@@ -84,23 +101,28 @@ impl<'a> Attachments<'a> {
         let mut attachments = Self {
             dir,
             image_input: caps.image_input,
-            pdf_input: caps.pdf_input,
-            pdf_block: dialect != Dialect::Chat,
+            pdf: caps.pdf_input.then_some(dialect).into(),
             native: HashSet::new(),
+            omitted: HashSet::new(),
+            messages,
             left_out: HashMap::new(),
             too_large: HashMap::new(),
         };
-        let candidates: Vec<(&'a str, u64)> = messages
-            .iter()
-            .flat_map(|message| match message {
+        let mut candidates = Vec::new();
+        for (message, stripped) in messages.projected() {
+            let parts = match message {
                 Sent::User(parts) | Sent::ToolResult(_, parts) => parts,
-                Sent::Assistant(_) => &[],
-            })
-            .filter_map(|part| attachments.candidate(part))
-            .collect();
+                Sent::Assistant(_) => continue,
+            };
+            for part in parts {
+                if let Some((file, size)) = attachments.candidate(part) {
+                    candidates.push((file, size, stripped));
+                }
+            }
+        }
         let mut first_native = candidates.len();
         let mut total = 0u64;
-        for (index, &(_, size)) in candidates.iter().enumerate().rev() {
+        for (index, &(_, size, _)) in candidates.iter().enumerate().rev() {
             let count = candidates.len() - index;
             total = total.saturating_add(size);
             if count > MAX_NATIVE || total > MAX_NATIVE_BYTES {
@@ -109,8 +131,16 @@ impl<'a> Attachments<'a> {
             first_native = index;
         }
         let (left_out, native) = candidates.split_at(first_native);
-        attachments.left_out = left_out.iter().copied().collect();
-        attachments.native = native.iter().map(|&(file, _)| file).collect();
+        attachments.left_out = left_out
+            .iter()
+            .map(|&(file, size, _)| (file, size))
+            .collect();
+        for &(file, _, stripped) in native {
+            attachments.native.insert(file);
+            if stripped {
+                attachments.omitted.insert(file);
+            }
+        }
         attachments
     }
 
@@ -133,8 +163,8 @@ impl<'a> Attachments<'a> {
             }
             StoredPart::File {
                 media_type, file, ..
-            } if media_type == PDF && self.pdf_input && self.pdf_block => {
-                pdf_bytes(&self.dir.join(file)).map(|size| (file.as_str(), size))
+            } if media_type == PDF => {
+                native_pdf_bytes(&self.dir.join(file), self.pdf).map(|size| (file.as_str(), size))
             }
             StoredPart::Text { .. } | StoredPart::Image { .. } | StoredPart::File { .. } => None,
         }
@@ -162,10 +192,7 @@ impl<'a> Attachments<'a> {
             ));
         }
         if self.native.contains(file) {
-            return match read(&path) {
-                Some(bytes) => Rendered::Native(bytes),
-                None => Rendered::Text(unreadable("image", media_type, &path)),
-            };
+            return self.render_native("image", media_type, file, media_type);
         }
         match size(&path) {
             Some(size) if !self.image_input => Rendered::Text(format!(
@@ -181,13 +208,21 @@ impl<'a> Attachments<'a> {
     /// of [`Attachments::file_text`].
     pub(crate) fn file(&self, name: &str, media_type: &str, file: &str) -> Rendered {
         if self.native.contains(file) {
-            let path = self.dir.join(file);
-            return match read(&path) {
-                Some(bytes) => Rendered::Native(bytes),
-                None => Rendered::Text(unreadable("file", media_type, &path)),
-            };
+            return self.render_native("file", media_type, file, name);
         }
         Rendered::Text(self.file_text(name, media_type, file))
+    }
+
+    fn render_native(&self, kind: &str, media_type: &str, file: &str, name: &str) -> Rendered {
+        let path = self.dir.join(file);
+        match read(&path) {
+            Some(_) if self.omitted.contains(file) => Rendered::Text(omitted(name, media_type)),
+            Some(bytes) => {
+                self.messages.note_strippable();
+                Rendered::Native(bytes)
+            }
+            None => Rendered::Text(unreadable(kind, media_type, &path)),
+        }
     }
 
     /// A file part as text: the content of a small UTF-8 file, else a note
@@ -198,7 +233,7 @@ impl<'a> Attachments<'a> {
         if let Some(&size) = self.left_out.get(file) {
             return file_note(media_type, &path, size);
         }
-        if media_type == PDF && self.pdf_input && !self.pdf_block {
+        if media_type == PDF && self.pdf == PdfMode::Note {
             return match size(&path) {
                 Some(size) => file_note(media_type, &path, size),
                 None => unreadable("file", media_type, &path),
@@ -219,6 +254,11 @@ impl<'a> Attachments<'a> {
     }
 }
 
+pub(super) fn omitted(name: &str, media_type: &str) -> String {
+    let label = if name.is_empty() { media_type } else { name };
+    format!("[attachment omitted after provider 400: {label}]")
+}
+
 /// The size of the file at `path` when a request sends it as inline text:
 /// valid UTF-8 and at most [`INLINE_FILE_BYTES`].
 pub(crate) fn inline_text_bytes(path: &Path) -> Option<u64> {
@@ -230,8 +270,11 @@ pub(crate) fn inline_text_bytes(path: &Path) -> Option<u64> {
     std::str::from_utf8(&bytes).ok().map(|_| size)
 }
 
-/// The size of the file at `path` when its bytes start like a PDF.
-pub(crate) fn pdf_bytes(path: &Path) -> Option<u64> {
+/// The size of a PDF the model and dialect can send as a native block.
+pub(super) fn native_pdf_bytes(path: &Path, pdf: PdfMode) -> Option<u64> {
+    if pdf != PdfMode::Native {
+        return None;
+    }
     let mut opened = File::open(path).ok()?;
     let mut magic = [0; PDF_MAGIC.len()];
     opened.read_exact(&mut magic).ok()?;
@@ -271,6 +314,62 @@ fn unreadable(kind: &str, media_type: &str, path: &Path) -> String {
         "[{kind} attached: {} ({media_type}); the file cannot be read]",
         path.display()
     )
+}
+
+#[test]
+fn a_reduced_request_preserves_inline_files_and_degraded_notes() {
+    use crate::provider::{Message, test_support};
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir().expect("dir");
+    fs::write(dir.path().join("doc"), b"%PDF-1.7").expect("PDF");
+    fs::write(dir.path().join("text"), "plain").expect("file");
+    let provider = test_support::provider(Dialect::Anthropic, "https://example.com");
+    let mut caps = test_support::caps(&provider, "example");
+    caps.image_input = true;
+    caps.pdf_input = true;
+    let parts = vec![
+        StoredPart::File {
+            name: "doc.pdf".into(),
+            media_type: PDF.into(),
+            file: "doc".into(),
+        },
+        StoredPart::File {
+            name: "notes".into(),
+            media_type: "text/plain".into(),
+            file: "text".into(),
+        },
+        StoredPart::Image {
+            media_type: "image/png".into(),
+            file: "missing".into(),
+        },
+    ];
+    let all = [Message::User(parts)];
+    let sent = Cell::new(false);
+    let render = |mask: &[bool], dialect| {
+        let attachments = Attachments::new(
+            Messages::new(&all).project(mask, &sent),
+            dir.path(),
+            &caps,
+            dialect,
+        );
+        [
+            attachments.file("doc.pdf", PDF, "doc"),
+            attachments.file("notes", "text/plain", "text"),
+            attachments.image("image/png", "missing"),
+        ]
+    };
+    let full = render(&[], Dialect::Anthropic);
+    assert!(sent.replace(false));
+    let reduced = render(&[true], Dialect::Anthropic);
+    assert!(!sent.get());
+    assert_eq!(
+        reduced[0],
+        Rendered::Text("[attachment omitted after provider 400: doc.pdf]".into())
+    );
+    assert_eq!(full[1..], reduced[1..]);
+    assert_eq!(render(&[], Dialect::Chat), render(&[true], Dialect::Chat));
+    assert!(!sent.get());
 }
 
 #[cfg(test)]

@@ -290,12 +290,20 @@ fn fold_unread(summary: &mut Summary, number: u64, end: u64, line: &[u8]) {
 fn fold_line(summary: &mut Summary, number: u64, offset: u64, line: &[u8]) -> bool {
     let end = line_end(offset, line);
     if let Some((scanned, at)) = ScanLine::parse(line) {
-        summary.apply_scan(&scanned, &at);
+        let accepted = summary.apply_scan(&scanned, &at);
         summary.folded(end, number);
-        return true;
+        return accepted;
     }
     fold_unread(summary, number, end, line);
     false
+}
+
+/// The third line of a rotated segment holds the compaction, before
+/// copied tail items and any later appends.
+fn rotation_id(line: &[u8]) -> Option<u64> {
+    Probe::read(line)
+        .filter(|probe| probe.kind == Kind::Compaction)
+        .and_then(|probe| probe.id)
 }
 
 /// Folds a segment starting with a header and context item.
@@ -310,11 +318,18 @@ fn fold_segment(
     let mut summary = start_summary(header, &context, line);
     let mut skips = Vec::new();
     let from = summary.fold_at().offset;
+    let mut rotation = None;
     each_line(reader, from, 2, &mut |number, offset, line| {
+        if number == 3 && summary.header().stripped_through != 0 {
+            rotation = rotation_id(line);
+        }
         if !fold_line(&mut summary, number, offset, line) {
             skips.push(skipped(sid, path, number));
         }
     })?;
+    if !summary.apply_header_watermark(rotation) {
+        skips.insert(0, skipped(sid, path, 1));
+    }
     Ok((Some(summary), skips))
 }
 
@@ -326,9 +341,9 @@ fn fold_on(file: &File, sid: &str, path: &Path, row: &Summary) -> io::Result<Opt
     let Some(before) = at.offset.checked_sub(1) else {
         return Ok(None);
     };
-    if read_start(&mut BufReader::new(file))?
-        .is_none_or(|(header, _, _)| header.segment != at.segment)
-    {
+    if read_start(&mut BufReader::new(file))?.is_none_or(|(header, _, _)| {
+        header.segment != at.segment || header.stripped_through != row.header().stripped_through
+    }) {
         return Ok(None);
     }
     let mut byte = [0];
@@ -464,7 +479,11 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
     let mut summary = start_summary(header, &context, line);
     let from = summary.fold_at().offset;
     let mut cleared = HashSet::new();
-    each_line(reader, from, 2, &mut |_, _, line| {
+    let mut rotation = None;
+    each_line(reader, from, 2, &mut |number, _, line| {
+        if number == 3 && summary.header().stripped_through != 0 {
+            rotation = rotation_id(line);
+        }
         if is_clear(line)
             && let Some(Record::Clear(clear)) = Record::parse(line)
         {
@@ -475,9 +494,14 @@ pub(super) fn load_active(dir: &Path, sid: &str) -> Result<Option<LoadedSegment>
     let mut records = vec![context];
     let mut lines = vec![line];
     let mut skips = Vec::new();
+    if !summary.apply_header_watermark(rotation) {
+        skips.push(skipped(sid, &path, 1));
+    }
     for_each_line_from(&file, from, 2, &mut |number, offset, line| {
         let end = line_end(offset, line);
-        if let Some(mut record) = Record::parse(line) {
+        if let Some(mut record) = Record::parse(line)
+            && summary.accepts(&record)
+        {
             summary.apply(&record);
             summary.folded(end, number);
             if let Record::ToolResult(result) = &mut record

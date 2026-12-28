@@ -23,7 +23,8 @@ use crate::protocol::{CacheMode, Dialect, ReasoningEcho, RetryReason, SystemRole
 use crate::store::{Native, NeutralPart, StoredPart};
 
 /// The reasoning fields a Chat message may carry.
-const REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_details"];
+pub(super) const REASONING_FIELDS: [&str; 3] =
+    ["reasoning_content", "reasoning", "reasoning_details"];
 /// Keys of a tool call fragment that are read; every other key is kept
 /// with the call.
 const CALL_KEYS: [&str; 4] = ["index", "id", "type", "function"];
@@ -130,8 +131,8 @@ impl Serialize for Conversation<'_> {
         }
         let attachments = self.attachments;
         let mut moved: Vec<Part<'_>> = Vec::new();
-        let mut rest = input.messages.iter().peekable();
-        while let Some(message) = rest.next() {
+        let mut rest = input.messages.projected().peekable();
+        while let Some((message, stripped)) = rest.next() {
             if !matches!(message, Sent::ToolResult(..)) && !moved.is_empty() {
                 out.serialize_element(&Moved {
                     parts: &moved,
@@ -164,7 +165,7 @@ impl Serialize for Conversation<'_> {
                     role: "user",
                 })?,
                 Sent::Assistant(assistant) => {
-                    out.serialize_element(&self.assistant(assistant, last))?;
+                    out.serialize_element(&self.assistant(assistant, last, stripped))?;
                 }
             }
         }
@@ -349,18 +350,32 @@ impl<'a> Conversation<'a> {
     /// reasoning field kept, or its text and tool calls. A model that
     /// requires the echoed field gets it empty when the message has none.
     /// `mark`: its content carries a cache breakpoint.
-    fn assistant(&self, message: &'a AssistantMessage, mark: bool) -> AssistantView<'a> {
+    fn assistant(
+        &self,
+        message: &'a AssistantMessage,
+        mark: bool,
+        stripped: bool,
+    ) -> AssistantView<'a> {
         let caps = self.input.caps;
         let echo = echo_field(caps.reasoning_echo);
         let required = echo.filter(|_| caps.reasoning_required);
         match message.replay(self.to, false) {
             Replay::Native { json, .. } => match json.as_object() {
-                Some(fields) => AssistantView::Native {
-                    fields,
-                    echo,
-                    empty: required.filter(|name| !fields.contains_key(*name)),
-                    mark,
-                },
+                Some(fields) => {
+                    let echo = echo.filter(|_| !stripped);
+                    if let Some(name) = echo
+                        && let Some(value) = fields.get(name)
+                        && (required.is_none() || !empty_echo(name, value))
+                    {
+                        self.input.messages.note_strippable();
+                    }
+                    AssistantView::Native {
+                        fields,
+                        echo,
+                        empty: required.filter(|name| stripped || !fields.contains_key(*name)),
+                        mark,
+                    }
+                }
                 None => AssistantView::Other(json),
             },
             Replay::Neutral(parts) => AssistantView::Neutral {
@@ -486,6 +501,14 @@ struct Function<'a> {
 #[derive(Serialize)]
 struct Breakpoint {
     cache_control: Ephemeral,
+}
+
+fn empty_echo(field: &str, value: &Value) -> bool {
+    if field == "reasoning_details" {
+        value.as_array().is_some_and(Vec::is_empty)
+    } else {
+        value == ""
+    }
 }
 
 /// The empty value of a required reasoning field.
@@ -863,6 +886,61 @@ fn readable(entry: &Value) -> Option<&str> {
         _ => return None,
     };
     entry[field].as_str()
+}
+
+#[test]
+fn reduced_replay_keeps_only_the_required_empty_echo() {
+    use crate::protocol::Capabilities;
+    use crate::provider::{Messages, test_support};
+    use std::cell::Cell;
+
+    let base = "https://example.com";
+    let mut provider = test_support::provider(Dialect::Chat, base);
+    let native = json!({"role":"assistant","content":"reply","reasoning":"r",
+        "reasoning_content":"c","reasoning_details":[{"text":"details"}]});
+    let sent = Cell::new(false);
+    for (echo, name, empty) in [
+        (ReasoningEcho::Reasoning, "reasoning", json!("")),
+        (
+            ReasoningEcho::ReasoningContent,
+            "reasoning_content",
+            json!(""),
+        ),
+        (
+            ReasoningEcho::ReasoningDetails,
+            "reasoning_details",
+            json!([]),
+        ),
+    ] {
+        provider.capabilities = Some(Capabilities {
+            reasoning_echo: Some(echo),
+            reasoning_required: Some(true),
+            ..Capabilities::default()
+        });
+        let render = |json, stripped| {
+            let all = [test_support::assistant(
+                Dialect::Chat,
+                base,
+                "m",
+                json,
+                vec![],
+            )];
+            let mask = [stripped];
+            let messages = Messages::new(&all).project(&mask, &sent);
+            let request = test_support::send(request, &provider, "m", "", messages, None);
+            test_support::sent_json(&request)["messages"][0].clone()
+        };
+        assert_eq!(render(native.clone(), false)[name], native[name]);
+        assert!(sent.replace(false));
+        let reduced = render(native.clone(), true);
+        assert_eq!(
+            reduced,
+            json!({"role":"assistant","content":"reply", (name):empty})
+        );
+        assert!(!sent.get());
+        assert_eq!(render(reduced.clone(), false), reduced);
+        assert!(!sent.get());
+    }
 }
 
 #[cfg(test)]

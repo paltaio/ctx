@@ -33,6 +33,10 @@ pub enum Record {
     ToolResult(ToolResultRecord),
     Clear(Clear),
     Compaction(CompactionRecord),
+    Stripped {
+        at: String,
+        stripped_through: u64,
+    },
     StepOutcome {
         at: String,
         turn: u64,
@@ -167,6 +171,8 @@ pub struct Header {
     pub delivered: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Recovery>,
+    #[serde(default)]
+    pub stripped_through: u64,
 }
 
 /// A provider binding as transcripts store it: never a key.
@@ -476,6 +482,7 @@ pub(super) enum Kind {
     ToolResult,
     Clear,
     Compaction,
+    Stripped,
     StepOutcome,
     TailRepaired,
     Recovery,
@@ -558,7 +565,7 @@ impl Prefix {
             b"assistant" => Kind::Assistant,
             b"tool_result" => Kind::ToolResult,
             b"compaction" => Kind::Compaction,
-            b"header" | b"config" | b"meta" | b"state" | b"queued" | b"clear"
+            b"header" | b"config" | b"meta" | b"state" | b"queued" | b"clear" | b"stripped"
             | b"tail_repaired" | b"recovery" | b"step_outcome" => {
                 return (rest.first() == Some(&b'"')).then_some(Self::Other);
             }
@@ -591,7 +598,7 @@ impl Record {
 
     pub(super) fn parse_kind(kind: Kind, line: &[u8]) -> Option<Self> {
         let record = match kind {
-            Kind::TailRepaired | Kind::Recovery | Kind::StepOutcome => {
+            Kind::Stripped | Kind::TailRepaired | Kind::Recovery | Kind::StepOutcome => {
                 serde_json::from_slice(line).ok()?
             }
             Kind::Header => Self::Header(serde_json::from_slice(line).ok()?),
