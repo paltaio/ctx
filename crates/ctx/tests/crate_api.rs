@@ -20,7 +20,10 @@ use ctx::image::cache::{ANTIGRAVITY_PIN, FetchError};
 use ctx::sandbox::{SandboxDriver, SandboxId, SandboxInfo};
 use ctx::session::{IdleReaper, ReaperConfig, SessionError};
 use ctx::store::{FsStore, SessionMeta, Store};
-use ctx::wire::{DenialKind, ErrorCode, Event, Log, SessionState, ToolSpec, error_chain};
+use ctx::wire::{
+    ContextBudget, ContextBudgetPolicy, DenialKind, ErrorCode, Event, Log, SessionState, ToolSpec,
+    error_chain,
+};
 use ctx::{Ctx, CtxError, EventStream, SessionSpec};
 use serde_json::{Value, json};
 
@@ -1543,6 +1546,189 @@ async fn antigravity_settings_take_deny_and_refuse_every_other_key() {
     }
 }
 
+const CLAUDE_DONE: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#;
+
+async fn claude_settings_ctx(minimal: bool, driver: &Arc<FakeDriver>) -> (tempfile::TempDir, Ctx) {
+    let (dir, config) = tokio::task::spawn_blocking(move || {
+        let dir = tempfile::tempdir().unwrap();
+        seed_cache_entry(dir.path(), "9.9.9");
+        let mut config = config(dir.path());
+        let mut engine = EngineConfig {
+            version: Some("9.9.9".to_owned()),
+            windows: BTreeMap::from([("opus".to_owned(), 1000)]),
+            ..EngineConfig::default()
+        };
+        if minimal {
+            engine.settings.deny = Some(Vec::new());
+            engine.settings.disable_remote_control = Some(false);
+        }
+        config.engines.insert("claude".to_owned(), engine);
+        (dir, config)
+    })
+    .await
+    .unwrap();
+    let ctx = Ctx::builder()
+        .config(config)
+        .engine(Arc::new(FakeEngine::new(r#"{"exit":"completed"}"#)))
+        .driver(Arc::clone(driver) as Arc<dyn SandboxDriver>)
+        .build()
+        .await
+        .unwrap();
+    (dir, ctx)
+}
+
+fn claude_settings_session(budget: Option<ContextBudgetPolicy>) -> SessionSpec {
+    let mut session = SessionSpec {
+        engine: "claude".to_owned(),
+        model: Some("opus".to_owned()),
+        prompt: "start".to_owned(),
+        profiles: BTreeMap::from([("claude".to_owned(), "default".to_owned())]),
+        ..SessionSpec::default()
+    };
+    if let Some(budget) = budget {
+        session.policies.get_or_insert_default().context_budget = Some(budget);
+    }
+    session
+}
+
+async fn session_run_dir(ctx: &Ctx, session: &ctx::Session) -> PathBuf {
+    let store = ctx.store();
+    let sid = session.id().to_owned();
+    tokio::task::spawn_blocking(move || store.run_dir(&sid).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn check_claude_settings(run: &Path, driver: &FakeDriver, minimal: bool, armed: bool) {
+    let path = run.join("settings-a1.json");
+    let settings = {
+        let execs = driver.execs.lock().unwrap();
+        let (_, ExecSpec::Sandbox { argv, .. }) = execs.last().unwrap() else {
+            unreachable!()
+        };
+        assert!(argv[0].ends_with("/claude"));
+        argv.array_windows::<2>()
+            .find_map(|[flag, value]| (flag == "--settings").then(|| value.clone()))
+    };
+    if minimal && !armed {
+        assert!(settings.is_none());
+        assert!(!tokio::fs::try_exists(path).await.unwrap());
+        return;
+    }
+    assert_eq!(settings.unwrap(), "/ctx/sock/settings-a1.json");
+    let file: Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+    assert_eq!(
+        file.get("autoCompactWindow"),
+        armed.then_some(&json!(1_000_000))
+    );
+    assert!(file.get("hooks").is_none());
+    assert_eq!(file.get("permissions").is_some(), !minimal);
+}
+
+// The writer clears ordinary directories before retrying the rename.
+async fn block_steer_write(path: &Path) {
+    tokio::fs::create_dir(path).await.unwrap();
+    tokio::fs::write(path.join("keep"), b"").await.unwrap();
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn claude_settings_survive_a_failed_steer_ack_write() {
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    for minimal in [false, true] {
+        let driver = Arc::new(FakeDriver::new());
+        driver.set_login_script(CLAUDE_DONE);
+        let (_dir, ctx) = claude_settings_ctx(minimal, &driver).await;
+        // Switch into Claude with the ack path already occupied.
+        let mut session = spec_with_claude_profile("start");
+        session.policies.get_or_insert_default().context_budget =
+            Some(ContextBudgetPolicy::On(ContextBudget::default()));
+        let sess = ctx.create_session(session).await.unwrap();
+        let mut events = sess.events();
+        wait_state(&mut events, SessionState::Completed).await;
+        let run = session_run_dir(&ctx, &sess).await;
+        let ack = run.join("ladder-a1.ack.json");
+        block_steer_write(&ack).await;
+        sess.send_with_engine("continue", "claude", Some("opus"), None)
+            .await
+            .unwrap();
+        wait_event(&mut events, |e| match e {
+            Event::Log(log) if log.message.contains("steer files not authored") => Some(()),
+            _ => None,
+        })
+        .await;
+        tokio::fs::set_permissions(&ack, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        wait_state(&mut events, SessionState::Completed).await;
+        check_claude_settings(&run, &driver, minimal, true).await;
+    }
+}
+
+#[tokio::test]
+async fn claude_settings_survive_a_mid_turn_steer_write_failure() {
+    if nix::unistd::Uid::effective().is_root() {
+        return;
+    }
+    for minimal in [false, true] {
+        let driver = Arc::new(FakeDriver::new());
+        let gate = driver.gate_creates();
+        let snapshot = r#"{"type":"assistant","message":{"usage":{"input_tokens":430}}}"#;
+        driver.queue_engine_scripts([format!("{snapshot}\n{CLAUDE_DONE}"), CLAUDE_DONE.to_owned()]);
+        let (_dir, ctx) = claude_settings_ctx(minimal, &driver).await;
+        let budget = ContextBudgetPolicy::On(ContextBudget::default());
+        let sess = ctx
+            .create_session(claude_settings_session(Some(budget)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), driver.create_held())
+            .await
+            .unwrap();
+        let run = session_run_dir(&ctx, &sess).await;
+        let state = run.join("ladder-a1.state.json");
+        tokio::fs::remove_file(&state).await.unwrap();
+        block_steer_write(&state).await;
+        gate.close();
+        let mut events = sess.events();
+        wait_event(&mut events, |e| match e {
+            Event::Log(log) if log.message.contains("steer state write failed") => Some(()),
+            _ => None,
+        })
+        .await;
+        tokio::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        wait_state(&mut events, SessionState::Completed).await;
+        let sandbox = ctx.registry().binding(sess.id()).unwrap();
+        let execs = driver.exec_argvs(sandbox.as_str());
+        let turns = execs.iter().filter(|argv| argv[0].ends_with("/claude"));
+        assert_eq!(turns.count(), 2);
+        check_claude_settings(&run, &driver, minimal, true).await;
+    }
+}
+
+#[tokio::test]
+async fn claude_settings_omit_the_window_without_a_budget() {
+    for minimal in [false, true] {
+        let driver = Arc::new(FakeDriver::new());
+        driver.set_login_script(CLAUDE_DONE);
+        let (_dir, ctx) = claude_settings_ctx(minimal, &driver).await;
+        for budget in [None, Some(ContextBudgetPolicy::Off)] {
+            let sess = ctx
+                .create_session(claude_settings_session(budget))
+                .await
+                .unwrap();
+            wait_state(&mut sess.events(), SessionState::Completed).await;
+            let run = session_run_dir(&ctx, &sess).await;
+            check_claude_settings(&run, &driver, minimal, false).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_opencode_turn_reports_context_usage_from_the_configured_window() {
     let dir = tempfile::tempdir().unwrap();
@@ -1566,10 +1752,10 @@ async fn an_opencode_turn_reports_context_usage_from_the_configured_window() {
         .insert("openrouter/openai/gpt-6".to_owned(), 1000);
     let ctx = build_engine_ctx(config, &driver).await;
 
-    let sess = ctx
-        .create_session(opencode_spec("/fill the window", None))
-        .await
-        .unwrap();
+    let mut spec = opencode_spec("/fill the window", None);
+    spec.policies.get_or_insert_default().context_budget =
+        Some(ContextBudgetPolicy::On(ContextBudget::default()));
+    let sess = ctx.create_session(spec).await.unwrap();
     let mut events = sess.events();
     let usage = wait_event(&mut events, |e| match e {
         Event::ContextUsage(u) => Some(u),
@@ -1613,10 +1799,10 @@ async fn an_opencode_acp_turn_reports_context_usage_from_the_runtime_window() {
     let config = opencode_config(dir.path(), Some("openrouter/openai/gpt-6"));
     let ctx = build_engine_ctx(config, &driver).await;
 
-    let sess = ctx
-        .create_session(opencode_spec("fill the window", None))
-        .await
-        .unwrap();
+    let mut spec = opencode_spec("fill the window", None);
+    spec.policies.get_or_insert_default().context_budget =
+        Some(ContextBudgetPolicy::On(ContextBudget::default()));
+    let sess = ctx.create_session(spec).await.unwrap();
     let mut events = sess.events();
     let usage = wait_event(&mut events, |e| match e {
         Event::ContextUsage(u) => Some(u),

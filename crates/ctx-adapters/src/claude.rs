@@ -383,13 +383,11 @@ impl ClaudeSettings {
         &self.deny
     }
 
-    /// The surface's tenants of the per-agent settings file:
-    /// `autoCompactWindow`, `permissions.deny` when the list is non-empty,
-    /// each switch set true under its engine key, and `outputStyle` when an
-    /// output style is set.
-    fn tenants(&self) -> Map<String, Value> {
+    fn tenants(&self, budget_armed: bool) -> Map<String, Value> {
         let mut tenants = Map::new();
-        tenants.insert("autoCompactWindow".to_owned(), json!(AUTO_COMPACT_WINDOW));
+        if budget_armed {
+            tenants.insert("autoCompactWindow".to_owned(), json!(AUTO_COMPACT_WINDOW));
+        }
         if !self.deny.is_empty() {
             tenants.insert("permissions".to_owned(), json!({ "deny": self.deny }));
         }
@@ -1026,7 +1024,7 @@ impl Engine for ClaudeEngine {
         if let Some(hook) = hook {
             hooks.insert("PermissionRequest".to_owned(), permission_hook(hook));
         }
-        let mut merged = self.settings.tenants();
+        let mut merged = self.settings.tenants(true);
         merged.insert("hooks".to_owned(), Value::Object(hooks));
         Some(SteerFiles {
             settings_container: format!("{SOCK_MOUNT}/{settings_name}"),
@@ -1037,13 +1035,21 @@ impl Engine for ClaudeEngine {
         })
     }
 
-    fn settings_file(&self, agent: &str, hook: Option<PermissionHook>) -> Option<SettingsFile> {
-        let mut tenants = self.settings.tenants();
+    fn settings_file(
+        &self,
+        agent: &str,
+        hook: Option<PermissionHook>,
+        budget_armed: bool,
+    ) -> Option<SettingsFile> {
+        let mut tenants = self.settings.tenants(budget_armed);
         if let Some(hook) = hook {
             tenants.insert(
                 "hooks".to_owned(),
                 json!({ "PermissionRequest": permission_hook(hook) }),
             );
+        }
+        if tenants.is_empty() {
+            return None;
         }
         let name = settings_name(agent);
         Some(SettingsFile {

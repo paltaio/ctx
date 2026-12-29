@@ -6,9 +6,8 @@
 //! through the full `CODEX_HOME` shadow set, the opencode sqlite store
 //! through the nested data-root links under its `HOME`, the grok
 //! session tree through its home shadow set, resumed from a freshly
-//! created container off the same mounts. Pairs of sessions on both of an
-//! engine's drives share one profile without crossing state, and so does
-//! a pair of antigravity sessions, whose engine has one drive.
+//! created container off the same mounts. Concurrent sessions share one
+//! profile and keep their state separate.
 //!
 //! Run explicitly (needs a logged-in host claude, a logged-in host
 //! codex - `CODEX_HOME` is honored - `OPENROUTER_API_KEY` and
@@ -46,7 +45,7 @@ use ctx::engine::opencode::OpencodeEngine;
 use ctx::engine::{Engine, ExecSpec, ProfileAuth, ShadowKind, TurnEnd, TurnSpec, uuid_v4};
 use ctx::sandbox::{SandboxDriver, SandboxId};
 use ctx::store::{FsStore, Store};
-use ctx::wire::{ContextBudget, ContextBudgetPolicy, Event, Policies, SessionState};
+use ctx::wire::{Event, SessionState};
 use ctx::{Ctx, SessionSpec};
 use futures_util::FutureExt;
 
@@ -614,101 +613,35 @@ fn profile_entries(dir: &Path) -> Vec<(String, &'static str)> {
     entries
 }
 
-/// Verifies two concurrent codex sessions (exec and app-server) wrote
-/// isolated rollouts and sqlite files under their own session dirs,
-/// kept all shadow symlinks intact, and leaked no session state into
-/// the shared profile dir.
 fn assert_isolated_codex_sessions(
     state_dir: &Path,
     profile_dir: &Path,
     reads: &FsStore,
-    exec_sid: &str,
-    app_sid: &str,
+    sids: [&str; 2],
 ) {
     let engine = CodexEngine::new();
-    assert_shadow_resolves(&engine, state_dir, exec_sid, profile_dir);
-    assert_shadow_resolves(&engine, state_dir, app_sid, profile_dir);
-
-    let exec_dir = state_dir
-        .join("sessions")
-        .join(exec_sid)
-        .join("engine/codex");
-    let app_dir = state_dir
-        .join("sessions")
-        .join(app_sid)
-        .join("engine/codex");
-
-    let exec_rollouts = rollout_files(&exec_dir.join("sessions"));
-    let app_rollouts = rollout_files(&app_dir.join("sessions"));
-    assert!(
-        !exec_rollouts.is_empty(),
-        "exec session rollout should land under {}",
-        exec_dir.display()
-    );
-    assert!(
-        !app_rollouts.is_empty(),
-        "app-server session rollout should land under {}",
-        app_dir.display()
-    );
-
-    let exec_names: BTreeSet<String> = exec_rollouts
-        .iter()
-        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
-    let app_names: BTreeSet<String> = app_rollouts
-        .iter()
-        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        exec_names.is_disjoint(&app_names),
-        "rollout ids must not cross sessions: exec={exec_names:?}, app={app_names:?}"
-    );
-
-    let exec_thread = reads.read_meta(exec_sid).unwrap().agents["a1"]
-        .engine_sessions
-        .get("codex")
-        .cloned()
-        .expect("exec session records a codex thread id");
-    let app_thread = reads.read_meta(app_sid).unwrap().agents["a1"]
-        .engine_sessions
-        .get("codex")
-        .cloned()
-        .expect("app-server session records a codex thread id");
-    assert_ne!(exec_thread, app_thread, "thread ids must be distinct");
-    assert!(
-        exec_names.iter().any(|n| n.contains(&exec_thread))
-            && !exec_names.iter().any(|n| n.contains(&app_thread)),
-        "exec rollout matches only exec thread: {exec_names:?} vs {exec_thread}/{app_thread}"
-    );
-    assert!(
-        app_names.iter().any(|n| n.contains(&app_thread))
-            && !app_names.iter().any(|n| n.contains(&exec_thread)),
-        "app rollout matches only app thread: {app_names:?} vs {app_thread}/{exec_thread}"
-    );
-
-    let sqlite_sizes = |dir: &Path| -> Vec<(&str, u64)> {
-        engine
-            .shadow_entries()
-            .iter()
-            .filter(|e| e.name.ends_with(".sqlite"))
-            .map(|e| (e.name, fs::metadata(dir.join(e.name)).unwrap().len()))
-            .collect()
-    };
-    let exec_sqlites = sqlite_sizes(&exec_dir);
-    let app_sqlites = sqlite_sizes(&app_dir);
-    assert!(
-        exec_sqlites.iter().any(|(_, size)| *size > 0),
-        "exec session writes sqlite state: {exec_sqlites:?}"
-    );
-    let turn_meta_size = fs::metadata(app_dir.join("turn_metadata_1.sqlite"))
-        .unwrap()
-        .len();
-    assert!(
-        turn_meta_size > 0,
-        "app-server session writes turn_metadata_1.sqlite through its shadow link: {app_sqlites:?}"
-    );
-    eprintln!("exec sqlite sizes: {exec_sqlites:?}");
-    eprintln!("app-server sqlite sizes: {app_sqlites:?}");
+    let threads =
+        sids.map(|sid| reads.read_meta(sid).unwrap().agents["a1"].engine_sessions["codex"].clone());
+    assert_ne!(threads[0], threads[1]);
+    let mut names = BTreeSet::new();
+    for (own, other) in [(0, 1), (1, 0)] {
+        let sid = sids[own];
+        assert_shadow_resolves(&engine, state_dir, sid, profile_dir);
+        let session = state_dir.join("sessions").join(sid);
+        assert!(tree_holds(&session.join("raw"), "turn/started"));
+        let dir = session.join("engine/codex");
+        let rollouts = rollout_files(&dir.join("sessions"));
+        let mut found = false;
+        for path in rollouts {
+            let name = path.file_name().unwrap().to_string_lossy();
+            found |= name.contains(&threads[own]);
+            assert!(!name.contains(&threads[other]));
+            assert!(names.insert(name.into_owned()), "duplicate rollout");
+        }
+        assert!(found, "missing rollout for {}", threads[own]);
+        let metadata = fs::metadata(dir.join("turn_metadata_1.sqlite")).unwrap();
+        assert!(metadata.len() > 0);
+    }
 
     let leaked = real_session_state(profile_dir, &is_codex_state);
     assert!(
@@ -725,36 +658,32 @@ fn assert_isolated_codex_sessions(
 /// if only one succeeds.
 async fn create_session_pair(
     ctx: &Ctx,
-    exec_spec: SessionSpec,
-    app_spec: SessionSpec,
+    first_spec: SessionSpec,
+    second_spec: SessionSpec,
 ) -> Result<(ctx::Session, ctx::Session), String> {
-    let (exec_res, app_res) =
-        tokio::join!(ctx.create_session(exec_spec), ctx.create_session(app_spec));
-    match (exec_res, app_res) {
-        (Ok(exec_sess), Ok(app_sess)) => Ok((exec_sess, app_sess)),
-        (Ok(exec_sess), Err(err)) => {
-            let _ = exec_sess.kill().await;
-            Err(format!("watched session failed to start: {err:?}"))
+    let (first_res, second_res) = tokio::join!(
+        ctx.create_session(first_spec),
+        ctx.create_session(second_spec)
+    );
+    match (first_res, second_res) {
+        (Ok(first_sess), Ok(second_sess)) => Ok((first_sess, second_sess)),
+        (Ok(first_sess), Err(err)) => {
+            let _ = first_sess.kill().await;
+            Err(format!("second session failed to start: {err:?}"))
         }
-        (Err(err), Ok(app_sess)) => {
-            let _ = app_sess.kill().await;
-            Err(format!("unwatched session failed to start: {err:?}"))
+        (Err(err), Ok(second_sess)) => {
+            let _ = second_sess.kill().await;
+            Err(format!("first session failed to start: {err:?}"))
         }
-        (Err(exec_err), Err(app_err)) => Err(format!(
-            "both sessions failed to start: unwatched={exec_err:?}, watched={app_err:?}"
+        (Err(first_err), Err(second_err)) => Err(format!(
+            "both sessions failed to start: first={first_err:?}, second={second_err:?}"
         )),
     }
 }
 
-/// Two concurrent codex sessions sharing one profile across both drives
-/// (`exec` and `app-server`): both complete, each writes its rollout
-/// and sqlite files (including `turn_metadata_1.sqlite` on app-server)
-/// under its own session engine dir with no crossed rollout ids, all
-/// shadow symlinks stay intact, and no session state leaks into the
-/// shared profile dir.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and codex credentials"]
-async fn two_codex_sessions_share_one_profile_across_both_drives() {
+async fn two_codex_app_server_sessions_share_one_profile() {
     build_test_image().await;
     let live_engine = LiveEngine::codex();
     let (state, profile_dir) = seed_state(&live_engine).await;
@@ -772,42 +701,19 @@ async fn two_codex_sessions_share_one_profile_across_both_drives() {
         .await
         .unwrap();
 
-    let exec_spec = SessionSpec {
+    let spec = |word: &str| SessionSpec {
         engine: "codex".to_owned(),
         model: Some(CODEX_MODEL.to_owned()),
         effort: Some("low".to_owned()),
-        prompt: "Do not use any tools. Reply with exactly: exec-ok".to_owned(),
+        prompt: format!("Do not use any tools. Reply with exactly: {word}"),
         profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
-        policies: Some(Policies {
-            context_budget: Some(ContextBudgetPolicy::Off),
-            ..Policies::default()
-        }),
         ..SessionSpec::default()
     };
-    let app_spec = SessionSpec {
-        engine: "codex".to_owned(),
-        model: Some(CODEX_MODEL.to_owned()),
-        effort: Some("low".to_owned()),
-        prompt: "Do not use any tools. Reply with exactly: app-ok".to_owned(),
-        profiles: BTreeMap::from([("codex".to_owned(), "default".to_owned())]),
-        policies: Some(Policies {
-            context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
-                ceiling: 1.0,
-                steps: Vec::new(),
-                kill_at: 40.0,
-            })),
-            ..Policies::default()
-        }),
-        ..SessionSpec::default()
-    };
-
     let reads = FsStore::open(&state_dir).unwrap();
-    let (exec_sess, app_sess) = create_session_pair(&ctx, exec_spec, app_spec)
+    let (first, second) = create_session_pair(&ctx, spec("first-ok"), spec("second-ok"))
         .await
         .expect("both concurrent codex sessions should start");
-    let exec_sid = exec_sess.id().to_owned();
-    let app_sid = app_sess.id().to_owned();
-    eprintln!("concurrent codex sessions created: exec={exec_sid}, app={app_sid}");
+    let sids = [first.id(), second.id()];
 
     let wait = Duration::from_mins(5);
     let done = |events: &[Event]| {
@@ -821,33 +727,35 @@ async fn two_codex_sessions_share_one_profile_across_both_drives() {
     };
 
     let outcome = AssertUnwindSafe(async {
-        let (exec_events, app_events) = tokio::join!(
-            wait_until(&reads, &exec_sid, wait, done),
-            wait_until(&reads, &app_sid, wait, done),
+        let (first_events, second_events) = tokio::join!(
+            wait_until(&reads, sids[0], wait, done),
+            wait_until(&reads, sids[1], wait, done),
         );
-        assert!(
-            exec_events
-                .iter()
-                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
-            "exec session should complete: {exec_events:#?}"
-        );
-        assert!(
-            app_events
-                .iter()
-                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
-            "app-server session should complete: {app_events:#?}"
-        );
-        assert_isolated_codex_sessions(&state_dir, &profile_dir, &reads, &exec_sid, &app_sid);
+        for events in [first_events, second_events] {
+            assert!(
+                events.iter().any(
+                    |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)
+                ),
+                "app-server session should complete: {events:#?}"
+            );
+        }
+        let sids = sids.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let sids = sids.each_ref().map(String::as_str);
+            assert_isolated_codex_sessions(&state_dir, &profile_dir, &reads, sids);
+        })
+        .await
+        .unwrap();
     })
     .catch_unwind()
     .await;
 
-    let (killed_exec, killed_app) = tokio::join!(exec_sess.kill(), app_sess.kill());
+    let (killed_first, killed_second) = tokio::join!(first.kill(), second.kill());
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
-    killed_exec.expect("exec sandbox should be destroyed");
-    killed_app.expect("app-server sandbox should be destroyed");
+    killed_first.unwrap();
+    killed_second.unwrap();
 }
 
 /// The opencode data root under the engine's `HOME`, the parent every
@@ -975,27 +883,17 @@ async fn two_opencode_sessions_share_one_profile_across_both_drives() {
         .await
         .unwrap();
     let words = ["run-side-ok", "acp-side-ok"];
-    let spec = |word: &str, budget: ContextBudgetPolicy| SessionSpec {
+    let spec = |prompt: String| SessionSpec {
         engine: live_engine.id.to_owned(),
         model: Some(live_engine.model.to_owned()),
-        prompt: opencode_pair_prompt(word),
+        prompt,
         profiles: BTreeMap::from([(live_engine.id.to_owned(), "default".to_owned())]),
-        policies: Some(Policies {
-            context_budget: Some(budget),
-            ..Policies::default()
-        }),
         ..SessionSpec::default()
     };
-    // The ladder decides the drive: off runs `run`, armed runs `acp`.
-    let armed = ContextBudgetPolicy::On(ContextBudget {
-        ceiling: 1.0,
-        steps: Vec::new(),
-        kill_at: 40.0,
-    });
     let (run_sess, acp_sess) = create_session_pair(
         &ctx,
-        spec(words[0], ContextBudgetPolicy::Off),
-        spec(words[1], armed),
+        spec(format!("/{}", opencode_pair_prompt(words[0]))),
+        spec(opencode_pair_prompt(words[1])),
     )
     .await
     .expect("both concurrent opencode sessions should start");
@@ -1241,9 +1139,10 @@ async fn a_grok_turn_writes_its_state_through_the_shadow_home_and_survives_recre
 fn assert_isolated_grok_sessions(
     state_dir: &Path,
     profile_dir: &Path,
-    reads: &FsStore,
+    reads: &dyn Store,
     exec_sid: &str,
     acp_sid: &str,
+    native: &str,
 ) {
     let engine = GrokEngine::new();
     assert_shadow_resolves(&engine, state_dir, exec_sid, profile_dir);
@@ -1254,6 +1153,12 @@ fn assert_isolated_grok_sessions(
         .get("grok")
         .cloned()
         .expect("exec session records a grok session id");
+    assert_eq!(exec_session, native);
+    let raw = state_dir.join("sessions").join(exec_sid).join("raw");
+    let first = fs::read_to_string(raw.join("t0001-a1")).unwrap();
+    let second = fs::read_to_string(raw.join("t0002-a1")).unwrap();
+    assert!(first.contains("jsonrpc"));
+    assert!(!second.contains("jsonrpc"));
     let acp_session = reads.read_meta(acp_sid).unwrap().agents["a1"]
         .engine_sessions
         .get("grok")
@@ -1315,8 +1220,56 @@ fn assert_isolated_grok_sessions(
     );
 }
 
+async fn grok_events_until(
+    stream: &mut ctx::EventStream,
+    reached: impl Fn(&Event) -> bool,
+) -> Vec<Event> {
+    tokio::time::timeout(Duration::from_mins(5), async {
+        let mut events = Vec::new();
+        loop {
+            let event = stream.next().await.expect("grok event stream ended");
+            if let Event::SessionState(state) = &event {
+                assert_ne!(
+                    state.state,
+                    SessionState::Failed,
+                    "grok turn failed: {state:?}"
+                );
+            }
+            if reached(&event) {
+                return events;
+            }
+            events.push(event);
+        }
+    })
+    .await
+    .expect("timed out waiting for grok")
+}
+
+async fn wait_for_grok_acp(ctx: &Ctx, sid: &str, raw: &Path) {
+    tokio::time::timeout(Duration::from_mins(5), async {
+        loop {
+            if tokio::fs::try_exists(raw).await.unwrap()
+                && tokio::fs::read_to_string(raw)
+                    .await
+                    .unwrap()
+                    .contains("jsonrpc")
+            {
+                return;
+            }
+            let state = ctx.manager().session_state(sid).await.unwrap();
+            assert!(matches!(
+                state,
+                SessionState::Created | SessionState::Running
+            ));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the fresh grok turn should produce ACP output");
+}
+
 /// Two concurrent grok sessions sharing one env-kind profile across
-/// both drives (unwatched exec and watched ACP): both complete, each
+/// both drives (resumed exec and fresh ACP): both complete, each
 /// writes its session tree under its own session engine dir with no
 /// crossed session ids, every shadow symlink stays intact, and no
 /// session state leaks into the shared profile dir.
@@ -1340,77 +1293,78 @@ async fn two_grok_sessions_share_one_profile_across_both_drives() {
         .await
         .unwrap();
 
-    let exec_spec = SessionSpec {
+    let spec = |prompt: &str| SessionSpec {
         engine: "grok".to_owned(),
         model: Some(live_engine.model.to_owned()),
         effort: Some("low".to_owned()),
-        prompt: "Do not use any tools. Reply with exactly: exec-ok".to_owned(),
+        prompt: prompt.to_owned(),
         profiles: BTreeMap::from([("grok".to_owned(), "default".to_owned())]),
-        policies: Some(Policies {
-            context_budget: Some(ContextBudgetPolicy::Off),
-            ..Policies::default()
-        }),
-        ..SessionSpec::default()
-    };
-    let acp_spec = SessionSpec {
-        engine: "grok".to_owned(),
-        model: Some(live_engine.model.to_owned()),
-        effort: Some("low".to_owned()),
-        prompt: "Do not use any tools. Reply with exactly: acp-ok".to_owned(),
-        profiles: BTreeMap::from([("grok".to_owned(), "default".to_owned())]),
-        policies: Some(Policies {
-            context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
-                ceiling: 1.0,
-                steps: Vec::new(),
-                kill_at: 40.0,
-            })),
-            ..Policies::default()
-        }),
         ..SessionSpec::default()
     };
 
-    let reads = FsStore::open(&state_dir).unwrap();
-    let (exec_sess, acp_sess) = create_session_pair(&ctx, exec_spec, acp_spec)
-        .await
-        .expect("both concurrent grok sessions should start");
+    let exec_sess = ctx.create_session(spec(GROK_FACT_PROMPT)).await.unwrap();
     let exec_sid = exec_sess.id().to_owned();
-    let acp_sid = acp_sess.id().to_owned();
-    eprintln!("concurrent grok sessions created: exec={exec_sid}, acp={acp_sid}");
+    let mut acp_sess = None;
+    let completed = |event: &Event| matches!(event, Event::SessionState(s) if s.state == SessionState::Completed);
 
-    let wait = Duration::from_mins(5);
-    let done = |events: &[Event]| {
-        events.iter().any(|e| {
-            matches!(
-                e,
-                Event::SessionState(s)
-                    if s.state == SessionState::Completed || s.state == SessionState::Failed
-            )
+    let outcome =
+        AssertUnwindSafe(async {
+            let mut exec_events = exec_sess.events();
+            grok_events_until(&mut exec_events, completed).await;
+            let store = ctx.store();
+            let sid = exec_sid.clone();
+            let native = tokio::task::spawn_blocking(move || {
+                store.read_meta(&sid).unwrap().agents["a1"].engine_sessions["grok"].clone()
+            })
+            .await
+            .unwrap();
+
+            let acp = acp_sess.insert(ctx.create_session(spec(PROMPT)).await.unwrap());
+            let acp_sid = acp.id().to_owned();
+            let raw = state_dir
+                .join("sessions")
+                .join(&acp_sid)
+                .join("raw/t0001-a1");
+            let mut acp_events = acp.events();
+            wait_for_grok_acp(&ctx, &acp_sid, &raw).await;
+            exec_sess.send(GROK_RECALL_PROMPT).await.unwrap();
+            grok_events_until(&mut exec_events, |e| matches!(e, Event::TurnStarted(_))).await;
+            assert_eq!(
+                ctx.manager().session_state(&acp_sid).await.unwrap(),
+                SessionState::Running,
+                "the fresh ACP turn must overlap the exec resume"
+            );
+
+            let (resumed, _) = tokio::join!(
+                grok_events_until(&mut exec_events, completed),
+                grok_events_until(&mut acp_events, completed),
+            );
+            assert!(resumed.iter().any(
+                |e| matches!(e, Event::SessionResult(r) if r.text.contains("ember-lantern-42"))
+            ));
+            let reads = ctx.store();
+            tokio::task::spawn_blocking(move || {
+                assert_isolated_grok_sessions(
+                    &state_dir,
+                    &profile_dir,
+                    reads.as_ref(),
+                    &exec_sid,
+                    &acp_sid,
+                    &native,
+                );
+            })
+            .await
+            .unwrap();
         })
-    };
+        .catch_unwind()
+        .await;
 
-    let outcome = AssertUnwindSafe(async {
-        let (exec_events, acp_events) = tokio::join!(
-            wait_until(&reads, &exec_sid, wait, done),
-            wait_until(&reads, &acp_sid, wait, done),
-        );
-        assert!(
-            exec_events
-                .iter()
-                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
-            "exec session should complete: {exec_events:#?}"
-        );
-        assert!(
-            acp_events
-                .iter()
-                .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)),
-            "ACP session should complete: {acp_events:#?}"
-        );
-        assert_isolated_grok_sessions(&state_dir, &profile_dir, &reads, &exec_sid, &acp_sid);
-    })
-    .catch_unwind()
-    .await;
-
-    let (killed_exec, killed_acp) = tokio::join!(exec_sess.kill(), acp_sess.kill());
+    let (killed_exec, killed_acp) = tokio::join!(exec_sess.kill(), async {
+        match acp_sess {
+            Some(acp) => acp.kill().await,
+            None => Ok(()),
+        }
+    });
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }

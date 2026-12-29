@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use ctx::config::{Config, LoopSessionConfig, SessionDefaults};
 use ctx::store::{Store, StoreError};
-use ctx::wire::{Caps, Event, Policies, SessionState};
+use ctx::wire::{Caps, ContextBudget, ContextBudgetPolicy, Event, Policies, SessionState};
 use ctx::{Ctx, Session, SessionSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -313,7 +313,12 @@ fn session_knobs(defaults: &SessionDefaults, over: &LoopSessionConfig) -> (Caps,
     policies.approval = over.approval.clone().or(policies.approval);
     policies.rate_limit = over.rate_limit.clone().or(policies.rate_limit);
     policies.engine_death = over.engine_death.clone().or(policies.engine_death);
-    policies.context_budget = over.context_budget.clone().or(policies.context_budget);
+    policies.context_budget = Some(
+        over.context_budget
+            .clone()
+            .or(policies.context_budget)
+            .unwrap_or_else(|| ContextBudgetPolicy::On(ContextBudget::default())),
+    );
     if let Some(v) = over.carry_budget {
         policies.carry_budget = v;
     }
@@ -894,8 +899,8 @@ mod tests {
 
     use crate::common_driver::FakeDriver;
     use crate::common_fake::{
-        EXIT_OK, FaultStore, ScriptEngine, final_line, lines, long_turn, sleep_line, spawn_spec,
-        text_line, usage_line,
+        EXIT_OK, FaultStore, ScriptEngine, final_line, lines, long_turn, occupancy_line,
+        sleep_line, spawn_spec, text_line, usage_line,
     };
     use crate::common_helper::{call, request};
 
@@ -997,6 +1002,85 @@ mod tests {
                 .iter()
                 .any(|v| v == "target_reached")
         );
+    }
+
+    #[test]
+    fn loop_context_budget_defaults_on() {
+        let (_, policies) =
+            session_knobs(&SessionDefaults::default(), &LoopSessionConfig::default());
+        assert_eq!(
+            policies.context_budget,
+            Some(ContextBudgetPolicy::On(ContextBudget::default()))
+        );
+    }
+
+    #[test]
+    fn loop_context_budget_preserves_explicit_off() {
+        let mut defaults = SessionDefaults::default();
+        defaults.policies.context_budget = Some(ContextBudgetPolicy::Off);
+        let (_, inherited) = session_knobs(&defaults, &LoopSessionConfig::default());
+        assert_eq!(inherited.context_budget, Some(ContextBudgetPolicy::Off));
+
+        defaults.policies.context_budget = Some(ContextBudgetPolicy::On(ContextBudget::default()));
+        let over = LoopSessionConfig {
+            context_budget: Some(ContextBudgetPolicy::Off),
+            ..LoopSessionConfig::default()
+        };
+        let (_, overridden) = session_knobs(&defaults, &over);
+        assert_eq!(overridden.context_budget, Some(ContextBudgetPolicy::Off));
+    }
+
+    #[tokio::test]
+    async fn loop_iterations_store_and_apply_the_resolved_context_budget() {
+        let workspace = git_workspace().await;
+        let args = LoopArgs {
+            workspace: workspace.path().to_owned(),
+            engine: Some("fake".to_owned()),
+            orchestrator_model: Some("fake-1".to_owned()),
+            max_iterations: Some(1),
+            ..LoopArgs::default()
+        };
+        for (source, expected) in [
+            ("", ContextBudgetPolicy::On(ContextBudget::default())),
+            (
+                "[defaults]\ncontext_budget = \"off\"",
+                ContextBudgetPolicy::Off,
+            ),
+            (
+                "[defaults]\ncontext_budget = {}\n[loop.session]\ncontext_budget = \"off\"",
+                ContextBudgetPolicy::Off,
+            ),
+        ] {
+            let config: Config = toml::from_str(source).unwrap();
+            let plan = resolve(&args, &config).await.unwrap();
+            let script = lines(&[occupancy_line(300), slow_turn()]);
+            let engine = ScriptEngine::windowed(1000, false, &[script]);
+            let state = tokio::task::spawn_blocking(tempfile::tempdir)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut lp = start_over(state, None, plan, engine).await;
+            let started = next_event(&mut lp.output, "iteration.started").await;
+            let sid = started["session"].as_str().unwrap().to_owned();
+            submit(&lp.ctx, &sid, done(true)).await;
+            assert_eq!(lp.handle.await.unwrap().unwrap(), EXIT_COMPLETE);
+
+            let store = lp.ctx.store();
+            tokio::task::spawn_blocking(move || {
+                let meta = store.read_meta(&sid).unwrap();
+                let budget = meta.config.policies.unwrap().context_budget;
+                let events = store.events_after(&sid, 0).unwrap();
+                let usage = events.iter().any(|frame| frame.r#type == "context.usage");
+                assert_eq!(
+                    usage,
+                    matches!(expected, ContextBudgetPolicy::On(_)),
+                    "{source}"
+                );
+                assert_eq!(budget, Some(expected), "{source}");
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[test]
@@ -1301,7 +1385,13 @@ mod tests {
     }
 
     async fn start(plan: Plan, scripts: &[String]) -> Loop {
-        start_over(tempfile::tempdir().unwrap(), None, plan, scripts).await
+        start_over(
+            tempfile::tempdir().unwrap(),
+            None,
+            plan,
+            ScriptEngine::new(scripts),
+        )
+        .await
     }
 
     /// Starts a loop over a state dir, with its own store when one is given.
@@ -1309,9 +1399,8 @@ mod tests {
         state: tempfile::TempDir,
         store: Option<Arc<FaultStore>>,
         plan: Plan,
-        scripts: &[String],
+        engine: Arc<ScriptEngine>,
     ) -> Loop {
-        let engine = ScriptEngine::new(scripts);
         let mut builder = Ctx::builder();
         if let Some(store) = store {
             builder = builder.store(store);
@@ -1653,7 +1742,13 @@ mod tests {
         let store = FaultStore::new(Arc::new(FsStore::open(state.path()).unwrap()));
         store.fail_next_scan();
         let costly = lines(&[sleep_line(500), usage_line(0.1), EXIT_OK.to_owned()]);
-        let mut lp = start_over(state, Some(store), driver_plan, &[costly]).await;
+        let mut lp = start_over(
+            state,
+            Some(store),
+            driver_plan,
+            ScriptEngine::new(&[costly]),
+        )
+        .await;
         let started = next_event(&mut lp.output, "iteration.started").await;
         let sid = started["session"].as_str().unwrap().to_owned();
         submit(&lp.ctx, &sid, done(false)).await;

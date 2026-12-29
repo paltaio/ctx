@@ -268,17 +268,17 @@ pub trait Engine: Send + Sync {
         None
     }
 
-    /// The agent's engine-settings file, carrying the adapter's
-    /// engine-native settings surface alone. It covers execs with no
-    /// landed steer settings file: when [`Engine::steer_files`] yields
-    /// files and they land, that file must carry the settings surface
-    /// itself (the adapter's merge responsibility), so at most one
-    /// settings file exists per agent. A `hook` is the agent's held ask
-    /// mode, which the file registers beside the surface. `None` for an
-    /// engine or deployment whose surface is empty and that holds no
-    /// hook, whose execs then carry no settings flag.
-    fn settings_file(&self, agent: &str, hook: Option<PermissionHook>) -> Option<SettingsFile> {
-        let _ = (agent, hook);
+    /// Settings for a turn without a usable steer file. An armed budget
+    /// still needs its engine settings when steering falls back to queued
+    /// delivery. Include the permission hook when present. Return `None`
+    /// when the turn needs no settings file.
+    fn settings_file(
+        &self,
+        agent: &str,
+        hook: Option<PermissionHook>,
+        budget_armed: bool,
+    ) -> Option<SettingsFile> {
+        let _ = (agent, hook, budget_armed);
         None
     }
 
@@ -592,9 +592,8 @@ pub struct TurnSpec {
     /// the turn exec instead of authored config alone; `None` for a
     /// kit-less session.
     pub kit: Option<ResolvedKit>,
-    /// Whether a context-budget ladder watches this turn. Engines with a
-    /// driven control surface run watched turns under it, so escalation
-    /// steps and the kill backstop reach the turn mid-flight.
+    /// Whether the engine should use its interactive drive when available.
+    /// This is independent of the context budget.
     pub watched: bool,
     /// The engine-switch carry this turn owes, already composed into
     /// `prompt`; `None` when it owes none. A parser that reports the

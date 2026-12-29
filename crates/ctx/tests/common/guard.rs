@@ -151,8 +151,13 @@ impl Engine for AssumeGuardVerified {
         self.0.steer_files(agent, hook)
     }
 
-    fn settings_file(&self, agent: &str, hook: Option<PermissionHook>) -> Option<SettingsFile> {
-        self.0.settings_file(agent, hook)
+    fn settings_file(
+        &self,
+        agent: &str,
+        hook: Option<PermissionHook>,
+        budget_armed: bool,
+    ) -> Option<SettingsFile> {
+        self.0.settings_file(agent, hook, budget_armed)
     }
 
     fn tool_surface(&self) -> Option<ToolSurface> {

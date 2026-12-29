@@ -19,7 +19,7 @@ use ctx::wire::{Event, SessionState};
 mod common_fake;
 use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, lines, occupancy_line, rig_with, sleep_line,
-    wait_state, wait_until,
+    wait_state, wait_until, with_context_budget,
 };
 
 /// Windows for the two models a rebind moves between; the default ceiling
@@ -65,7 +65,7 @@ async fn a_send_with_a_model_rebinds_it_and_rescales_the_idle_ladder() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("start on fake-1"))
+        .create_session(with_context_budget(create_spec("start on fake-1")))
         .await
         .unwrap();
     // The first turn ends, leaving the root idle and reopenable.
@@ -129,7 +129,7 @@ async fn a_send_without_a_model_leaves_the_model_and_ladder_untouched() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("stay on fake-1"))
+        .create_session(with_context_budget(create_spec("stay on fake-1")))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -185,7 +185,7 @@ async fn a_model_send_during_a_running_turn_defers_the_rescale_to_the_boundary()
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("run long on fake-1"))
+        .create_session(with_context_budget(create_spec("run long on fake-1")))
         .await
         .unwrap();
     // Wait until the running turn has posted its first snapshot, so the
@@ -297,7 +297,7 @@ async fn an_effort_only_send_rebinds_it_against_the_unchanged_model() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("start on fake-1"))
+        .create_session(with_context_budget(create_spec("start on fake-1")))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -458,7 +458,7 @@ async fn an_effort_send_during_a_running_turn_lands_at_the_boundary() {
             lines(&[occupancy_line(300), EXIT_OK.to_owned()]),
         ],
     ));
-    let mut spec = create_spec("run long on fake-1");
+    let mut spec = with_context_budget(create_spec("run long on fake-1"));
     spec.effort = Some("low".to_owned());
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_until(&rig.store, &sid, |events| {

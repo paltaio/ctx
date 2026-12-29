@@ -27,7 +27,7 @@ mod common_helper;
 
 use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, long_turn, rig, rig_with,
-    sleep_line, spawn_spec, wait_state, wait_until,
+    sleep_line, spawn_spec, wait_state, wait_until, with_context_budget,
 };
 use common_helper::{call, request};
 
@@ -947,7 +947,7 @@ async fn a_codex_child_thread_maps_to_a_native_node_end_to_end() {
     let rig = app_rig(&[codex_fixture("native-child.jsonl")]);
     let sid = rig
         .manager
-        .create_session(create_spec("collab"))
+        .create_session(with_context_budget(create_spec("collab")))
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;

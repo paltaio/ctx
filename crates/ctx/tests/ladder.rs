@@ -6,11 +6,17 @@
 
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
+use ctx::engine::claude::ClaudeEngine;
+use ctx::engine::codex::CodexEngine;
+use ctx::engine::grok::GrokEngine;
+use ctx::engine::opencode::OpencodeEngine;
+use ctx::engine::{Engine, ExecSpec, NativeOp, SteerClass, TurnSpec};
 use ctx::harness::HarnessConfig;
 use ctx::session::{ManagerConfig, SessionError};
 use ctx::store::{AgentMeta, SessionMeta, Store};
@@ -24,7 +30,7 @@ use ctx::wire::{
 mod common_fake;
 use common_fake::{
     EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, occupancy_line, overload_line,
-    rig_with, session_line, sleep_line, wait_state, wait_until,
+    rig_with, session_line, sleep_line, wait_state, wait_until, with_context_budget,
 };
 
 /// The handoff nudge a backstop-interrupted agent is resumed with.
@@ -97,7 +103,7 @@ async fn a_provider_model_swap_surfaces_and_rescales_the_ladder() {
     let rig = rig(engine);
     let sid = rig
         .manager
-        .create_session(create_spec("induce the swap"))
+        .create_session(with_context_budget(create_spec("induce the swap")))
         .await
         .unwrap();
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -129,9 +135,7 @@ async fn a_provider_model_swap_surfaces_and_rescales_the_ladder() {
 
 #[tokio::test]
 async fn an_engine_native_compaction_emits_one_window_stamped_event() {
-    // The arm-time name-derived window the core stamps at the mid-turn
-    // marker; the captured turn's result rescales the ladder only at
-    // turn end.
+    // Without a budget the marker still carries the model window.
     const NAME_DERIVED: u64 = 200_000;
     let engine = ScriptEngine::claude_parsed(NAME_DERIVED, &[claude_fixture("compact-auto.jsonl")]);
     let rig = rig(engine);
@@ -190,7 +194,7 @@ async fn a_model_rebind_rearms_the_window_from_the_windows_map() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("start on fake-1"))
+        .create_session(with_context_budget(create_spec("start on fake-1")))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -240,7 +244,7 @@ async fn a_rebind_to_a_model_the_map_misses_arms_the_default_window() {
     .with_default_window(4000));
     let sid = rig
         .manager
-        .create_session(create_spec("start on fake-1"))
+        .create_session(with_context_budget(create_spec("start on fake-1")))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -273,7 +277,6 @@ async fn a_rebind_to_a_model_the_map_misses_arms_the_default_window() {
 
 #[tokio::test]
 async fn threshold_messages_inject_once_each_in_order() {
-    // The default policy arms when policies leave context_budget unset.
     let rig = rig(ScriptEngine::windowed(
         WINDOW,
         false,
@@ -286,7 +289,7 @@ async fn threshold_messages_inject_once_each_in_order() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("climb the ladder"))
+        .create_session(with_context_budget(create_spec("climb the ladder")))
         .await
         .unwrap();
 
@@ -325,7 +328,7 @@ async fn context_usage_emission_is_throttled_to_crossings_and_5_percent_moves() 
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("watch the gauge"))
+        .create_session(with_context_budget(create_spec("watch the gauge")))
         .await
         .unwrap();
 
@@ -354,7 +357,7 @@ async fn an_undelivered_step_falls_back_to_injection_and_bumps_the_ack() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("steer me"))
+        .create_session(with_context_budget(create_spec("steer me")))
         .await
         .unwrap();
 
@@ -408,7 +411,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
         owner: None,
         lineage: None,
         ending: None,
-        config: create_spec("the original task"),
+        config: with_context_budget(create_spec("the original task")),
         state: SessionState::Completed,
         applied_seq: 0,
         stop_cause: None,
@@ -489,7 +492,7 @@ async fn a_hook_delivered_step_is_not_reinjected() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("deliver mid-turn"))
+        .create_session(with_context_budget(create_spec("deliver mid-turn")))
         .await
         .unwrap();
 
@@ -539,7 +542,7 @@ async fn an_oversized_ack_reads_as_undelivered_and_the_fallback_still_fires() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("stuff the ack"))
+        .create_session(with_context_budget(create_spec("stuff the ack")))
         .await
         .unwrap();
 
@@ -580,7 +583,7 @@ async fn a_fifo_or_a_link_in_place_of_the_ack_reads_as_undelivered() {
         ));
         let sid = rig
             .manager
-            .create_session(create_spec("replace the ack"))
+            .create_session(with_context_budget(create_spec("replace the ack")))
             .await
             .unwrap();
         let run = rig.store.run_dir(&sid).unwrap();
@@ -631,7 +634,7 @@ async fn a_multi_step_jump_delivers_only_the_latest_step() {
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("jump the ladder"))
+        .create_session(with_context_budget(create_spec("jump the ladder")))
         .await
         .unwrap();
 
@@ -784,6 +787,123 @@ async fn a_backstop_death_at_the_attempt_limit_fails_the_agent() {
     );
 }
 
+fn check_codex_drive(turn: &TurnSpec) {
+    let engine = CodexEngine::new();
+    assert_matches!(
+        engine.turn_command(turn),
+        ExecSpec::Sandbox { argv, interactive: true, .. } if argv[1] == "app-server"
+    );
+    let advert = engine.turn_steer(turn);
+    assert_eq!(advert.main, Some(SteerClass::Injected));
+    assert_eq!(advert.native, Some(SteerClass::Injected));
+
+    let mut parser = engine.turn_parser(turn);
+    for line in app_handshake("th-1", "tu-1") {
+        parser.feed_line(&line);
+    }
+    parser.feed_line(
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#,
+    );
+    assert!(
+        parser
+            .take_native_ops()
+            .iter()
+            .any(|op| matches!(op, NativeOp::Open { key, .. } if key == "ch-1"))
+    );
+    assert!(parser.steer_native_text("ch-1", "continue"));
+    assert!(parser.steer_text("focus"));
+    parser.feed_line(
+        r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"q1","delivery":"async","questions":[{"title":"Pick one","options":["A","B"]}]}}}"#,
+    );
+    let questions = parser.take_questions();
+    assert_eq!(questions.len(), 1);
+    assert!(questions[0].is_async);
+    assert_eq!(questions[0].questions[0].prompt, "Pick one");
+}
+
+fn check_acp_drive(engine: &dyn Engine, mode: &str, turn: &TurnSpec) {
+    assert_matches!(
+        engine.turn_command(turn),
+        ExecSpec::Sandbox { argv, interactive: true, .. } if argv.last().unwrap() == mode
+    );
+    assert_eq!(engine.turn_steer(turn).main, Some(SteerClass::Injected));
+    let mut parser = engine.turn_parser(turn);
+    parser.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    let frames = parser.take_stdin();
+    let request: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(request["method"], "session/new");
+}
+
+#[tokio::test]
+async fn context_budget_default_off_decoupled_watched_and_handoff_lifecycle() {
+    let engine = ScriptEngine::windowed(
+        WINDOW,
+        true,
+        &[lines(&[occupancy_line(490), EXIT_OK.to_owned()])],
+    );
+    let unbudgeted = rig(engine);
+    let sid = unbudgeted
+        .manager
+        .create_session(create_spec("run free"))
+        .await
+        .unwrap();
+    let events = wait_state(&unbudgeted.store, &sid, SessionState::Completed).await;
+    assert!(context_usage(&events).is_empty());
+    let turns = unbudgeted.engine.specs();
+    assert_eq!(turns.len(), 1);
+    let turn = &turns[0];
+    assert!(turn.watched);
+    assert!(turn.settings.is_none());
+    let store = unbudgeted.store.clone();
+    let fixture = tokio::task::spawn_blocking(move || {
+        let run = store.run_dir(&sid).unwrap();
+        assert!(!run.join("ladder-a1.state.json").exists());
+        claude_fixture("basic-turn.jsonl")
+    })
+    .await
+    .unwrap();
+
+    check_codex_drive(turn);
+    check_acp_drive(&OpencodeEngine::new(), "acp", turn);
+    check_acp_drive(&GrokEngine::new(), "stdio", turn);
+    let claude = ClaudeEngine::new();
+    assert_matches!(
+        claude.turn_command(turn),
+        ExecSpec::Sandbox { argv, stdin: Some(prompt), .. }
+            if argv.iter().any(|arg| arg == "stream-json") && prompt == turn.prompt
+    );
+    assert_eq!(claude.turn_steer(turn).main, Some(SteerClass::Queued));
+    let mut parser = claude.turn_parser(turn);
+    for line in fixture.lines() {
+        parser.feed_line(line);
+    }
+    assert_eq!(parser.finish().final_text.as_deref(), Some("MAGENTA-41"));
+
+    let mut spec = create_spec("use the default budget");
+    let policies: Policies = serde_json::from_str(r#"{"context_budget":{}}"#).unwrap();
+    assert_eq!(policies, ladder_policy(ContextBudget::default()));
+    spec.policies = Some(policies);
+    let budgeted = rig(ScriptEngine::windowed(
+        WINDOW,
+        true,
+        &[
+            lines(&[occupancy_line(490), EXIT_OK.to_owned()]),
+            lines(&[EXIT_OK.to_owned()]),
+        ],
+    ));
+    let sid = budgeted.manager.create_session(spec).await.unwrap();
+    let events = wait_state(&budgeted.store, &sid, SessionState::Completed).await;
+    assert!(context_usage(&events).contains(&(490, WINDOW, 500)));
+    let turns = budgeted.engine.specs();
+    assert_eq!(turns.len(), 2);
+    assert!(turns[0].watched);
+    assert!(turns[0].settings.is_some());
+    assert_eq!(
+        turns[1].prompt,
+        format!("[ctx] {}", ContextBudget::default().steps[2].message)
+    );
+}
+
 #[tokio::test]
 async fn off_disables_the_ladder() {
     let mut spec = create_spec("run free");
@@ -846,19 +966,23 @@ async fn a_steer_less_armed_ladder_still_authors_the_standalone_file() {
     // The ladder arms (the engine reports a window) but the engine has
     // no steer files: no merged file can carry the surface, so the
     // standalone settings file rides the exec.
-    let engine = ScriptEngine::windowed(WINDOW, false, &[lines(&[EXIT_OK.to_owned()])])
-        .with_settings_file(CONTENT);
+    let engine = ScriptEngine::windowed(
+        WINDOW,
+        false,
+        &[lines(&[occupancy_line(100), EXIT_OK.to_owned()])],
+    )
+    .with_settings_file(CONTENT);
     let rig = rig(engine);
     let sid = rig
         .manager
-        .create_session(create_spec("steer-less surface"))
+        .create_session(with_context_budget(create_spec("steer-less surface")))
         .await
         .unwrap();
 
-    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert!(context_usage(&events).contains(&(100, WINDOW, 500)));
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 1);
-    assert!(specs[0].watched, "the ladder is armed");
     assert_eq!(
         specs[0].settings.as_deref(),
         Some("/ctx/sock/settings-a1.json"),
@@ -878,7 +1002,7 @@ async fn an_armed_ladder_authors_the_merged_file_and_no_standalone_one() {
     let rig = rig(engine);
     let sid = rig
         .manager
-        .create_session(create_spec("merged only"))
+        .create_session(with_context_budget(create_spec("merged only")))
         .await
         .unwrap();
 
@@ -904,7 +1028,7 @@ async fn an_engine_without_a_window_arms_no_ladder() {
     ])]));
     let sid = rig
         .manager
-        .create_session(create_spec("windowless"))
+        .create_session(with_context_budget(create_spec("windowless")))
         .await
         .unwrap();
 
@@ -1022,14 +1146,14 @@ async fn a_driven_turn_scales_the_ladder_from_the_runtime_window() {
     ]));
     let sid = rig
         .manager
-        .create_session(create_spec("steer the drive"))
+        .create_session(with_context_budget(create_spec("steer the drive")))
         .await
         .unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 1, "an acked steer needs no fallback turn");
-    assert!(specs[0].watched, "the armed ladder marks the turn watched");
+    assert!(specs[0].watched);
     assert_eq!(specs[0].settings, None, "the drive rides no hook files");
     let usage = context_usage(&events);
     assert!(!usage.is_empty(), "the runtime window feeds the gauge");
@@ -1052,7 +1176,9 @@ async fn the_requests_of_a_driven_thread_do_not_add_up_on_the_ladder() {
     ]));
     let sid = rig
         .manager
-        .create_session(create_spec("call the model three times"))
+        .create_session(with_context_budget(create_spec(
+            "call the model three times",
+        )))
         .await
         .unwrap();
 
@@ -1075,7 +1201,7 @@ async fn an_unacked_steer_falls_back_to_a_turn_boundary_injection() {
     ]));
     let sid = rig
         .manager
-        .create_session(create_spec("drop the ack"))
+        .create_session(with_context_budget(create_spec("drop the ack")))
         .await
         .unwrap();
 
@@ -1095,7 +1221,7 @@ async fn an_unacked_steer_falls_back_to_a_turn_boundary_injection() {
 }
 
 #[tokio::test]
-async fn the_backstop_interrupts_the_drive_and_later_turns_leave_it() {
+async fn the_backstop_interrupts_the_drive_and_the_handoff_stays_watched() {
     let mut spec = create_spec("overflow the drive");
     spec.policies = Some(ladder_policy(backstop_only()));
     let rig = rig(ScriptEngine::app_server(&[
@@ -1107,9 +1233,7 @@ async fn the_backstop_interrupts_the_drive_and_later_turns_leave_it() {
             &[sleep_line(500), r#"{"id":9,"result":{}}"#.to_owned()],
             "interrupted",
         ),
-        // The handoff resume runs unwatched, so it plays a plain fake
-        // script through the fake parser.
-        lines(&[final_line("handed off"), EXIT_OK.to_owned()]),
+        app_turn_script(520, &[], "completed"),
     ]));
     let sid = rig.manager.create_session(spec).await.unwrap();
 
@@ -1134,10 +1258,8 @@ async fn the_backstop_interrupts_the_drive_and_later_turns_leave_it() {
     assert_eq!(specs.len(), 2);
     assert!(specs[0].watched);
     assert_eq!(specs[1].prompt, HANDOFF_NUDGE);
-    assert!(
-        !specs[1].watched,
-        "the disarmed ladder returns turns to the plain path"
-    );
+    assert!(specs[1].watched);
+    assert_eq!(specs[1].engine_session.as_deref(), Some("th-1"));
     assert_eq!(
         finishes(&events),
         vec![("a1".to_owned(), AgentStatus::Completed)]
@@ -1158,7 +1280,7 @@ async fn a_refused_engine_interrupt_still_lands_the_backstop() {
             parts.push(r#"{"id":9,"error":{"code":-32600,"message":"turn not found"}}"#.to_owned());
             lines(&parts)
         },
-        lines(&[final_line("handed off"), EXIT_OK.to_owned()]),
+        app_turn_script(520, &[], "completed"),
     ]));
     let sid = rig.manager.create_session(spec).await.unwrap();
 
@@ -1192,7 +1314,7 @@ async fn an_unanswered_engine_interrupt_is_cancelled_after_the_grace() {
                 parts.push(sleep_line(30_000));
                 lines(&parts)
             },
-            lines(&[final_line("handed off"), EXIT_OK.to_owned()]),
+            app_turn_script(520, &[], "completed"),
         ]),
         manager,
         HarnessConfig::default(),
@@ -1238,7 +1360,7 @@ async fn a_multi_step_jump_on_the_fallback_route_delivers_only_the_latest_step()
     ));
     let sid = rig
         .manager
-        .create_session(create_spec("jump the fallback"))
+        .create_session(with_context_budget(create_spec("jump the fallback")))
         .await
         .unwrap();
 

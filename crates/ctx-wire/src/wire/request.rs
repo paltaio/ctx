@@ -717,8 +717,8 @@ pub struct Policies {
     pub rate_limit: Option<RateLimitPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_death: Option<EngineDeathPolicy>,
-    /// The per-agent working ceiling and escalation ladder; absent means
-    /// the default ladder is armed.
+    /// Omit or set to `"off"` to disable the context budget. An empty
+    /// object enables the default ceiling and escalation steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_budget: Option<ContextBudgetPolicy>,
     /// The fraction of the target model's usable window an engine-switch

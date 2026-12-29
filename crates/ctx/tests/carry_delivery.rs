@@ -32,8 +32,8 @@ use ctx::session::{ManagerConfig, SessionManager};
 use ctx::store::{AgentMeta, SessionMeta, Store};
 use ctx::wire::{
     AgentCarry, AgentEngine, AgentInput, AgentSource, AgentStarted, AgentText, CarryDelivery,
-    CarryElision, ContextBudgetPolicy, Delivery, Event, EventFrame, Log, Policies, SessionCreate,
-    SessionState, ToolFinished, ToolStarted, TurnStarted,
+    CarryElision, Delivery, Event, EventFrame, Log, Policies, SessionCreate, SessionState,
+    ToolFinished, ToolStarted, TurnStarted,
 };
 use serde_json::json;
 
@@ -2501,8 +2501,6 @@ async fn an_input_interrupted_before_its_carry_arrived_is_carried_back() {
 struct LatePrompt {
     name: &'static str,
     engine: fn(&[String]) -> Arc<ScriptEngine>,
-    /// Whether a context-budget ladder watches the turns.
-    watched: bool,
     session: &'static str,
     /// Plays a whole turn, on a new conversation or a stored one.
     done: fn(bool, &str) -> String,
@@ -2578,15 +2576,13 @@ const LATE_PROMPTS: [LatePrompt; 3] = [
     LatePrompt {
         name: "opencode acp",
         engine: ScriptEngine::opencode_acp,
-        watched: true,
         session: OPENCODE,
         done: opencode_acp_done,
         waits: |_| Some(opencode_acp_opening()),
     },
     LatePrompt {
         name: "opencode run",
-        engine: ScriptEngine::opencode_acp,
-        watched: false,
+        engine: ScriptEngine::opencode_run,
         session: OPENCODE,
         done: opencode_run_done,
         // The lookup of the stored session prints nothing.
@@ -2595,7 +2591,6 @@ const LATE_PROMPTS: [LatePrompt; 3] = [
     LatePrompt {
         name: "antigravity acp",
         engine: ScriptEngine::antigravity_acp,
-        watched: true,
         session: agy::SID,
         done: |resumed, text| {
             if resumed {
@@ -2668,14 +2663,11 @@ async fn a_cut_before_the_prompt_keeps_the_carry(drive: &LatePrompt, bridge: boo
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    let mut spec = two_engine_spec("kick off", "beta");
-    if !drive.watched {
-        spec.policies = Some(Policies {
-            context_budget: Some(ContextBudgetPolicy::Off),
-            ..Policies::default()
-        });
-    }
-    let sid = rig.manager.create_session(spec).await.unwrap();
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("kick off", "beta"))
+        .await
+        .unwrap();
     let mut done = 1;
     wait_until(&rig.store, &sid, |events| completions(events) == done).await;
     if bridge {

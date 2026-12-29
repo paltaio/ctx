@@ -1,13 +1,8 @@
-//! Live `session.steer` delivery classes, ignored by default. A watched
-//! codex turn takes a mid-turn steer as `injected` and the reply proves
-//! the text joined the running turn; a spawned multi-agent v2 codex
-//! child refuses mid-turn steer as unsupported and completes without
-//! recording a steer; an unwatched codex turn degrades the steer to
-//! `queued` and drains it as the next turn's prompt; a claude turn
-//! queues and drains the same way; a watched grok or opencode turn
-//! injects over its ACP drive as the codex one does; a `restart` steer on an
-//! unwatched codex turn or a claude turn queues, interrupts the turn,
-//! and runs as the next turn.
+//! Live `session.steer` delivery classes, ignored by default. Codex
+//! injects text into the running turn with or without a context budget.
+//! A native v2 child refuses mid-turn steering. Grok and `OpenCode` inject
+//! over ACP. Claude queues the text for the next turn and interrupts the
+//! running turn when the request includes `restart`.
 //!
 //! Run explicitly (needs a logged-in host codex - `CODEX_HOME` is
 //! honored - claude auth, `XAI_API_KEY` and `OPENROUTER_API_KEY` in the
@@ -87,10 +82,7 @@ fn test_config(state: &Path) -> Config {
     }
 }
 
-/// An armed context-budget ladder that never fires: the ceiling is the
-/// whole window, no steps, the backstop out of reach. Arming it is what
-/// puts codex turns on the watched app-server drive, where `turn/steer`
-/// exists.
+/// Tracks occupancy without escalating or interrupting the turn.
 fn quiet_ladder() -> Policies {
     Policies {
         context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
@@ -172,13 +164,13 @@ const INJECT_PROMPT: &str = "Use your shell tool to run exactly this command: sl
     Then reply with one short line naming what you ran. If any later message names a \
     codeword, include that codeword verbatim in your final reply.";
 
-/// A watched codex turn (ladder armed, app-server drive) takes a
-/// mid-turn steer as `injected`: the accept records `agent.steered` and
-/// the single `agent.input`, the turn never restarts, and the final
-/// reply carries the steered codeword.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and codex credentials"]
 async fn a_mid_turn_steer_injects_into_the_live_watched_codex_turn() {
+    codex_injection(quiet_ladder(), false).await;
+}
+
+async fn codex_injection(policies: Policies, restart: bool) {
     build_test_image().await;
     let engine = LiveEngine::codex();
     let (state, _profile_dir) = seed_state(&engine).await;
@@ -188,12 +180,7 @@ async fn a_mid_turn_steer_injects_into_the_live_watched_codex_turn() {
         .await
         .unwrap();
     let sess = ctx
-        .create_session(spec(
-            &engine,
-            CODEX_MODEL,
-            INJECT_PROMPT,
-            Some(quiet_ladder()),
-        ))
+        .create_session(spec(&engine, CODEX_MODEL, INJECT_PROMPT, Some(policies)))
         .await
         .unwrap();
     let sid = sess.id().to_owned();
@@ -207,13 +194,9 @@ async fn a_mid_turn_steer_injects_into_the_live_watched_codex_turn() {
     let outcome = AssertUnwindSafe(async {
         wait_tool_started(&reads, &sid, "a1").await;
 
-        let delivery = manager
-            .steer(&sid, None, &steer, false)
-            .await
-            .unwrap()
-            .delivery;
-        assert_eq!(delivery, Delivery::Injected);
-        eprintln!("main steer accepted as {delivery:?}");
+        let ok = manager.steer(&sid, None, &steer, restart).await.unwrap();
+        assert_eq!(ok.delivery, Delivery::Injected);
+        assert_eq!(ok.interrupted, restart.then_some(false));
 
         let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
         assert_eq!(
@@ -406,99 +389,40 @@ async fn a_live_codex_v2_child_refuses_mid_turn_steer_and_completes() {
     killed.expect("the session sandbox should be destroyed");
 }
 
-const DRAIN_CODEWORD: &str = "drift-anchor-5";
+fn budget_off() -> Policies {
+    Policies {
+        context_budget: Some(ContextBudgetPolicy::Off),
+        ..Policies::default()
+    }
+}
 
-const SLOW_DONE_PROMPT: &str = "Use your shell tool to run exactly this command: sleep 30\n\
-    Then reply with exactly: done";
-
-/// An unwatched codex turn (context budget off, `codex exec`) has no
-/// mid-turn channel: the steer answers `queued`, holds the text through
-/// the running turn, and drains it as the next turn's prompt.
 #[tokio::test]
 #[ignore = "requires the local docker daemon and codex credentials"]
-async fn an_unwatched_live_codex_steer_queues_and_drains_at_the_boundary() {
+async fn a_live_codex_steer_injects_with_the_budget_off() {
+    codex_injection(budget_off(), false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and codex credentials"]
+async fn a_live_codex_restart_steer_injects_without_interrupting_with_the_budget_off() {
+    codex_injection(budget_off(), true).await;
+}
+
+const RESTART_CODEWORD: &str = "basalt-finch-3";
+
+#[tokio::test]
+#[ignore = "requires the local docker daemon and claude credentials"]
+async fn a_live_claude_restart_steer_interrupts_the_turn() {
+    let engine = LiveEngine::claude();
     build_test_image().await;
-    let engine = LiveEngine::codex();
     let (state, _profile_dir) = seed_state(&engine).await;
     let ctx = Ctx::builder()
         .config(test_config(state.path()))
         .build()
         .await
         .unwrap();
-    let policies = Policies {
-        context_budget: Some(ContextBudgetPolicy::Off),
-        ..Policies::default()
-    };
     let sess = ctx
-        .create_session(spec(&engine, CODEX_MODEL, SLOW_DONE_PROMPT, Some(policies)))
-        .await
-        .unwrap();
-    let sid = sess.id().to_owned();
-    eprintln!("live codex unwatched-steer session {sid} created");
-
-    let manager = ctx.manager();
-    let reads = FsStore::open(state.path()).unwrap();
-    let steer = format!("Reply with exactly this single word: {DRAIN_CODEWORD}");
-    let outcome = AssertUnwindSafe(async {
-        wait_tool_started(&reads, &sid, "a1").await;
-
-        let delivery = manager
-            .steer(&sid, None, &steer, false)
-            .await
-            .unwrap()
-            .delivery;
-        assert_eq!(delivery, Delivery::Queued, "the honest degrade");
-        eprintln!("main steer accepted as {delivery:?}");
-
-        // The boundary drains the queue into a second turn whose prompt
-        // is the steered text; the session completes only after the
-        // drained turn, with no intermediate completion.
-        let events = wait_until(&reads, &sid, STAGE_WAIT, |events| completions(events) >= 1).await;
-        assert_eq!(
-            steer_records(&events),
-            vec![("a1", Delivery::Queued, steer.as_str())]
-        );
-        assert_eq!(inputs(&events, &steer), vec!["a1"]);
-        assert_eq!(raw_turns(state.path(), &sid), 2);
-
-        let text = last_result_text(&events);
-        assert!(
-            text.contains(DRAIN_CODEWORD),
-            "the drained turn ran the steered text as its prompt: {text:?}"
-        );
-        eprintln!("second turn result: {text:?}");
-    })
-    .catch_unwind()
-    .await;
-
-    let killed = sess.kill().await;
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
-    }
-    killed.expect("the session sandbox should be destroyed");
-}
-
-const RESTART_CODEWORD: &str = "basalt-finch-3";
-
-/// A `restart` steer on a turn that takes no mid-turn input queues and
-/// interrupts it: the reply says so, the turn settles as
-/// `turn.interrupted`, and the next turn, resuming the engine's native
-/// session, answers the steered text.
-async fn restart_steer_interrupts_the_turn(
-    engine: &LiveEngine,
-    model: &str,
-    prompt: &str,
-    policies: Option<Policies>,
-) {
-    build_test_image().await;
-    let (state, _profile_dir) = seed_state(engine).await;
-    let ctx = Ctx::builder()
-        .config(test_config(state.path()))
-        .build()
-        .await
-        .unwrap();
-    let sess = ctx
-        .create_session(spec(engine, model, prompt, policies))
+        .create_session(spec(&engine, claude_model(), CLAUDE_PROMPT, None))
         .await
         .unwrap();
     let sid = sess.id().to_owned();
@@ -546,33 +470,6 @@ async fn restart_steer_interrupts_the_turn(
         std::panic::resume_unwind(panic);
     }
     killed.expect("the session sandbox should be destroyed");
-}
-
-/// An unwatched codex turn (context budget off, `codex exec`) takes no
-/// mid-turn input, so a `restart` steer interrupts it.
-#[tokio::test]
-#[ignore = "requires the local docker daemon and codex credentials"]
-async fn a_live_codex_restart_steer_interrupts_the_unwatched_turn() {
-    let policies = Policies {
-        context_budget: Some(ContextBudgetPolicy::Off),
-        ..Policies::default()
-    };
-    restart_steer_interrupts_the_turn(
-        &LiveEngine::codex(),
-        CODEX_MODEL,
-        SLOW_DONE_PROMPT,
-        Some(policies),
-    )
-    .await;
-}
-
-/// A claude turn never takes mid-turn input, so a `restart` steer
-/// interrupts it and the next turn resumes the claude session.
-#[tokio::test]
-#[ignore = "requires the local docker daemon and claude credentials"]
-async fn a_live_claude_restart_steer_interrupts_the_turn() {
-    restart_steer_interrupts_the_turn(&LiveEngine::claude(), claude_model(), CLAUDE_PROMPT, None)
-        .await;
 }
 
 const CLAUDE_CODEWORD: &str = "lantern-oak-4";

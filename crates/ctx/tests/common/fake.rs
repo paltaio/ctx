@@ -26,8 +26,16 @@ use ctx::session::{
     SessionManager, SpawnSpec,
 };
 use ctx::store::{AgentMeta, FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
-use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
+use ctx::wire::{
+    ContextBudget, ContextBudgetPolicy, Event, EventFrame, SessionCreate, SessionState,
+};
 use tokio::sync::{Notify, Semaphore, watch};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenCodeMode {
+    Run,
+    Acp,
+}
 
 /// An engine whose turns play queued scripts through the fake engine CLI,
 /// recording every [`TurnSpec`] it is asked to run.
@@ -77,10 +85,7 @@ pub(crate) struct ScriptEngine {
     /// Whether watched turns run the grok ACP drive: watched turns parse
     /// through [`GrokAcpParser`] and the exec keeps stdin open for frames.
     grok_acp: bool,
-    /// Whether watched turns run the opencode ACP drive: watched turns
-    /// parse through [`OpencodeAcpParser`] and the exec keeps stdin open
-    /// for frames.
-    opencode_acp: bool,
+    opencode: Option<OpenCodeMode>,
     /// Whether every turn runs the antigravity ACP drive: it parses through
     /// [`AntigravityAcpParser`] and the exec keeps stdin open for frames.
     antigravity_acp: bool,
@@ -155,7 +160,7 @@ impl ScriptEngine {
             parser: None,
             app_server: false,
             grok_acp: false,
-            opencode_acp: false,
+            opencode: None,
             antigravity_acp: false,
             runtime_window: false,
             surface: None,
@@ -395,6 +400,13 @@ impl ScriptEngine {
         })
     }
 
+    pub(crate) fn opencode_run(scripts: &[String]) -> Arc<Self> {
+        Arc::new(Self {
+            opencode: Some(OpenCodeMode::Run),
+            ..Self::base(scripts)
+        })
+    }
+
     /// An engine whose turns parse through the grok normalizer, so
     /// grok stream and stderr shapes drive the session layer end to
     /// end; the scripts must play grok-shaped output.
@@ -481,7 +493,7 @@ impl ScriptEngine {
     /// open and runtime-reported window.
     pub(crate) fn opencode_acp(scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
-            opencode_acp: true,
+            opencode: Some(OpenCodeMode::Acp),
             ..Self::base(scripts)
         })
     }
@@ -541,7 +553,7 @@ impl Engine for ScriptEngine {
             // never reads it.
             interactive: self.app_server
                 || self.grok_acp
-                || self.opencode_acp
+                || self.opencode == Some(OpenCodeMode::Acp)
                 || self.antigravity_acp,
             tty: false,
         }
@@ -579,7 +591,9 @@ impl Engine for ScriptEngine {
     fn turn_steer(&self, t: &TurnSpec) -> SteerAdvert {
         // Mirrors the codex shape: the drive's steer channel exists
         // only on watched turns, so unwatched turns advertise nothing.
-        if (self.app_server || self.grok_acp || self.opencode_acp) && !t.watched {
+        if (self.app_server || self.grok_acp || self.opencode == Some(OpenCodeMode::Acp))
+            && !t.watched
+        {
             return SteerAdvert::default();
         }
         self.steer_advert
@@ -590,9 +604,12 @@ impl Engine for ScriptEngine {
             Box::new(ctx::engine::codex::CodexAppServerParser::new(t))
         } else if self.grok_acp && t.watched {
             Box::new(ctx::engine::grok::GrokAcpParser::new(t))
-        } else if self.opencode_acp && t.watched && !t.prompt.trim_start().starts_with('/') {
+        } else if self.opencode == Some(OpenCodeMode::Acp)
+            && t.watched
+            && !t.prompt.trim_start().starts_with('/')
+        {
             Box::new(ctx::engine::opencode::OpencodeAcpParser::new(t))
-        } else if self.opencode_acp {
+        } else if self.opencode.is_some() {
             Box::new(ctx::engine::opencode::OpencodeParser::new(t))
         } else if self.antigravity_acp {
             Box::new(ctx::engine::antigravity::AntigravityAcpParser::new(t))
@@ -602,7 +619,7 @@ impl Engine for ScriptEngine {
     }
 
     fn runtime_window(&self) -> bool {
-        self.app_server || self.opencode_acp || self.runtime_window
+        self.app_server || self.opencode == Some(OpenCodeMode::Acp) || self.runtime_window
     }
 
     fn tool_surface(&self) -> Option<ToolSurface> {
@@ -688,6 +705,7 @@ impl Engine for ScriptEngine {
         &self,
         agent: &str,
         hook: Option<PermissionHook>,
+        _budget_armed: bool,
     ) -> Option<ctx::engine::SettingsFile> {
         let content = match (&self.settings, hook) {
             (Some(content), _) => content.clone(),
@@ -1837,6 +1855,12 @@ impl Rig {
         let token = self.manager.agent_token(&sid, "a1").unwrap();
         (sid, socket, token)
     }
+}
+
+pub(crate) fn with_context_budget(mut spec: SessionCreate) -> SessionCreate {
+    spec.policies.get_or_insert_default().context_budget =
+        Some(ContextBudgetPolicy::On(ContextBudget::default()));
+    spec
 }
 
 pub(crate) fn create_spec(prompt: &str) -> SessionCreate {

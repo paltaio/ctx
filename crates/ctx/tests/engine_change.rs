@@ -22,7 +22,7 @@ use ctx::session::{ManagerConfig, PendingResolution, SessionError};
 use ctx::store::{AgentMeta, Binding, QueuedInput, SessionMeta, Store};
 use ctx::wire::{
     AgentStatus, ApprovalMode, ApprovalPolicy, ApprovalTimeout, Caps, Event, Policies,
-    QuestionPolicy, RateLimitedAction, SessionState, ToolSpec,
+    QuestionPolicy, RateLimitedAction, SessionCreate, SessionState, ToolSpec,
 };
 use serde_json::json;
 
@@ -39,7 +39,7 @@ use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, BLOCK_UNIT, EXIT_FAILED, EXIT_OK, ScriptEngine, final_line,
     holding_two_engine_rig, input_seq, lines, listing, long_turn, occupancy_line, rate_limit_line,
     root_turns, seq_log, session_line, sleep_line, text_line, two_engine_rig, two_engine_spec,
-    unix_now, usage_line, wait_state, wait_until,
+    unix_now, usage_line, wait_state, wait_until, with_context_budget,
 };
 use common_helper::{call, request, single_freeform};
 
@@ -122,6 +122,10 @@ fn engine_rebinds(events: &[Event]) -> Vec<(String, String, String, Option<Strin
         .collect()
 }
 
+fn budgeted_spec(prompt: &str) -> SessionCreate {
+    with_context_budget(two_engine_spec(prompt, "beta"))
+}
+
 /// The root agent's `context.usage` snapshots as `(tokens, window)`.
 fn usage_windows(events: &[Event]) -> Vec<(u64, u64)> {
     events
@@ -157,7 +161,7 @@ async fn an_engine_send_rebinds_an_idle_agent_onto_a_fresh_native_session() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("start on alpha", "beta"))
+        .create_session(budgeted_spec("start on alpha"))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Completed).await;
@@ -243,7 +247,7 @@ async fn a_rebind_during_a_running_turn_defers_to_the_boundary() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .create_session(budgeted_spec("run long on alpha"))
         .await
         .unwrap();
     // Wait until the running turn has posted its snapshot, so the send
@@ -1312,7 +1316,7 @@ async fn a_model_send_behind_a_queued_switch_binds_against_the_tail() {
     let (alpha, beta, rig) = long_alpha_rig(2);
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .create_session(budgeted_spec("run long on alpha"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1401,7 +1405,7 @@ async fn an_effort_send_behind_a_queued_switch_keeps_the_tail_model() {
     let (_alpha, beta, rig) = long_alpha_rig(2);
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .create_session(budgeted_spec("run long on alpha"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1457,7 +1461,7 @@ async fn a_send_naming_the_tail_engine_is_not_a_second_switch() {
     let (_alpha, beta, rig) = long_alpha_rig(2);
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .create_session(budgeted_spec("run long on alpha"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1535,7 +1539,7 @@ async fn a_model_less_switch_back_carries_the_agents_current_model() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .create_session(budgeted_spec("run long on alpha"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1779,7 +1783,7 @@ async fn an_applied_rebind_escapes_a_scheduled_rate_limit_wait() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run into the limit", "beta"))
+        .create_session(budgeted_spec("run into the limit"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -1962,7 +1966,7 @@ async fn differently_bound_sends_queued_behind_a_turn_run_in_order() {
         ManagerConfig::default(),
         HarnessConfig::default(),
     );
-    let mut spec = two_engine_spec("run long on alpha", "beta");
+    let mut spec = budgeted_spec("run long on alpha");
     spec.effort = Some("high".to_owned());
     let sid = rig.manager.create_session(spec).await.unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -2096,7 +2100,7 @@ async fn sends_batch_by_binding_and_unbound_sends_ride_their_batch() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .create_session(budgeted_spec("run long on alpha"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -2240,7 +2244,7 @@ async fn a_binding_only_request_on_a_busy_agent_binds_the_unbound_entries_of_its
     let (alpha, beta, rig) = long_alpha_rig(1);
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .create_session(budgeted_spec("run long on alpha"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -2319,7 +2323,7 @@ async fn a_completed_root_keeps_a_binding_entry_until_a_binding_only_request_app
     let (alpha, _beta, rig) = long_alpha_rig(0);
     let sid = rig
         .manager
-        .create_session(two_engine_spec("run long on alpha", "beta"))
+        .create_session(budgeted_spec("run long on alpha"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -2408,7 +2412,7 @@ async fn a_nudge_turn_runs_on_the_current_binding_and_drains_nothing() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("die on alpha", "beta"))
+        .create_session(budgeted_spec("die on alpha"))
         .await
         .unwrap();
     wait_until(&rig.store, &sid, |events| {
@@ -2547,7 +2551,7 @@ async fn a_send_back_to_the_running_engine_keeps_the_effort_only_on_its_model() 
         (None, Some(""), None),
     ] {
         let (_alpha, _beta, rig) = long_alpha_rig(1);
-        let mut spec = two_engine_spec("run long on alpha", "beta");
+        let mut spec = budgeted_spec("run long on alpha");
         spec.effort = Some("high".to_owned());
         let sid = rig.manager.create_session(spec).await.unwrap();
         wait_until(&rig.store, &sid, |events| {

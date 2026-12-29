@@ -30,8 +30,8 @@ mod common_process;
 
 use common_antigravity as agy;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, gate_line, interrupts, lines, rig_with,
-    sleep_line, wait_state, wait_text, wait_until,
+    Rig, ScriptEngine, create_spec, gate_line, interrupts, lines, rig_with, sleep_line, wait_state,
+    wait_text, wait_until,
 };
 use common_process::{assert_gone, listed};
 
@@ -2888,11 +2888,28 @@ async fn steer_unconfirmed_before_backstop_cancel_requeues_once() {
         interrupt_grace: Duration::from_millis(50),
         ..ManagerConfig::default()
     };
+    let completed = |text: &str| {
+        let mut turn = handshake();
+        turn.extend([
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "item": {"type": "agentMessage", "id": "m-1", "text": text},
+                    "threadId": "th-1",
+                    "turnId": "tu-1",
+                }
+            })
+            .to_string(),
+            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+            "#drain".to_owned(),
+        ]);
+        lines(&turn)
+    };
     let rig = rig_with(
         app_engine(&[
             lines(&t1),
-            lines(&[final_line("handed off").as_str(), EXIT_OK]),
-            lines(&[final_line("handled steer").as_str(), EXIT_OK]),
+            completed("handed off"),
+            completed("handled steer"),
         ]),
         cfg,
         HarnessConfig::default(),

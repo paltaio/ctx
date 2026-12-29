@@ -22,6 +22,7 @@ use common_events::completions;
 use common_fake::{
     ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, ScriptEngine, final_line, lines, occupancy_line,
     session_line, sleep_line, two_engine_rig, two_engine_spec, wait_state, wait_until,
+    with_context_budget,
 };
 
 /// The `context.usage` snapshots for one agent as `(tokens, window,
@@ -89,7 +90,10 @@ async fn two_engines_serve_one_session_with_per_engine_resumes_and_windows() {
     );
     let sid = rig
         .manager
-        .create_session(two_engine_spec("orchestrate across engines", "beta"))
+        .create_session(with_context_budget(two_engine_spec(
+            "orchestrate across engines",
+            "beta",
+        )))
         .await
         .unwrap();
     wait_state(&rig.store, &sid, SessionState::Running).await;

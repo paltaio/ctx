@@ -828,9 +828,6 @@ fn deny_duplicates_collapse_and_unknown_names_stay_legal() {
 
 #[test]
 fn the_merged_settings_file_carries_the_surface_and_the_hook() {
-    // Ladder active + surface non-empty: one JSON object, the surface
-    // owning `autoCompactWindow`, `permissions`, and switches, the ladder
-    // owning `hooks`.
     let files = ClaudeEngine::new().steer_files("a1", None).unwrap();
     let merged: serde_json::Value = serde_json::from_str(&files.settings).unwrap();
     assert_eq!(merged["autoCompactWindow"], 1_000_000);
@@ -845,25 +842,13 @@ fn the_merged_settings_file_carries_the_surface_and_the_hook() {
         4,
         "only autoCompactWindow, permissions, hooks, and disableRemoteControl: {merged}"
     );
-
-    // Ladder active + minimal surface: autoCompactWindow and hooks only.
-    let empty = ClaudeEngine::new()
-        .with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap())
-        .steer_files("a1", None)
-        .unwrap();
-    let hook_only: serde_json::Value = serde_json::from_str(&empty.settings).unwrap();
-    assert_eq!(
-        hook_only.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["autoCompactWindow", "hooks"]
-    );
-    assert_eq!(hook_only["autoCompactWindow"], 1_000_000);
 }
 
 #[test]
-fn the_settings_file_carries_the_surface_alone() {
+fn settings_file_omits_auto_compact_window_and_stop_classification() {
     // No ladder + default surface: the file carries the surface alone.
     let file = ClaudeEngine::new()
-        .settings_file("a3", None)
+        .settings_file("a3", None, false)
         .expect("the default surface is non-empty");
     assert_eq!(file.name, "settings-a3.json");
     assert_eq!(file.container, "/ctx/sock/settings-a3.json");
@@ -871,18 +856,27 @@ fn the_settings_file_carries_the_surface_alone() {
     assert_eq!(
         content,
         serde_json::json!({
-            "autoCompactWindow": 1_000_000,
             "permissions": {"deny": DEFAULT_DENY},
             "disableRemoteControl": true,
         })
     );
 
-    // No ladder + minimal surface: autoCompactWindow still rides the file.
     let empty =
         ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap());
-    let file = empty.settings_file("a3", None).unwrap();
-    let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
-    assert_eq!(content, serde_json::json!({"autoCompactWindow": 1_000_000}));
+    assert!(empty.settings_file("a3", None, false).is_none());
+    let fallback = empty.settings_file("a3", None, true).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&fallback.content).unwrap(),
+        serde_json::json!({"autoCompactWindow": 1_000_000})
+    );
+    let files = empty.steer_files("a3", None).unwrap();
+    let merged: serde_json::Value = serde_json::from_str(&files.settings).unwrap();
+    assert_eq!(merged["autoCompactWindow"], 1_000_000);
+    assert!(merged["hooks"]["PostToolUse"].is_array());
+    assert_eq!(
+        merged.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["autoCompactWindow", "hooks"]
+    );
 }
 
 const ASK_HOOK: PermissionHook = PermissionHook { timeout_s: 150 };
@@ -928,28 +922,25 @@ fn only_the_ask_mode_runs_under_the_default_permission_mode() {
 #[test]
 fn the_ask_mode_adds_the_permission_hook_to_the_settings_file() {
     let file = ClaudeEngine::new()
-        .settings_file("a1", Some(ASK_HOOK))
+        .settings_file("a1", Some(ASK_HOOK), false)
         .unwrap();
     let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
     assert_eq!(
         content,
         serde_json::json!({
-            "autoCompactWindow": 1_000_000,
             "permissions": {"deny": DEFAULT_DENY},
             "disableRemoteControl": true,
             "hooks": {"PermissionRequest": permission_entry()},
         })
     );
 
-    // The hook rides beside autoCompactWindow on a minimal surface.
     let empty =
         ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&empty_surface()).unwrap());
-    let file = empty.settings_file("a1", Some(ASK_HOOK)).unwrap();
+    let file = empty.settings_file("a1", Some(ASK_HOOK), false).unwrap();
     let content: serde_json::Value = serde_json::from_str(&file.content).unwrap();
     assert_eq!(
         content,
         serde_json::json!({
-            "autoCompactWindow": 1_000_000,
             "hooks": {"PermissionRequest": permission_entry()},
         })
     );
@@ -996,11 +987,10 @@ fn switches_render_camel_case_keys_only_when_set() {
     };
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&config).unwrap());
     let content: serde_json::Value =
-        serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
+        serde_json::from_str(&engine.settings_file("a1", None, false).unwrap().content).unwrap();
     assert_eq!(
         content,
         serde_json::json!({
-            "autoCompactWindow": 1_000_000,
             "permissions": {"deny": ["DesignSync"]},
             "disableBundledSkills": true,
             "disableWorkflows": true,
@@ -1010,18 +1000,16 @@ fn switches_render_camel_case_keys_only_when_set() {
         })
     );
 
-    // A single switch renders beside autoCompactWindow with no permissions key.
     let one = EngineSettingsConfig {
         disable_workflows: true,
         ..empty_surface()
     };
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&one).unwrap());
     let content: serde_json::Value =
-        serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
+        serde_json::from_str(&engine.settings_file("a1", None, false).unwrap().content).unwrap();
     assert_eq!(
         content,
         serde_json::json!({
-            "autoCompactWindow": 1_000_000,
             "disableWorkflows": true,
         })
     );
@@ -1033,11 +1021,10 @@ fn an_absent_remote_control_key_writes_the_block_alone() {
     let engine = ClaudeEngine::new()
         .with_settings(ClaudeSettings::from_config(&surface(Some(&[]))).unwrap());
     let content: serde_json::Value =
-        serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
+        serde_json::from_str(&engine.settings_file("a1", None, false).unwrap().content).unwrap();
     assert_eq!(
         content,
         serde_json::json!({
-            "autoCompactWindow": 1_000_000,
             "disableRemoteControl": true,
         })
     );
@@ -1045,18 +1032,16 @@ fn an_absent_remote_control_key_writes_the_block_alone() {
 
 #[test]
 fn output_style_renders_only_when_set() {
-    // Alone on a minimal surface it renders beside autoCompactWindow.
     let config = EngineSettingsConfig {
         output_style: Some("Concise".to_owned()),
         ..empty_surface()
     };
     let engine = ClaudeEngine::new().with_settings(ClaudeSettings::from_config(&config).unwrap());
     let content: serde_json::Value =
-        serde_json::from_str(&engine.settings_file("a1", None).unwrap().content).unwrap();
+        serde_json::from_str(&engine.settings_file("a1", None, false).unwrap().content).unwrap();
     assert_eq!(
         content,
         serde_json::json!({
-            "autoCompactWindow": 1_000_000,
             "outputStyle": "Concise",
         })
     );
@@ -1069,7 +1054,7 @@ fn output_style_renders_only_when_set() {
     // Unset, the key is absent.
     let content: serde_json::Value = serde_json::from_str(
         &ClaudeEngine::new()
-            .settings_file("a1", None)
+            .settings_file("a1", None, false)
             .unwrap()
             .content,
     )

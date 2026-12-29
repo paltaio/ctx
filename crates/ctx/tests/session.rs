@@ -589,8 +589,7 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
         spec
     };
 
-    // A fresh grok turn is watched: the armed ladder routes it to the
-    // ACP drive.
+    // A fresh turn uses ACP even without a context budget.
     let fresh = rig
         .manager
         .create_session(grok_spec("start"))

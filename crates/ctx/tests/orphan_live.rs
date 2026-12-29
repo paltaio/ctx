@@ -1,9 +1,9 @@
 //! Live orphan-recovery smoke against the local daemon, ignored by
 //! default: a manager-owned session starts a long bash command in the
 //! sandbox, the manager's runtime is torn down mid-turn the way a dying
-//! daemon would be (the container and its engine process survive), and
+//! daemon would be. The container survives. On recovery,
 //! a fresh manager over the same state dir reconciles the container as
-//! orphaned, quiesces the leftover engine process, and resumes the
+//! orphaned, stops any remaining processes, and resumes the
 //! engine session with a follow-up that must recall the first turn. One
 //! test per engine: claude, codex, opencode - whose stream reports a
 //! tool call only after it finished, so the running command shows in
@@ -56,8 +56,8 @@ use ctx::server::EventHub;
 use ctx::session::{
     ManagerConfig, ProcessRunner, SandboxProcessRunner, SessionManager, SessionSandboxRunner,
 };
-use ctx::store::{FsStore, Store};
-use ctx::wire::{ContextBudgetPolicy, Event, Policies, SessionCreate, SessionState};
+use ctx::store::{FsStore, SessionMeta, Store};
+use ctx::wire::{Event, SessionCreate, SessionState};
 use futures_util::FutureExt;
 use tokio::sync::watch;
 
@@ -94,8 +94,9 @@ fn sleep_prompt(engine: &LiveEngine) -> String {
         "claude" => "Bash tool",
         other => panic!("no shell tool name for {other}"),
     };
+    let prefix = if engine.id == "opencode" { "/" } else { "" };
     format!(
-        "Use your {tool} to run exactly this command in the foreground and wait for it \
+        "{prefix}Use your {tool} to run exactly this command in the foreground and wait for it \
          to finish: `sleep 300 && echo finished-the-nap`. Run nothing else before it."
     )
 }
@@ -167,10 +168,8 @@ struct Severed {
 fn orphan_recovery(engine: &LiveEngine) {
     let profile_map = BTreeMap::from([(engine.id.to_owned(), "default".to_owned())]);
 
-    // Phase one: a manager owns a session whose turn is stuck in a long
-    // bash sleep, then its whole runtime is dropped without cleanup -
-    // tasks die mid-poll, nothing terminates the exec, the container
-    // and the engine process keep running.
+    // Dropping the runtime closes stdin. Codex app-server can exit
+    // before the next manager takes over the container.
     let rt1 = tokio::runtime::Runtime::new().unwrap();
     let severed = rt1.block_on(start_severed_session(engine, &profile_map));
     rt1.shutdown_background();
@@ -220,6 +219,14 @@ async fn settle_then_sleep(
         .unwrap();
 }
 
+async fn read_meta(store: &Arc<FsStore>, sid: &str) -> SessionMeta {
+    let store = Arc::clone(store);
+    let sid = sid.to_owned();
+    tokio::task::spawn_blocking(move || store.read_meta(&sid).unwrap())
+        .await
+        .unwrap()
+}
+
 async fn start_severed_session(
     engine: &LiveEngine,
     profile_map: &BTreeMap<String, String>,
@@ -257,15 +264,7 @@ async fn start_severed_session(
             env: BTreeMap::new(),
             workspace: None,
             caps: None,
-            // An interactive app-server or `opencode acp` exits on stdin
-            // EOF the moment the severed runtime drops its exec stream;
-            // turning the ladder off runs `codex exec` or `opencode run`,
-            // which stays alive with its sleep child until quiesce kills
-            // it.
-            policies: matches!(engine.id, "codex" | "opencode").then(|| Policies {
-                context_budget: Some(ContextBudgetPolicy::Off),
-                ..Policies::default()
-            }),
+            policies: None,
             agents: None,
             deltas: None,
             result_schema: None,
@@ -302,7 +301,7 @@ async fn start_severed_session(
         // resume the severed turn.
         let deadline = tokio::time::Instant::now() + Duration::from_mins(5);
         loop {
-            let announced = store.read_meta(&sid).unwrap().agents["a1"]
+            let announced = read_meta(&store, &sid).await.agents["a1"]
                 .engine_sessions
                 .contains_key(engine.id);
             let sleeping = cmdlines(&driver, &sandbox).await.contains("sleep 300");
@@ -361,19 +360,21 @@ async fn recover(engine: &LiveEngine, severed: &Severed) {
     serve_proxy(engine, &proxy, sid, &run_dir).await;
     harness.serve_session(sid).await.unwrap();
 
-    // The leftover engine process survived the manager's death.
-    let survivors = cmdlines(&driver, &severed.sandbox).await;
-    assert!(
-        survivors.contains("sleep 300"),
-        "the engine's sleep should have outlived the manager: {survivors}"
-    );
+    if engine.id != "codex" {
+        let survivors = cmdlines(&driver, &severed.sandbox).await;
+        assert!(
+            survivors.contains("sleep 300"),
+            "the sleep should have outlived the manager: {survivors}"
+        );
+    }
+    let native = read_meta(&store, sid).await.agents["a1"].engine_sessions[engine.id].clone();
 
     let orphaned = manager.reconcile_orphans(&registry).await.unwrap();
     assert!(
         orphaned.contains(sid),
         "reconcile should orphan {sid}: {orphaned:?}"
     );
-    assert_eq!(store.read_meta(sid).unwrap().state, SessionState::Orphaned);
+    assert_eq!(read_meta(&store, sid).await.state, SessionState::Orphaned);
     assert_eq!(
         registry.binding(sid).unwrap().as_str(),
         severed.sandbox.as_str()
@@ -381,7 +382,13 @@ async fn recover(engine: &LiveEngine, severed: &Severed) {
 
     // Only events the resume appends count: grok's settled first turn
     // already put a completed state and a result on the log.
-    let seen = store.events_after(sid, 0).unwrap().len();
+    let seen = {
+        let store = Arc::clone(&store);
+        let sid = sid.clone();
+        tokio::task::spawn_blocking(move || store.events_after(&sid, 0).unwrap().len())
+            .await
+            .unwrap()
+    };
     manager
         .resume_orphaned(&registry, sid, FOLLOW_UP)
         .await
@@ -399,6 +406,10 @@ async fn recover(engine: &LiveEngine, severed: &Severed) {
             .any(|ev| matches!(ev, Event::SessionState(s) if s.state == SessionState::Completed))
     })
     .await;
+    assert_eq!(
+        read_meta(&store, sid).await.agents["a1"].engine_sessions[engine.id],
+        native
+    );
     let (answer, _) = session_result(&events[seen..]).expect("a session.result event");
     eprintln!("resumed answer: {answer:?}");
     assert!(

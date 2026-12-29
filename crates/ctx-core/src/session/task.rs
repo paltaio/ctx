@@ -49,13 +49,13 @@ use ctx_wire::waits::{Question, QuestionOutcome, Waits};
 use ctx_wire::wire::{
     AgentCarry, AgentCompacted, AgentDefinition, AgentEngine, AgentFinished, AgentInput,
     AgentModel, AgentReasoning, AgentSource, AgentStarted, AgentStatus, AgentSteered, AgentText,
-    ApprovalRequested, Caps, CarryDelivery, CarryElision, ContextBudget, ContextBudgetPolicy,
-    ContextStep, ContextUsage, Delivery, DenialKind, EgressSpec, EngineAttempt, Event, EventFrame,
-    KitSurface, LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired,
-    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate,
-    SessionKit, SessionProfile, SessionResult, SessionState, SessionStateChange, SessionSteerOk,
-    TaskUpdate, ToolCallback, ToolDenied, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted,
-    TurnStarted, Usage, error_chain,
+    ApprovalRequested, Caps, CarryDelivery, CarryElision, ContextBudgetPolicy, ContextStep,
+    ContextUsage, Delivery, DenialKind, EgressSpec, EngineAttempt, Event, EventFrame, KitSurface,
+    LockConflict, Log, Notify, Policies, QuestionAsked, QuestionExpired, RateLimitAction,
+    RateLimitPolicy, RateLimited, RateLimitedAction, SessionBroken, SessionCreate, SessionKit,
+    SessionProfile, SessionResult, SessionState, SessionStateChange, SessionSteerOk, TaskUpdate,
+    ToolCallback, ToolDenied, ToolFinished, ToolSpec, ToolStarted, TurnInterrupted, TurnStarted,
+    Usage, error_chain,
 };
 
 /// The root agent's id; agents are numbered in spawn order.
@@ -7021,23 +7021,13 @@ impl SessionTask {
         }
     }
 
-    /// Arms an agent's context-budget ladder: the session's policy
-    /// (defaults when unset) scaled to the agent's model window. `None`
-    /// when the policy is off, or when the engine neither derives a
-    /// window from the model name nor reports one at runtime. A ladder
-    /// armed on a runtime-reported window starts unscaled and scales its
-    /// thresholds on the stream's first report.
+    /// Scales an explicit budget to the model window. A runtime-only
+    /// window leaves the thresholds unscaled until the first report.
     fn build_ladder(&self, engine: &dyn Engine, model: &str) -> Option<Ladder> {
-        let budget = match self
-            .meta
-            .config
-            .policies
-            .as_ref()
-            .and_then(|p| p.context_budget.clone())
-        {
-            Some(ContextBudgetPolicy::Off) => return None,
-            Some(ContextBudgetPolicy::On(budget)) => budget,
-            None => ContextBudget::default(),
+        let ContextBudgetPolicy::On(budget) =
+            self.meta.config.policies.as_ref()?.context_budget.clone()?
+        else {
+            return None;
         };
         let window = engine.context_window(model);
         if window.is_none() && !engine.runtime_window() {
@@ -7354,7 +7344,9 @@ impl SessionTask {
                 return;
             }
             agent.settings_ready = true;
-            agent.engine.settings_file(id, agent.permission_hook)
+            agent
+                .engine
+                .settings_file(id, agent.permission_hook, agent.ladder.is_some())
         };
         let Some(file) = file else { return };
         let store = Arc::clone(&self.store);
@@ -8941,26 +8933,13 @@ impl SessionTask {
         }
     }
 
-    /// Brings an agent's authored files up to date ahead of its turn:
-    /// resolves its held ask mode, authors its steer and settings files,
-    /// and re-authors the session-owned files for a watched turn.
     async fn prepare_agent_files(&mut self, id: &str) {
         self.resolve_ask_mode(id);
         self.ensure_steer(id).await;
         self.ensure_settings(id).await;
-        // A watched turn runs under the engine's driven control surface,
-        // which takes no per-invocation settings and reads the
-        // session-owned files instead; those files are agent-writable
-        // in-sandbox, so they are re-authored here rather than trusted
-        // from the previous turn.
-        if self
-            .agents
-            .get(id)
-            .and_then(|a| a.ladder.as_ref())
-            .is_some_and(|ladder| ladder.backstop == Backstop::Armed)
-        {
-            self.write_session_files().await;
-        }
+        // Driven turns read session files that the previous turn could
+        // have changed in the sandbox.
+        self.write_session_files().await;
     }
 
     /// Starts an agent's next turn, once a profile switch that can apply now
@@ -9525,10 +9504,6 @@ impl SessionTask {
         let tool_timeout_s = self.tool_timeout_s();
         let base_url = self.base_url(id);
         let agent = self.agents.get_mut(id)?;
-        let armed = agent
-            .ladder
-            .as_ref()
-            .is_some_and(|ladder| ladder.backstop == Backstop::Armed);
         let engine_session = agent.engine_sessions.get(&agent.engine_name).cloned();
         // The stored totals ride only a turn resuming the very session
         // they were reported for; any other id gets none.
@@ -9558,7 +9533,7 @@ impl SessionTask {
                 .map(|paths| paths.settings.clone())
                 .or_else(|| agent.settings.clone()),
             kit: self.meta.kit.clone(),
-            watched: armed,
+            watched: true,
             carry,
             usage_baseline,
             native_ask: agent.permission_hook.is_some(),

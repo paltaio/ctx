@@ -25,8 +25,8 @@ use serde_json::json;
 mod common_fake;
 
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, decode, final_line, gate_line, lines, rig, rig_with,
-    sleep_line, wait_state, wait_until,
+    EXIT_OK, Rig, ScriptEngine, create_spec, decode, gate_line, lines, rig, rig_with, sleep_line,
+    wait_state, wait_text, wait_until,
 };
 
 fn steer_texts(events: &[Event]) -> Vec<(&str, Delivery, &str)> {
@@ -227,49 +227,40 @@ fn the_per_turn_advert_follows_the_drive() {
 }
 
 #[tokio::test]
-async fn an_unwatched_turn_degrades_a_mid_turn_steer_to_the_queue() {
-    // The default codex shape: no context budget, so turns run
-    // unwatched and no mid-turn inject channel exists. A mid-turn
-    // steer must answer queued and hold the text for the boundary,
-    // never claim injected.
-    let engine = ScriptEngine::app_server(&[
-        lines(&[sleep_line(3000), final_line("done"), EXIT_OK.to_owned()]),
-        lines(&[final_line("resumed"), EXIT_OK.to_owned()]),
-    ])
-    .with_steer_advert(SteerAdvert {
-        main: Some(SteerClass::Injected),
-        native: Some(SteerClass::Injected),
-    });
-    let rig = rig_with(engine, ManagerConfig::default(), HarnessConfig::default());
+async fn an_explicitly_disabled_budget_keeps_mid_turn_steering() {
+    let rig = app_rig(lines(&[
+        r#"{"id":1,"result":{"userAgent":"codex"}}"#.to_owned(),
+        r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#.to_owned(),
+        r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"ready","phase":"commentary"}}}"#.to_owned(),
+        "#await turn/steer 1000001".to_owned(),
+        r#"{"id":1000001,"result":{"turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"item/completed","params":{"item":{"type":"userMessage","id":"u-2","content":[{"type":"text","text":"sharpen focus"}]},"threadId":"th-1","turnId":"tu-1"}}"#.to_owned(),
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+        "#drain".to_owned(),
+    ]));
     let mut spec = create_spec("long haul");
     spec.policies = Some(Policies {
         context_budget: Some(ContextBudgetPolicy::Off),
         ..Policies::default()
     });
     let sid = rig.manager.create_session(spec).await.unwrap();
-    wait_state(&rig.store, &sid, SessionState::Running).await;
-
+    wait_text(&rig.store, &sid, "ready").await;
     let delivery = rig
         .manager
         .steer(&sid, None, "sharpen focus", false)
         .await
         .unwrap()
         .delivery;
-    assert_eq!(delivery, Delivery::Queued);
+    assert_eq!(delivery, Delivery::Injected);
 
-    // The queued text drains as the next turn's prompt.
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
     let specs = rig.engine.specs();
-    assert_eq!(specs.len(), 2);
-    assert!(!specs[0].watched, "the rig runs unwatched turns");
-    assert_eq!(specs[1].prompt, "sharpen focus");
-    assert!(
-        rig.engine.steered_texts().is_empty(),
-        "no inject channel exists on an unwatched turn"
-    );
+    assert_eq!(specs.len(), 1);
+    assert!(specs[0].watched);
     assert_eq!(
         steer_texts(&events),
-        vec![("a1", Delivery::Queued, "sharpen focus")]
+        vec![("a1", Delivery::Injected, "sharpen focus")]
     );
     assert_eq!(inputs(&events, "sharpen focus"), vec!["a1"]);
 }
