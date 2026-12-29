@@ -1643,7 +1643,7 @@ fn fit_grok_outcome(mut outcome: TurnOutcome) -> TurnOutcome {
 fn fit_grok_op(mut op: NativeOp) -> NativeOp {
     match &mut op {
         NativeOp::Close {
-            end: NativeEnd::Failed { message },
+            end: NativeEnd::Failed { message, .. },
             ..
         } => *message = scrub_grok_text(message),
         NativeOp::Update { update, .. }
@@ -2555,6 +2555,23 @@ impl GrokAcpParser {
         }
     }
 
+    fn acp_stop(&mut self, stop: &str, category: Option<&str>, wake: bool) -> StopCause {
+        match (stop, category) {
+            ("cancelled", Some("PermissionRejected")) => {
+                if wake {
+                    self.wake_reply.tool();
+                } else {
+                    self.reply.tool();
+                }
+                StopCause::Completed
+            }
+            ("cancelled", Some("MidTurnAbort")) => StopCause::Interrupted,
+            ("cancelled", None) if self.interrupted => StopCause::Interrupted,
+            ("cancelled", _) => StopCause::Unknown,
+            _ => model_stop(Some(stop)),
+        }
+    }
+
     /// The `session/prompt` result. Marks `answered = true`, folds the
     /// initial prompt usage and occupancy, and settles immediately only
     /// when no children, running commands, owed wakes, pending steers,
@@ -2601,17 +2618,7 @@ impl GrokAcpParser {
         {
             self.occupancy = Some(input);
         }
-        let cause = match (stop, category) {
-            ("cancelled", Some("PermissionRejected")) => {
-                // The denial settles a tool call even when its start is absent.
-                self.reply.tool();
-                StopCause::Completed
-            }
-            ("cancelled", Some("MidTurnAbort")) => StopCause::Interrupted,
-            ("cancelled", None) if self.interrupted => StopCause::Interrupted,
-            ("cancelled", _) => StopCause::Unknown,
-            _ => model_stop(Some(stop)),
-        };
+        let cause = self.acp_stop(stop, category, false);
         if cause == StopCause::Unknown {
             events.push(Event::Log(Log {
                 level: "warn".to_owned(),
@@ -3450,16 +3457,18 @@ impl GrokAcpParser {
             self.refresh_usage();
         }
         self.wake_final_bytes = 0;
-        let reply = std::mem::take(&mut self.wake_reply);
-        let cause = if self.interrupted {
-            StopCause::Interrupted
-        } else {
-            match stop_reason {
-                Some("end_turn") => reply.cause(),
-                Some("error" | "rate_limit") => StopCause::Error,
-                other => model_stop(other),
-            }
+        let category = update
+            .get("cancellationCategory")
+            .or_else(|| update.get("_meta")?.get("cancellationCategory"))
+            .and_then(Value::as_str);
+        let cause = match stop_reason {
+            Some("cancelled") => self.acp_stop("cancelled", category, true),
+            Some("end_turn") | None if self.interrupted => StopCause::Interrupted,
+            Some("end_turn") => self.wake_reply.cause(),
+            Some("error" | "rate_limit") => StopCause::Error,
+            other => model_stop(other),
         };
+        let reply = std::mem::take(&mut self.wake_reply);
         let fallback = prompt_id.is_some_and(|id| id.starts_with("interject-fallback-"));
         let terminal = self.interrupted || self.reply == Reply::Empty || fallback;
         if cause == StopCause::Error && terminal {
@@ -3698,6 +3707,7 @@ impl GrokAcpParser {
             NativeEnd::Completed { message: output }
         } else {
             NativeEnd::Failed {
+                cause: StopCause::Error,
                 message: status.to_owned(),
             }
         };
@@ -4003,6 +4013,15 @@ impl TurnParser for GrokAcpParser {
     }
 
     fn finish(mut self: Box<Self>) -> TurnOutcome {
+        if self.outcome.end.is_none()
+            && let Some(cause) = self.pending_wake_failure
+        {
+            if let Some(usage) = self.announced_usage.as_ref().and_then(Value::as_object) {
+                self.initial_usage = Some(fold_acp_usage(usage));
+                self.refresh_usage();
+            }
+            set_stop(&mut self.outcome, cause);
+        }
         if self.prompt_delivery != PromptDelivery::Written
             && self.outcome.end != Some(TurnEnd::Completed)
         {

@@ -3049,3 +3049,109 @@ fn a_form_nobody_can_answer_is_declined() {
     assert_eq!(written(&mut parser)[0]["result"]["action"], "decline");
     assert_eq!(parser.take_questions(), []);
 }
+
+#[test]
+fn explicit_stops_survive_acp_cancellation() {
+    for (reason, cause) in [
+        ("refusal", StopCause::Refusal),
+        ("max_tokens", StopCause::OutputLimit),
+        ("max_turn_requests", StopCause::MaxTurns),
+        ("other", StopCause::Unknown),
+    ] {
+        let mut parser = prompted();
+        feed(&mut parser, answer(1, "partial"));
+        assert!(parser.interrupt());
+        feed(&mut parser, [ended(reason)]);
+        let out = finish(parser);
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(TurnEnd::Failed), Some(cause))
+        );
+        assert_eq!(out.usage.unwrap().input_tokens, 1000);
+    }
+}
+
+#[test]
+fn explicit_stops_survive_acp_cancellation_with_pending_steer() {
+    let mut parser = prompted();
+    feed(&mut parser, answer(1, "partial"));
+    assert!(parser.steer_text("more"));
+    written(&mut parser);
+    assert!(parser.interrupt());
+    feed(&mut parser, [ended("refusal")]);
+    assert!(!parser.turn_over());
+    feed(&mut parser, [refused(STEER_ID)]);
+    assert_eq!(parser.unconfirmed_steers(), [0]);
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::Refusal));
+}
+
+#[test]
+fn an_accepted_steer_reports_usage_after_an_older_stop_during_cancel() {
+    let mut parser = prompted();
+    assert!(parser.steer_text("more"));
+    written(&mut parser);
+    assert!(parser.interrupt());
+    feed(&mut parser, [ended("refusal")]);
+    assert!(!parser.turn_over());
+    feed(
+        &mut parser,
+        [count(90, 0, 9), ended_as(STEER_ID, "max_tokens")],
+    );
+    assert!(parser.turn_over());
+    assert!(parser.unconfirmed_steers().is_empty());
+    let out = finish(parser);
+    assert_eq!(out.stop_cause, Some(StopCause::OutputLimit));
+    let usage = out.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (1090, 59));
+}
+
+#[test]
+fn cancellation_keeps_a_model_stop_across_two_steers() {
+    for (last, cause, accepted) in [
+        (
+            Some(ended_as(STEER_ID + 1, "cancelled")),
+            StopCause::Refusal,
+            true,
+        ),
+        (Some(refused(STEER_ID + 1)), StopCause::Refusal, false),
+        (None, StopCause::Refusal, false),
+        (
+            Some(ended_as(STEER_ID + 1, "max_tokens")),
+            StopCause::OutputLimit,
+            true,
+        ),
+    ] {
+        let mut parser = prompted();
+        assert!(parser.steer_text("one"));
+        assert!(parser.steer_text("two"));
+        written(&mut parser);
+        assert!(parser.interrupt());
+        feed(
+            &mut parser,
+            [
+                ended("refusal"),
+                count(90, 0, 9),
+                ended_as(STEER_ID, "cancelled"),
+            ],
+        );
+        assert!(!parser.turn_over());
+        if let Some(last) = last {
+            if accepted {
+                feed(&mut parser, [count(30, 0, 3)]);
+            }
+            feed(&mut parser, [last]);
+            assert!(parser.turn_over());
+        }
+        assert_eq!(
+            parser.unconfirmed_steers(),
+            if accepted { vec![] } else { vec![1] }
+        );
+        let out = finish(parser);
+        assert_eq!(out.stop_cause, Some(cause));
+        let usage = out.usage.unwrap();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            if accepted { (1120, 62) } else { (1090, 59) }
+        );
+    }
+}

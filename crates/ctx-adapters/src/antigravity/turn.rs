@@ -880,7 +880,13 @@ impl AntigravityAcpParser {
         if !self.open_prompts.is_empty() {
             return self.on_older_end(prompt, error, stop);
         }
-        if matches!(self.phase, Phase::Cancelling { .. }) || stop == Some("cancelled") {
+        let cancelling = matches!(self.phase, Phase::Cancelling { .. });
+        if cancelling && stop.is_some_and(|reason| !matches!(reason, "cancelled" | "end_turn")) {
+            let events = self.flush();
+            self.end(model_stop(stop));
+            return events;
+        }
+        if cancelling || stop == Some("cancelled") {
             return self.interrupted();
         }
         if let Some(text) = self.error.take() {
@@ -961,6 +967,13 @@ impl AntigravityAcpParser {
             return Vec::new();
         }
         let mut events = Vec::new();
+        if matches!(self.phase, Phase::Cancelling { .. }) {
+            if stop.is_some_and(|reason| !matches!(reason, "cancelled" | "end_turn")) {
+                self.error = None;
+            } else if matches!(self.prior_end, Some(PriorEnd::Stop(..))) {
+                return events;
+            }
+        }
         self.prior_end = Some(if let Some(text) = self.error.take() {
             let failure = Failure::read(&text.raw);
             if self.phase == Phase::Prompting {
@@ -1043,7 +1056,13 @@ impl AntigravityAcpParser {
 
     fn interrupted(&mut self) -> Vec<Event> {
         let events = self.flush();
-        self.end(StopCause::Interrupted);
+        let cause = match self.prior_end {
+            Some(PriorEnd::Stop(cause, _)) if matches!(self.phase, Phase::Cancelling { .. }) => {
+                cause
+            }
+            _ => StopCause::Interrupted,
+        };
+        self.end(cause);
         events
     }
 
@@ -1626,8 +1645,12 @@ impl TurnParser for AntigravityAcpParser {
             if let Some(text) = self.error.take() {
                 self.classify(&Failure::read(&text.raw));
                 set_stop(&mut self.outcome, StopCause::Error);
-            } else if let Some(PriorEnd::Failure(failure)) = self.prior_end.take() {
-                self.classify(&failure);
+            } else {
+                match self.prior_end.take() {
+                    Some(PriorEnd::Failure(failure)) => self.classify(&failure),
+                    Some(PriorEnd::Stop(cause, _)) => set_stop(&mut self.outcome, cause),
+                    _ => {}
+                }
             }
         }
         if self.answer_waiting() {

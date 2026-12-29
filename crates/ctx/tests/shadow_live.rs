@@ -1257,10 +1257,7 @@ async fn wait_for_grok_acp(ctx: &Ctx, sid: &str, raw: &Path) {
                 return;
             }
             let state = ctx.manager().session_state(sid).await.unwrap();
-            assert!(matches!(
-                state,
-                SessionState::Created | SessionState::Running
-            ));
+            std::assert_matches!(state, SessionState::Created | SessionState::Running);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })

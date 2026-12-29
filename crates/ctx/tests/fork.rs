@@ -1394,7 +1394,7 @@ async fn lost_newest_anchors_degrade_to_usage_scanned_boundaries() {
 
 #[tokio::test]
 async fn boundary_native_opening_recovers_the_planted_transcript_and_totals() {
-    let (_dir, state_dir, config) = state();
+    let (_dir, state_dir, config) = tokio::task::spawn_blocking(state).await.unwrap();
     let turn = |cost| {
         lines(&[
             session_line("es1"),
@@ -1404,10 +1404,15 @@ async fn boundary_native_opening_recovers_the_planted_transcript_and_totals() {
         ])
     };
     let engine = ScriptEngine::new(&[turn(0.01), turn(0.03)]).with_reported_totals();
-    let store = Arc::new(ForkFailStore {
-        inner: FsStore::open(&state_dir).unwrap(),
-        fault: ForkFault::CrashBeforeProjection,
-    });
+    let path = state_dir.clone();
+    let store = tokio::task::spawn_blocking(move || {
+        Arc::new(ForkFailStore {
+            inner: FsStore::open(&path).unwrap(),
+            fault: ForkFault::CrashBeforeProjection,
+        })
+    })
+    .await
+    .unwrap();
     let ctx = Ctx::builder()
         .config(config)
         .store(store.clone())
@@ -1418,19 +1423,30 @@ async fn boundary_native_opening_recovers_the_planted_transcript_and_totals() {
         .unwrap();
     let parent = ctx.create_session(create_spec("start")).await.unwrap();
     wait_anchors(&store.inner, parent.id(), 1).await;
-    let dir = store
-        .engine_state_dir(parent.id(), "fake")
-        .unwrap()
-        .join("transcripts");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("es1.jsonl"), b"{}\n").unwrap();
+    let files = store.clone();
+    let id = parent.id().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let dir = files
+            .engine_state_dir(&id, "fake")
+            .unwrap()
+            .join("transcripts");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("es1.jsonl"), b"{}\n").unwrap();
+    })
+    .await
+    .unwrap();
     parent.send("more").await.unwrap();
     let anchors = wait_anchors(&store.inner, parent.id(), 2).await;
     let totals = common_fake::usage_totals(0.03);
     assert_eq!(anchors[1].usage_baseline.as_ref(), Some(&totals));
     assert!(ctx.fork_session(fork_spec(parent.id())).await.is_err());
-    assert_eq!(store.last_seq("s2").unwrap(), 4);
-    assert!(store.read_meta("s2").unwrap().agents.is_empty());
+    let before = store.clone();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(before.last_seq("s2").unwrap(), 4);
+        assert!(before.read_meta("s2").unwrap().agents.is_empty());
+    })
+    .await
+    .unwrap();
     ctx.shutdown().await;
 
     let ctx = Ctx::builder()
@@ -1444,7 +1460,9 @@ async fn boundary_native_opening_recovers_the_planted_transcript_and_totals() {
         .await
         .unwrap();
     ctx.manager().adopt_session("s2").await.unwrap();
-    let meta = store.read_meta("s2").unwrap();
+    let meta = tokio::task::spawn_blocking(move || store.read_meta("s2").unwrap())
+        .await
+        .unwrap();
     let root = &meta.agents["a1"];
     assert_eq!(
         root.engine_sessions.get("fake").map(String::as_str),

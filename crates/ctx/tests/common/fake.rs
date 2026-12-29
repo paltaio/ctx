@@ -14,8 +14,8 @@ use ctx::engine::fake::{FakeParser, SCRIPT_ENV, plant_fork_prefix, resolve_fork_
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     InputCap, LoginCtx, LoginFlow, ModelInfo, NativeOp, PermissionHook, Profile, ProfileAuth,
-    Sandbox, SessionFile, SteerAdvert, SteerFiles, StopCause, ToolSurface, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo,
+    Sandbox, SessionFile, SteerAdvert, SteerClass, SteerFiles, StopCause, ToolSurface, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
@@ -559,6 +559,12 @@ impl Engine for ScriptEngine {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| lines(&[EXIT_OK]));
+        let native = !self.app_server && self.steer_advert.native == Some(SteerClass::Injected);
+        let script = if native {
+            format!("{script}#drain\n")
+        } else {
+            script
+        };
         let mut argv = vec!["ctx-fake-engine".to_owned()];
         if let Some(session) = &t.engine_session {
             argv.push("--resume".to_owned());
@@ -569,9 +575,9 @@ impl Engine for ScriptEngine {
             env: vec![(SCRIPT_ENV.to_owned(), script)],
             cwd: None,
             stdin: None,
-            // The drive's frames need a writable stdin; the fake CLI
-            // never reads it.
-            interactive: self.app_server
+            // Interactive scripts consume the drive's frames on stdin.
+            interactive: native
+                || self.app_server
                 || self.grok_acp
                 || self.opencode == Some(OpenCodeMode::Acp)
                 || self.antigravity_acp,
@@ -594,6 +600,7 @@ impl Engine for ScriptEngine {
             Some(build) => build(),
             None => Box::new(SteerRecordingParser {
                 inner: FakeParser::default(),
+                frames: Vec::new(),
                 steered: Arc::clone(&self.steered_texts),
                 steps: Arc::clone(&self.steps),
                 refuses: self.refuses_steer,
@@ -788,6 +795,7 @@ enum CarryAck {
 /// seam; native texts record as `<key>:<text>`.
 struct SteerRecordingParser {
     inner: FakeParser,
+    frames: Vec<String>,
     steered: Arc<Mutex<Vec<String>>>,
     steps: Arc<Mutex<Vec<String>>>,
     refuses: bool,
@@ -829,8 +837,13 @@ impl TurnParser for SteerRecordingParser {
     }
 
     fn steer_native_text(&mut self, key: &str, text: &str) -> bool {
+        self.frames.push(format!("{key}:{text}"));
         self.steered.lock().unwrap().push(format!("{key}:{text}"));
         true
+    }
+
+    fn take_stdin(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.frames)
     }
 
     fn interrupt(&mut self) -> bool {
@@ -1051,6 +1064,10 @@ impl RunningProcess for GatedProcess {
         self.inner.write_stdin(bytes).await
     }
 
+    async fn write_stdin_confirmed(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.write_stdin_confirmed(bytes).await
+    }
+
     async fn wait(&mut self) -> std::io::Result<bool> {
         self.inner.wait().await
     }
@@ -1133,6 +1150,10 @@ impl RunningProcess for HoldingProcess {
 
     async fn write_stdin(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.inner.write_stdin(bytes).await
+    }
+
+    async fn write_stdin_confirmed(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.inner.write_stdin_confirmed(bytes).await
     }
 
     async fn wait(&mut self) -> std::io::Result<bool> {
@@ -1297,6 +1318,7 @@ pub(crate) struct FaultStore {
     next_raw: Mutex<Option<Box<dyn std::io::Write + Send>>>,
     fail_next_scan: AtomicBool,
     fail_next_suffix: AtomicBool,
+    fail_checkpoint: AtomicBool,
     /// How many more turn starts have their queue write fail.
     failing_drains: AtomicUsize,
     fail_next_meta: AtomicBool,
@@ -1335,6 +1357,7 @@ impl FaultStore {
             next_raw: Mutex::new(None),
             fail_next_scan: AtomicBool::new(false),
             fail_next_suffix: AtomicBool::new(false),
+            fail_checkpoint: AtomicBool::new(false),
             failing_drains: AtomicUsize::new(0),
             fail_next_meta: AtomicBool::new(false),
             fail_metas: AtomicBool::new(false),
@@ -1380,6 +1403,14 @@ impl FaultStore {
             pick,
             point: CrashPoint::AfterAppend,
         });
+    }
+
+    pub(crate) fn fail_checkpoint(&self) {
+        self.fail_checkpoint.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn fail_next_meta(&self) {
+        self.fail_next_meta.store(true, Ordering::SeqCst);
     }
 
     /// Stores nothing from now on, as if the daemon was killed here.
@@ -1478,6 +1509,9 @@ impl Store for FaultStore {
     }
 
     fn read_checkpoint(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        if self.fail_checkpoint.swap(false, Ordering::SeqCst) {
+            return Err(injected_fault());
+        }
         self.inner.read_checkpoint(sid)
     }
 
@@ -1600,16 +1634,11 @@ impl Store for FaultStore {
     }
 }
 
-/// A [`Store`] decorator that parks the first append of a marked
-/// `agent.text` or `agent.finished` event until released, holding the
-/// session task inside that emit. The park happens on a blocking-pool
-/// thread, so the runtime keeps running: turn drivers feed on, timers
-/// fire, and the messages the session task would consume queue behind the
-/// park. Every other call delegates to the inner filesystem store.
+/// Pauses the first matching write on the blocking pool while turn
+/// reports accumulate in the session task's inbox.
 pub(crate) struct GateStore {
     inner: Arc<FsStore>,
-    /// The `agent.text` content or `agent.finished` message whose append
-    /// parks.
+    /// The text, injected input, finish message or kill reason to wait for.
     gate_text: String,
     armed: AtomicBool,
     parked: AtomicBool,
@@ -1627,12 +1656,23 @@ impl GateStore {
         })
     }
 
-    /// Whether the marked append has parked.
+    fn park(&self, text: Option<&str>) {
+        if text == Some(self.gate_text.as_str()) && self.armed.swap(false, Ordering::SeqCst) {
+            self.parked.store(true, Ordering::SeqCst);
+            let (open, cvar) = &self.release;
+            let mut open = open.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+        }
+    }
+
+    /// Whether the marked write has parked.
     pub(crate) fn parked(&self) -> bool {
         self.parked.load(Ordering::SeqCst)
     }
 
-    /// Opens the gate; the parked append proceeds.
+    /// Releases the parked write.
     pub(crate) fn release(&self) {
         let (open, cvar) = &self.release;
         *open.lock().unwrap() = true;
@@ -1659,6 +1699,7 @@ impl Store for GateStore {
     }
 
     fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.park(meta.ending.as_deref());
         self.inner.write_meta(sid, meta)
     }
 
@@ -1671,16 +1712,10 @@ impl Store for GateStore {
         let text = match event {
             Event::AgentText(text) => Some(&text.text),
             Event::AgentFinished(end) => end.message.as_ref(),
+            Event::AgentInput(input) if input.injected => Some(&input.text),
             _ => None,
         };
-        if text == Some(&self.gate_text) && self.armed.swap(false, Ordering::SeqCst) {
-            self.parked.store(true, Ordering::SeqCst);
-            let (open, cvar) = &self.release;
-            let mut open = open.lock().unwrap();
-            while !*open {
-                open = cvar.wait(open).unwrap();
-            }
-        }
+        self.park(text.map(String::as_str));
         self.inner.append_record(sid, event, details)
     }
 
@@ -1733,16 +1768,20 @@ pub(crate) struct GatedRig {
     pub(crate) harness: Arc<HarnessServer>,
     pub(crate) store: Arc<FsStore>,
     pub(crate) gate: Arc<GateStore>,
+    pub(crate) runner: Arc<RecordingRunner>,
     pub(crate) engine: Arc<ScriptEngine>,
     _dir: tempfile::TempDir,
 }
 
 pub(crate) fn rig_gated(scripts: &[String], gate_text: &str) -> GatedRig {
+    gated_engine(ScriptEngine::new(scripts), gate_text)
+}
+
+pub(crate) fn gated_engine(engine: Arc<ScriptEngine>, gate_text: &str) -> GatedRig {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     let gate = GateStore::new(Arc::clone(&store), gate_text);
     let runner = RecordingRunner::new();
-    let engine = ScriptEngine::new(scripts);
     let mut config = ManagerConfig::default();
     dir.path().clone_into(&mut config.state_dir);
     let manager = Arc::new(SessionManager::new(
@@ -1762,6 +1801,7 @@ pub(crate) fn rig_gated(scripts: &[String], gate_text: &str) -> GatedRig {
         harness,
         store,
         gate,
+        runner,
         engine,
         _dir: dir,
     }

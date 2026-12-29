@@ -38,10 +38,14 @@ async fn recv_broken(sub: &mut Subscription) -> EventFrame {
 }
 
 /// Polls the meta projection until it reports `failed`.
-async fn wait_meta_failed(store: &FsStore, sid: &str) -> SessionMeta {
+async fn wait_meta_failed(store: &std::sync::Arc<FsStore>, sid: &str) -> SessionMeta {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let meta = store.read_meta(sid).unwrap();
+        let store = store.clone();
+        let id = sid.to_owned();
+        let meta = tokio::task::spawn_blocking(move || store.read_meta(&id).unwrap())
+            .await
+            .unwrap();
         if meta.state == SessionState::Failed {
             return meta;
         }
@@ -349,7 +353,9 @@ async fn a_rate_limit_whose_event_breaks_the_log_records_no_retry() {
 }
 
 async fn child_with_failed_finish(script: String) -> (FaultRig, String) {
-    let rig = rig_fault(&[long_turn(), script]);
+    let rig = tokio::task::spawn_blocking(move || rig_fault(&[long_turn(), script]))
+        .await
+        .unwrap();
     let sid = rig
         .manager
         .create_session(create_spec("work"))
@@ -385,11 +391,15 @@ async fn boundary_refusal_is_private_until_the_finish_lands() {
     let meta = wait_meta_failed(&rig.store, &sid).await;
     let row = &meta.agents["a2"];
     assert_eq!((row.status, row.stop_cause), (None, None));
-    assert!(
-        !decode(&rig.store.events_after(&sid, 0).unwrap())
-            .iter()
-            .any(|event| matches!(event, Event::AgentFinished(_)))
-    );
+    tokio::task::spawn_blocking(move || {
+        assert!(
+            !decode(&rig.store.events_after(&sid, 0).unwrap())
+                .iter()
+                .any(|event| matches!(event, Event::AgentFinished(_)))
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -404,7 +414,9 @@ async fn boundary_native_steer_reports_a_failed_input() {
         main: None,
         native: Some(ctx::engine::SteerClass::Injected),
     });
-    let rig = common_fake::rig_fault_with(engine);
+    let rig = tokio::task::spawn_blocking(move || common_fake::rig_fault_with(engine))
+        .await
+        .unwrap();
     let sid = rig
         .manager
         .create_session(create_spec("work"))

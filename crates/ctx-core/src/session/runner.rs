@@ -12,6 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot};
 
 use ctx_engine::ExecSpec;
 use ctx_sandbox::{ExecHandle, ExecStream, ProcessTree, SandboxDriver, SandboxId, SandboxRegistry};
@@ -115,6 +116,16 @@ pub trait RunningProcess: Send {
         Err(io::Error::other("process stdin is not writable"))
     }
 
+    /// Waits for the stdin writer to write and flush the bytes. Cancellation
+    /// after queueing leaves delivery uncertain.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the writer cannot confirm the write.
+    async fn write_stdin_confirmed(&mut self, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::Error::other("process cannot confirm stdin writes"))
+    }
+
     /// Waits for the process to exit and reports whether it succeeded.
     /// An interactive process's stdin is closed first, so a process
     /// reading it sees EOF. Cancel-safe: dropping the future leaves the
@@ -211,7 +222,7 @@ impl ProcessRunner for LocalProcessRunner {
         let mut stdin_tx = None;
         let writer = if *interactive {
             let mut sink = child.stdin.take().expect("stdin was requested piped");
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let (tx, mut rx) = mpsc::channel::<StdinWrite>(64);
             stdin_tx = Some(tx);
             let payload = stdin.clone();
             Some(tokio::spawn(async move {
@@ -220,9 +231,15 @@ impl ProcessRunner for LocalProcessRunner {
                 {
                     return;
                 }
-                while let Some(bytes) = rx.recv().await {
-                    if sink.write_all(&bytes).await.is_err() {
+                while let Some(write) = rx.recv().await {
+                    if sink.write_all(&write.bytes).await.is_err() {
                         return;
+                    }
+                    if let Some(done) = write.done {
+                        if sink.flush().await.is_err() {
+                            return;
+                        }
+                        let _ = done.send(());
                     }
                 }
                 let _ = sink.shutdown().await;
@@ -252,6 +269,11 @@ impl ProcessRunner for LocalProcessRunner {
     }
 }
 
+struct StdinWrite {
+    bytes: Vec<u8>,
+    done: Option<oneshot::Sender<()>>,
+}
+
 /// A local child process and its output line streams.
 struct LocalProcess {
     child: Child,
@@ -269,13 +291,36 @@ struct LocalProcess {
     writer: Option<tokio::task::JoinHandle<()>>,
     /// The interactive write queue; dropping it closes the child's
     /// stdin.
-    stdin_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    stdin_tx: Option<mpsc::Sender<StdinWrite>>,
     /// The child and its descendants, once [`Self::collect`] has found
     /// them.
     tree: Option<ProcessTree>,
 }
 
 impl LocalProcess {
+    async fn queue_stdin(
+        &mut self,
+        bytes: &[u8],
+        done: Option<oneshot::Sender<()>>,
+    ) -> io::Result<()> {
+        let Some(tx) = &self.stdin_tx else {
+            return Err(io::Error::other("process stdin is not writable"));
+        };
+        let slot = tx
+            .reserve()
+            .await
+            .map_err(|_| io::Error::other("process stdin is closed"))?;
+        // The writer can still be waiting on the queue after the child exits.
+        if self.child.try_wait()?.is_some() {
+            return Err(io::Error::other("process stdin is closed"));
+        }
+        slot.send(StdinWrite {
+            bytes: bytes.to_vec(),
+            done,
+        });
+        Ok(())
+    }
+
     async fn collect(&mut self) {
         if self.tree.is_none()
             && let Some(pid) = self.child.id()
@@ -331,10 +376,13 @@ impl RunningProcess for LocalProcess {
     }
 
     async fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let Some(tx) = &self.stdin_tx else {
-            return Err(io::Error::other("process stdin is not writable"));
-        };
-        tx.send(bytes.to_vec())
+        self.queue_stdin(bytes, None).await
+    }
+
+    async fn write_stdin_confirmed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let (done, written) = oneshot::channel();
+        self.queue_stdin(bytes, Some(done)).await?;
+        written
             .await
             .map_err(|_| io::Error::other("process stdin is closed"))
     }
@@ -595,6 +643,13 @@ impl RunningProcess for SandboxProcess {
     async fn write_stdin(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.handle
             .write_stdin(bytes)
+            .await
+            .map_err(io::Error::other)
+    }
+
+    async fn write_stdin_confirmed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.handle
+            .write_stdin_confirmed(bytes)
             .await
             .map_err(io::Error::other)
     }

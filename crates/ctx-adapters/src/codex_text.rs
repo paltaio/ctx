@@ -147,7 +147,7 @@ pub(crate) fn fit_outcome(mut outcome: TurnOutcome) -> TurnOutcome {
 pub(crate) fn fit_op(mut op: NativeOp) -> NativeOp {
     match &mut op {
         NativeOp::Close {
-            end: NativeEnd::Failed { message },
+            end: NativeEnd::Failed { message, .. },
             ..
         } => *message = shown(message),
         NativeOp::Update { update, .. }

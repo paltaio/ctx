@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use ctx::engine::antigravity::{AntigravityAcpParser, AntigravityEngine, AntigravitySettings};
 use ctx::engine::{
-    Engine, NativeEnd, NativeOp, OWN_TRANSCRIPT_KEY, ProfileAuth, TurnParser, TurnSpec,
+    Engine, NativeEnd, NativeOp, OWN_TRANSCRIPT_KEY, ProfileAuth, StopCause, TurnParser, TurnSpec,
 };
 use ctx::harness::HarnessConfig;
 use ctx::image::config::EngineSettingsConfig;
@@ -126,7 +126,15 @@ fn brief(op: &NativeOp) -> String {
                 &key[35..],
                 message.as_deref().unwrap_or("-")
             ),
-            NativeEnd::Failed { message } => format!("failed {} {message}", &key[35..]),
+            NativeEnd::Failed { message, cause } => {
+                let expected = if message == "killed" {
+                    StopCause::Interrupted
+                } else {
+                    StopCause::Error
+                };
+                assert_eq!(*cause, expected, "{key}");
+                format!("failed {} {message}", &key[35..])
+            }
             NativeEnd::Orphaned => format!("orphaned {}", &key[35..]),
         },
         other => panic!("{other:?}"),
@@ -1258,27 +1266,76 @@ async fn nodes_of(root: &[String], child: &[String], grandchild: &[String]) -> V
     script.extend(subagent("s1"));
     script.extend(answer(1, "waiting"));
     script.push(sleep_line(60_000));
-    let rig = common_fake::rig_with(
-        ScriptEngine::antigravity_acp(&[lines(&script)]),
-        ManagerConfig::default(),
-        HarnessConfig::default(),
-    );
+    let rig = tokio::task::spawn_blocking(move || {
+        common_fake::rig_with(
+            ScriptEngine::antigravity_acp(&[lines(&script)]),
+            ManagerConfig::default(),
+            HarnessConfig::default(),
+        )
+    })
+    .await
+    .unwrap();
     let sid = rig.manager.create_session(create_spec("go")).await.unwrap();
     wait_text(&rig.store, &sid, "waiting").await;
-    let state = rig.store.engine_state_dir(&sid, "fake").unwrap();
-    // The one that names the others comes last, and at once.
-    for (id, steps) in [(GRANDCHILD, grandchild), (CHILD, child), (SID, root)] {
-        let path = state.join(transcript_path(id));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path.with_extension("new"), lines(steps)).unwrap();
-        fs::rename(path.with_extension("new"), path).unwrap();
-    }
+    let store = rig.store.clone();
+    let id = sid.clone();
+    let transcripts = [
+        (GRANDCHILD, lines(grandchild)),
+        (CHILD, lines(child)),
+        (SID, lines(root)),
+    ];
+    tokio::task::spawn_blocking(move || {
+        let state = store.engine_state_dir(&id, "fake").unwrap();
+        // Publish the transcript that names the others last.
+        for (id, content) in transcripts {
+            let path = state.join(transcript_path(id));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path.with_extension("new"), content).unwrap();
+            fs::rename(path.with_extension("new"), path).unwrap();
+        }
+    })
+    .await
+    .unwrap();
     let ended = |events: &[Event]| {
         let mut events = events.iter();
         events.any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
     };
     let events = wait_until(&rig.store, &sid, ended).await;
-    rig.manager.kill(&sid).await.unwrap();
+    if events.iter().any(
+        |event| matches!(event, Event::AgentFinished(f) if f.message.as_deref() == Some("killed")),
+    ) {
+        for id in ["a2", "a3"] {
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::AgentFinished(f)
+                if f.agent_id == id && f.stop_cause == Some(ctx::wire::StopCause::Interrupted)))
+            );
+        }
+        drop(rig.manager);
+        drop(rig.harness);
+        let manager = ctx::session::SessionManager::new(
+            rig.store.clone(),
+            std::sync::Arc::new(ctx::server::EventHub::default()),
+            rig.runner,
+            ManagerConfig::default(),
+        );
+        manager.register_engine(rig.engine);
+        manager.adopt_session(&sid).await.unwrap();
+        manager.session_state(&sid).await.unwrap();
+        let id = sid.clone();
+        let meta = tokio::task::spawn_blocking(move || rig.store.read_meta(&id).unwrap())
+            .await
+            .unwrap();
+        for id in ["a2", "a3"] {
+            let node = &meta.agents[id];
+            assert_eq!(node.status, Some(AgentStatus::Failed));
+            assert_eq!(node.stop_cause, Some(ctx::wire::StopCause::Interrupted));
+        }
+        manager.kill(&sid).await.unwrap();
+    } else {
+        rig.manager.kill(&sid).await.unwrap();
+    }
     let told = events.iter().filter_map(|event| match event {
         Event::AgentStarted(a) if a.source == AgentSource::Native => Some(format!(
             "{} under {}",

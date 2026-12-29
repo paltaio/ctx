@@ -511,14 +511,24 @@ impl Subagents {
             let message = Failure::read(cause).shown;
             // Its transcript is not read any more, so the ends of those it
             // started are not seen.
-            self.take_down(id, NativeEnd::Failed { message }, &NativeEnd::Orphaned);
+            self.take_down(
+                id,
+                NativeEnd::Failed {
+                    message,
+                    cause: ctx_engine::StopCause::Error,
+                },
+                &NativeEnd::Orphaned,
+            );
         }
     }
 
     /// Ends a killed subagent and all those below it.
     fn kill(&mut self, id: &str) {
         let message = "killed".to_owned();
-        let end = NativeEnd::Failed { message };
+        let end = NativeEnd::Failed {
+            message,
+            cause: ctx_engine::StopCause::Interrupted,
+        };
         self.take_down(id, end.clone(), &end);
     }
 

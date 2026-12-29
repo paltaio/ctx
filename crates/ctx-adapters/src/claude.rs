@@ -1878,7 +1878,7 @@ impl StreamedTokens {
 #[derive(Debug)]
 enum NativeTask {
     /// A plain subagent; its node is keyed by the task id.
-    Agent,
+    Agent { killed: bool },
     /// A workflow run: its children are keyed by engine agent id,
     /// tracked from first appearance in a `workflow_progress` snapshot
     /// to close (`true` once closed). The run id, harvested from the
@@ -3311,7 +3311,7 @@ impl ClaudeParser {
         let (name, transcript) = match task_type {
             Some("local_agent") => {
                 self.native_tasks
-                    .insert(update.task_id.clone(), NativeTask::Agent);
+                    .insert(update.task_id.clone(), NativeTask::Agent { killed: false });
                 // The subagent's sidechain file is keyed by the task id
                 // under the parent engine session.
                 let transcript = self.outcome.engine_session.as_deref().map(|session| {
@@ -3377,7 +3377,13 @@ impl ClaudeParser {
             self.model_bg_tasks.remove(&update.task_id);
             self.sync_bg_wait();
         }
-        if self.native_tasks.contains_key(&update.task_id) {
+        if let Some(task) = self.native_tasks.get_mut(&update.task_id) {
+            if let NativeTask::Agent { killed } = task {
+                *killed |= matches!(
+                    update.status.as_deref(),
+                    Some("killed" | "cancelled" | "canceled")
+                );
+            }
             self.native_ops.push(NativeOp::Update {
                 key: update.task_id.clone(),
                 update,
@@ -3401,9 +3407,9 @@ impl ClaudeParser {
         self.live_tasks.remove(&update.task_id);
         self.model_bg_tasks.remove(&update.task_id);
         self.sync_bg_wait();
-        if self.native_tasks.remove(&update.task_id).is_none() {
+        let Some(task) = self.native_tasks.remove(&update.task_id) else {
             return vec![Event::TaskUpdate(update)];
-        }
+        };
         let key = update.task_id.clone();
         self.task_calls.retain(|_, task| *task != key);
         let end = match update.status.as_deref() {
@@ -3416,7 +3422,17 @@ impl ClaudeParser {
                     Some(summary) if !summary.is_empty() => format!("{status}: {summary}"),
                     _ => status.to_owned(),
                 };
-                NativeEnd::Failed { message }
+                NativeEnd::Failed {
+                    message,
+                    cause: if matches!(status, "killed" | "cancelled" | "canceled")
+                        || (status == "stopped"
+                            && matches!(task, NativeTask::Agent { killed: true }))
+                    {
+                        StopCause::Interrupted
+                    } else {
+                        StopCause::Error
+                    },
+                }
             }
         };
         self.native_ops.push(NativeOp::Update {
@@ -3887,7 +3903,7 @@ fn fit_claude_outcome(mut outcome: TurnOutcome) -> TurnOutcome {
 fn fit_claude_op(mut op: NativeOp) -> NativeOp {
     match &mut op {
         NativeOp::Close {
-            end: NativeEnd::Failed { message },
+            end: NativeEnd::Failed { message, .. },
             ..
         } => *message = scrub_claude_text(message),
         NativeOp::Update { update, .. }

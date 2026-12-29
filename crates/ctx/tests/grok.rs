@@ -6968,3 +6968,70 @@ async fn background_tasks_failed_snapshot_ahead_of_task_completed_holds_wake() {
     );
     assert_eq!(Box::new(cleared).finish().end, Some(TurnEnd::Completed));
 }
+
+#[test]
+fn fallback_cancellation_obeys_the_prompt_cancellation_categories() {
+    for answered in [false, true] {
+        for (category, interrupted, cause) in [
+            (None, false, StopCause::Unknown),
+            (None, true, StopCause::Interrupted),
+            (Some("other"), false, StopCause::Unknown),
+            (Some("MidTurnAbort"), false, StopCause::Interrupted),
+            (Some("PermissionRejected"), false, StopCause::Completed),
+        ] {
+            let mut parser = fallback_turn(answered);
+            if interrupted {
+                assert!(parser.interrupt());
+            }
+            let mut frame: serde_json::Value =
+                serde_json::from_str(&fallback_end("cancelled", serde_json::Value::Null)).unwrap();
+            if let Some(category) = category {
+                frame["params"]["update"]["cancellationCategory"] = category.into();
+            }
+            parser.feed_line(&frame.to_string());
+            if !answered {
+                assert!(!parser.turn_over());
+                parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":100,"outputTokens":20}}}}"#);
+            }
+            assert!(parser.turn_over());
+            assert_eq!(
+                parser.unconfirmed_steers().is_empty(),
+                cause == StopCause::Completed
+            );
+            let out = Box::new(parser).finish();
+            assert_eq!(out.stop_cause, Some(cause));
+            assert_eq!(folded(&out), if answered { (10, 2) } else { (110, 22) });
+        }
+    }
+}
+
+#[test]
+fn eof_keeps_the_failed_fallback_before_the_prompt_result() {
+    let mut parser = fallback_turn(false);
+    parser.feed_line(&fallback_end("max_tokens", serde_json::Value::Null));
+    assert!(!parser.turn_over());
+    assert_eq!(parser.unconfirmed_steers(), [0]);
+    let out = Box::new(parser).finish();
+    assert_eq!(out.stop_cause, Some(StopCause::OutputLimit));
+    assert_eq!(out.end, Some(TurnEnd::Failed));
+    assert_eq!(folded(&out), (10, 2));
+    assert_eq!(out.final_text.as_deref(), Some("THE ANSWER"));
+}
+
+#[test]
+fn fallback_stops_during_a_budget_interrupt() {
+    for (stop, cause) in [
+        ("refusal", StopCause::Refusal),
+        ("max_tokens", StopCause::OutputLimit),
+        ("max_turn_requests", StopCause::MaxTurns),
+        ("other", StopCause::Unknown),
+        ("cancelled", StopCause::Interrupted),
+    ] {
+        let mut parser = fallback_turn(true);
+        assert!(parser.interrupt());
+        parser.feed_line(&fallback_end(stop, serde_json::Value::Null));
+        let out = Box::new(parser).finish();
+        assert_eq!(out.stop_cause, Some(cause), "{stop}");
+        assert_eq!(folded(&out), (10, 2));
+    }
+}

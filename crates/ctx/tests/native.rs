@@ -1196,3 +1196,57 @@ async fn a_native_nodes_question_attributes_to_the_node_and_answers_route_back()
     );
     wait_state(&rig.store, &sid, SessionState::Completed).await;
 }
+
+#[tokio::test]
+async fn codex_child_failure_cause_survives_adoption() {
+    use ctx::wire::StopCause;
+    for (status, cause) in [
+        ("unexpected", StopCause::Unknown),
+        ("interrupted", StopCause::Interrupted),
+    ] {
+        let rig = tokio::task::spawn_blocking(move || {
+            let fixture = codex_fixture("native-child.jsonl");
+            let (prefix, turns) = fixture.split_once(r#""method":"turn/completed""#).unwrap();
+            let turns = turns.replacen(
+                r#""status":"completed""#,
+                &format!(r#""status":"{status}""#),
+                1,
+            );
+            app_rig(&[format!(r#"{prefix}"method":"turn/completed"{turns}"#)])
+        })
+        .await
+        .unwrap();
+        let sid = rig
+            .manager
+            .create_session(create_spec("collab"))
+            .await
+            .unwrap();
+        let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+        let child = finished(&events, "a2");
+        assert_eq!(
+            (child.status, child.stop_cause),
+            (AgentStatus::Failed, Some(cause))
+        );
+        assert_eq!(
+            finished(&events, "a1").stop_cause,
+            Some(StopCause::Completed)
+        );
+        drop(rig.manager);
+        drop(rig.harness);
+        let manager = SessionManager::new(
+            rig.store.clone(),
+            Arc::new(EventHub::default()),
+            Arc::new(LocalProcessRunner::new()),
+            ManagerConfig::default(),
+        );
+        manager.register_engine(rig.engine);
+        manager.adopt_session(&sid).await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            let meta = rig.store.read_meta(&sid).unwrap();
+            assert_eq!(meta.agents["a2"].stop_cause, Some(cause));
+            assert_eq!(meta.stop_cause, Some(StopCause::Completed));
+        })
+        .await
+        .unwrap();
+    }
+}

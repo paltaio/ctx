@@ -30,9 +30,9 @@ use crate::hub::EventHub;
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
 use crate::store::{
-    AgentMeta, Binding, ChildNotice, EventDetails, ForkAnchor, InputTurnMeta, NativeMeta,
-    PendingTransition, QueuedInput, RawTurn, RetryMeta, SESSIONS_DIR, SessionMeta, Store,
-    StoreError, StoredNotice, UsageBaseline,
+    AgentMeta, Binding, CancelledRetry, ChildNotice, EventDetails, ForkAnchor, InputTurnMeta,
+    NativeMeta, PendingTransition, QueuedInput, RawTurn, RetryMeta, SESSIONS_DIR, SessionMeta,
+    Store, StoreError, StoredNotice, UsageBaseline,
 };
 use ctx_engine::{
     Compaction, Engine, ExecSpec, GUARD_ENV, InputCap, NativeEnd, NativeOp, NativeQuestion,
@@ -188,6 +188,13 @@ impl Nudge {
 }
 
 type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
+type SteerReceipt = oneshot::Receiver<Result<(), SessionError>>;
+
+struct NativeSteer {
+    target: String,
+    text: String,
+    written: Reply<()>,
+}
 
 /// A manager command routed to one session's task.
 pub(super) enum Cmd {
@@ -220,7 +227,7 @@ pub(super) enum Cmd {
         agent: Option<String>,
         text: String,
         restart: bool,
-        reply: Reply<SessionSteerOk>,
+        reply: Reply<(SessionSteerOk, Option<SteerReceipt>)>,
     },
     /// Whether an unbound send of the text to the agent would be refused
     /// for its size.
@@ -521,6 +528,11 @@ enum TurnMsg {
         text: String,
         seq: u64,
     },
+    NativeSteered {
+        agent: String,
+        turn: u32,
+        steer: NativeSteer,
+    },
     /// Native-node lifecycle operations harvested from the stream.
     Native {
         agent: String,
@@ -586,6 +598,7 @@ impl TurnMsg {
             | Self::Steered { agent, turn, .. }
             | Self::CarryDelivered { agent, turn, .. }
             | Self::InjectRefused { agent, turn, .. }
+            | Self::NativeSteered { agent, turn, .. }
             | Self::Native { agent, turn, .. }
             | Self::Questions { agent, turn, .. }
             | Self::QuestionsClosed { agent, turn, .. }
@@ -619,7 +632,7 @@ enum TurnCtl {
     /// turn, keyed by the node's engine-side key.
     InjectNative {
         key: String,
-        text: String,
+        steer: NativeSteer,
     },
     /// The resolved answers of a question the parser surfaced; the
     /// parser replies to the engine.
@@ -1858,7 +1871,7 @@ pub(super) async fn run(seed: SessionSeed) {
     };
     // Derived before any command can read the policy: the create path
     // composes the proxy's policy right after the task spawns.
-    task.env_admissions = task.derive_env_admissions();
+    task.env_admissions = task.derive_env_admissions().await;
     task.initialize(start).await;
     loop {
         // The last running turn can end without an end report, when its
@@ -2625,6 +2638,7 @@ fn classify(stop: Stop, answered: bool, mut outcome: TurnOutcome, exit: Exit) ->
     let lingered = matches!(stop, Stop::Stalled) && completed && !limited;
     if lingered || (completed && matches!(stop, Stop::Ceiling | Stop::Over)) {
         outcome.end = Some(TurnEnd::Completed);
+        outcome.stop_cause = Some(StopCause::Completed);
         // The native transcript can be torn unless the process exited by
         // itself, and a count keeps it out of the fork anchor.
         if exit != Exit::Success {
@@ -2752,6 +2766,12 @@ enum Written {
     Cut,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Queued,
+    Confirmed,
+}
+
 /// Writes the parser's pending stdin frames to the turn process, each
 /// line-terminated. A process that does not read its stdin holds a write up
 /// only until the turn is cut, and the frames left are then dropped. Until
@@ -2761,13 +2781,22 @@ async fn write_frames(
     process: &mut dyn RunningProcess,
     parser: &mut dyn TurnParser,
     cut: Cut<'_>,
+    mode: WriteMode,
 ) -> Written {
-    for frame in parser.take_stdin() {
+    let frames = parser.take_stdin();
+    if frames.is_empty() && mode == WriteMode::Confirmed {
+        return Written::Failed;
+    }
+    for frame in frames {
         let mut bytes = frame.into_bytes();
         bytes.push(b'\n');
+        let write = match mode {
+            WriteMode::Queued => process.write_stdin(&bytes),
+            WriteMode::Confirmed => process.write_stdin_confirmed(&bytes),
+        };
         let written = tokio::select! {
             biased;
-            written = process.write_stdin(&bytes) => written,
+            written = write => written,
             () = cut.token.cancelled() => return Written::Cut,
             _ = reach(cut.ceiling) => return Written::Cut,
         };
@@ -2783,6 +2812,7 @@ enum CtlApplied {
     /// The engine was handed something, and gets the whole stall limit to
     /// react to it. Holds the report of a text that was cut for it.
     Handed(Option<Event>),
+    NativeWritten(NativeSteer),
     /// An injected text was written to stdin and awaits engine confirmation.
     HandedInject {
         text: String,
@@ -2819,7 +2849,7 @@ async fn apply_ctl(
     let taken = match &msg {
         Some(TurnCtl::Steer { step, message }) => parser.steer(*step, message),
         Some(TurnCtl::Inject { text, .. }) => parser.steer_text(text),
-        Some(TurnCtl::InjectNative { key, text }) => parser.steer_native_text(key, text),
+        Some(TurnCtl::InjectNative { key, steer }) => parser.steer_native_text(key, &steer.text),
         // A resolution the parser no longer has a question for drops:
         // the engine closed the request first, and a late answer
         // targets a dead id.
@@ -2829,13 +2859,21 @@ async fn apply_ctl(
         None => return CtlApplied::Closed,
     };
     let written = if taken {
-        write_frames(process, parser, cut).await
+        let mode = if matches!(msg, Some(TurnCtl::InjectNative { .. })) {
+            WriteMode::Confirmed
+        } else {
+            WriteMode::Queued
+        };
+        write_frames(process, parser, cut, mode).await
     } else {
         Written::Failed
     };
     match (msg, written) {
         (Some(TurnCtl::Inject { text, seq, report }), Written::All) => {
             CtlApplied::HandedInject { text, seq, report }
+        }
+        (Some(TurnCtl::InjectNative { steer, .. }), Written::All) => {
+            CtlApplied::NativeWritten(steer)
         }
         (_, Written::All) => CtlApplied::Handed(None),
         // The text's frame is the last one, so it was not sent.
@@ -3113,6 +3151,14 @@ async fn run_turn(job: TurnJob) {
                         handed_injects.push(Some((text, seq)));
                         events.extend(report);
                     }
+                    CtlApplied::NativeWritten(steer) => {
+                        restart_stall = true;
+                        let _ = tx.send(TurnMsg::NativeSteered {
+                            agent: agent.clone(),
+                            turn,
+                            steer,
+                        }).await;
+                    }
                     CtlApplied::Dropped => {}
                     // Sent before any end report on the same channel, so
                     // the session requeues the text while the turn is
@@ -3226,7 +3272,7 @@ async fn run_turn(job: TurnJob) {
             tracing::error!(sid, agent, turn, detail, "a parser broke its deadline");
             break Stop::Clock(detail);
         }
-        let written = write_frames(process.as_mut(), parser.as_mut(), cut).await;
+        let written = write_frames(process.as_mut(), parser.as_mut(), cut, WriteMode::Queued).await;
         if written == Written::All {
             // The next line can be a long model call away.
             if !report_carry(&agent, turn, parser.as_mut(), &tx).await {
@@ -3270,7 +3316,13 @@ async fn run_turn(job: TurnJob) {
             token: &token,
             ceiling: grace_until,
         };
-        let _ = write_frames(process.as_mut(), parser.as_mut(), grace_cut).await;
+        let _ = write_frames(
+            process.as_mut(),
+            parser.as_mut(),
+            grace_cut,
+            WriteMode::Queued,
+        )
+        .await;
         if token.is_cancelled() {
             end_cancelled(
                 parser,
@@ -3327,7 +3379,13 @@ async fn run_turn(job: TurnJob) {
                     return;
                 }
             };
-            let _ = write_frames(process.as_mut(), parser.as_mut(), grace_cut).await;
+            let _ = write_frames(
+                process.as_mut(),
+                parser.as_mut(),
+                grace_cut,
+                WriteMode::Queued,
+            )
+            .await;
         }
     }
     let exit = if matches!(stop, Stop::Eof)
@@ -3427,27 +3485,25 @@ impl SessionTask {
     /// is logged and the engine runs without the update.
     async fn write_session_files(&mut self) {
         let kit = self.meta.kit.as_ref();
-        let jobs: Vec<(String, Vec<SessionFile>, Option<SkillsJob>)> = self
-            .profile_engines
-            .iter()
-            .map(|(name, engine)| {
-                let auth = self.profile_auth(name);
-                let prologue = self.static_prologue(engine.as_ref());
-                let files = engine.session_files(Some(&prologue), kit, &auth);
-                let skills = kit
-                    .and_then(|kit| {
-                        engine.kit_skills_dir(&kit.name).map(|target| {
-                            (
-                                target,
-                                kits::skills_for_engine(&self.manager.state_dir, kit, name),
-                            )
-                        })
+        let mut jobs = Vec::new();
+        for (name, engine) in &self.profile_engines {
+            let auth = self.profile_auth(name).await;
+            let prologue = self.static_prologue(engine.as_ref());
+            let files = engine.session_files(Some(&prologue), kit, &auth);
+            let skills = kit
+                .and_then(|kit| {
+                    engine.kit_skills_dir(&kit.name).map(|target| {
+                        (
+                            target,
+                            kits::skills_for_engine(&self.manager.state_dir, kit, name),
+                        )
                     })
-                    .filter(|(_, skills)| !skills.is_empty());
-                (name.clone(), files, skills)
-            })
-            .filter(|(_, files, skills)| !files.is_empty() || skills.is_some())
-            .collect();
+                })
+                .filter(|(_, skills)| !skills.is_empty());
+            if !files.is_empty() || skills.is_some() {
+                jobs.push((name.clone(), files, skills));
+            }
+        }
         for (engine, files, skills) in jobs {
             let store = Arc::clone(&self.store);
             let sid = self.sid.clone();
@@ -4252,7 +4308,7 @@ impl SessionTask {
         } else {
             self.sync_meta().await;
         }
-        let interrupted = restart && self.interrupt_agent(target).await;
+        let interrupted = restart && self.interrupt_agent(target).await?;
         // An empty batch runs what is queued, an interrupted wait's input
         // included.
         if runs_queue && let Some(entry) = self.agents.get_mut(target) {
@@ -4324,7 +4380,7 @@ impl SessionTask {
         agent: Option<&str>,
         text: String,
         restart: bool,
-    ) -> Result<SessionSteerOk, SessionError> {
+    ) -> Result<(SessionSteerOk, Option<SteerReceipt>), SessionError> {
         let answer = move |delivery, interrupted| SessionSteerOk {
             delivery,
             interrupted: restart.then_some(interrupted),
@@ -4345,7 +4401,7 @@ impl SessionTask {
             return Err(not_steerable("target is finished"));
         }
         if entry.is_native() {
-            return self.handle_native_steer(target, text, restart).await;
+            return self.handle_native_steer(target, text, restart);
         }
         // A control slot reserved before the accept records land, so the
         // injection carries its row's seq and a refusal requeues it with
@@ -4371,7 +4427,7 @@ impl SessionTask {
                 report: None,
             });
             self.note_injected(target, text, seq);
-            return Ok(answer(Delivery::Injected, false));
+            return Ok((answer(Delivery::Injected, false), None));
         }
         // The degrade: the target's ordinary send queue, drained at its
         // next turn boundary exactly as a send's entry would be, and
@@ -4388,19 +4444,19 @@ impl SessionTask {
             self.kick.push(target.to_owned());
         }
         self.sync_meta().await;
-        let interrupted = restart && self.interrupt_agent(target).await;
+        let interrupted = restart && self.interrupt_agent(target).await?;
         self.pump().await;
         self.recompute("steer queued").await;
-        Ok(answer(Delivery::Queued, interrupted))
+        Ok((answer(Delivery::Queued, interrupted), None))
     }
 
     /// Routes a steer targeting an open native subagent node.
-    async fn handle_native_steer(
-        &mut self,
+    fn handle_native_steer(
+        &self,
         target: &str,
         text: String,
         restart: bool,
-    ) -> Result<SessionSteerOk, SessionError> {
+    ) -> Result<(SessionSteerOk, Option<SteerReceipt>), SessionError> {
         let not_steerable = |detail: &str| SessionError::NotSteerable {
             agent: target.to_owned(),
             detail: detail.to_owned(),
@@ -4441,14 +4497,20 @@ impl SessionTask {
                 not_steerable("native target has no in-flight turn")
             }
         })?;
-        self.accept_steer(target, Delivery::Injected, &text)
-            .await
-            .ok_or_else(broken_error)?;
-        permit.send(TurnCtl::InjectNative { key, text });
-        Ok(SessionSteerOk {
-            delivery: Delivery::Injected,
-            interrupted: restart.then_some(false),
-        })
+        let (written, receipt) = oneshot::channel();
+        let steer = NativeSteer {
+            target: target.to_owned(),
+            text,
+            written,
+        };
+        permit.send(TurnCtl::InjectNative { key, steer });
+        Ok((
+            SessionSteerOk {
+                delivery: Delivery::Injected,
+                interrupted: restart.then_some(false),
+            },
+            Some(receipt),
+        ))
     }
 
     /// Refuses texts for an agent's turn on `engine` when one of them is
@@ -5130,12 +5192,14 @@ impl SessionTask {
         else {
             return;
         };
-        let (status, message) = match end {
-            NativeEnd::Completed { message } => (AgentStatus::Completed, message),
-            NativeEnd::Failed { message } => (AgentStatus::Failed, Some(message)),
-            NativeEnd::Orphaned => (AgentStatus::Orphaned, None),
+        let (status, cause, message) = match end {
+            NativeEnd::Completed { message } => (AgentStatus::Completed, None, message),
+            NativeEnd::Failed { cause, message } => {
+                (AgentStatus::Failed, Some(cause), Some(message))
+            }
+            NativeEnd::Orphaned => (AgentStatus::Orphaned, None, None),
         };
-        self.finish_agent(&id, status, None, message, false).await;
+        self.finish_agent(&id, status, cause, message, false).await;
     }
 
     /// Closes every still-open native node the agent's stream reported:
@@ -5293,7 +5357,7 @@ impl SessionTask {
                     agent: target.to_owned(),
                 });
             }
-            self.interrupt_agent(target).await;
+            self.interrupt_agent(target).await?;
         } else {
             let mut targets: Vec<(bool, String)> = self
                 .agents
@@ -5307,7 +5371,7 @@ impl SessionTask {
             // hit the turns it starts.
             targets.sort_by_key(|(busy, _)| *busy);
             for (_, id) in targets {
-                self.interrupt_agent(&id).await;
+                self.interrupt_agent(&id).await?;
             }
         }
         Ok(())
@@ -5326,13 +5390,14 @@ impl SessionTask {
     /// process never started it is held once that turn ends. Returns whether
     /// this call cancelled a turn or a retry; a turn whose cancel was already
     /// requested does not count.
-    async fn interrupt_agent(&mut self, id: &str) -> bool {
+    async fn interrupt_agent(&mut self, id: &str) -> Result<bool, SessionError> {
         let Some(agent) = self.agents.get_mut(id) else {
-            return false;
+            return Ok(false);
         };
         let retried = agent.cancel_retry().is_some();
         if retried {
             agent.hold_batch();
+            agent.interrupted = true;
             agent.repeat = None;
         }
         agent.held.runs_on = false;
@@ -5343,23 +5408,32 @@ impl SessionTask {
             }
             agent.release_rest();
         }
-        if retried || split {
-            // The record and the refund persist before anything else, so
-            // no later start re-arms a wait the operator cut short.
-            self.sync_meta().await;
-        }
+        let checkpointed = (retried || split) && self.sync_meta().await;
         let Some(agent) = self.agents.get(id) else {
-            return false;
+            return Ok(false);
         };
         if let Some(token) = &agent.running {
             let fresh = !token.is_cancelled();
             token.cancel();
-            fresh || retried
+            Ok(fresh || retried)
         } else {
             if retried {
-                self.on_operator_interrupt(id).await;
+                let refund = CancelledRetry {
+                    turns_used: agent.turns_used,
+                    rate_waited_s: agent.rate_waited_s,
+                    rate_backoff: agent.rate_backoff,
+                    overload_waited_s: agent.overload_waited_s,
+                    overload_backoff: agent.overload_backoff,
+                    held: agent.held.len,
+                    queue: (!checkpointed).then(|| agent.queue.iter().cloned().collect()),
+                    input_turn: agent.input_turn.as_ref().map(|turn| turn.meta.clone()),
+                };
+                let logged = self.on_operator_interrupt(id, Some(refund)).await;
+                if !logged && !checkpointed {
+                    return Err(broken_error());
+                }
             }
-            retried
+            Ok(retried)
         }
     }
 
@@ -5464,7 +5538,7 @@ impl SessionTask {
             // The new profile's env may carry different base-URL values, so
             // the admissions rebuild and live enforcement is told to re-read
             // the policy.
-            self.env_admissions = self.derive_env_admissions();
+            self.env_admissions = self.derive_env_admissions().await;
             self.notify_egress_refresh();
             // Session files can carry per-profile provider selection, so the
             // switch re-authors them here; the next turn, watched or not,
@@ -5572,14 +5646,14 @@ impl SessionTask {
     /// base-URL keys in both layers. A value that derives nothing (the
     /// profile file is host-side and never wire-validated) is logged
     /// and admits nothing; the session runs on regardless.
-    fn derive_env_admissions(&self) -> Vec<EnvAdmission> {
+    async fn derive_env_admissions(&self) -> Vec<EnvAdmission> {
         let mut admissions = Vec::new();
         for (engine, adapter) in &self.profile_engines {
             let keys = adapter.base_url_keys();
             if keys.is_empty() {
                 continue;
             }
-            let profile = self.profile_env(engine);
+            let profile = self.stored_profile(engine).await.env;
             for key in keys {
                 for env in [&profile, &self.meta.config.env] {
                     let Some(value) = env.get(*key) else {
@@ -6846,14 +6920,14 @@ impl SessionTask {
         // straggler of a turn cancelled out from under it; the agent
         // may have revived onto a new turn - or a rebound engine -
         // since, so no arm below may process it: only what the turn had
-        // spent is taken from it. Dropping stragglers here is what keeps
+        // spent and its confirmed writes are taken from it. Dropping stragglers here is what keeps
         // resolving `engine_sessions` through the agent's current
         // `engine_name` safe: a stale engine session id can never file
         // under a rebound engine's key.
         if let Some((agent, turn)) = msg.source()
             && self.agents.get(agent).is_none_or(|a| a.turn != Some(turn))
         {
-            self.settle(&msg).await;
+            self.settle(msg).await;
             return;
         }
         match msg {
@@ -6930,7 +7004,7 @@ impl SessionTask {
             TurnMsg::QuestionDeadline { id } => {
                 self.on_question_deadline(&id).await;
             }
-            TurnMsg::Spent { .. } => self.settle(&msg).await,
+            TurnMsg::Spent { .. } | TurnMsg::NativeSteered { .. } => self.settle(msg).await,
             TurnMsg::Ended { agent, ended, .. } => {
                 self.expire_native_questions(&agent).await;
                 self.on_turn_ended(&agent, ended).await;
@@ -6943,12 +7017,20 @@ impl SessionTask {
         }
     }
 
-    /// Records what a cut turn had spent, when the message is the first to
-    /// report that, and nothing else of its outcome: neither its text nor
-    /// its end. The `usage` event of a root turn is no place to fork at
-    /// until the turn's end is anchored.
-    async fn settle(&mut self, msg: &TurnMsg) {
-        let (id, turn, outcome) = match msg {
+    /// Keeps confirmed writes and the first usage report from a cut turn.
+    /// Its text and end are discarded. Root usage is safe to fork from
+    /// only once the end is anchored.
+    async fn settle(&mut self, msg: TurnMsg) {
+        if let TurnMsg::NativeSteered { steer, .. } = msg {
+            let recorded = self
+                .accept_steer(&steer.target, Delivery::Injected, &steer.text)
+                .await
+                .map(|_| ())
+                .ok_or_else(broken_error);
+            let _ = steer.written.send(recorded);
+            return;
+        }
+        let (id, turn, outcome) = match &msg {
             TurnMsg::Spent {
                 agent,
                 turn,
@@ -6998,7 +7080,8 @@ impl SessionTask {
     /// A cancelled turn reports at once, and one whose process was already
     /// being stopped when that is done. What has not come within
     /// [`SPENT_WAIT`] is recorded behind the end. A broken session records
-    /// nothing, so it does not wait. The other messages of the cut turns are
+    /// nothing, so it does not wait. Confirmed writes are recorded.
+    /// The other messages of the cut turns are
     /// dropped, and those of anything else are handled after the caller.
     async fn settle_turns(&mut self, cut: impl Fn(&str) -> bool) {
         let mut turns: HashSet<u32> = self.unsettled.keys().copied().collect();
@@ -7025,7 +7108,7 @@ impl SessionTask {
                 },
             };
             match msg.source() {
-                Some((_, turn)) if turns.contains(&turn) => self.settle(&msg).await,
+                Some((_, turn)) if turns.contains(&turn) => self.settle(msg).await,
                 _ => self.deferred.push_back(msg),
             }
         }
@@ -7870,7 +7953,7 @@ impl SessionTask {
                 } else {
                     // The only cancel that neither finishes the agent nor
                     // arms the backstop is an operator interrupt.
-                    self.on_operator_interrupt(id).await;
+                    self.on_operator_interrupt(id, None).await;
                 }
             }
             TurnEnded::NotRun { detail } => {
@@ -7942,7 +8025,9 @@ impl SessionTask {
                 let interrupted =
                     interrupted_in_time || (!completed && interrupt_requested && !backstop);
                 match (exit_ok, outcome.end) {
-                    _ if interrupted => self.on_operator_interrupt(id).await,
+                    _ if interrupted => {
+                        self.on_operator_interrupt(id, None).await;
+                    }
                     (false, _) | (true, None | Some(TurnEnd::Failed)) => {
                         let detail = if !exit_ok {
                             "engine process exited with failure"
@@ -8116,14 +8201,24 @@ impl SessionTask {
     /// once, behind input that never reached the engine, and an otherwise
     /// idle non-terminal session rests at waiting-input so the next
     /// message resumes it. The agent stays live and its engine session is
-    /// kept.
-    async fn on_operator_interrupt(&mut self, id: &str) {
-        self.emit(Event::TurnInterrupted(TurnInterrupted {
-            agent_id: id.to_owned(),
-        }))
+    /// kept. Returns whether the interruption was logged.
+    async fn on_operator_interrupt(
+        &mut self,
+        id: &str,
+        cancelled_retry: Option<CancelledRetry>,
+    ) -> bool {
+        self.emit_record(
+            Event::TurnInterrupted(TurnInterrupted {
+                agent_id: id.to_owned(),
+            }),
+            EventDetails {
+                cancelled_retry,
+                ..EventDetails::default()
+            },
+        )
         .await;
         if self.broken.is_some() {
-            return;
+            return false;
         }
         if let Some(agent) = self.agents.get_mut(id) {
             agent.interrupted = true;
@@ -8144,6 +8239,7 @@ impl SessionTask {
             self.set_state(SessionState::WaitingInput, "turn interrupted")
                 .await;
         }
+        true
     }
 
     /// Records a file write in the session's advisory lock map. Writing a
@@ -8585,7 +8681,7 @@ impl SessionTask {
         interrupted: bool,
     ) {
         if interrupted {
-            self.on_operator_interrupt(id).await;
+            self.on_operator_interrupt(id, None).await;
             return;
         }
         if let Some(signal) = rate {
@@ -9223,7 +9319,7 @@ impl SessionTask {
             return;
         };
         let Some((exec, parser, turn_steer, files)) =
-            self.prepare_turn(id, prompt, carry, &caps, prologue)
+            self.prepare_turn(id, prompt, carry, &caps, prologue).await
         else {
             return;
         };
@@ -9690,7 +9786,7 @@ impl SessionTask {
     /// harness token added), the turn's parser, and the turn's steer
     /// advertisement. Counts the invocation against the agent's turn
     /// allowance.
-    fn prepare_turn(
+    async fn prepare_turn(
         &mut self,
         id: &str,
         prompt: String,
@@ -9699,7 +9795,17 @@ impl SessionTask {
         prologue: String,
     ) -> Option<PreparedTurn> {
         let tool_timeout_s = self.tool_timeout_s();
-        let base_url = self.base_url(id);
+        let agent = self.agents.get(id)?;
+        let profile = self.stored_profile(&agent.engine_name).await.env;
+        let base_url = agent.engine.base_url_keys().iter().find_map(|key| {
+            self.meta
+                .config
+                .env
+                .get(*key)
+                .or_else(|| profile.get(*key))
+                .filter(|url| !url.is_empty())
+                .cloned()
+        });
         let agent = self.agents.get_mut(id)?;
         let engine_session = agent.engine_sessions.get(&agent.engine_name).cloned();
         // The stored totals ride only a turn resuming the very session
@@ -9752,14 +9858,7 @@ impl SessionTask {
         let guarded = self.manager.guarded_engines.contains(&engine_name);
         if let ExecSpec::Sandbox { env, .. } = &mut exec {
             env.push((AGENT_TOKEN_ENV.to_owned(), token));
-            merge_embedder_env(
-                env,
-                [
-                    &self.kit_env(),
-                    &self.profile_env(&engine_name),
-                    &self.meta.config.env,
-                ],
-            );
+            merge_embedder_env(env, [&self.kit_env(), &profile, &self.meta.config.env]);
             apply_guard(env, guarded);
         }
         Some((exec, parser, turn_steer, files))
@@ -9785,23 +9884,22 @@ impl SessionTask {
             .filter(|text| !text.is_empty())
     }
 
-    /// The profile env layer for a turn on the named engine, read fresh
-    /// from the profile's host-side env file at each turn build. A
-    /// session without a profile for the engine, or an unreadable file,
-    /// yields an empty layer.
-    fn profile_env(&self, engine: &str) -> BTreeMap<String, String> {
-        self.stored_profile(engine).env
-    }
-
     /// The mounted profile's stored kind and env for the named engine,
     /// read fresh from the host-side env file. A session without a
     /// profile for the engine, or an unreadable file, yields the
     /// default: kind oauth, empty env.
-    fn stored_profile(&self, engine: &str) -> profiles::ProfileEnv {
+    async fn stored_profile(&self, engine: &str) -> profiles::ProfileEnv {
         let Some(name) = self.meta.config.profiles.get(engine) else {
             return profiles::ProfileEnv::default();
         };
-        match profiles::load_env(&self.manager.state_dir, engine, name) {
+        let dir = self.manager.state_dir.clone();
+        let key = engine.to_owned();
+        let name = name.clone();
+        let loaded = tokio::task::spawn_blocking(move || profiles::load_env(&dir, &key, &name))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|result| result.map_err(|e| e.to_string()));
+        match loaded {
             Ok(profile) => profile,
             Err(e) => {
                 tracing::warn!(
@@ -9819,8 +9917,8 @@ impl SessionTask {
     /// engine's adapter: the mounted profile's kind and the session env
     /// merged over the profile env, kit env excluded - the same layers
     /// the egress admissions derive from.
-    fn profile_auth(&self, engine: &str) -> ProfileAuth {
-        let stored = self.stored_profile(engine);
+    async fn profile_auth(&self, engine: &str) -> ProfileAuth {
+        let stored = self.stored_profile(engine).await;
         let mut env = stored.env;
         env.extend(
             self.meta
@@ -9833,16 +9931,6 @@ impl SessionTask {
             kind: stored.kind,
             env,
         }
-    }
-
-    /// The provider base URL an agent's turn goes to: the first of its
-    /// engine's base-URL keys with a value in the env [`Self::profile_auth`]
-    /// gives.
-    fn base_url(&self, id: &str) -> Option<String> {
-        let agent = self.agents.get(id)?;
-        let mut env = self.profile_auth(&agent.engine_name).env;
-        let mut keys = agent.engine.base_url_keys().iter();
-        keys.find_map(|key| env.remove(*key).filter(|url| !url.is_empty()))
     }
 
     /// Opens a turn's raw log through the blocking store.
@@ -9936,15 +10024,28 @@ impl SessionTask {
             })
             .unwrap_or_default();
         self.in_transition = true;
-        self.emit(Event::SessionResult(SessionResult {
-            text,
-            structured: armed.structured,
-        }))
+        let triggered = self
+            .agents
+            .get(ROOT_AGENT)
+            .is_some_and(|root| root.handoff_triggered);
+        let handoff = super::context_handoff(ROOT_AGENT, triggered, &self.meta.config);
+        let cause = super::finish_cause(AgentStatus::Completed, handoff);
+        self.emit_record(
+            Event::SessionResult(SessionResult {
+                text,
+                structured: armed.structured,
+            }),
+            EventDetails {
+                result_cause: Some(cause),
+                handoff_triggered: Some(triggered),
+                ..EventDetails::default()
+            },
+        )
         .await;
         if self.broken.is_some() {
             return;
         }
-        self.finish_agent(ROOT_AGENT, AgentStatus::Completed, None, None, false)
+        self.finish_agent(ROOT_AGENT, AgentStatus::Completed, Some(cause), None, false)
             .await;
         if self.broken.is_some() {
             return;

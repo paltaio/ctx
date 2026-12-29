@@ -48,6 +48,16 @@ pub enum StoreError {
     Corrupt { path: PathBuf, detail: String },
 }
 
+impl StoreError {
+    pub(crate) fn is_io(&self) -> bool {
+        match self {
+            Self::Io { .. } => true,
+            Self::Json { source, .. } => source.is_io(),
+            _ => false,
+        }
+    }
+}
+
 fn io_err(path: &Path, source: io::Error) -> StoreError {
     StoreError::Io {
         path: path.to_owned(),
@@ -300,6 +310,24 @@ impl AgentMeta {
         self.status.is_none() && self.native.is_none()
     }
 
+    pub(crate) fn cancel_retry(&mut self, refund: CancelledRetry) {
+        self.retry = None;
+        self.turns_used = refund.turns_used;
+        self.rate_waited_s = refund.rate_waited_s;
+        self.rate_backoff = refund.rate_backoff;
+        self.overload_waited_s = refund.overload_waited_s;
+        self.overload_backoff = refund.overload_backoff;
+        self.held = refund.held;
+        self.input_turn = refund.input_turn;
+        if let Some(queue) = refund.queue {
+            self.queue = queue;
+        }
+        for entry in self.queue.iter_mut().filter(|entry| entry.rest) {
+            entry.binding = None;
+            entry.rest = false;
+        }
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.live() && (self.pending != PendingTransition::Interrupted || self.outstanding())
     }
@@ -369,9 +397,31 @@ pub struct ChildNotice {
     pub notify_parent: bool,
 }
 
+/// Wait accounting and held input after cancelling a pending retry.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CancelledRetry {
+    pub turns_used: u32,
+    pub rate_waited_s: u64,
+    pub rate_backoff: u32,
+    pub overload_waited_s: u64,
+    pub overload_backoff: u32,
+    pub held: usize,
+    /// The queue after returning undelivered input, if its checkpoint failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Vec<QueuedInput>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_turn: Option<InputTurnMeta>,
+}
+
 /// Recovery data stored beside the public frame.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct EventDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_cause: Option<StopCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_triggered: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_retry: Option<CancelledRetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_notice: Option<ChildNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1024,7 +1074,15 @@ impl FsStore {
     fn load_meta(&self, sid: &str) -> Result<(SessionMeta, PathBuf, Vec<u8>), StoreError> {
         let dir = self.existing_session_dir(sid)?;
         let path = dir.join(META_FILE);
-        let data = fs::read(&path).map_err(|e| io_err(&path, e))?;
+        let data = fs::read(&path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                StoreError::NotFound {
+                    sid: sid.to_owned(),
+                }
+            } else {
+                io_err(&path, e)
+            }
+        })?;
         let meta = serde_json::from_slice(&data).map_err(|e| json_err(&path, e))?;
         Ok((meta, path, data))
     }
@@ -1532,6 +1590,22 @@ fn log_tail(file: &File, path: &Path, sid: &str) -> Result<LogTail, StoreError> 
             let line = BufReader::new(reader.take(len - start));
             match serde_json::from_reader::<_, Header>(line) {
                 Ok(header) if header.sid == sid && header.seq > 0 && header.seq < u64::MAX => {
+                    // A repeated sequence can hide newer records even when the
+                    // final number equals the checkpoint. Count boundaries
+                    // without decoding the applied prefix.
+                    let mut reader = file;
+                    reader.rewind().map_err(|e| io_err(path, e))?;
+                    let mut rows = BufReader::new(reader.take(len));
+                    let mut count = 0;
+                    while rows.skip_until(b'\n').map_err(|e| io_err(path, e))? != 0 {
+                        count += 1;
+                    }
+                    if count != header.seq {
+                        return Err(StoreError::Corrupt {
+                            path: path.to_owned(),
+                            detail: format!("sequence {} at record {count}", header.seq),
+                        });
+                    }
                     return Ok(LogTail {
                         size,
                         len,

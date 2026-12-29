@@ -1703,6 +1703,7 @@ async fn recovery_kills_a_revived_child_before_its_first_input_once() {
     drop(rig.manager);
     drop(rig.harness);
     let fault = common_fake::FaultStore::new(Arc::clone(&rig.store));
+    fault.fail_next_suffix();
     fault.fail_once(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Killed));
     let manager = SessionManager::new(
         fault,
@@ -2070,18 +2071,31 @@ async fn failed_tree(status: AgentStatus, cause: StopCause) {
 
 #[tokio::test]
 async fn boundary_interrupted_kill_with_durable_result() {
-    let rig = tokio::task::spawn_blocking(|| {
+    interrupted_handoff_kill(Some(StopCause::ContextHandoff)).await;
+}
+
+#[tokio::test]
+async fn boundary_interrupted_kill_with_metadata_only_handoff() {
+    interrupted_handoff_kill(None).await;
+}
+
+async fn interrupted_handoff_kill(result_cause: Option<StopCause>) {
+    let rig = tokio::task::spawn_blocking(move || {
         let rig = common_fake::rig_fault(&[]);
         let mut meta = stored_meta(SessionState::Running, Some("root"));
-        meta.agents.get_mut("a1").unwrap().handoff_triggered = true;
+        meta.agents.get_mut("a1").unwrap().handoff_triggered = result_cause.is_none();
         rig.store.create_bare("result", &meta).unwrap();
         rig.store
-            .append_event(
+            .append_record(
                 "result",
                 &Event::SessionResult(ctx::wire::SessionResult {
                     text: "answer".into(),
                     structured: None,
                 }),
+                ctx::store::EventDetails {
+                    result_cause,
+                    ..ctx::store::EventDetails::default()
+                },
             )
             .unwrap();
         meta.state = SessionState::Killed;
@@ -2160,7 +2174,9 @@ async fn boundary_kill_after_a_suffix_read_error_keeps_refusal_and_usage() {
 
 #[tokio::test]
 async fn boundary_interrupted_root_recovers_without_a_sandbox() {
-    let rig = common_fake::rig_fault(&[common_fake::long_turn()]);
+    let rig = tokio::task::spawn_blocking(|| common_fake::rig_fault(&[common_fake::long_turn()]))
+        .await
+        .unwrap();
     let sid = rig
         .manager
         .create_session(create_spec("work"))
@@ -2196,4 +2212,602 @@ async fn boundary_interrupted_root_recovers_without_a_sandbox() {
         assert_eq!(meta.applied_seq, rig.store.last_seq(&sid).unwrap());
     }).await.unwrap();
     ctx.shutdown().await;
+}
+
+fn usage_record() -> Event {
+    Event::Usage(ctx::wire::Usage {
+        agent_id: "a1".into(),
+        input_tokens: 1,
+        cached_input_tokens: None,
+        output_tokens: 1,
+        cost_usd: Some(0.25),
+    })
+}
+
+#[tokio::test]
+async fn killed_session_replays_late_usage_once() {
+    let rig = tokio::task::spawn_blocking(|| {
+        let rig = common_fake::rig_fault(&[]);
+        rig.store
+            .create_bare("late", &stored_meta(SessionState::Running, None))
+            .unwrap();
+        rig
+    })
+    .await
+    .unwrap();
+    rig.manager.kill("late").await.unwrap();
+    let store = rig.store.clone();
+    let last = tokio::task::spawn_blocking(move || {
+        store.append_event("late", &usage_record()).unwrap().seq
+    })
+    .await
+    .unwrap();
+    let ctx = restart_with_survivor(rig.dir.path(), "late").await;
+    for _ in 0..2 {
+        assert!(ctx.recover().await.unwrap().is_empty());
+    }
+    tokio::task::spawn_blocking(move || {
+        let meta = rig.store.read_meta("late").unwrap();
+        assert_eq!(meta.applied_seq, last);
+        assert_eq!(meta.state, SessionState::Killed);
+        assert_eq!(meta.stop_cause, Some(StopCause::Interrupted));
+        assert_eq!(meta.agents["a1"].spent_usd.to_bits(), 0.25_f64.to_bits());
+    })
+    .await
+    .unwrap();
+    ctx.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_kill_retries_checkpoint_without_charging_usage_twice() {
+    let rig = tokio::task::spawn_blocking(|| {
+        let rig = common_fake::rig_fault(&[]);
+        let mut meta = stored_meta(SessionState::Running, None);
+        meta.agents.get_mut("a1").unwrap().spent_usd = 0.25;
+        rig.store.create_bare("legacy", &meta).unwrap();
+        rig.store.append_event("legacy", &usage_record()).unwrap();
+        let mut data = serde_json::to_value(meta).unwrap();
+        data.as_object_mut().unwrap().remove("applied_seq");
+        std::fs::write(
+            rig.dir.path().join("sessions/legacy/meta.json"),
+            serde_json::to_vec(&data).unwrap(),
+        )
+        .unwrap();
+        rig
+    })
+    .await
+    .unwrap();
+    rig.fault.fail_checkpoint();
+    rig.manager.kill("legacy").await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = rig.store.read_meta("legacy").unwrap();
+        assert_eq!(meta.state, SessionState::Killed);
+        assert_eq!(meta.agents["a1"].spent_usd.to_bits(), 0.25_f64.to_bits());
+        assert_eq!(meta.applied_seq, rig.store.last_seq("legacy").unwrap());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retry_nudge_consumes_the_last_turn_before_restart() {
+    let rig = tokio::task::spawn_blocking(|| {
+        let rig = common_fake::rig_fault(&[common_fake::long_turn()]);
+        let mut meta = waiting_meta(SessionState::Running, now_unix_ms() - 5000);
+        meta.config.caps = Some(Caps {
+            max_turns_per_agent: Some(1),
+            ..Caps::default()
+        });
+        rig.store.create_bare("retry", &meta).unwrap();
+        rig
+    })
+    .await
+    .unwrap();
+    rig.manager.adopt_session("retry").await.unwrap();
+    rig.fault
+        .crash_after_append(|e| matches!(e, Event::TurnStarted(turn) if turn.nudge));
+    rig.manager.arm_retries("retry").await.unwrap();
+    rig.fault.wait_for_crash().await;
+    drop(rig.manager);
+    drop(rig.harness);
+    let manager = manager_with(&rig.store, rig.dir.path(), &rig.engine);
+    manager.adopt_session("retry").await.unwrap();
+    let store = rig.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let meta = store.read_meta("retry").unwrap();
+        assert_eq!(meta.agents["a1"].turns_used, 1);
+        assert_eq!(meta.agents["a1"].retry, None);
+    })
+    .await
+    .unwrap();
+    manager.arm_retries("retry").await.unwrap();
+    manager
+        .send("retry", None, "continue", None, None, None, false, false)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, "retry", SessionState::Failed).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::TurnStarted(_)))
+            .count(),
+        1
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.status == AgentStatus::CapExceeded))
+    );
+}
+
+#[test]
+fn equal_tail_with_a_regressing_sequence_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsStore::open(dir.path()).unwrap();
+    store
+        .create_bare("bad", &stored_meta(SessionState::Running, None))
+        .unwrap();
+    let mut bytes = Vec::new();
+    for seq in [1, 2, 3, 2] {
+        serde_json::to_writer(
+            &mut bytes,
+            &ctx::wire::EventFrame::new("bad", seq, &usage_record()).unwrap(),
+        )
+        .unwrap();
+        bytes.push(b'\n');
+    }
+    std::fs::write(dir.path().join("sessions/bad/events.jsonl"), bytes).unwrap();
+    std::assert_matches!(
+        store.scan_unapplied("bad", 2, &mut |_| true),
+        Err(ctx::store::StoreError::Corrupt { .. })
+    );
+    std::assert_matches!(
+        store.append_recovered("bad", &usage_record()),
+        Err(ctx::store::StoreError::Corrupt { .. })
+    );
+}
+
+#[tokio::test]
+async fn kill_rebuilds_a_child_started_after_the_checkpoint() {
+    let rig = tokio::task::spawn_blocking(|| {
+        let rig = common_fake::rig_fault(&[]);
+        rig.store
+            .create_bare("tree", &stored_meta(SessionState::Running, None))
+            .unwrap();
+        let start = serde_json::from_value(serde_json::json!({
+            "agent_id": "a2", "parent_id": "a1", "engine": "fake", "depth": 1
+        }))
+        .unwrap();
+        rig.store
+            .append_event("tree", &Event::AgentStarted(start))
+            .unwrap();
+        rig
+    })
+    .await
+    .unwrap();
+    rig.fault.fail_next_suffix();
+    rig.manager.kill("tree").await.unwrap();
+    rig.manager.kill("tree").await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = rig.store.read_meta("tree").unwrap();
+        assert_eq!(meta.agents["a2"].status, Some(AgentStatus::Killed));
+        assert_eq!(meta.applied_seq, rig.store.last_seq("tree").unwrap());
+        let events = decode(&rig.store.events_after("tree", 0).unwrap());
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2" && f.stop_cause == Some(StopCause::Interrupted))).count(), 1);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_rate_limit_stays_cancelled_after_a_failed_checkpoint() {
+    recover_cancelled_retry("rate_limit", (200, 900)).await;
+}
+
+#[tokio::test]
+async fn cancelled_overload_stays_cancelled_after_a_failed_checkpoint() {
+    recover_cancelled_retry("overload", (700, 400)).await;
+}
+
+async fn recover_cancelled_retry(kind: &'static str, waited: (u64, u64)) {
+    let rig = tokio::task::spawn_blocking(move || {
+        let rig = common_fake::rig_fault(&[]);
+        let mut meta = waiting_meta(SessionState::Running, 0);
+        let row = meta.agents.get_mut("a1").unwrap();
+        row.turns_used = 3;
+        row.overload_waited_s = 900;
+        row.overload_backoff = 2;
+        let retry = row.retry.as_mut().unwrap();
+        retry.kind = kind.into();
+        retry.undelivered = 1;
+        row.queue = vec![
+            ctx::store::QueuedInput {
+                text: "held".into(),
+                ..Default::default()
+            },
+            ctx::store::QueuedInput {
+                text: "rest".into(),
+                rest: true,
+                binding: Some(ctx::store::Binding {
+                    engine: "fake".into(),
+                    model: "fake-1".into(),
+                    effort: None,
+                }),
+                ..Default::default()
+            },
+        ];
+        rig.store.create_bare("wait", &meta).unwrap();
+        rig
+    })
+    .await
+    .unwrap();
+    rig.manager.adopt_session("wait").await.unwrap();
+    rig.manager.session_state("wait").await.unwrap();
+    rig.fault.fail_metas(true);
+    rig.fault
+        .crash_after_append(|e| matches!(e, Event::TurnInterrupted(_)));
+    rig.manager.interrupt("wait", None).await.unwrap();
+    rig.fault.wait_for_crash().await;
+    drop(rig.manager);
+    drop(rig.harness);
+    let store = rig.store.clone();
+    tokio::task::spawn_blocking(move || {
+        assert!(
+            store.read_meta("wait").unwrap().agents["a1"]
+                .retry
+                .is_some()
+        );
+    })
+    .await
+    .unwrap();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: rig.dir.path().to_owned(),
+            ..Config::default()
+        })
+        .engine(rig.engine.clone())
+        .driver(Arc::new(FakeDriver::new()))
+        .build()
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert!(ctx.recover().await.unwrap().is_empty());
+        assert!(ctx.adopt_pending_retries().await.unwrap().is_empty());
+        let store = ctx.store();
+        let (meta, events) = tokio::task::spawn_blocking(move || {
+            (
+                store.read_meta("wait").unwrap(),
+                decode(&store.events_after("wait", 0).unwrap()),
+            )
+        })
+        .await
+        .unwrap();
+        let row = &meta.agents["a1"];
+        assert_eq!(row.retry, None);
+        assert_eq!(meta.state, SessionState::WaitingInput);
+        assert_eq!((row.rate_waited_s, row.overload_waited_s), waited);
+        assert_eq!(
+            (row.turns_used, row.rate_backoff, row.overload_backoff),
+            (3, 3, 2)
+        );
+        assert_eq!(row.held, 2);
+        assert_eq!(
+            row.queue
+                .iter()
+                .map(|q| q.text.as_str())
+                .collect::<Vec<_>>(),
+            ["held", "rest"]
+        );
+        assert!(row.queue.iter().all(|q| !q.rest && q.binding.is_none()));
+        assert_eq!(interrupts(&events), ["a1"]);
+        assert!(!events.iter().any(|e| matches!(e, Event::TurnStarted(_))));
+        assert!(rig.engine.specs().is_empty());
+    }
+    ctx.shutdown().await;
+}
+
+async fn surviving_session() -> (common_fake::FaultRig, Arc<SandboxRegistry>) {
+    tokio::task::spawn_blocking(|| {
+        let rig = common_fake::rig_fault(&[]);
+        rig.store
+            .create_bare("live", &stored_meta(SessionState::Running, None))
+            .unwrap();
+        let driver = Arc::new(FakeDriver::new());
+        let digest = DeploymentScope::resolve(rig.dir.path()).digest;
+        driver
+            .listing
+            .lock()
+            .unwrap()
+            .push(labeled("running", Some("live"), &digest));
+        let registry = registry_for(&driver, rig.dir.path());
+        (rig, registry)
+    })
+    .await
+    .unwrap()
+}
+
+async fn check_orphan_repair(rig: common_fake::FaultRig, registry: Arc<SandboxRegistry>) {
+    assert_eq!(
+        rig.manager.reconcile_orphans(&registry).await.unwrap(),
+        ["live"]
+    );
+    let store = rig.store.clone();
+    let listing = tokio::task::spawn_blocking(move || store.list_sessions().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(listing.sessions.len(), 1);
+    let (id, meta) = &listing.sessions[0];
+    assert_eq!(id, "live");
+    assert_eq!(
+        (meta.state, meta.stop_cause),
+        (SessionState::Orphaned, Some(StopCause::Orphaned))
+    );
+    assert_eq!(meta.applied_seq, 1);
+    assert_eq!(registry.binding("live").unwrap().as_str(), "running");
+    assert!(
+        rig.manager
+            .reconcile_orphans(&registry)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let events =
+        tokio::task::spawn_blocking(move || decode(&rig.store.events_after("live", 0).unwrap()))
+            .await
+            .unwrap();
+    std::assert_matches!(events.as_slice(), [Event::SessionState(s)] if s.state == SessionState::Orphaned && s.stop_cause == Some(StopCause::Orphaned));
+}
+
+#[tokio::test]
+async fn orphan_repair_retries_a_failed_append() {
+    let (rig, registry) = surviving_session().await;
+    rig.fault.fail_once(|e| matches!(e, Event::SessionState(_)));
+    check_orphan_repair(rig, registry).await;
+}
+
+#[tokio::test]
+async fn orphan_repair_replays_a_lost_append_reply_once() {
+    let (rig, registry) = surviving_session().await;
+    rig.fault
+        .fail_after_write(|e| matches!(e, Event::SessionState(_)));
+    check_orphan_repair(rig, registry).await;
+}
+
+#[tokio::test]
+async fn orphan_repair_retries_a_failed_projection() {
+    let (rig, registry) = surviving_session().await;
+    rig.fault.fail_next_meta();
+    check_orphan_repair(rig, registry).await;
+}
+
+#[tokio::test]
+async fn orphan_repair_reports_persistent_io_failure() {
+    for append in [true, false] {
+        let (rig, registry) = surviving_session().await;
+        if append {
+            rig.fault.fail_appends();
+        } else {
+            rig.fault.fail_metas(true);
+        }
+        std::assert_matches!(
+            rig.manager.reconcile_orphans(&registry).await,
+            Err(SessionError::Store(ctx::store::StoreError::Io { .. }))
+        );
+        let store = rig.store.clone();
+        tokio::task::spawn_blocking(move || {
+            assert_eq!(
+                store.read_meta("live").unwrap().state,
+                SessionState::Running
+            );
+            assert_eq!(store.last_seq("live").unwrap(), u64::from(!append));
+        })
+        .await
+        .unwrap();
+        let manager = manager_with(&rig.store, rig.dir.path(), &rig.engine);
+        assert_eq!(
+            manager.reconcile_orphans(&registry).await.unwrap(),
+            ["live"]
+        );
+        tokio::task::spawn_blocking(move || assert_eq!(rig.store.last_seq("live").unwrap(), 1))
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn orphan_repair_skips_an_incomplete_session_directory() {
+    let (rig, registry) = surviving_session().await;
+    let partial = rig.dir.path().join("sessions/incomplete");
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir(&partial).unwrap();
+        std::fs::write(partial.join("events.jsonl"), []).unwrap();
+    })
+    .await
+    .unwrap();
+    check_orphan_repair(rig, registry).await;
+}
+
+#[tokio::test]
+async fn orphan_repair_propagates_unreadable_metadata() {
+    let (rig, registry) = surviving_session().await;
+    let path = rig.dir.path().join("sessions/live/meta.json");
+    let saved = path.with_extension("saved");
+    tokio::fs::rename(&path, &saved).await.unwrap();
+    tokio::fs::create_dir(&path).await.unwrap();
+    std::assert_matches!(
+        rig.manager.reconcile_orphans(&registry).await,
+        Err(SessionError::Store(ctx::store::StoreError::Io { .. }))
+    );
+    tokio::fs::remove_dir(&path).await.unwrap();
+    tokio::fs::rename(&saved, &path).await.unwrap();
+    check_orphan_repair(rig, registry).await;
+}
+
+#[tokio::test]
+async fn failed_retry_cancellation_reports_the_surviving_wait() {
+    check_failed_retry_cancellation(false).await;
+}
+
+#[tokio::test]
+async fn failed_retry_cancellation_on_restart_reports_the_surviving_wait() {
+    check_failed_retry_cancellation(true).await;
+}
+
+async fn overdue_retry_with_failed_checkpoints() -> common_fake::FaultRig {
+    let rig = tokio::task::spawn_blocking(|| {
+        let rig = common_fake::rig_fault(&[lines(&[final_line("resumed"), EXIT_OK.to_owned()])]);
+        rig.store
+            .create_bare("due", &waiting_meta(SessionState::Running, 0))
+            .unwrap();
+        rig
+    })
+    .await
+    .unwrap();
+    rig.manager.adopt_session("due").await.unwrap();
+    rig.manager.session_state("due").await.unwrap();
+    rig.fault.fail_metas(true);
+    rig
+}
+
+async fn check_failed_retry_cancellation(restart: bool) {
+    let rig = overdue_retry_with_failed_checkpoints().await;
+    rig.fault.fail_appends();
+    let reply = if restart {
+        rig.manager
+            .run("due", None, vec![], None, None, None, false, true)
+            .await
+            .map(|_| ())
+    } else {
+        rig.manager.interrupt("due", None).await
+    };
+    drop(rig.manager);
+    drop(rig.harness);
+    let store = rig.store.clone();
+    tokio::task::spawn_blocking(move || {
+        assert!(store.read_meta("due").unwrap().agents["a1"].retry.is_some());
+        assert!(interrupts(&decode(&store.events_after("due", 0).unwrap())).is_empty());
+    })
+    .await
+    .unwrap();
+    let manager = manager_with(&rig.store, rig.dir.path(), &rig.engine);
+    manager.adopt_session("due").await.unwrap();
+    manager.arm_retries("due").await.unwrap();
+    wait_state(&rig.store, "due", SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 1);
+    std::assert_matches!(
+        reply,
+        Err(SessionError::Internal { .. }),
+        "restart={restart}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_retry_restores_drained_input_after_failed_checkpoints() {
+    let rig = tokio::task::spawn_blocking(|| {
+        common_fake::rig_fault(&[
+            lines(&[
+                common_fake::gate_line("limit"),
+                r#"{"input_undelivered":true}"#.to_owned(),
+                rate_limit_line(None, "usage limit reached"),
+                EXIT_FAILED.to_owned(),
+            ]),
+            lines(&[final_line("done"), EXIT_OK.to_owned()]),
+        ])
+    })
+    .await
+    .unwrap();
+    let sid = rig
+        .manager
+        .create_session(create_spec("first-message"))
+        .await
+        .unwrap();
+    wait_root_row(&rig.store, &sid, |row| {
+        row.queue.is_empty() && row.input_turn.is_some()
+    })
+    .await;
+    rig.fault.fail_metas(true);
+    rig.runner.open_gate("limit");
+    wait_until(&rig.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::RateLimited(_)))
+    })
+    .await;
+    rig.manager.interrupt(&sid, Some("a1")).await.unwrap();
+    drop(rig.manager);
+    drop(rig.harness);
+    let manager = manager_with(&rig.store, rig.dir.path(), &rig.engine);
+    manager.adopt_session(&sid).await.unwrap();
+    manager.session_state(&sid).await.unwrap();
+    let store = rig.store.clone();
+    let id = sid.clone();
+    let row =
+        tokio::task::spawn_blocking(move || store.read_meta(&id).unwrap().agents["a1"].clone())
+            .await
+            .unwrap();
+    assert_eq!(row.held, 1);
+    assert_eq!(row.queue.len(), 1);
+    assert!(row.input_turn.is_none());
+    assert!(row.retry.is_none());
+    manager
+        .send(&sid, None, "second-message", None, None, None, false, false)
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let specs = rig.engine.specs();
+    assert_eq!(specs.len(), 2);
+    for text in ["first-message", "second-message"] {
+        assert_eq!(specs[1].prompt.matches(text).count(), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, Event::AgentInput(i) if i.text == text))
+                .count(),
+            1
+        );
+    }
+    let starts: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TurnStarted(s) => s.inputs.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(row.queue[0].seq, Some(starts[0][0]));
+    assert_eq!(starts[1].len(), 2);
+    assert_eq!(starts[1][0], starts[0][0]);
+}
+
+#[tokio::test]
+async fn failed_retry_cancellation_after_queued_input_rejects_restart() {
+    for steer in [false, true] {
+        let rig = overdue_retry_with_failed_checkpoints().await;
+        rig.fault
+            .fail_once(|e| matches!(e, Event::TurnInterrupted(_)));
+        let reply = if steer {
+            rig.manager
+                .steer("due", None, "queued", true)
+                .await
+                .map(|_| ())
+        } else {
+            rig.manager
+                .send("due", None, "queued", None, None, None, false, true)
+                .await
+                .map(|_| ())
+        };
+        std::assert_matches!(reply, Err(SessionError::Internal { .. }));
+        drop(rig.manager);
+        drop(rig.harness);
+        let manager = manager_with(&rig.store, rig.dir.path(), &rig.engine);
+        manager.adopt_session("due").await.unwrap();
+        manager.session_state("due").await.unwrap();
+        tokio::task::spawn_blocking(move || {
+            assert!(
+                rig.store.read_meta("due").unwrap().agents["a1"]
+                    .retry
+                    .is_some()
+            );
+            assert_eq!(projected_queue(&rig.store, "due", "a1"), ["queued"]);
+            assert!(interrupts(&decode(&rig.store.events_after("due", 0).unwrap())).is_empty());
+        })
+        .await
+        .unwrap();
+    }
 }

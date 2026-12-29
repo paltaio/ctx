@@ -2335,7 +2335,7 @@ fn assert_acp_scenario_details() {
     assert!(child_fails.native_ops.iter().any(|op| matches!(
         op,
         NativeOp::Close {
-            end: NativeEnd::Failed { message },
+            end: NativeEnd::Failed { message, .. },
             ..
         } if !message.contains("\"metadata\"") && message.contains("provider.invalid-request")
     )));
@@ -3978,4 +3978,31 @@ fn acp_cancelling_ignores_unrelated_response_ids() {
     let out = Box::new(p).finish();
     assert_eq!(out.end, Some(TurnEnd::Interrupted));
     assert_eq!(out.usage.unwrap().input_tokens, 30);
+}
+
+#[test]
+fn explicit_stops_survive_acp_cancellation() {
+    for ceiling in [false, true] {
+        for (reason, cause) in [
+            ("refusal", StopCause::Refusal),
+            ("max_tokens", StopCause::OutputLimit),
+            ("max_turn_requests", StopCause::MaxTurns),
+            ("other", StopCause::Unknown),
+        ] {
+            let mut parser = acp_parser_prompting("s");
+            parser.feed_line(r#"{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{"rootSessionId":"s","childSessionId":"kid","parentSessionId":"s","depth":1,"title":"kid","type":"status","status":"running"}}"#);
+            parser.feed_line(&acp_chunk("s", "m", "answer"));
+            if ceiling {
+                parser.on_ceiling().unwrap();
+            } else {
+                assert!(parser.interrupt());
+            }
+            parser.feed_line(&ACP_PROMPT_DONE.replace("end_turn", reason));
+            let out = Box::new(parser).finish();
+            assert_eq!(
+                (out.end, out.stop_cause),
+                (Some(TurnEnd::Failed), Some(cause))
+            );
+        }
+    }
 }

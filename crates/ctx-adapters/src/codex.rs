@@ -3648,6 +3648,7 @@ impl CodexAppServerParser {
                         }
                     } else {
                         NativeEnd::Failed {
+                            cause: StopCause::Interrupted,
                             message: kind.to_owned(),
                         }
                     };
@@ -3774,7 +3775,15 @@ impl CodexAppServerParser {
                     Some(detail) => format!("failed: {detail}"),
                     None => "failed".to_owned(),
                 };
-                self.finish_child(thread, "failed", detail, NativeEnd::Failed { message });
+                self.finish_child(
+                    thread,
+                    "failed",
+                    detail,
+                    NativeEnd::Failed {
+                        message,
+                        cause: StopCause::Error,
+                    },
+                );
             }
             _ => {}
         }
@@ -3816,6 +3825,7 @@ impl CodexAppServerParser {
                 .and_then(Value::as_str)
                 .map(error_text);
             NativeEnd::Failed {
+                cause: terminal_cause(Some(&status)),
                 message: match detail {
                     Some(detail) => format!("{status}: {detail}"),
                     None => status.clone(),
@@ -3948,6 +3958,11 @@ impl CodexAppServerParser {
                             reported,
                             detail,
                             NativeEnd::Failed {
+                                cause: if reported == "interrupted" {
+                                    StopCause::Interrupted
+                                } else {
+                                    StopCause::Error
+                                },
                                 message: end_message,
                             },
                         );

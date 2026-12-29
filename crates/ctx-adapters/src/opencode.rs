@@ -2606,7 +2606,10 @@ impl OpencodeAcpParser {
                 }
                 self.native_ops.push(NativeOp::Close {
                     key: child_id.to_owned(),
-                    end: NativeEnd::Failed { message },
+                    end: NativeEnd::Failed {
+                        message,
+                        cause: StopCause::Error,
+                    },
                 });
                 Vec::new()
             }
@@ -2616,6 +2619,7 @@ impl OpencodeAcpParser {
                 self.native_ops.push(NativeOp::Close {
                     key: child_id.to_owned(),
                     end: NativeEnd::Failed {
+                        cause: StopCause::Interrupted,
                         message: "interrupted".to_owned(),
                     },
                 });
@@ -2727,15 +2731,22 @@ impl OpencodeAcpParser {
             AcpPhase::Prompting { prompt_id } if id == prompt_id => {
                 self.on_prompt_response(record, 0)
             }
-            AcpPhase::CeilingCancelling { prompt_id } if id == prompt_id => {
+            AcpPhase::CeilingCancelling { prompt_id } | AcpPhase::Cancelling { prompt_id, .. }
+                if id == prompt_id =>
+            {
                 if record.get("error").is_none() {
-                    self.fold_prompt_usage(record.get("result"));
+                    let result = record.get("result");
+                    if let Some(reason) = result
+                        .and_then(|r| r.get("stopReason"))
+                        .and_then(Value::as_str)
+                        && !matches!(reason, "cancelled" | "end_turn")
+                    {
+                        return self.on_prompt_response(record, 0);
+                    }
+                    self.fold_prompt_usage(result);
                 }
-                self.settle_completed()
-            }
-            AcpPhase::Cancelling { prompt_id, .. } if id == prompt_id => {
-                if record.get("error").is_none() && record.get("result").is_some() {
-                    self.fold_prompt_usage(record.get("result"));
+                if matches!(self.phase, AcpPhase::CeilingCancelling { .. }) {
+                    return self.settle_completed();
                 }
                 let events = self.flush_root();
                 set_stop(&mut self.outcome, StopCause::Interrupted);

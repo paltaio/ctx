@@ -4862,7 +4862,7 @@ fn a_cold_child_turn_started_opens_the_node_defensively() {
         matches!(
             ops.last(),
             Some(NativeOp::Close {
-                end: NativeEnd::Failed { message },
+                end: NativeEnd::Failed { message, .. },
                 ..
             }) if message == "failed: boom"
         ),
@@ -6393,6 +6393,7 @@ fn resumed_collab_terminal_states_do_not_hold_background_wait() {
             assert_eq!(
                 closed,
                 Some(&NativeEnd::Failed {
+                    cause: StopCause::Error,
                     message: status.to_owned()
                 }),
                 "tool={tool} status={status}: {ops:#?}"
@@ -6418,14 +6419,22 @@ fn resumed_collab_terminal_states_do_not_hold_background_wait() {
 
 #[test]
 fn tracked_child_terminal_agents_states_closes_and_settles_idle_parent() {
-    for (tool, status, raw_message, expected_end) in [
+    for (tool, status, raw_message, expected_end, cause) in [
         (
             "wait",
             "errored",
             Some(format!("unexpected status 500: <html>{BODY}</html>")),
             "errored: unexpected status 500",
+            StopCause::Error,
         ),
-        ("closeAgent", "shutdown", None, "shutdown"),
+        ("closeAgent", "shutdown", None, "shutdown", StopCause::Error),
+        (
+            "wait",
+            "interrupted",
+            None,
+            "interrupted",
+            StopCause::Interrupted,
+        ),
     ] {
         let mut parser = started_drive();
         parser.feed_line(
@@ -6469,7 +6478,18 @@ fn tracked_child_terminal_agents_states_closes_and_settles_idle_parent() {
             }
         });
         parser.feed_line(&frame.to_string());
+        if status == "interrupted" {
+            parser.feed_line(
+                r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"interrupted"}}}"#,
+            );
+        }
         let ops = parser.take_native_ops();
+        assert_eq!(
+            ops.iter()
+                .filter(|op| matches!(op, NativeOp::Close { .. }))
+                .count(),
+            1
+        );
         let closed = ops.iter().find_map(|op| match op {
             NativeOp::Close { key, end } if key == "ch-1" => Some(end),
             _ => None,
@@ -6477,6 +6497,7 @@ fn tracked_child_terminal_agents_states_closes_and_settles_idle_parent() {
         assert_eq!(
             closed,
             Some(&NativeEnd::Failed {
+                cause,
                 message: expected_end.to_owned()
             }),
             "status={status}: {ops:#?}"
@@ -6505,6 +6526,7 @@ fn sub_agent_activity_terminal_kind_closes_open_v2_child_and_nudges() {
         (
             "interrupted",
             NativeEnd::Failed {
+                cause: StopCause::Interrupted,
                 message: "interrupted".to_owned(),
             },
         ),

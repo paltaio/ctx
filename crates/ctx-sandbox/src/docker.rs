@@ -160,18 +160,26 @@ impl SandboxDriver for DockerDriver {
         let payload = stdin_payload(e);
         let mut stdin_tx = None;
         let writer = if is_interactive(e) {
-            let (tx, mut rx) = mpsc::channel::<Vec<u8>>(STDIN_QUEUE);
+            let (tx, mut rx) = mpsc::channel::<StdinWrite>(STDIN_QUEUE);
             if let Some(payload) = payload {
                 // The queue is fresh, so this first send cannot block.
-                let _ = tx.send(payload.into_bytes()).await;
+                let _ = tx
+                    .send(StdinWrite {
+                        bytes: payload.into_bytes(),
+                        done: None,
+                    })
+                    .await;
             }
             stdin_tx = Some(tx);
             Some(tokio::spawn(async move {
-                while let Some(bytes) = rx.recv().await {
-                    if input.write_all(&bytes).await.is_err() {
+                while let Some(write) = rx.recv().await {
+                    if input.write_all(&write.bytes).await.is_err() || input.flush().await.is_err()
+                    {
                         break;
                     }
-                    let _ = input.flush().await;
+                    if let Some(done) = write.done {
+                        let _ = done.send(());
+                    }
                 }
                 let _ = input.shutdown().await;
             }))
@@ -352,6 +360,11 @@ fn force_remove() -> bollard::query_parameters::RemoveContainerOptions {
     RemoveContainerOptionsBuilder::default().force(true).build()
 }
 
+struct StdinWrite {
+    bytes: Vec<u8>,
+    done: Option<oneshot::Sender<()>>,
+}
+
 /// One attached exec and the demultiplexed output stream Docker returns
 /// for it.
 struct DockerExec {
@@ -362,7 +375,7 @@ struct DockerExec {
     /// closes.
     writer: Option<tokio::task::JoinHandle<()>>,
     /// The interactive write queue; dropping it closes the exec's stdin.
-    stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
+    stdin_tx: Option<mpsc::Sender<StdinWrite>>,
     /// The search for the exec's process. It starts with the exec, while
     /// Docker is known to answer, and ends with this handle.
     search: Option<AbortOnDropHandle<Result<Search, GaveUp>>>,
@@ -616,9 +629,24 @@ impl ExecHandle for DockerExec {
         let Some(tx) = &self.stdin_tx else {
             return Err(SandboxError::NoStdin);
         };
-        tx.send(bytes.to_vec())
-            .await
-            .map_err(|_| SandboxError::NoStdin)
+        tx.send(StdinWrite {
+            bytes: bytes.to_vec(),
+            done: None,
+        })
+        .await
+        .map_err(|_| SandboxError::NoStdin)
+    }
+
+    async fn write_stdin_confirmed(&mut self, bytes: &[u8]) -> Result<(), SandboxError> {
+        let tx = self.stdin_tx.as_ref().ok_or(SandboxError::NoStdin)?;
+        let (done, written) = oneshot::channel();
+        tx.send(StdinWrite {
+            bytes: bytes.to_vec(),
+            done: Some(done),
+        })
+        .await
+        .map_err(|_| SandboxError::NoStdin)?;
+        written.await.map_err(|_| SandboxError::NoStdin)
     }
 
     fn close_stdin(&mut self) -> Result<(), SandboxError> {
@@ -729,6 +757,8 @@ mod tests {
     /// What becomes of the start request of a [`Scripted`] exec.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Start {
+        /// Accept one frame, then close the attached stream.
+        OneFrame,
         /// The connection closes without a reply.
         Dropped,
         /// No reply, on a connection that stays open.
@@ -774,6 +804,17 @@ mod tests {
             let mut last = false;
             let answer = if line.contains("/start") {
                 match self.start {
+                    Start::OneFrame => {
+                        client.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+                            .await.expect("the stream should attach");
+                        let mut frame = [0; 6];
+                        client
+                            .read_exact(&mut frame)
+                            .await
+                            .expect("the first write should arrive");
+                        assert_eq!(&frame, b"first\n");
+                        return false;
+                    }
                     Start::Dropped => return false,
                     Start::DroppedThenRefused => return true,
                     Start::Rejected => {
@@ -863,6 +904,35 @@ mod tests {
             };
             self.driver.exec(&container, &spec).await
         }
+    }
+
+    #[tokio::test]
+    async fn confirmed_stdin_reports_a_closed_attachment() {
+        let rig = Rig::new(Start::OneFrame, 0);
+        let spec = ExecSpec::Sandbox {
+            argv: vec!["engine".into()],
+            env: Vec::new(),
+            cwd: None,
+            stdin: None,
+            interactive: true,
+            tty: false,
+        };
+        let mut exec = rig
+            .driver
+            .exec(&SandboxId::new(":"), &spec)
+            .await
+            .expect("the exec should attach");
+        exec.write_stdin_confirmed(b"first\n")
+            .await
+            .expect("the first write should flush");
+        let eof = timeout(Duration::from_secs(2), exec.next_chunk())
+            .await
+            .expect("the stream should close");
+        assert!(matches!(eof, Ok(None)));
+        assert!(matches!(
+            exec.write_stdin_confirmed(b"late\n").await,
+            Err(SandboxError::NoStdin)
+        ));
     }
 
     /// Starts the process of a [`Scripted`] exec, which SIGTERM ends.

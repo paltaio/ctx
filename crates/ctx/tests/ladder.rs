@@ -532,7 +532,8 @@ async fn wait_for_state_step(run: &std::path::Path, step: u64) {
     let state_path = run.join("ladder-a1.state.json");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let armed = std::fs::read(&state_path)
+        let armed = tokio::fs::read(&state_path)
+            .await
             .ok()
             .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
             .is_some_and(|state| state["step"] == step);
@@ -858,7 +859,9 @@ async fn context_budget_default_off_decoupled_watched_and_handoff_lifecycle() {
         true,
         &[lines(&[occupancy_line(490), EXIT_OK.to_owned()])],
     );
-    let unbudgeted = rig(engine);
+    let unbudgeted = tokio::task::spawn_blocking(move || rig(engine))
+        .await
+        .unwrap();
     let sid = unbudgeted
         .manager
         .create_session(create_spec("run free"))
@@ -900,14 +903,18 @@ async fn context_budget_default_off_decoupled_watched_and_handoff_lifecycle() {
     let policies: Policies = serde_json::from_str(r#"{"context_budget":{}}"#).unwrap();
     assert_eq!(policies, ladder_policy(ContextBudget::default()));
     spec.policies = Some(policies);
-    let budgeted = rig(ScriptEngine::windowed(
-        WINDOW,
-        true,
-        &[
-            lines(&[occupancy_line(490), EXIT_OK.to_owned()]),
-            lines(&[EXIT_OK.to_owned()]),
-        ],
-    ));
+    let budgeted = tokio::task::spawn_blocking(|| {
+        rig(ScriptEngine::windowed(
+            WINDOW,
+            true,
+            &[
+                lines(&[occupancy_line(490), EXIT_OK.to_owned()]),
+                lines(&[EXIT_OK.to_owned()]),
+            ],
+        ))
+    })
+    .await
+    .unwrap();
     let sid = budgeted.manager.create_session(spec).await.unwrap();
     let events = wait_state(&budgeted.store, &sid, SessionState::Completed).await;
     assert!(context_usage(&events).contains(&(490, WINDOW, 500)));
@@ -2073,6 +2080,14 @@ async fn restart_rig(
     rig: common_fake::FaultRig,
     survivor: Option<&str>,
 ) -> (tempfile::TempDir, Ctx) {
+    restart_with_store(rig, survivor, None).await
+}
+
+async fn restart_with_store(
+    rig: common_fake::FaultRig,
+    survivor: Option<&str>,
+    store: Option<Arc<dyn Store>>,
+) -> (tempfile::TempDir, Ctx) {
     let dir = rig.dir;
     drop(rig.manager);
     drop(rig.harness);
@@ -2097,8 +2112,11 @@ async fn restart_rig(
         ..Config::default()
     };
     assert!(!config.daemon.reattach_all);
-    let ctx = Ctx::builder()
-        .config(config)
+    let mut builder = Ctx::builder().config(config);
+    if let Some(store) = store {
+        builder = builder.store(store);
+    }
+    let ctx = builder
         .driver(driver)
         .engine(rig.engine)
         .build()
@@ -2318,4 +2336,163 @@ async fn recovery_kill_preserves_a_result_before_the_finish() {
         }).await.unwrap();
         ctx.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn first_listing_recovers_after_transient_store_errors() {
+    for read in [true, false] {
+        let cause = StopCause::Refusal;
+        let rig = tokio::task::spawn_blocking(move || {
+            let (scripts, _, _) = terminal_scripts(cause);
+            rig_fault_with(ScriptEngine::windowed(WINDOW, false, &scripts))
+        })
+        .await
+        .unwrap();
+        rig.fault
+            .crash_after_append(|e| matches!(e, Event::AgentFinished(_)));
+        let sid = rig
+            .manager
+            .create_session(create_spec("finish"))
+            .await
+            .unwrap();
+        rig.fault.wait_for_crash().await;
+        let fault = common_fake::FaultStore::new(rig.store.clone());
+        if read {
+            fault.fail_next_suffix();
+        } else {
+            fault.fail_next_meta();
+        }
+        let (_dir, ctx) = restart_with_store(rig, Some(&sid), Some(fault)).await;
+        verify_terminal(ctx, sid, SessionState::Failed, cause, AgentStatus::Failed).await;
+    }
+}
+
+#[tokio::test]
+async fn result_recovers_handoff_when_metadata_writes_fail() {
+    for kill in [false, true] {
+        recover_handoff(kill, false).await;
+    }
+}
+
+#[tokio::test]
+async fn structured_handoff_survives_replay() {
+    recover_handoff(false, true).await;
+}
+
+#[tokio::test]
+async fn structured_handoff_survives_kill_repair() {
+    recover_handoff(true, true).await;
+}
+
+async fn recover_handoff(kill: bool, structured: bool) {
+    let cause = if structured {
+        StopCause::Completed
+    } else {
+        StopCause::ContextHandoff
+    };
+    let (rig, sid) = crash_after_handoff_result(structured).await;
+    let (_dir, ctx) = restart_rig(rig, Some(&sid)).await;
+    if kill {
+        ctx.manager().kill(&sid).await.unwrap();
+        let store = ctx.store();
+        tokio::task::spawn_blocking(move || {
+                let meta = store.read_meta(&sid).unwrap();
+                assert_eq!(meta.state, SessionState::Killed);
+                assert_eq!(meta.agents["a1"].stop_cause, Some(cause));
+                assert!(meta.agents["a1"].handoff_triggered);
+                let events = decode(&store.events_after(&sid, 0).unwrap());
+                assert_matches!(events.as_slice(), [.., Event::SessionResult(_), Event::AgentFinished(f), Event::SessionState(_)] if f.stop_cause == Some(cause));
+            }).await.unwrap();
+        ctx.shutdown().await;
+    } else if !structured {
+        verify_terminal(
+            ctx,
+            sid,
+            SessionState::Completed,
+            cause,
+            AgentStatus::Completed,
+        )
+        .await;
+    } else {
+        assert!(ctx.recover().await.unwrap().is_empty());
+        let store = ctx.store();
+        tokio::task::spawn_blocking(move || {
+            let meta = store.read_meta(&sid).unwrap();
+            assert!(meta.agents["a1"].handoff_triggered);
+            assert_eq!(meta.agents["a1"].stop_cause, Some(cause));
+            assert_eq!(
+                (meta.state, meta.stop_cause),
+                (SessionState::Completed, Some(cause))
+            );
+            assert_settled(
+                &decode(&store.events_after(&sid, 0).unwrap()),
+                SessionState::Completed,
+                cause,
+            );
+        })
+        .await
+        .unwrap();
+        ctx.shutdown().await;
+    }
+}
+
+async fn crash_after_handoff_result(structured: bool) -> (common_fake::FaultRig, String) {
+    let rig = tokio::task::spawn_blocking(|| {
+        rig_fault_with(ScriptEngine::windowed(
+            WINDOW,
+            true,
+            &[lines(&[
+                text_line("ready"),
+                gate_line("arm"),
+                occupancy_line(490),
+                gate_line("finish"),
+                final_line("handed off"),
+                EXIT_OK.to_owned(),
+            ])],
+        ))
+    })
+    .await
+    .unwrap();
+    let mut spec = with_context_budget(create_spec("finish"));
+    if structured {
+        spec.result_schema = Some(serde_json::json!({"type":"object"}));
+    }
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_text(&rig.store, &sid, "ready").await;
+    rig.fault.fail_metas(true);
+    rig.fault
+        .crash_after_append(|e| matches!(e, Event::SessionResult(_)));
+    rig.runner.open_gate("arm");
+    let store = rig.store.clone();
+    let id = sid.clone();
+    let run = tokio::task::spawn_blocking(move || store.run_dir(&id).unwrap())
+        .await
+        .unwrap();
+    wait_for_state_step(&run, 3).await;
+    tokio::fs::write(run.join("ladder-a1.ack.json"), r#"{"step":3}"#)
+        .await
+        .unwrap();
+    if structured {
+        rig.manager
+            .submit_result(&sid, "a1", serde_json::json!({}))
+            .await
+            .unwrap();
+    }
+    rig.runner.open_gate("finish");
+    rig.fault.wait_for_crash().await;
+    assert!(!read_projection(&rig.store, &sid).await.agents["a1"].handoff_triggered);
+    let store = rig.store.clone();
+    let id = sid.clone();
+    tokio::task::spawn_blocking(move || {
+        let frame = store.events_after(&id, 0).unwrap().pop().unwrap();
+        assert_eq!(frame.r#type, "session.result");
+        let public = serde_json::to_value(&frame).unwrap();
+        for field in ["result_cause", "handoff_triggered"] {
+            assert!(frame.data.get(field).is_none());
+            assert!(public.get(field).is_none());
+        }
+    })
+    .await
+    .unwrap();
+    (rig, sid)
 }

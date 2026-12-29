@@ -1758,7 +1758,7 @@ impl SessionManager {
                 sid: sid.to_owned(),
             });
         }
-        let (claim, meta) = self.reconcile_claimed(claim).await?;
+        let (claim, meta, _) = self.reconcile_claimed(claim, false).await?;
         if meta.state == SessionState::Killed {
             return Err(SessionError::Killed {
                 sid: sid.to_owned(),
@@ -1888,13 +1888,22 @@ impl SessionManager {
     async fn reconcile_claimed(
         &self,
         claim: SessionClaim,
-    ) -> Result<(SessionClaim, SessionMeta), SessionError> {
+        survivor: bool,
+    ) -> Result<(SessionClaim, SessionMeta, bool), SessionError> {
         let store = Arc::clone(&self.store);
         let hub = Arc::clone(&self.hub);
         // The claim must outlive the writes even if the caller stops waiting.
         run_store(move || {
-            let meta = reconcile_lifecycle(store.as_ref(), &hub, &claim.sid)?;
-            Ok((claim, meta))
+            let mut initial = None;
+            let meta = retry_store_io(|| {
+                let meta = store.read_checkpoint(&claim.sid)?;
+                initial.get_or_insert(meta.state);
+                reconcile_lifecycle(store.as_ref(), &hub, &claim.sid, meta, survivor)
+            })?;
+            let orphaned = survivor
+                && meta.state == SessionState::Orphaned
+                && initial != Some(SessionState::Orphaned);
+            Ok((claim, meta, orphaned))
         })
         .await
     }
@@ -1960,62 +1969,16 @@ impl SessionManager {
             if let Some(sandbox) = survivor {
                 registry.bind(&sid, sandbox.clone());
             }
-            let (claim, meta) = match self.reconcile_claimed(claim).await {
-                Ok(reconciled) => reconciled,
-                Err(SessionError::Store(error)) => {
+            match self.reconcile_claimed(claim, survivor.is_some()).await {
+                Ok((_, _, true)) => orphaned.push(sid),
+                Ok((_, _, false)) => {}
+                Err(SessionError::Store(error)) if !error.is_io() => {
                     tracing::warn!(sid, %error, "cannot recover session");
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if survivor.is_none() {
-                continue;
-            }
-            // Suspended sessions had nothing running; finished ones keep
-            // their state. Only a session that believed itself live lost
-            // anything, a failed root's live child included.
-            let live = match meta.state {
-                SessionState::Suspended | SessionState::Orphaned => false,
-                _ => !meta.is_over(),
-            };
-            if !live {
-                continue;
-            }
-            match self.mark_orphaned(claim, meta).await {
-                Ok(()) => orphaned.push(sid),
-                Err(SessionError::Store(error)) => {
-                    tracing::warn!(sid, %error, "cannot record orphaned session");
                 }
                 Err(e) => return Err(e),
             }
         }
         Ok(orphaned)
-    }
-
-    /// Appends the `orphaned` transition for a task-less session and
-    /// updates its meta projection.
-    async fn mark_orphaned(
-        &self,
-        claim: SessionClaim,
-        mut meta: SessionMeta,
-    ) -> Result<(), SessionError> {
-        let event = Event::SessionState(SessionStateChange {
-            state: SessionState::Orphaned,
-            stop_cause: Some(StopCause::Orphaned),
-            reason: Some("daemon restarted while the sandbox lived".to_owned()),
-        });
-        meta.state = SessionState::Orphaned;
-        meta.stop_cause = Some(StopCause::Orphaned);
-        let store = Arc::clone(&self.store);
-        let frame = run_store(move || {
-            let frame = store.append_recovered(&claim.sid, &event)?;
-            meta.applied_seq = frame.seq;
-            store.write_meta(&claim.sid, &meta)?;
-            Ok(frame)
-        })
-        .await?;
-        self.hub.publish(&frame);
-        Ok(())
     }
 
     /// Resumes an orphaned session with a message: quiesces its container
@@ -2289,13 +2252,22 @@ impl SessionManager {
         restart: bool,
     ) -> Result<SessionSteerOk, SessionError> {
         tracing::debug!(sid, ?agent, restart, "steer requested");
-        self.command(sid, |reply| Cmd::Steer {
-            agent: agent.map(str::to_owned),
-            text: text.to_owned(),
-            restart,
-            reply,
-        })
-        .await
+        let (answer, receipt) = self
+            .command(sid, |reply| Cmd::Steer {
+                agent: agent.map(str::to_owned),
+                text: text.to_owned(),
+                restart,
+                reply,
+            })
+            .await?;
+        // The session task must keep draining turn reports while the write waits.
+        if let Some(receipt) = receipt {
+            receipt.await.map_err(|_| SessionError::NotSteerable {
+                agent: agent.unwrap_or(task::ROOT_AGENT).to_owned(),
+                detail: "the native turn did not take the steer".to_owned(),
+            })??;
+        }
+        Ok(answer)
     }
 
     /// Switches the credential profile an engine of the session runs
@@ -3429,6 +3401,9 @@ impl LifecycleReplay {
             Event::SessionResult(_) => {
                 self.root = RootReplay::Result;
                 if let Some(row) = meta.agents.get_mut(task::ROOT_AGENT) {
+                    if let Some(triggered) = details.handoff_triggered {
+                        row.handoff_triggered = triggered;
+                    }
                     row.pending = PendingTransition::None;
                 }
             }
@@ -3457,11 +3432,18 @@ impl LifecycleReplay {
                 }
                 if let Some(row) = meta.agents.get_mut(&start.agent_id) {
                     reopen(row);
+                    if start.nudge {
+                        row.retry = None;
+                        row.turns_used = row.turns_used.saturating_add(1);
+                    }
                     row.pending = PendingTransition::None;
                 }
             }
             Event::TurnInterrupted(end) => {
                 if let Some(row) = meta.agents.get_mut(&end.agent_id).filter(|row| row.live()) {
+                    if let Some(refund) = details.cancelled_retry {
+                        row.cancel_retry(refund);
+                    }
                     row.pending = PendingTransition::Interrupted;
                 }
             }
@@ -3742,14 +3724,32 @@ fn repair_inputs(
     Ok(())
 }
 
+fn retry_store_io<T>(mut op: impl FnMut() -> Result<T, StoreError>) -> Result<T, StoreError> {
+    match op() {
+        Err(error) if error.is_io() => op(),
+        result => result,
+    }
+}
+
 fn reconcile_lifecycle(
     store: &dyn Store,
     hub: &EventHub,
     sid: &str,
+    mut meta: SessionMeta,
+    survivor: bool,
 ) -> Result<SessionMeta, StoreError> {
-    let mut meta = store.read_checkpoint(sid)?;
     let previous = meta.applied_seq;
-    if meta.ending.is_some() || (meta.state == SessionState::Killed && previous != 0) {
+    if meta.ending.is_some() {
+        return Ok(meta);
+    }
+    if meta.state == SessionState::Killed {
+        let cause = meta.stop_cause;
+        replay_lifecycle(store, sid, &mut meta)?;
+        meta.state = SessionState::Killed;
+        meta.stop_cause = cause.or(Some(StopCause::Interrupted));
+        if meta.applied_seq != previous {
+            store.write_meta(sid, &meta)?;
+        }
         return Ok(meta);
     }
     let pending = meta
@@ -3783,6 +3783,25 @@ fn reconcile_lifecycle(
             }),
         )?;
     }
+    // A lost append reply leaves the transition in the suffix. Replay it
+    // under the same claim before deciding whether to append again.
+    if survivor
+        && !matches!(meta.state, SessionState::Suspended | SessionState::Orphaned)
+        && !meta.is_over()
+    {
+        recover_event(
+            store,
+            hub,
+            sid,
+            &mut meta,
+            &mut replay,
+            Event::SessionState(SessionStateChange {
+                state: SessionState::Orphaned,
+                stop_cause: Some(StopCause::Orphaned),
+                reason: Some("daemon restarted while the sandbox lived".to_owned()),
+            }),
+        )?;
+    }
     if meta.applied_seq != previous || pending {
         store.write_meta(sid, &meta)?;
     }
@@ -3808,9 +3827,10 @@ fn store_kill(
 ) -> Result<(bool, SessionMeta), StoreError> {
     // A damaged log can prevent checkpoint initialization. The metadata
     // alone still suffices to store the kill.
-    let mut meta = store
-        .read_checkpoint(sid)
-        .or_else(|_| store.read_meta(sid))?;
+    let mut meta = match retry_store_io(|| store.read_checkpoint(sid)) {
+        Err(error) if !error.is_io() => store.read_meta(sid)?,
+        result => result?,
+    };
     if meta.ending.is_none() && meta.state != SessionState::Killed {
         let mut projected = meta.clone();
         let projection = replay_lifecycle(store, sid, &mut projected).and_then(|mut replay| {
@@ -3832,6 +3852,19 @@ fn store_kill(
         return Ok((false, meta));
     };
     let mut dropped = BTreeMap::new();
+    kill_live_rows(&mut meta, &mut dropped);
+    store.write_meta(sid, &meta)?;
+    let logged = log_kill(store, hub, sid, &mut meta, &mut dropped, &reason).and_then(|()| {
+        meta.ending = None;
+        store.write_meta(sid, &meta)
+    });
+    if let Err(e) = logged {
+        tracing::warn!(sid, error = %e, "the kill is not on the session's log yet");
+    }
+    Ok((runs, meta))
+}
+
+fn kill_live_rows(meta: &mut SessionMeta, dropped: &mut BTreeMap<String, usize>) {
     for (id, agent) in &mut meta.agents {
         agent.retry = None;
         if let Some(notice) = &mut agent.notice {
@@ -3861,15 +3894,6 @@ fn store_kill(
     }
     meta.state = SessionState::Killed;
     meta.stop_cause = Some(StopCause::Interrupted);
-    store.write_meta(sid, &meta)?;
-    let logged = log_kill(store, hub, sid, &mut meta, &dropped, &reason).and_then(|()| {
-        meta.ending = None;
-        store.write_meta(sid, &meta)
-    });
-    if let Err(e) = logged {
-        tracing::warn!(sid, error = %e, "the kill is not on the session's log yet");
-    }
-    Ok((runs, meta))
 }
 
 #[derive(Default)]
@@ -3877,18 +3901,20 @@ struct KillHistory {
     finished: HashMap<String, AgentFinished>,
     killed: bool,
     result_needs_finish: bool,
+    result_cause: Option<StopCause>,
 }
 
 impl KillHistory {
-    fn record(&mut self, event: Event, revived: Option<String>) {
+    fn record(&mut self, event: &Event, details: &EventDetails) {
         let reopened = match event {
-            Event::TurnStarted(start) => Some(start.agent_id),
-            Event::AgentInput(input) if !input.injected => Some(input.agent_id),
+            Event::TurnStarted(start) => Some(&start.agent_id),
+            Event::AgentInput(input) if !input.injected => Some(&input.agent_id),
             Event::SessionState(change) => {
                 self.killed = change.state == SessionState::Killed;
-                revived
+                details.revived.as_ref()
             }
             Event::SessionResult(_) => {
+                self.result_cause = details.result_cause;
                 self.result_needs_finish = !self.finished.contains_key(task::ROOT_AGENT);
                 None
             }
@@ -3896,13 +3922,13 @@ impl KillHistory {
                 if end.agent_id == task::ROOT_AGENT {
                     self.result_needs_finish = false;
                 }
-                self.finished.insert(end.agent_id.clone(), end);
+                self.finished.insert(end.agent_id.clone(), end.clone());
                 None
             }
             _ => None,
         };
         if let Some(id) = reopened {
-            self.finished.remove(&id);
+            self.finished.remove(id);
             if id == task::ROOT_AGENT {
                 self.result_needs_finish = false;
             }
@@ -3918,7 +3944,7 @@ fn log_kill(
     hub: &EventHub,
     sid: &str,
     meta: &mut SessionMeta,
-    dropped: &BTreeMap<String, usize>,
+    dropped: &mut BTreeMap<String, usize>,
     reason: &str,
 ) -> Result<(), StoreError> {
     let mut history = KillHistory::default();
@@ -3927,17 +3953,22 @@ fn log_kill(
     let mut last = 0;
     store.scan_records(sid, None, &mut |frame, details| {
         last = frame.seq;
-        if matches!(
-            &*frame.r#type,
-            "agent.finished" | "session.state" | "turn.started" | "agent.input" | "session.result"
-        ) && let Ok(event) = Event::decode(&frame.r#type, &frame.data)
-        {
-            history.record(event, details.revived);
-        } else if last > previous
-            && frame.r#type == "usage"
+        if (last > previous
+            || matches!(
+                &*frame.r#type,
+                "agent.finished"
+                    | "session.state"
+                    | "turn.started"
+                    | "agent.input"
+                    | "session.result"
+            ))
             && let Ok(event) = Event::decode(&frame.r#type, &frame.data)
         {
-            replay.apply(meta, event, details);
+            history.record(&event, &details);
+            if last > previous {
+                meta.applied_seq = last;
+                replay.apply(meta, event, details);
+            }
         }
         true
     })?;
@@ -3951,6 +3982,7 @@ fn log_kill(
         finished,
         killed,
         result_needs_finish,
+        result_cause,
     } = history;
     for (id, end) in &finished {
         if let Some(row) = meta.agents.get_mut(id) {
@@ -3958,13 +3990,12 @@ fn log_kill(
         }
     }
     meta.applied_seq = last;
-    if result_needs_finish
-        && let Some(root) = meta.agents.get_mut(task::ROOT_AGENT)
-        && root.status != Some(AgentStatus::Completed)
-    {
+    kill_live_rows(meta, dropped);
+    if result_needs_finish && let Some(root) = meta.agents.get_mut(task::ROOT_AGENT) {
         let handoff = context_handoff(task::ROOT_AGENT, root.handoff_triggered, &meta.config);
         root.status = Some(AgentStatus::Completed);
-        root.stop_cause = Some(finish_cause(AgentStatus::Completed, handoff));
+        root.stop_cause =
+            Some(result_cause.unwrap_or_else(|| finish_cause(AgentStatus::Completed, handoff)));
         root.pending = PendingTransition::None;
         // A retry after the finish append sees no outstanding result.
         store.write_meta(sid, meta)?;

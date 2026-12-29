@@ -3243,7 +3243,10 @@ async fn boundary_replay_delivery_survives_a_crash_before_projection() {
             app_server_turn("th-1", None, "next"),
         ],
     );
-    let rig = common_fake::rig_fault_with(alpha.clone());
+    let engine = alpha.clone();
+    let rig = tokio::task::spawn_blocking(move || common_fake::rig_fault_with(engine))
+        .await
+        .unwrap();
     rig.manager.register_engine(beta.clone());
     let sid = rig
         .manager
@@ -3269,14 +3272,21 @@ async fn boundary_replay_delivery_survives_a_crash_before_projection() {
     rig.fault.wait_for_crash().await;
     drop(rig.manager);
     drop(rig.harness);
-    let frames = rig.store.events_after(&sid, 0).unwrap();
-    let [(seq, carry)] = &carry_frames(&frames)[..] else {
-        unreachable!("expected one delivery");
-    };
-    let through = carry.through.unwrap();
-    let before = rig.store.read_meta(&sid).unwrap();
-    assert!(before.applied_seq < *seq);
-    assert!(!before.agents["a1"].engine_sessions.contains_key("beta"));
+    let store = rig.store.clone();
+    let id = sid.clone();
+    let through = tokio::task::spawn_blocking(move || {
+        let frames = store.events_after(&id, 0).unwrap();
+        let [(seq, carry)] = &carry_frames(&frames)[..] else {
+            unreachable!("expected one delivery");
+        };
+        let through = carry.through.unwrap();
+        let before = store.read_meta(&id).unwrap();
+        assert!(before.applied_seq < *seq);
+        assert!(!before.agents["a1"].engine_sessions.contains_key("beta"));
+        through
+    })
+    .await
+    .unwrap();
     let manager = SessionManager::new(
         rig.store.clone(),
         Arc::new(EventHub::default()),
@@ -3289,7 +3299,11 @@ async fn boundary_replay_delivery_survives_a_crash_before_projection() {
     manager.register_engine(alpha);
     manager.register_engine(beta.clone());
     manager.adopt_session(&sid).await.unwrap();
-    let meta = rig.store.read_meta(&sid).unwrap();
+    let store = rig.store.clone();
+    let id = sid.clone();
+    let meta = tokio::task::spawn_blocking(move || store.read_meta(&id).unwrap())
+        .await
+        .unwrap();
     let root = &meta.agents["a1"];
     assert_eq!(
         root.engine_sessions.get("beta").map(String::as_str),

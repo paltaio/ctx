@@ -822,7 +822,7 @@ pub enum NativeOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeEnd {
     Completed { message: Option<String> },
-    Failed { message: String },
+    Failed { message: String, cause: StopCause },
     Orphaned,
 }
 

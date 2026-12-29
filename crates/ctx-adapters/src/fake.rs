@@ -396,7 +396,10 @@ fn native_close(close: &Value) -> Option<NativeOp> {
         .map(str::to_owned);
     let end = match close.get("status").and_then(Value::as_str) {
         Some("completed") => NativeEnd::Completed { message },
-        Some("failed") => NativeEnd::Failed { message: message? },
+        Some("failed") => NativeEnd::Failed {
+            message: message?,
+            cause: ctx_engine::StopCause::Error,
+        },
         Some("orphaned") => NativeEnd::Orphaned,
         _ => return None,
     };

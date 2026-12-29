@@ -61,6 +61,10 @@ impl RunningProcess for MemoryProcess {
         sent.map_err(io::Error::other)
     }
 
+    async fn write_stdin_confirmed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write_stdin(bytes).await
+    }
+
     async fn wait(&mut self) -> io::Result<bool> {
         match self.leaves {
             Leaves::Exits => Ok(true),
@@ -412,6 +416,9 @@ impl TurnParser for Script {
     }
 
     fn steer_native_text(&mut self, _key: &str, text: &str) -> bool {
+        if text == "taken" {
+            self.frames.push(text.to_owned());
+        }
         self.steer_text(text)
     }
 
@@ -676,7 +683,11 @@ fn controls(text: &str) -> Vec<TurnCtl> {
         },
         TurnCtl::InjectNative {
             key,
-            text: id.clone(),
+            steer: NativeSteer {
+                target: "a2".to_owned(),
+                text: id.clone(),
+                written: oneshot::channel().0,
+            },
         },
         TurnCtl::AnswerQuestion {
             id: id.clone(),
@@ -1337,4 +1348,61 @@ impl TurnParser for CarryParser {
     fn finish(self: Box<Self>) -> TurnOutcome {
         TurnOutcome::default()
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn answered_settlement_has_a_completion_cause() {
+    for ending in ["wait", "over", "stall"] {
+        let mut parser = Script::new(Reached::Handles);
+        parser.end = None;
+        let mut turn = Turn::start(parser);
+        turn.line("answered");
+        if ending != "stall" {
+            turn.line(ending);
+        }
+        let ended = turn.ended().await;
+        assert_matches!(ended.end, TurnEnded::Finished { outcome, .. }
+            if (outcome.end, outcome.stop_cause) == (Some(TurnEnd::Completed), Some(StopCause::Completed)), "{ending}");
+    }
+}
+
+#[tokio::test]
+async fn closed_stdin_cannot_confirm_a_native_steer() {
+    let spec = ExecSpec::Sandbox {
+        argv: vec![
+            "sh".into(),
+            "-c".into(),
+            "exec 0<&-; echo ready; exec sleep 30".into(),
+        ],
+        env: vec![],
+        cwd: None,
+        stdin: None,
+        interactive: true,
+        tty: false,
+    };
+    let mut process = crate::session::LocalProcessRunner::new()
+        .spawn("s", &spec)
+        .await
+        .unwrap();
+    assert_eq!(process.next_line().await.unwrap().unwrap().text, "ready");
+    let ctl = TurnCtl::InjectNative {
+        key: "n".into(),
+        steer: NativeSteer {
+            target: "a2".into(),
+            text: "frame late".into(),
+            written: oneshot::channel().0,
+        },
+    };
+    let applied = apply_ctl(
+        Some(ctl),
+        process.as_mut(),
+        &mut Script::new(Reached::Handles),
+        Cut {
+            token: &CancellationToken::new(),
+            ceiling: Some(Instant::now() + STALL),
+        },
+    )
+    .await;
+    process.terminate().await;
+    assert!(matches!(applied, CtlApplied::Dropped));
 }

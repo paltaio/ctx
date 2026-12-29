@@ -2905,6 +2905,7 @@ fn a_failed_task_notification_closes_the_node_failed() {
     assert_eq!(
         end,
         &NativeEnd::Failed {
+            cause: StopCause::Error,
             message: "failed: it broke".to_owned()
         }
     );

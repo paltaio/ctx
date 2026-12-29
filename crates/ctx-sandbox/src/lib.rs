@@ -312,6 +312,16 @@ pub trait ExecHandle: Send {
         Err(SandboxError::NoStdin)
     }
 
+    /// Waits for the attached stdin writer to write and flush the bytes.
+    /// Cancelling the wait does not retract a queued write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the writer cannot confirm the write.
+    async fn write_stdin_confirmed(&mut self, _bytes: &[u8]) -> Result<(), SandboxError> {
+        Err(SandboxError::NoStdin)
+    }
+
     /// Closes an interactive exec's stdin, so a process reading it sees
     /// EOF after the bytes written so far. Does not wait for the process
     /// to get them. Output can still be read; a later write fails.

@@ -1708,6 +1708,18 @@ async fn interrupt_grok_exec_scenarios() {
     );
 }
 
+fn grok_commands() -> String {
+    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":GROK_SID,
+        "update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}})
+    .to_string()
+}
+
+async fn wait_grok_commands(rig: &Rig, sid: &str) {
+    wait_until(&rig.store, sid, |events| {
+        events.iter().any(|e| matches!(e, Event::Log(l) if l.message == "grok available_commands_update: 0 commands"))
+    }).await;
+}
+
 fn grok_acp_interrupt_script(name: &str, pids: &std::path::Path) -> Vec<String> {
     let mut s = grok_handshake();
     s.push(format!("#pid {}", pids.display()));
@@ -1740,6 +1752,7 @@ fn grok_acp_interrupt_script(name: &str, pids: &std::path::Path) -> Vec<String> 
                 format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{{"sessionId":"{GROK_SID}","entries":[],"runningPromptId":"subagent-completed-kid-1"}}}}"#),
                 grok_text("waking after kid"),
                 format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":100,"output_tokens":10,"cache_read_input_tokens":0}}}}}}}}"#),
+        grok_commands(),
             ]);
         }
         "steer race" => {
@@ -1784,7 +1797,11 @@ async fn interrupt_grok_acp_scenarios() {
             .await
             .unwrap();
         let procs = listed(&pids, 1).await;
-        wait_text(&rig.store, &sid, marker).await;
+        if name == "during wake" {
+            wait_grok_commands(&rig, &sid).await;
+        } else {
+            wait_text(&rig.store, &sid, marker).await;
+        }
         if name == "during wait" {
             wait_until(&rig.store, &sid, |events| {
                 events.iter().any(|e| {
@@ -2587,6 +2604,7 @@ async fn grok_acp_second_steer_during_fallback_delivers_once() {
         format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"subagent_finished","subagent_id":"kid-1","status":"completed","tool_calls":0,"duration_ms":50,"tokens_used":50,"output":"kid done","will_wake":false}}}}}}"#),
         grok_text("handled steer one"),
         format!(r#"{{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{{"sessionId":"{GROK_SID}","update":{{"sessionUpdate":"response_completed","usage":{{"input_tokens":750,"output_tokens":20,"cache_read_input_tokens":250}}}}}}}}"#),
+        grok_commands(),
         "#await _x.ai/interject 1000002".to_owned(),
         r#"{"jsonrpc":"2.0","id":1000002,"result":{"result":{"status":"queued"}}}"#.to_owned(),
         grok_turn_completed("interject-fallback-1", 1000, 250, 20),
@@ -2619,7 +2637,7 @@ async fn grok_acp_second_steer_during_fallback_delivers_once() {
         .await
         .unwrap();
     assert_eq!(ok1.delivery, Delivery::Injected);
-    wait_text(&rig.store, &sid, "handled steer one").await;
+    wait_grok_commands(&rig, &sid).await;
     let ok2 = rig
         .manager
         .steer(&sid, None, "steer two", false)
@@ -3506,4 +3524,330 @@ async fn antigravity_questions_round_trip_through_harness() {
     };
     assert_eq!(expiries(&expired.1), 1);
     assert_eq!(expiries(&choices.1), 0);
+}
+
+#[tokio::test]
+async fn explicit_stops_survive_the_budget_interrupt() {
+    use ctx::wire::StopCause;
+    for (reason, cause) in [
+        ("refusal", StopCause::Refusal),
+        ("max_tokens", StopCause::OutputLimit),
+        ("other", StopCause::Unknown),
+    ] {
+        let mut script = agy::handshake();
+        script.extend([
+            agy::count(1_040_000, 0, 50),
+            "#await session/cancel".to_owned(),
+            agy::ended_as(agy::PROMPT_ID, reason),
+            "#drain".to_owned(),
+        ]);
+        let rig = tokio::task::spawn_blocking(move || {
+            rig_for(antigravity_engine(&[
+                lines(&script),
+                agy::resumed_done("unexpected"),
+            ]))
+        })
+        .await
+        .unwrap();
+        let mut spec = create_spec("work");
+        spec.policies = Some(Policies {
+            context_budget: Some(ContextBudgetPolicy::On(ContextBudget {
+                steps: Vec::new(),
+                ..ContextBudget::default()
+            })),
+            ..Policies::default()
+        });
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        let events = wait_until(&rig.store, &sid, |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, Event::AgentFinished(_) | Event::EngineDied(_)))
+        })
+        .await;
+        assert!(
+            events.iter().any(
+                |event| matches!(event, Event::AgentFinished(f) if f.stop_cause == Some(cause))
+            ),
+            "{events:?}"
+        );
+        let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::EngineDied(_) | Event::SessionResult(_)))
+        );
+        assert_eq!(rig.engine.specs().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn native_steer_written_before_turn_end_is_recorded_once() {
+    struct Release<'a>(&'a common_fake::GateStore);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let (dir, rig) = tokio::task::spawn_blocking(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = handshake();
+        script.extend([
+            format!("#pid {}", dir.path().join("pid").display()),
+            r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#.to_owned(),
+            format!("#record {}", dir.path().join("stdin").display()),
+            "#await turn/steer".to_owned(),
+            gate_line("finish"),
+            r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#.to_owned(),
+            r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+            "#drain".to_owned(),
+        ]);
+        (dir, common_fake::gated_engine(app_engine(&[lines(&script)]), "late"))
+    }).await.unwrap();
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let procs = listed(&dir.path().join("pid"), 1).await;
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a2"))
+    })
+    .await;
+    let manager = rig.manager.clone();
+    let id = sid.clone();
+    let steer = tokio::spawn(async move { manager.steer(&id, Some("a2"), "late", false).await });
+    let release = Release(&rig.gate);
+    wait_until(&rig.store, &sid, |_| rig.gate.parked()).await;
+    rig.runner.open_gate("finish");
+    assert_gone(&procs).await;
+    drop(release);
+    assert_eq!(steer.await.unwrap().unwrap().delivery, Delivery::Injected);
+    let stdin = tokio::fs::read_to_string(dir.path().join("stdin"))
+        .await
+        .unwrap();
+    assert!(stdin.contains("late"));
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, Event::AgentSteered(s) if s.agent_id == "a2" && s.text == "late")
+            )
+            .count(),
+        1
+    );
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a2" && i.injected && i.text == "late")).count(), 1);
+}
+
+fn assert_no_native_steer(events: &[Event]) {
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentSteered(s) if s.agent_id == "a2"))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a2" && i.injected))
+    );
+}
+
+#[tokio::test]
+async fn native_steer_after_process_exit_leaves_no_delivery_records() {
+    let (dir, rig) = tokio::task::spawn_blocking(|| {
+    let dir = tempfile::tempdir().unwrap();
+    let pid = dir.path().join("pid");
+    let mut script = vec![format!("#pid {}", pid.display()), gate_line("start")];
+    script.extend(handshake());
+    script.extend([
+        r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#.to_owned(),
+        gate_line("finish"),
+        r#"{"method":"turn/completed","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"completed"}}}"#.to_owned(),
+        r#"{"method":"turn/completed","params":{"turn":{"id":"tu-1","status":"completed"}}}"#.to_owned(),
+    ]);
+    let rig = rig_for(app_engine(&[lines(&script)]));
+        (dir, rig)
+    }).await.unwrap();
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let procs = listed(&dir.path().join("pid"), 1).await;
+    rig.runner.open_gate("start");
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a2"))
+    })
+    .await;
+    assert_gone(&procs).await;
+    let result = rig.manager.steer(&sid, Some("a2"), "late", false).await;
+    rig.runner.open_gate("finish");
+    std::assert_matches!(result, Err(ctx::session::SessionError::NotSteerable { .. }));
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_no_native_steer(&events);
+}
+
+#[tokio::test]
+async fn eof_keeps_explicit_stops_with_an_outstanding_prompt() {
+    let mut ag = agy::handshake();
+    ag.extend(antigravity_mark("ready"));
+    ag.extend([
+        format!("#await session/prompt {}", agy::STEER_ID),
+        agy::ended("refusal"),
+        "#exit 1".to_owned(),
+    ]);
+    let mut grok = grok_handshake();
+    grok.extend([
+        grok_text("ready"),
+        json!({"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{
+            "sessionId":GROK_SID,"update":{"sessionUpdate":"response_completed","usage":{"output_tokens":2}}
+        }}).to_string(),
+        "#await _x.ai/interject 1000001".to_owned(),
+        r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#.to_owned(),
+        grok_turn_completed("p-1", 1000, 250, 20),
+        json!({"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{
+            "sessionId":GROK_SID,"entries":[],"runningPromptId":"interject-fallback-1","runningText":"more"
+        }}).to_string(),
+        grok_turn_completed("interject-fallback-1", 30, 0, 5).replace("end_turn", "refusal"),
+        "#exit 1".to_owned(),
+    ]);
+    for (engine, usage) in [
+        (antigravity_engine(&[lines(&ag)]), (1000, 50)),
+        (grok_acp_engine(&[lines(&grok)]), (1030, 25)),
+    ] {
+        let rig = rig_for(engine);
+        let sid = rig
+            .manager
+            .create_session(create_spec("work"))
+            .await
+            .unwrap();
+        wait_text(&rig.store, &sid, "ready").await;
+        let steer = rig.manager.steer(&sid, None, "more", false).await.unwrap();
+        assert_eq!(steer.delivery, Delivery::Injected);
+        let events = wait_until(&rig.store, &sid, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::EngineDied(_) | Event::AgentFinished(_)))
+        })
+        .await;
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::EngineDied(_))),
+            "{events:?}"
+        );
+        let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+        assert!(events.iter().any(|e| matches!(e, Event::AgentFinished(f) if f.stop_cause == Some(ctx::wire::StopCause::Refusal))));
+        let billed = events.iter().find_map(|e| match e {
+            Event::Usage(u) => Some((u.input_tokens, u.output_tokens)),
+            _ => None,
+        });
+        assert_eq!(billed, Some(usage));
+        assert_eq!(rig.engine.specs().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn native_steer_racing_kill_keeps_the_written_receipt() {
+    let (dir, rig) = tokio::task::spawn_blocking(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = handshake();
+        script.extend([
+            r#"{"method":"turn/started","params":{"threadId":"ch-1","turn":{"id":"ct-1","status":"inProgress"}}}"#.to_owned(),
+            format!("#record {}", dir.path().join("stdin").display()),
+            "#await turn/steer".to_owned(),
+            format!("#pid {}", dir.path().join("received").display()),
+            "#drain".to_owned(),
+        ]);
+        (dir, common_fake::gated_engine(app_engine(&[lines(&script)]), "stop during delivery"))
+    }).await.unwrap();
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a2"))
+    })
+    .await;
+    rig.manager.session_state(&sid).await.unwrap();
+    let release = async {
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            while !rig.gate.parked()
+                || !tokio::fs::try_exists(dir.path().join("received"))
+                    .await
+                    .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        rig.gate.release();
+        received.unwrap();
+    };
+    let (reply, killed, ()) = tokio::join!(
+        biased;
+        rig.manager.steer(&sid, Some("a2"), "during kill", false),
+        rig.manager.kill_with_reason(&sid, "stop during delivery"),
+        release,
+    );
+    killed.unwrap();
+    let stdin = tokio::fs::read_to_string(dir.path().join("stdin"))
+        .await
+        .unwrap();
+    assert_eq!(stdin.matches("during kill").count(), 1);
+    assert_eq!(reply.unwrap().delivery, Delivery::Injected);
+    let events = wait_state(&rig.store, &sid, SessionState::Killed).await;
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::AgentSteered(s) if s.agent_id == "a2" && s.text == "during kill")).count(), 1);
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a2" && i.injected && i.text == "during kill")).count(), 1);
+}
+
+#[tokio::test]
+async fn captured_claude_child_kill_survives_adoption() {
+    use ctx::wire::StopCause;
+    let rig = tokio::task::spawn_blocking(|| {
+        rig_for(claude_engine(&[include_str!(
+            "fixtures/claude/bgwait-agent.jsonl"
+        )
+        .to_owned()]))
+    })
+    .await
+    .unwrap();
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let child = events
+        .iter()
+        .find_map(|e| match e {
+            Event::AgentFinished(f) if f.agent_id == "a2" => Some(f),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(child.status, AgentStatus::Failed);
+    assert_eq!(child.message.as_deref(), Some("stopped: kid"));
+    assert_eq!(child.stop_cause, Some(StopCause::Interrupted));
+    drop(rig.manager);
+    drop(rig.harness);
+    let manager = ctx::session::SessionManager::new(
+        rig.store.clone(),
+        Arc::new(ctx::server::EventHub::default()),
+        rig.runner,
+        ManagerConfig::default(),
+    );
+    manager.register_engine(rig.engine);
+    manager.adopt_session(&sid).await.unwrap();
+    manager.session_state(&sid).await.unwrap();
+    let meta = tokio::task::spawn_blocking(move || rig.store.read_meta(&sid).unwrap())
+        .await
+        .unwrap();
+    let row = &meta.agents["a2"];
+    assert_eq!(row.status, Some(child.status));
+    assert_eq!(row.stop_cause, child.stop_cause);
 }

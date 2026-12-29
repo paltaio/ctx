@@ -2713,14 +2713,14 @@ async fn interrupted_while_stopped(case: Stopped, schema: Option<Value>) {
     assert_no_native_anchor(&rig, &sid, case);
 
     if schema.is_none() {
-        // The next turn says nothing, so the answer is still the last.
+        // New operator input clears the interrupted turn's answer.
         send(&rig.manager, &sid, "on").await;
         let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
         let result = events.iter().find_map(|e| match e {
             Event::SessionResult(r) => Some(r.text.as_str()),
             _ => None,
         });
-        assert_eq!(result, Some("the answer"));
+        assert_eq!(result, Some(""));
     }
 }
 
