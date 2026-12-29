@@ -319,20 +319,25 @@ impl Writer {
             None => check_sync(boundary).and_then(|()| self.file.sync_data()),
         };
         if let Err(error) = synced {
-            self.rollback(before, marker)?;
+            self.rollback(before, record)?;
             return Err(error);
         }
         Ok(before + line.len() as u64)
     }
 
-    fn rollback(&mut self, before: u64, marker: Option<RecoveryKind>) -> io::Result<()> {
+    fn rollback(&mut self, before: u64, record: &Record) -> io::Result<()> {
         let truncated = if std::env::var_os("CTX_AGENT_TEST_TRUNCATE_READ_ONLY").is_some() {
             File::open(self.dir.join(TRANSCRIPT)).and_then(|file| file.set_len(before))
         } else {
             self.file.set_len(before)
         };
         if let Err(e) = truncated {
-            self.unsynced = marker.map(|kind| self.summary.next_recovery(kind));
+            if matches!(record, Record::Stripped { .. }) {
+                return segment::replace_prefix(&self.dir, before);
+            }
+            if let Record::Recovery { kind, .. } = record {
+                self.unsynced = Some(self.summary.next_recovery(*kind));
+            }
             crate::log::error(format_args!(
                 "session {}: cannot roll back transcript append: {e}",
                 self.sid
@@ -536,24 +541,30 @@ pub enum TailRecord {
 pub(crate) struct PreparedTail {
     bytes: Vec<u8>,
     lines: Vec<Line>,
-    base: Told,
     pub(crate) represented: Told,
     pub(crate) listener: ListenerState,
 }
 
-struct Replay {
+struct Replay<'a> {
+    initial: &'a Told,
     represented: Told,
     listener: ListenerState,
     results: HashSet<u64>,
     rewrite: u64,
 }
 
-impl Replay {
-    fn new(represented: Told, listener: ListenerState, rewrite: u64) -> Self {
+impl<'a> Replay<'a> {
+    fn new(header: &'a Header, snapshot: Option<(&Told, u64)>) -> Self {
+        let initial = &header.initial_told;
+        let (represented, rewrite) = match snapshot {
+            Some((selected, id)) => (selected.rotation_candidates(initial), id),
+            None => (initial.clone(), 0),
+        };
         Self {
+            initial,
             represented,
             rewrite,
-            listener,
+            listener: header.initial_listener,
             results: HashSet::new(),
         }
     }
@@ -563,7 +574,7 @@ impl Replay {
             return true;
         }
         if self.rewrite != 0 {
-            self.represented.finish_tail();
+            self.represented.finish_tail(self.initial);
             self.rewrite = 0;
         }
         false
@@ -595,7 +606,7 @@ impl Replay {
 
     fn finish(mut self, cleared: &HashSet<u64>) -> (Told, ListenerState) {
         if self.rewrite != 0 {
-            self.represented.finish_tail();
+            self.represented.finish_tail(self.initial);
         }
         self.represented
             .check_windows(|id| self.results.contains(&id) && !cleared.contains(&id));
@@ -656,11 +667,11 @@ impl WorkerSession {
             .collect();
         let file = append_fd(&dir.join(TRANSCRIPT))?;
         let header = loaded.summary.header();
-        let (base, rewrite) = match loaded.records.get(1) {
-            Some(Record::Compaction(c)) => (c.represented.rotated(&header.initial_told), c.id),
-            _ => (header.initial_told.clone(), 0),
+        let snapshot = match loaded.records.get(1) {
+            Some(Record::Compaction(c)) => Some((&c.represented, c.id)),
+            _ => None,
         };
-        let mut replay = Replay::new(base, header.initial_listener, rewrite);
+        let mut replay = Replay::new(header, snapshot);
         for record in &loaded.records {
             replay.record(record);
         }
@@ -923,24 +934,28 @@ impl WorkerSession {
         tail: Vec<TailRecord>,
     ) -> Result<PreparedTail, StoreError> {
         self.w.refuse_ended()?;
-        let header = self.summary().header();
-        let base = self.represented.rotated(&header.initial_told);
-        let mut replay = Replay::new(
-            base.clone(),
-            header.initial_listener,
-            self.summary().next_item_id(),
-        );
         self.w.guarded(|w| {
+            let mut replay = Replay::new(
+                w.summary.header(),
+                Some((&self.represented, w.summary.next_item_id())),
+            );
             let active = w.dir.join(TRANSCRIPT);
             let source = File::open(&active).map_err(io_error(&active))?;
             let mut bytes = Vec::new();
+            // History pages use item order. Return offsets in request order
+            // even when a repaired result precedes an earlier note there.
+            let mut ordered: Vec<_> = tail.into_iter().enumerate().collect();
+            ordered.sort_by_key(|(_, record)| match record {
+                TailRecord::Item { id, .. } => *id,
+                TailRecord::Clear(_) => u64::MAX,
+            });
             let mut lines = Vec::new();
             let mut cleared = HashSet::new();
-            for record in tail {
+            for (position, record) in ordered {
                 match record {
                     TailRecord::Item { id, line } => {
                         let start = bytes.len();
-                        lines.push(copy_line(&mut bytes, &source, &active, id, line)?);
+                        lines.push((position, copy_line(&mut bytes, &source, &active, id, line)?));
                         let raw = &bytes[start..];
                         if matches!(
                             Prefix::read(raw),
@@ -957,10 +972,10 @@ impl WorkerSession {
                 }
             }
             let (represented, listener) = replay.finish(&cleared);
+            lines.sort_unstable_by_key(|(position, _)| *position);
             Ok(PreparedTail {
                 bytes,
-                lines,
-                base,
+                lines: lines.into_iter().map(|(_, line)| line).collect(),
                 represented,
                 listener,
             })
@@ -975,7 +990,6 @@ impl WorkerSession {
         let PreparedTail {
             bytes,
             mut lines,
-            base,
             represented,
             listener,
         } = prepared;
@@ -983,7 +997,7 @@ impl WorkerSession {
         let id = summary.next_item_id();
         let at = now();
         let item = CompactionRecord {
-            represented: base,
+            represented: represented.clone(),
             at: at.clone(),
             id,
             turn: compaction.turn,

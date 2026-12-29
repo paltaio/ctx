@@ -238,7 +238,7 @@ fn find<'a>(
         kept: Vec::new(),
         replace_all,
     };
-    exact(body, old, new, &mut found);
+    exact(body, old, new, state, &mut found);
     if found.count > 0 || state == State::Stale {
         return (Pass::Exact, found);
     }
@@ -257,8 +257,7 @@ fn find<'a>(
     (Pass::Exact, found)
 }
 
-/// Non-overlapping byte matches, scanned from the start.
-fn exact<'a>(body: &str, old: &str, new: &'a str, found: &mut Matches<'a>) {
+fn exact<'a>(body: &str, old: &str, new: &'a str, state: State, found: &mut Matches<'a>) {
     let mut line = 1;
     let mut counted = 0;
     for (start, _) in body.match_indices(old) {
@@ -268,6 +267,21 @@ fn exact<'a>(body: &str, old: &str, new: &'a str, found: &mut Matches<'a>) {
             start,
             end: start + old.len(),
             line,
+            replacement: new,
+            indent: None,
+        });
+    }
+    // Without a current read, even an overlapping second match is ambiguous.
+    if state != State::Current
+        && !found.replace_all
+        && found.count == 1
+        && let Some(start) = body.rfind(old)
+        && start != counted
+    {
+        found.push(Match {
+            start,
+            end: start + old.len(),
+            line: line + body[counted..start].matches('\n').count(),
             replacement: new,
             indent: None,
         });

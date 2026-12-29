@@ -109,11 +109,11 @@ struct ThinkingCorrection {
 }
 
 impl ThinkingCorrection {
-    fn matches(&self, binding: &Resolved) -> bool {
-        self.profile.as_deref() == binding.profile_name()
-            && self.dialect == binding.provider.dialect
-            && self.base_url == binding.provider.base_url
-            && self.model == binding.model
+    fn matches(&self, profile: Option<&str>, provider: &InlineProvider, model: &str) -> bool {
+        self.profile.as_deref() == profile
+            && self.dialect == provider.dialect
+            && self.base_url == provider.base_url
+            && self.model == model
     }
 }
 
@@ -127,8 +127,20 @@ impl ThinkingCache {
     const LIMIT: usize = 64;
 
     fn caps(&self, binding: &Resolved) -> CapabilitySet {
-        let mut caps = binding.base_caps();
-        if let Some(entry) = self.entries.iter().find(|entry| entry.matches(binding))
+        self.caps_for(binding.profile_name(), &binding.provider, &binding.model)
+    }
+
+    pub(super) fn caps_for(
+        &self,
+        profile: Option<&str>,
+        provider: &InlineProvider,
+        model: &str,
+    ) -> CapabilitySet {
+        let mut caps = CapabilitySet::resolve(provider.into(), model);
+        if let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.matches(profile, provider, model))
             && entry.base == caps
         {
             caps.thinking = entry.mode;
@@ -139,7 +151,9 @@ impl ThinkingCache {
 
     fn learn(&mut self, binding: &Resolved, fix: ThinkingFix) {
         let base = binding.base_caps();
-        let previous = self.entries.iter().position(|entry| entry.matches(binding));
+        let previous = self.entries.iter().position(|entry| {
+            entry.matches(binding.profile_name(), &binding.provider, &binding.model)
+        });
         let mut entry = previous
             .and_then(|i| self.entries.remove(i))
             .filter(|entry| entry.base == base)
@@ -978,6 +992,7 @@ impl Worker {
             });
         }
         step.overflowed = true;
+        let reduced = step.attempts.reduced();
         let attempt = step.attempts.attempt + 1;
         self.emit_retrying(
             attempt,
@@ -989,12 +1004,12 @@ impl Worker {
         let Some(dialect) = self.binding().map(|b| b.provider.dialect) else {
             return Ok(());
         };
-        let tokens_before = self.request_estimate(dialect, false).tokens();
+        let tokens_before = self.request_estimate(dialect, reduced).tokens();
         self.summarize(
             CompactionTrigger::Overflow,
             None,
             tokens_before,
-            After::Resend,
+            After::Resend { reduced },
         )
     }
 
@@ -1178,7 +1193,7 @@ impl Worker {
         }
         if let Some(note) = pending {
             crate::store::test_crash_after(&format!("step_{number}"));
-            return self.finish_step_note(turn_number, number, note);
+            return self.finish_step_note(turn_number, number, note, None);
         }
         self.end_with(&End::Completed)
     }
@@ -1188,7 +1203,7 @@ impl Worker {
         let step = active.next_step - 1;
         self.session.sync_before_effect("cut_call_note")?;
         crate::store::test_crash_after(&format!("step_{step}"));
-        self.finish_step_note(turn, step, PendingStepNote::CutCall)
+        self.finish_step_note(turn, step, PendingStepNote::CutCall, None)
     }
 
     pub(super) fn finish_step_note(
@@ -1196,6 +1211,7 @@ impl Worker {
         turn: u64,
         step: u64,
         note: PendingStepNote,
+        counted: Option<u32>,
     ) -> Result<(), StoreError> {
         let (text, failure) = match note {
             PendingStepNote::CutCall => (CUT_CALL_NOTE, None),
@@ -1215,11 +1231,12 @@ impl Worker {
             ),
         };
         let continuation = if let Some((reason, message)) = failure {
-            let count = self
-                .session
-                .summary()
-                .turn_continuations()
-                .saturating_add(1);
+            let count = counted.unwrap_or_else(|| {
+                self.session
+                    .summary()
+                    .turn_continuations()
+                    .saturating_add(1)
+            });
             if count > MAX_CONTINUATIONS {
                 return self.end_with(&End::failed(reason, message));
             }

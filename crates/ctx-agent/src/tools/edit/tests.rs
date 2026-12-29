@@ -452,3 +452,31 @@ fn a_stale_edit_requires_one_exact_match_and_leaves_the_new_inode_unread() {
         State::Unread
     );
 }
+
+#[test]
+fn current_edits_scan_non_overlapping_exact_matches() {
+    for all in [false, true] {
+        let mut dir = Dir::new();
+        dir.file("a", "ababa");
+        dir.edit("a", "aba", "x", all).expect("first match");
+        assert_eq!(dir.content("a"), "xba");
+    }
+}
+
+#[test]
+fn stale_and_unread_edits_reject_overlapping_exact_matches() {
+    for stale in [false, true] {
+        let mut dir = Dir::new();
+        if stale {
+            dir.file("a", "old");
+        }
+        fs::write(dir.path().join("a"), "ababa").expect("change");
+        let error = dir.edit("a", "aba", "x", false).expect_err("ambiguous");
+        if stale {
+            assert!(error.contains("changed on disk"));
+        } else {
+            assert!(error.contains("matches 2 times"));
+        }
+        assert_eq!(dir.content("a"), "ababa");
+    }
+}

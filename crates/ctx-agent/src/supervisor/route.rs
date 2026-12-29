@@ -511,6 +511,7 @@ impl Hub {
             .sessions
             .rows
             .get(&sid)
+            .filter(|_| worker.is_none())
             .map(|row| row.summary().next_binding());
         let credentials = match next.map(|binding| binding.provider) {
             Some(ProviderRef::Inline(_)) if send.provider.is_none() && send.changes_binding() => {

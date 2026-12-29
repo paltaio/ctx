@@ -317,29 +317,58 @@ pub(super) enum Target {
 /// Puts `content` at `target` and returns the status of the file written.
 /// `shown` is the path as the call gave it, for error texts.
 ///
-/// The content goes to a temp file next to the resolved target, which is
-/// renamed over it, so a symlink stays a symlink and its target is
-/// replaced. A file with more than one link, or whose directory refuses
-/// the temp file, is written in place.
+/// A new file is linked into place only if its path is still free. Existing
+/// files are replaced by rename, except for hard links and directories
+/// that deny temp creation, where the write runs in place.
 pub(super) fn store(shown: &str, target: &Target, content: &[u8]) -> Result<Metadata, String> {
     let cannot = |e: io::Error| format!("cannot write {shown}: {e}");
     let (resolved, meta) = match target {
         Target::Existing { path, meta } => (fs::canonicalize(path).map_err(cannot)?, Some(meta)),
-        Target::New { path } => (new_target(shown, path)?, None),
+        Target::New { path } => {
+            test_pause("CTX_AGENT_TEST_BEFORE_CREATE").map_err(cannot)?;
+            (new_target(shown, path)?, None)
+        }
     };
     if meta.is_some_and(|m| m.nlink() > 1) {
         return in_place(&resolved, content).map_err(cannot);
     }
+    // The stale edit path holds the same lock from validation through rename.
+    let destination = meta
+        .map(|_| open_nonblocking(&resolved))
+        .transpose()
+        .map_err(cannot)?;
+    if let Some(file) = &destination {
+        file.try_lock().map_err(|e| cannot(e.into()))?;
+    }
     let temp = match create_temp(&resolved) {
         Ok(temp) => temp,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            return in_place(&resolved, content).map_err(cannot);
+            if meta.is_some() {
+                return in_place(&resolved, content).map_err(cannot);
+            }
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o644)
+                .open(&resolved)
+                .map_err(cannot)?;
+            let written = fill(&mut file, content, None).map_err(cannot)?;
+            sync_parent(shown, &resolved)?;
+            return Ok(written);
         }
         Err(e) => return Err(cannot(e)),
     };
-    let written = replace(temp, &resolved, content, meta, || Ok(())).map_err(cannot)?;
-    test_pause("CTX_AGENT_TEST_AFTER_RENAME").map_err(cannot)?;
-    Ok(written)
+    let committed = replace(temp, &resolved, content, meta, || {
+        if let Some(opening) = meta
+            && !unchanged(opening, &fs::symlink_metadata(&resolved)?)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })
+    .map_err(cannot)?;
+    drop(destination);
+    committed.finish(shown, &resolved)
 }
 
 /// A stale edit must leave the target intact if it cannot replace it atomically.
@@ -356,7 +385,7 @@ pub(super) fn store_stale(
     }
     let resolved = fs::canonicalize(path).map_err(|_| stale(shown))?;
     let temp = create_temp(&resolved).map_err(|_| stale(shown))?;
-    let written = replace(temp, &resolved, content, Some(opening), || {
+    let committed = replace(temp, &resolved, content, Some(opening), || {
         test_pause("CTX_AGENT_TEST_BEFORE_RENAME")?;
         destination.try_lock()?;
         let current = fs::symlink_metadata(&resolved)?;
@@ -371,8 +400,9 @@ pub(super) fn store_stale(
     .map_err(|_| stale(shown))?;
     drop(destination);
     // The filesystem can reuse an inode from a previous edit.
-    ledger.files.remove(&key(&written));
-    test_pause("CTX_AGENT_TEST_AFTER_RENAME").map_err(|_| stale(shown))
+    ledger.files.remove(&key(opening));
+    ledger.files.remove(&key(&committed.written));
+    committed.finish(shown, &resolved).map(|_| ())
 }
 
 pub(crate) fn test_pause(variable: &str) -> io::Result<()> {
@@ -467,13 +497,39 @@ fn create_temp(resolved: &Path) -> io::Result<(PathBuf, File)> {
     Ok((temp, file))
 }
 
+fn sync_parent(shown: &str, resolved: &Path) -> Result<(), String> {
+    if let Some(parent) = resolved.parent() {
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| format!("wrote {shown} but could not sync its directory: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Once the destination is visible, a cleanup or sync failure cannot undo it.
+#[derive(Debug)]
+struct Committed {
+    written: Metadata,
+    cleanup: io::Result<()>,
+}
+
+impl Committed {
+    fn finish(self, shown: &str, resolved: &Path) -> Result<Metadata, String> {
+        sync_parent(shown, resolved)?;
+        self.cleanup
+            .map_err(|e| format!("wrote {shown} but could not remove its temporary file: {e}"))?;
+        test_pause("CTX_AGENT_TEST_AFTER_RENAME").map_err(|e| format!("wrote {shown}: {e}"))?;
+        Ok(self.written)
+    }
+}
+
 fn replace(
     (temp, mut file): (PathBuf, File),
     resolved: &Path,
     content: &[u8],
     replaced: Option<&Metadata>,
     validate: impl FnOnce() -> io::Result<()>,
-) -> io::Result<Metadata> {
+) -> io::Result<Committed> {
     let result = (|| {
         file.try_lock()?;
         let written = fill(&mut file, content, replaced)?;
@@ -482,8 +538,14 @@ fn replace(
         if pending.nlink() != 1 || !unchanged(&written, &pending) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        fs::rename(&temp, resolved)?;
-        Ok(written)
+        let cleanup = if replaced.is_some() {
+            fs::rename(&temp, resolved)?;
+            Ok(())
+        } else {
+            fs::hard_link(&temp, resolved)?;
+            remove_temp(&temp, &file)
+        };
+        Ok(Committed { written, cleanup })
     })();
     if result.is_err() {
         let _ = remove_temp(&temp, &file);
@@ -507,12 +569,7 @@ fn fill(file: &mut File, content: &[u8], replaced: Option<&Metadata>) -> io::Res
 }
 
 fn in_place(path: &Path, content: &[u8]) -> io::Result<Metadata> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .open(path)?;
+    let mut file = OpenOptions::new().write(true).truncate(true).open(path)?;
     file.write_all(content)?;
     file.metadata()
 }
@@ -615,6 +672,86 @@ mod tests {
         assert_eq!(fs::read(pending).expect("live temp"), b"pending");
         assert_eq!(fs::read(other).expect("other temp"), b"different target");
         assert_eq!(fs::read(unrelated).expect("unrelated"), b"unrelated");
+    }
+
+    #[test]
+    fn replacement_respects_a_locked_destination() {
+        let dir = tempfile::tempdir().expect("directory");
+        let path = written(dir.path(), "a", "old");
+        let lock = File::open(&path).expect("destination");
+        lock.try_lock().expect("lock");
+        assert!(store("a", &existing(&path), b"new").is_err());
+        assert_eq!(fs::read(&path).expect("unchanged"), b"old");
+        assert!(!temp_of(&path).exists());
+        drop(lock);
+        store("a", &existing(&path), b"new").expect("retry");
+    }
+
+    #[test]
+    fn replacement_reports_an_inaccessible_directory_after_rename() {
+        if geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("directory");
+        let path = written(dir.path(), "a", "old");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o300))
+            .expect("deny directory read");
+        let result = store("a", &existing(&path), b"new");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).expect("restore");
+        assert_eq!(fs::read(&path).expect("renamed"), b"new");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_stale_edit_reports_a_committed_change_when_directory_sync_fails() {
+        if geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("directory");
+        let path = written(dir.path(), "a", "old");
+        let mut ledger = Ledger::default();
+        ledger.record(&fs::metadata(&path).expect("initial"), true);
+        fs::write(&path, "old version").expect("external change");
+        let file = File::open(&path).expect("open");
+        let opening = file.metadata().expect("stat");
+        assert_eq!(ledger.state(&opening), State::Stale);
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o300)).expect("deny read");
+        let result = store_stale(
+            "a",
+            &path,
+            file,
+            &opening,
+            b"old edited version",
+            &mut ledger,
+        );
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).expect("restore");
+        assert_eq!(fs::read(&path).expect("edited"), b"old edited version");
+        let error = result.expect_err("directory sync");
+        assert_ne!(error, stale("a"));
+        assert!(
+            error.contains("wrote a") && error.contains("sync"),
+            "{error}"
+        );
+        assert_eq!(
+            ledger.state(&fs::metadata(&path).expect("stat")),
+            State::Unread
+        );
+        assert!(ledger.files.is_empty());
+        assert!(!temp_of(&path).exists());
+    }
+
+    #[test]
+    fn a_new_file_fallback_never_truncates_a_concurrent_creation() {
+        if geteuid().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("directory");
+        let path = written(dir.path(), "a", "winner");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o500)).expect("deny creation");
+        let result = store("a", &Target::New { path: path.clone() }, b"loser");
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).expect("restore");
+        assert!(result.is_err());
+        assert_eq!(fs::read(path).expect("winner"), b"winner");
     }
 
     #[test]

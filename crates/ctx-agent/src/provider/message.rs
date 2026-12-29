@@ -105,8 +105,9 @@ pub struct Messages<'a> {
 /// The messages of a summary request.
 #[derive(Debug, Clone, Copy)]
 struct Summary<'a> {
-    /// Indices into `all` sent after its first message.
-    groups: &'a [Range<usize>],
+    /// The selected groups and their first index in the conversation.
+    messages: &'a [Message],
+    start: usize,
     /// Indices of the tool results sent with [`CLEARED_RESULT`] as their
     /// content.
     cleared: &'a HashSet<usize>,
@@ -125,23 +126,41 @@ impl<'a> Messages<'a> {
         }
     }
 
+    /// Summary groups cover a contiguous span after the context message.
+    pub(crate) fn summary_range(groups: &[Range<usize>]) -> Option<Range<usize>> {
+        let Some(first) = groups.first() else {
+            return Some(0..0);
+        };
+        let mut end = first.start;
+        for group in groups {
+            if group.start == 0 || group.start != end || group.is_empty() {
+                return None;
+            }
+            end = group.end;
+        }
+        Some(first.start..end)
+    }
+
     /// The first message of `all`, then the messages at the indices of
     /// `groups`, a tool result whose index is in `cleared` sent with
     /// [`CLEARED_RESULT`] as its content, then a user message of `last`.
+    /// Returns `None` if the groups do not form a valid span of `all`.
     pub fn summary(
         all: &'a [Message],
-        groups: &'a [Range<usize>],
+        groups: &[Range<usize>],
         cleared: &'a HashSet<usize>,
         last: &'a [StoredPart],
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        let range = Self::summary_range(groups)?;
+        Some(Self {
             summary: Some(Summary {
-                groups,
+                start: range.start,
+                messages: all.get(range)?,
                 cleared,
                 last,
             }),
             ..Self::new(all)
-        }
+        })
     }
 
     pub(crate) fn project(mut self, stripped: &'a [bool], strippable: &'a Cell<bool>) -> Self {
@@ -172,9 +191,9 @@ impl<'a> Messages<'a> {
         binding: bool,
     ) -> impl Iterator<Item = (Sent<'a>, bool)> + Clone + 'a {
         let all = self.all;
-        let (head, groups) = match self.summary {
-            None => (all.len(), &[][..]),
-            Some(summary) => (all.len().min(1), summary.groups),
+        let (head, start, messages) = match self.summary {
+            None => (all.len(), 0, &[][..]),
+            Some(summary) => (1, summary.start, summary.messages),
         };
         let cleared = self.summary.map(|summary| summary.cleared);
         let last = self
@@ -183,12 +202,14 @@ impl<'a> Messages<'a> {
         // A gap or a cleared result changes the prefix for later signatures
         // in this request only.
         let mut changed = false;
-        (0..head)
-            .chain(groups.iter().flat_map(Range::clone))
+        all.iter()
+            .take(head)
             .enumerate()
-            .map(move |(position, index)| {
+            .chain((start..).zip(messages))
+            .enumerate()
+            .map(move |(position, (index, message))| {
                 changed |= position != index;
-                let message = match &all[index] {
+                let message = match message {
                     Message::User(parts) => Sent::User(parts),
                     Message::Assistant(assistant) => Sent::Assistant(assistant),
                     Message::ToolResult(result) => {
@@ -713,7 +734,7 @@ mod tests {
         let prompt = [test_support::text("summarize")];
         let groups = [2..3, 3..4];
         let cleared = HashSet::new();
-        let summary = Messages::summary(&all, &groups, &cleared, &prompt);
+        let summary = Messages::summary(&all, &groups, &cleared, &prompt).expect("valid groups");
         let _ = body(dialect, summary.project(&[], &sent));
         assert!(!sent.get());
     }
@@ -1032,6 +1053,27 @@ mod tests {
     }
 
     #[test]
+    fn invalid_summary_ranges_cannot_produce_partial_messages() {
+        let all = [
+            Message::User(vec![]),
+            Message::User(vec![]),
+            Message::User(vec![]),
+        ];
+        let cleared = HashSet::new();
+        let end = all.len();
+        for groups in [
+            [1..2, 2..usize::MAX],
+            [1..2, 5..6],
+            [1..2, 2..2],
+            [1..end, end..2],
+            [1..2, 1..3],
+            [0..1, 1..2],
+        ] {
+            assert!(Messages::summary(&all, &groups, &cleared, &[]).is_none());
+        }
+    }
+
+    #[test]
     fn a_summary_sends_the_context_item_the_groups_cleared_and_the_prompt() {
         let text = |t: &str| StoredPart::Text { text: t.into() };
         let result = |id: &str, ok| {
@@ -1053,6 +1095,7 @@ mod tests {
         let cleared = HashSet::from([4]);
         let groups = [2..4, 4..5];
         let sent: Vec<Sent<'_>> = Messages::summary(&all, &groups, &cleared, &prompt)
+            .expect("valid groups")
             .iter()
             .collect();
         let Message::Assistant(assistant) = &all[2] else {
@@ -1075,6 +1118,7 @@ mod tests {
         assert_eq!(Messages::new(&all).iter().count(), 5);
         assert_eq!(
             Messages::summary(&[], &[], &cleared, &prompt)
+                .expect("empty span")
                 .iter()
                 .count(),
             1

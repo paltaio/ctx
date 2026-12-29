@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use crate::protocol::{CompactionTrigger, SessionState, Stop, Usage};
+use crate::protocol::{CompactionTrigger, Origin, SessionState, Stop, Usage};
 use crate::store::{CompactionRecord, NeutralPart, PendingStepNote, Record};
 
 /// A turn the transcript shows in progress that a resume continues.
@@ -24,8 +24,16 @@ pub(super) struct OpenTurn {
     /// Minimum number of continuations consumed, even if a note was unreadable.
     pub(super) continuations: u32,
     pub(super) stop: Option<Stop>,
-    pub(super) pending_note: Option<(u64, PendingStepNote)>,
+    pub(super) pending_note: Option<MissingNote>,
     pub(super) answered: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MissingNote {
+    pub(super) step: u64,
+    pub(super) kind: PendingStepNote,
+    /// A copied note already charged to the compacted turn.
+    pub(super) counted: Option<u32>,
 }
 
 struct CompletedStep {
@@ -35,6 +43,18 @@ struct CompletedStep {
     note: Option<PendingStepNote>,
     calls: bool,
     after_snapshot: bool,
+}
+
+impl CompletedStep {
+    fn missing_note(&self, continuations: u32) -> Option<MissingNote> {
+        let kind = self.note?;
+        let counted = !self.after_snapshot && kind != PendingStepNote::CutCall && continuations > 0;
+        Some(MissingNote {
+            step: self.number,
+            kind,
+            counted: counted.then_some(continuations),
+        })
+    }
 }
 
 fn completed_step(
@@ -127,12 +147,17 @@ pub(super) fn open_turn(records: &[Record], pending: &HashSet<u64>) -> Option<Op
             Record::User(r) if r.turn == turn => {
                 has_item = true;
                 inputs.push(r.id);
-                if r.for_step == latest_completed_step {
-                    if continuation_due {
-                        continuations = continuations.saturating_add(1);
-                        continuation_due = false;
+                if r.origin == Origin::Note
+                    && let Some(step) = r.for_step
+                {
+                    step_cap = step_cap.max(step);
+                    if Some(step) == latest_completed_step {
+                        if continuation_due {
+                            continuations = continuations.saturating_add(1);
+                            continuation_due = false;
+                        }
+                        pending_note = None;
                     }
-                    pending_note = None;
                 }
                 answered = false;
             }
@@ -168,7 +193,7 @@ pub(super) fn open_turn(records: &[Record], pending: &HashSet<u64>) -> Option<Op
         if completed.after_snapshot || rewrite.is_none_or(|c| c.turn_stop.is_none()) {
             stop = completed.stop;
         }
-        pending_note = completed.note.map(|note| (completed.number, note));
+        pending_note = completed.missing_note(continuations);
         answered = !completed.calls && pending_note.is_none();
     }
     let answered = answered && taken.is_empty();
@@ -517,7 +542,14 @@ mod tests {
         ];
         let open = open_turn(&records, &pending(&[])).expect("continues");
         assert!(!open.answered);
-        assert_eq!(open.pending_note, Some((2, PendingStepNote::OutputLimit)));
+        assert_eq!(
+            open.pending_note,
+            Some(MissingNote {
+                step: 2,
+                kind: PendingStepNote::OutputLimit,
+                counted: None
+            })
+        );
         assert_eq!(open.continuations, 0);
         note.for_step = Some(2);
         records.push(Record::User(note.clone()));
@@ -539,7 +571,14 @@ mod tests {
         });
         let open = open_turn(&records, &pending(&[])).expect("continues");
         assert!(!open.answered);
-        assert_eq!(open.pending_note, Some((3, PendingStepNote::EmptyReply)));
+        assert_eq!(
+            open.pending_note,
+            Some(MissingNote {
+                step: 3,
+                kind: PendingStepNote::EmptyReply,
+                counted: None
+            })
+        );
         assert_eq!(open.continuations, 1);
         assert_eq!(open.stop, Some(Stop::End));
         assert_eq!(open.step_cap, 3);
@@ -561,7 +600,14 @@ mod tests {
         let open = open_turn(&records, &pending(&[])).expect("continues");
         assert_eq!(open.step_cap, 3);
         assert_eq!(open.stop, Some(Stop::Length));
-        assert_eq!(open.pending_note, Some((2, PendingStepNote::OutputLimit)));
+        assert_eq!(
+            open.pending_note,
+            Some(MissingNote {
+                step: 2,
+                kind: PendingStepNote::OutputLimit,
+                counted: None
+            })
+        );
         let Record::User(mut note) = user(7, 1, vec![]) else {
             unreachable!("user record");
         };
@@ -618,7 +664,14 @@ mod tests {
         records.push(with_parts(assistant(9, 1, 6, 5), vec![], Stop::Length));
         let open = open_turn(&records, &pending(&[])).expect("continues");
         assert_eq!(open.continuations, 0);
-        assert_eq!(open.pending_note, Some((6, PendingStepNote::OutputLimit)));
+        assert_eq!(
+            open.pending_note,
+            Some(MissingNote {
+                step: 6,
+                kind: PendingStepNote::OutputLimit,
+                counted: None
+            })
+        );
     }
 
     #[test]
@@ -649,6 +702,13 @@ mod tests {
         assert_eq!(open.step_cap, 2);
         assert_eq!(open.usage.output_tokens, 13);
         assert_eq!(open.stop, Some(Stop::Length));
-        assert_eq!(open.pending_note, Some((2, PendingStepNote::CutCall)));
+        assert_eq!(
+            open.pending_note,
+            Some(MissingNote {
+                step: 2,
+                kind: PendingStepNote::CutCall,
+                counted: None
+            })
+        );
     }
 }

@@ -2201,6 +2201,49 @@ fn a_queued_profile_reload_keeps_the_running_turn_on_its_corrected_mode() {
 }
 
 #[test]
+fn an_explicit_inline_send_checks_the_learned_budget_before_persisting() {
+    let model = "claude-sonnet-5-5";
+    let fake = FakeProvider::start([reject_adaptive(), text("done")]);
+    let mut provider = profile(&fake.base_url()).provider;
+    provider.capabilities = Some(Capabilities {
+        max_output: Some(20_000),
+        ..Capabilities::default()
+    });
+    let setup = setup_on(
+        NewProvider::Inline(Box::new(provider.clone())),
+        model,
+        Some(Effort::Low),
+        Some("go"),
+    );
+    let mut worker = spawn(&setup);
+    worker.init(&init_frame(&setup, None, None, limits()));
+    let (end, _) = worker.until("turn end", is_event("turn.finished"));
+    assert_eq!(end["data"]["status"], "completed");
+    let requests = fake.requests();
+    assert_eq!(requests[0].json()["thinking"]["type"], "adaptive");
+    assert_eq!(requests[1].json()["thinking"]["budget_tokens"], 2048);
+    let before = setup.records();
+    let credentials = setup.credential_ids();
+    worker.request(
+        "w1",
+        "session.send",
+        &json!({"session": setup.sid, "text": "again", "model": model,
+                "effort": "high", "provider": provider, "grant": true}),
+    );
+    let (res, _) = worker.until("send response", is_res("w1"));
+    assert_eq!(res["error"]["code"], "invalid", "{res}");
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .expect("budget error")
+            .contains("20480")
+    );
+    assert_eq!(setup.records(), before);
+    assert_eq!(setup.credential_ids(), credentials);
+    assert_eq!(fake.requests().len(), 2);
+}
+
+#[test]
 fn thinking_corrections_stay_with_the_provider_for_the_same_model() {
     let model = "claude-sonnet-5-5";
     let first = FakeProvider::start([reject_adaptive(), text("ok")]);
@@ -2764,6 +2807,71 @@ fn resume_after_truncated_length_and_cut_call_recovery() {
             assert_eq!(notes(&setup).len(), 3);
         }
     }
+}
+
+fn recover_copied_continuation(count: usize) {
+    let mut setup = setup(Some("go"));
+    finished_turn(&setup, 1, &[12_000]);
+    let partial = Block::text(&["partial"]);
+    let fake = FakeProvider::start(vec![length(std::slice::from_ref(&partial)); count - 1]);
+    fake.push(Reply::sse(anthropic_stream(
+        &[partial],
+        "max_tokens",
+        usage_of(21_000, 20),
+    )));
+    fake.push(answer("SUMMARY", 300));
+    fake.push(held(LONG));
+    fake.push(text("done"));
+    let provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    let config = Compaction {
+        keep_recent_tokens: 1_000,
+        ..Compaction::default()
+    };
+    let mut worker = spawn(&setup);
+    worker.init(&init_compaction(&setup, provider, &config));
+    assert_eq!(fake.wait_requests(count + 2, WAIT).len(), count + 2);
+    worker.kill();
+    let compaction = &setup.records_of("compaction")[0];
+    assert_eq!(compaction["turn_continuations"], count);
+    assert_eq!(compaction["turn_step"], count);
+    let last = setup.records_of("assistant").pop().expect("retained text");
+    assert_eq!(last["step"], count);
+    assert_eq!(last["stop"], "length");
+    let path = setup.dir().join("transcript.jsonl");
+    let original = fs::read_to_string(&path).expect("transcript");
+    let damaged = original.replace(
+        &format!(r#""continuation":{count}"#),
+        r#""continuation":"bad""#,
+    );
+    assert_ne!(original, damaged);
+    fs::write(path, damaged).expect("damage copied note");
+
+    recover_with_supervisor(&mut setup, &fake, false);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), count + 3);
+    let restored = notes(&setup).pop().expect("restored note");
+    assert_eq!(restored["for_step"], count);
+    assert_eq!(restored["continuation"], count);
+    assert_eq!(item_text(&restored), LENGTH_NOTE);
+    assert_eq!(
+        recovered_messages(&setup, &requests[count + 2].json()),
+        messages(&requests[count + 1].json())
+    );
+    assert_eq!(setup.last_state()["state"], "completed");
+    assert_eq!(
+        setup.records_of("assistant").pop().expect("answer")["step"],
+        count + 1
+    );
+}
+
+#[test]
+fn recovery_restores_the_first_copied_continuation() {
+    recover_copied_continuation(1);
+}
+
+#[test]
+fn recovery_restores_the_third_copied_continuation() {
+    recover_copied_continuation(3);
 }
 
 #[test]
@@ -4264,6 +4372,95 @@ fn sigkill_after_stale_rename_recovers_without_replaying_the_edit() {
     assert!(results[7].1);
     assert_eq!(fs::read(path).expect("recovered"), b"old edited\nnext\n");
     assert_no_edit_temps(setup.tmp.path());
+}
+
+#[test]
+fn a_validated_stale_edit_excludes_current_edits_and_writes() {
+    let first = setup(Some("edit"));
+    let second = setup(Some("replace"));
+    let path = first.tmp.path().join("a");
+    fs::write(&path, "old").expect("file");
+    std::os::unix::fs::symlink(&path, second.tmp.path().join("a")).expect("shared file");
+    let stale = FakeProvider::start([
+        tool_step(&[
+            ("read", "read", r#"{"path":"a"}"#),
+            ("change", "shell", r#"{"command":"printf ' version' >> a"}"#),
+            ("edit", "edit", EDIT_A),
+        ]),
+        text("done"),
+    ]);
+    let current = FakeProvider::start([
+        tool_step(&[
+            ("read", "read", r#"{"path":"a"}"#),
+            (
+                "edit",
+                "edit",
+                r#"{"path":"a","old_string":"old","new_string":"other"}"#,
+            ),
+            ("write", "write", r#"{"path":"a","content":"replacement"}"#),
+        ]),
+        text("done"),
+    ]);
+    change_during_file_call(&first, &stale, "CTX_AGENT_TEST_AFTER_VALIDATE", |_| {
+        let (end, _) = run_turn(&second, &init_for(&second, &current));
+        assert_eq!(end["data"]["status"], "completed");
+    });
+    let results = result_texts(&second);
+    assert_eq!(
+        (results[0].1, results[1].1, results[2].1),
+        (true, false, false)
+    );
+    assert!(result_texts(&first)[2].1);
+    assert_eq!(fs::read(path).expect("winner"), b"edited version");
+    assert_no_edit_temps(first.tmp.path());
+}
+
+#[test]
+fn concurrent_creators_must_read_the_winning_file_before_replacing_it() {
+    let first = setup(Some("create"));
+    let second = setup(Some("create"));
+    let path = first.tmp.path().join("a");
+    let other = json!({"path": path, "content": "second"}).to_string();
+    let read = json!({"path": path}).to_string();
+    let a = FakeProvider::start([
+        tool_step(&[("create", "write", r#"{"path":"a","content":"first"}"#)]),
+        text("done"),
+    ]);
+    let b = FakeProvider::start([
+        tool_step(&[("create", "write", &other)]),
+        text("done"),
+        tool_step(&[
+            ("retry", "write", &other),
+            ("read", "read", &read),
+            ("replace", "write", &other),
+        ]),
+        text("done"),
+    ]);
+    let (mut winner, ready) = gated_worker(&first, &a, "CTX_AGENT_TEST_BEFORE_CREATE");
+    let (mut loser, waiting) = gated_worker(&second, &b, "CTX_AGENT_TEST_BEFORE_CREATE");
+    let mut first_gate = wait_for_gate(&ready);
+    let mut second_gate = wait_for_gate(&waiting);
+    assert!(!path.exists());
+    first_gate.write_all(b"1").expect("release first");
+    winner.until("first creation", is_event("turn.finished"));
+    second_gate.write_all(b"1").expect("release second");
+    loser.until("second creation", is_event("turn.finished"));
+    assert!(result_texts(&first)[0].1);
+    let results = result_texts(&second);
+    assert!(!results[0].1, "{results:?}");
+    assert!(results[0].2.contains("File exists"));
+    assert_eq!(fs::read(&path).expect("winner"), b"first");
+    assert_no_edit_temps(first.tmp.path());
+    run_send(
+        &mut loser,
+        "w1",
+        json!({"session": second.sid, "text": "retry"}),
+    );
+    let results = result_texts(&second);
+    assert!(!results[1].1);
+    assert!(results[1].2.contains("has not been read"));
+    assert!(results[2].1 && results[3].1);
+    assert_eq!(fs::read(path).expect("replacement"), b"second");
 }
 
 #[test]
@@ -6022,6 +6219,35 @@ fn keep_nothing() -> Compaction {
         keep_recent_tokens: 0,
         ..Compaction::default()
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn invalid_summary_ranges_send_nothing_and_leave_the_segment_intact() {
+    let setup = setup(None);
+    answered_turns(&setup, 3);
+    let before = setup.records();
+    let fake = FakeProvider::start([rejection(400, "invalid request")]);
+    let mut worker = spawn_with(&setup, |cmd| {
+        cmd.env("CTX_AGENT_TEST_INVALID_SUMMARY_RANGE", "past_end");
+    });
+    worker.init(&init_compaction(
+        &setup,
+        profile(&fake.base_url()),
+        &keep_nothing(),
+    ));
+    worker.idle(1);
+    worker.request(
+        "w1",
+        "session.compact",
+        &json!({"session": setup.sid, "grant": true}),
+    );
+    let (end, _) = worker.until("compact turn end", is_event("turn.finished"));
+    assert!(fake.requests().is_empty(), "sent an incomplete summary");
+    assert_eq!(end["data"]["error"]["kind"], "compaction_failed");
+    assert!(setup.records().starts_with(&before));
+    assert!(setup.records_of("compaction").is_empty());
+    assert!(!setup.dir().join("transcript.1.jsonl").exists());
 }
 
 #[test]
@@ -8423,4 +8649,233 @@ fn an_instruction_reader_retries_after_a_thread_limit_is_lifted() {
             .iter()
             .any(|m| message_text(m).contains("waiting policy"))
     );
+}
+
+#[test]
+fn learned_binding_during_summary_closes_the_open_exchange() {
+    let setup = setup(Some("work"));
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(
+            &[Block::thinking(&["plan"], "sig"), complete_call()],
+            "tool_use",
+            usage_of(21_000, 10),
+        )),
+        bound(),
+        text("summary"),
+        text("done"),
+    ]);
+    let provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    let (end, _) = run_turn(&setup, &init_compaction(&setup, provider, &keep_nothing()));
+    assert_eq!(end["data"]["status"], "completed");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4);
+    let first = messages(&requests[1].json());
+    assert!(
+        message_text(first.last().expect("prompt")).contains("except the most recent messages")
+    );
+    let retry = messages(&requests[2].json());
+    assert!(
+        !message_text(retry.last().expect("prompt")).contains("except the most recent messages")
+    );
+    assert!(results_follow_their_calls(&requests[2].json()));
+    assert!(
+        retry
+            .iter()
+            .any(|m| m["content"][0]["tool_use_id"] == "whole")
+    );
+    let live = messages(&requests[3].json());
+    assert_eq!(live.len(), 2);
+    assert!(message_text(&live[1]).contains("summary"));
+    assert!(setup.records_of("tool_result").is_empty());
+}
+
+#[test]
+fn reduced_overflow_budgets_the_refused_request_and_resend() {
+    use ctx_agent::provider::Estimate;
+    let setup = setup(Some("look"));
+    let task = "task ".repeat(6000);
+    append_parts(&setup, vec![InputPart::Text(task.clone())]);
+    append_item(
+        &setup,
+        assistant_item(1, 1, vec![text_part("done")], Stop::End),
+    );
+    append_parts(&setup, vec![input_image()]);
+    let fake = FakeProvider::start([
+        rejection(400, "bad image"),
+        rejection(413, "Too many tokens"),
+        text(&"s".repeat(70_000)),
+        text("done"),
+    ]);
+    let mut provider = windowed(&fake.base_url(), 32_768, 8192, false);
+    provider
+        .provider
+        .capabilities
+        .as_mut()
+        .expect("caps")
+        .image_input = Some(true);
+    let (end, frames) = run_turn(&setup, &init_compaction(&setup, provider, &keep_nothing()));
+    assert_eq!(end["data"]["status"], "completed");
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].json().to_string().contains(PNG_BASE64));
+    assert!(requests[1].json().to_string().contains(OMITTED_IMAGE));
+    assert!(is_summary(&requests[2].json()));
+    let resend = requests[3].json();
+    assert!(resend.to_string().contains(OMITTED_IMAGE));
+    let mut tail = Estimate::default();
+    tail.json(&resend["system"][0]["text"]);
+    tail.json(&resend["tools"]);
+    for user in setup.records_of("user") {
+        tail.json(&user);
+    }
+    tail.json(&OMITTED_IMAGE);
+    let mut before = tail;
+    let original = fs::read_to_string(setup.dir().join("transcript.1.jsonl")).expect("archive");
+    for line in original.lines() {
+        let record: Value = serde_json::from_str(line).expect("record");
+        if record["id"] == 2 {
+            before.json(&record);
+        } else if record["id"] == 3 {
+            before.json(&record["native"]["json"]);
+        }
+    }
+    let mut after = tail;
+    after.bytes(message_text(&messages(&resend)[1]).len() as u64);
+    let record = &setup.records_of("compaction")[0];
+    let event = data_of(&frames, "agent.compacted")[0];
+    for report in [record, event] {
+        assert_eq!(report["tokens_before"], before.tokens());
+        assert_eq!(report["tokens_after"], after.tokens());
+    }
+    let kept = record["retained_client_messages"][0]["text"]
+        .as_str()
+        .expect("retained");
+    assert!(task.starts_with(kept) && !kept.is_empty());
+    assert!((CEILING_32K - 2..=CEILING_32K).contains(&after.tokens()));
+}
+
+#[test]
+fn rotation_applies_workspace_removals_before_admitting_skills() {
+    let tmp = tempfile::tempdir().expect("directory");
+    let config = tmp.path().join("config");
+    fs::create_dir(&config).expect("config");
+    let link = |name: &str, root: &Path| {
+        let mut dir = tmp.path().join(name);
+        for _ in 0..19 {
+            dir.push("\\".repeat(200));
+        }
+        fs::create_dir_all(&dir).expect("long directory");
+        let workspace = dir.join("AGENTS.md");
+        fs::write(&workspace, name).expect("instructions");
+        std::os::unix::fs::symlink(&workspace, root.join("AGENTS.md")).expect("link");
+        workspace
+    };
+    link("global", &config);
+    let workspace = link("local", tmp.path());
+    let initial = ctx_agent::store::context_item(tmp.path(), &config, "2026-01-01", None);
+    assert!(serde_json::to_vec(&initial.1).expect("metadata").len() > 15 << 10);
+    let setup = setup_in(
+        tmp,
+        NewProvider::Profile("fake".into()),
+        "fake-model",
+        None,
+        None,
+        Vec::new(),
+        Some(initial),
+    );
+    let fake = FakeProvider::start([]);
+    fake.set_default(Some(text("done")));
+    instruction_turn(&setup, &fake, &"earlier ".repeat(8000));
+    fs::remove_file(workspace).expect("remove workspace instructions");
+    let mut dir = setup.tmp.path().to_owned();
+    for _ in 0..6 {
+        dir.push("d".repeat(200));
+    }
+    fs::create_dir_all(&dir).expect("directory");
+    let skill = dir.join("SKILL.md");
+    fs::write(&skill, "first policy").expect("skill");
+    let args = json!({"path":skill}).to_string();
+    fake.push(tool_step(&[("policy", "read", &args)]));
+    assert!(instruction_turn(&setup, &fake, "read").contains("<removed_instructions"));
+    let notes = rotate_instructions(&setup, &fake, 12_000);
+    assert!(item_text(&notes[0]).contains("<removed_instructions"));
+    assert_eq!(setup.records_of("tool_result")[0]["call_id"], "policy");
+    assert!(instruction_turn(&setup, &fake, "reopen").is_empty());
+    fs::write(skill, "changed policy").expect("edit");
+    assert!(instruction_turn(&setup, &fake, "check").contains("changed policy"));
+}
+
+#[test]
+fn repaired_tail_paginates_in_id_order_after_archive_eviction() {
+    let setup = setup(Some("go"));
+    let fake = FakeProvider::start([
+        Reply::sse(anthropic_stream(&[complete_call()], "tool_use", TOKENS)),
+        empty_reply(),
+        held(LONG),
+        too_long(),
+        text("summary"),
+        held(LONG),
+        text("done"),
+    ]);
+    let mut worker = spawn(&setup);
+    worker.init(&init_for(&setup, &fake));
+    assert_eq!(fake.wait_requests(3, WAIT).len(), 3);
+    worker.kill();
+    let path = setup.dir().join("transcript.jsonl");
+    let original = fs::read_to_string(&path).expect("segment");
+    let damaged = original.replace(r#""ok":true"#, r#""ok":null"#);
+    assert_ne!(original, damaged);
+    fs::write(path, damaged).expect("damage result");
+    let mut init = init_compaction(&setup, profile(&fake.base_url()), &keep_nothing());
+    init["data"]["resume"] = json!(true);
+    let mut resumed = spawn(&setup);
+    resumed.init(&init);
+    assert_eq!(fake.wait_requests(6, WAIT).len(), 6);
+    resumed.kill();
+    fs::remove_file(setup.dir().join("transcript.1.jsonl")).expect("evict archive");
+    let (page, info) =
+        ctx_agent::store::read_history(&setup.state, &setup.sid, 5, Vec::new, |ids, item| {
+            ids.push(item.id());
+            true
+        })
+        .expect("history");
+    let ids: Vec<_> = setup
+        .records()
+        .iter()
+        .skip(3)
+        .filter_map(|r| r["id"].as_u64())
+        .collect();
+    assert_eq!((ids, page), (vec![3, 5, 6], vec![6, 7]));
+    assert!(info.unordered.is_none());
+    let (end, _) = run_turn(&setup, &init);
+    assert_eq!(end["data"]["status"], "completed");
+    let requests = fake.requests();
+    let live = messages(&requests[5].json());
+    assert_eq!(messages(&requests[6].json()), live);
+    assert_eq!(message_text(&live[3]), INTERRUPTED_CALL);
+    assert_eq!(message_text(&live[4]), EMPTY_NOTE);
+}
+
+#[test]
+fn stripped_rollback_preserves_media_when_truncation_fails() {
+    let setup = setup(Some("inspect"));
+    append_parts(&setup, vec![input_image()]);
+    let fake = FakeProvider::start([rejection(400, "bad image"), text("done")]);
+    let init = init_frame(
+        &setup,
+        Some(viewing(&fake, Dialect::Anthropic)),
+        None,
+        limits(),
+    );
+    let mut worker = spawn_with(&setup, |cmd| {
+        cmd.env("CTX_AGENT_TEST_SYNC_EIO", "stripped")
+            .env("CTX_AGENT_TEST_TRUNCATE_READ_ONLY", "1");
+    });
+    worker.init(&init);
+    let (end, _) = worker.until("storage failure", is_event("turn.finished"));
+    assert_eq!(end["data"]["error"]["kind"], "storage");
+    assert!(worker.wait_exit().success());
+    let (_, loaded) = WorkerSession::open(&setup.state, &setup.sid).expect("reopen");
+    assert_eq!(loaded.stripped_through, 0);
+    assert_eq!(setup.records_of("user").len(), 3);
 }

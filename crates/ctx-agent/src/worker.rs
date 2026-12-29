@@ -17,6 +17,7 @@ mod resume;
 mod step;
 mod turn;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -581,23 +582,27 @@ impl Worker {
 
     fn on_send(&mut self, id: String, mut data: Value) -> Result<Flow, StoreError> {
         let grant = self.take_grant(&data);
-        match data.get_mut("resolved").map(Value::take) {
-            None | Some(Value::Null) => {}
+        let resolved = match data.get_mut("resolved").map(Value::take) {
+            None | Some(Value::Null) => None,
             Some(resolved) => match serde_json::from_value::<ResolvedProvider>(resolved) {
-                Ok(resolved) => {
-                    self.profiles.insert(resolved.name.clone(), resolved);
-                }
+                Ok(resolved) => Some(resolved),
                 Err(e) => {
                     let message = format!("cannot read the resolved provider: {e}");
                     self.reply_error(&id, ErrorCode::Internal, None, message);
                     return Ok(self.lapsed(grant));
                 }
             },
-        }
+        };
         let Some(send) = self.decode::<SessionSend>(&id, data) else {
             return Ok(self.lapsed(grant));
         };
         let switch = self.session.summary().switch(&send);
+        if let Some(change) = &switch
+            && let Err(message) = self.check_switch(&send, change, resolved.as_ref())
+        {
+            self.reply_error(&id, ErrorCode::Invalid, None, message);
+            return Ok(self.lapsed(grant));
+        }
         let parts = match input::decode(send.input) {
             Ok(parts) => parts,
             Err(e) => {
@@ -609,7 +614,25 @@ impl Worker {
             ProviderSpec::Profile(name) => NewProvider::Profile(name),
             ProviderSpec::Inline(inline) => NewProvider::Inline(inline),
         });
-        if grant && self.turn.is_none() {
+        let direct = grant && self.turn.is_none();
+        if !direct {
+            let cap = usize::try_from(self.limits.max_queued_inputs).unwrap_or(usize::MAX);
+            if self.session.summary().pending_from(send.origin) >= cap {
+                let origin = protocol::wire_name(&send.origin);
+                let message = format!("{cap} {origin} inputs are already queued");
+                self.reply_error(
+                    &id,
+                    ErrorCode::Denied,
+                    Some(ErrorReason::AtCapacity),
+                    message,
+                );
+                return Ok(self.lapsed(grant));
+            }
+        }
+        if let Some(resolved) = resolved {
+            self.profiles.insert(resolved.name.clone(), resolved);
+        }
+        if direct {
             self.start_turn(Some(Direct {
                 origin: send.origin,
                 wake: None,
@@ -626,18 +649,6 @@ impl Worker {
                 },
             );
         } else {
-            let cap = usize::try_from(self.limits.max_queued_inputs).unwrap_or(usize::MAX);
-            if self.session.summary().pending_from(send.origin) >= cap {
-                let origin = protocol::wire_name(&send.origin);
-                let message = format!("{cap} {origin} inputs are already queued");
-                self.reply_error(
-                    &id,
-                    ErrorCode::Denied,
-                    Some(ErrorReason::AtCapacity),
-                    message,
-                );
-                return Ok(self.lapsed(grant));
-            }
             let at = self.session.queue_input(QueuedInput {
                 origin: send.origin,
                 parts,
@@ -944,8 +955,8 @@ impl Worker {
         if open.answered {
             return self.end_with(&End::Completed);
         }
-        if let Some((step, note)) = open.pending_note {
-            self.finish_step_note(open.turn, step, note)?;
+        if let Some(note) = open.pending_note {
+            self.finish_step_note(open.turn, note.step, note.kind, note.counted)?;
             if self.turn.is_none() {
                 return Ok(());
             }
@@ -982,7 +993,7 @@ impl Worker {
                 self.bind(binding);
                 Ok(())
             }
-            Err(message) => self.end_turn(&End::failed(Reason::ProviderUnavailable, message)),
+            Err(message) => self.end_with(&End::failed(Reason::ProviderUnavailable, message)),
         }
     }
 
@@ -1050,44 +1061,71 @@ impl Worker {
     /// or a dialect this build has no codec for.
     fn resolve_binding(&self) -> Result<Resolved, String> {
         let summary = self.session.summary();
-        let credentials;
-        let provider = match summary.provider() {
-            ProviderRef::Profile(name) => match self.profiles.get(name) {
-                Some(resolved) => &resolved.provider,
-                None => {
-                    return Err(self
-                        .provider_error
-                        .clone()
-                        .unwrap_or_else(|| format!("profile {name} did not resolve")));
-                }
-            },
-            ProviderRef::Inline(inline) => {
-                credentials = self.session.credentials();
-                match credentials
-                    .as_ref()
-                    .ok()
-                    .and_then(Option::as_ref)
-                    .and_then(|entries| entries.get(&inline.cred))
-                {
-                    Some(provider) => provider,
-                    None => {
-                        return Err(format!(
-                            "the session's credentials have no entry {}",
-                            inline.cred
-                        ));
-                    }
-                }
-            }
-        };
         let binding = Resolved {
             name: summary.provider().name().to_owned(),
             cred: summary.provider().cred(),
-            provider: provider.clone(),
+            provider: self.resolve_provider(summary.provider())?.into_owned(),
             model: summary.model().to_owned(),
             effort: summary.effort(),
         };
         self.check_binding(&binding)?;
         Ok(binding)
+    }
+
+    fn check_switch(
+        &self,
+        send: &SessionSend,
+        change: &protocol::AgentModel,
+        resolved: Option<&ResolvedProvider>,
+    ) -> Result<(), String> {
+        let stored;
+        let (profile, provider) = match &send.provider {
+            Some(ProviderSpec::Inline(provider)) => (None, provider.as_ref()),
+            Some(ProviderSpec::Profile(name)) => {
+                let profile = resolved
+                    .filter(|p| &p.name == name)
+                    .or_else(|| self.profiles.get(name))
+                    .ok_or_else(|| format!("profile {name} did not resolve"))?;
+                (Some(name.as_str()), &profile.provider)
+            }
+            None => {
+                let source = self.session.summary().next_binding().provider;
+                stored = self.resolve_provider(source)?;
+                (
+                    source.cred().is_none().then(|| source.name()),
+                    stored.as_ref(),
+                )
+            }
+        };
+        self.thinking
+            .caps_for(profile, provider, &change.model)
+            .check(provider.dialect, &change.model, change.effort)
+            .map_err(|e| e.to_string())
+    }
+
+    fn resolve_provider(
+        &self,
+        source: &ProviderRef,
+    ) -> Result<Cow<'_, protocol::InlineProvider>, String> {
+        match source {
+            ProviderRef::Profile(name) => self
+                .profiles
+                .get(name)
+                .map(|resolved| Cow::Borrowed(&resolved.provider))
+                .ok_or_else(|| {
+                    self.provider_error
+                        .clone()
+                        .unwrap_or_else(|| format!("profile {name} did not resolve"))
+                }),
+            ProviderRef::Inline(inline) => self
+                .session
+                .credentials()
+                .ok()
+                .flatten()
+                .and_then(|mut entries| entries.remove(&inline.cred))
+                .map(Cow::Owned)
+                .ok_or_else(|| format!("the session's credentials have no entry {}", inline.cred)),
+        }
     }
 
     fn check_binding(&self, binding: &Resolved) -> Result<(), String> {

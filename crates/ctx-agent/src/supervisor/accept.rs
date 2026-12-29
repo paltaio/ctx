@@ -280,7 +280,7 @@ pub(super) struct Current<'a> {
 }
 
 /// A send that changes the binding is checked against the binding it
-/// leads to: its own fields over the session's current ones.
+/// leads to. A live worker owns the queue and checks the resulting binding.
 pub(super) fn send(
     mut send: SessionSend,
     live: &Live,
@@ -299,15 +299,19 @@ pub(super) fn send(
                 invalid("the new provider has no default_model; send a model too")
             })?);
     }
-    if send.changes_binding() {
+    if send.changes_binding()
+        && let Some(current) = current
+    {
         let source = match &bound {
             Some(bound) => Some(bound.provider().into()),
-            None => current.and_then(|c| c.provider),
+            None => current.provider,
         };
-        let model = send.model.as_deref().or(current.map(|c| c.model));
-        let effort = send.effort.or(current.and_then(|c| c.effort));
-        if let (Some(source), Some(model)) = (source, model) {
-            check_capabilities(source, model, effort)?;
+        if let Some(source) = source {
+            check_capabilities(
+                source,
+                send.model.as_deref().unwrap_or(current.model),
+                send.effort.or(current.effort),
+            )?;
         }
     }
     let (provider, resolved) = match bound.map(Bound::into_parts) {

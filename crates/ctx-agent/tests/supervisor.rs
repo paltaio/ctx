@@ -4768,3 +4768,142 @@ fn assert_restart_notice(env: &Env, first: usize, expected: &str) {
     assert_eq!(notice["role"], "user");
     assert_eq!(notice["content"][0]["text"], expected);
 }
+
+const BUDGET_MODEL: &str = "claude-sonnet-4-5";
+const LIMITED_MODEL: &str = "[providers.fake.models.\"claude-sonnet-4-5\"]\nmax_output = 20000\n";
+
+fn live_switch(from: &str, to: &str, valid: bool) {
+    let env = Env::with_tables("", "", LIMITED_MODEL);
+    let gate = env.tmp.path().join("release");
+    let mut frames = anthropic_stream(&[Block::text(&["done"])], "end_turn", Tokens::default());
+    frames.insert(0, Frame::gate(&gate));
+    env.fake.push(Reply::sse(frames));
+    let (mut child, mut client) = stdio(&env, Hold::None);
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd":env.work(),"model":from,"input":"start"}),
+    );
+    let sid = created["session"].as_str().expect("session");
+    assert_eq!(env.fake.wait_requests(1, WAIT).len(), 1);
+    let switch = client.ok(
+        "session.send",
+        &json!({"session":sid,"text":"switch","model":to}),
+    );
+    assert_eq!(switch["position"], 1);
+    let high = json!({"session":sid,"text":"raise","effort":"high"});
+    if valid {
+        assert_eq!(client.ok("session.send", &high)["position"], 2);
+    } else {
+        let error = client.error("session.send", &high);
+        assert_eq!(error["code"], "invalid");
+        assert!(
+            error["message"]
+                .as_str()
+                .expect("message")
+                .contains("20480")
+        );
+        let low = client.ok(
+            "session.send",
+            &json!({"session":sid,"text":"lower","effort":"low"}),
+        );
+        assert_eq!(low["position"], 2);
+    }
+    fs::write(gate, "").expect("release");
+    for turn in 1..=2 {
+        let (end, _) = client.until("turn end", is_event(sid, "turn.finished"));
+        assert_eq!(end["data"]["turn"], turn);
+        assert_eq!(end["data"]["status"], "completed");
+    }
+    let requests = env.fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].json()["model"], to);
+    assert_eq!(
+        requests[1].json()["messages"].to_string().contains("raise"),
+        valid
+    );
+    client.close_stdin();
+    assert!(wait_exit(&mut child).success());
+}
+
+#[test]
+fn live_switch_rejects_effort_above_the_queued_models_cap() {
+    live_switch("fake-model", BUDGET_MODEL, false);
+}
+
+#[test]
+fn live_switch_accepts_effort_supported_by_the_queued_model() {
+    live_switch(BUDGET_MODEL, "fake-model", true);
+}
+
+#[test]
+fn surviving_note_reserves_the_step_of_a_corrupt_outcome() {
+    let env = Env::new("max_steps_per_turn = 2");
+    let empty = || Reply::sse(anthropic_stream(&[], "end_turn", Tokens::default()));
+    env.fake.push(empty());
+    let (mut child, mut client) = stdio(&env, Hold::Long);
+    let sid = client.create(&env, Some("go"));
+    assert_eq!(env.fake.wait_requests(2, WAIT).len(), 2);
+    let pid = worker_pid(child.id(), &sid, None);
+    child.kill().expect("stop");
+    child.wait().expect("reap");
+    wait_gone(pid);
+    let path = env.transcript(&sid);
+    let original = fs::read_to_string(&path).expect("transcript");
+    let damaged = original.replacen(r#""k":"step_outcome""#, r#""k":"unreadable""#, 1);
+    assert_ne!(original, damaged);
+    fs::write(path, damaged).expect("damage outcome");
+    env.fake.push(empty());
+    let (mut child, _, _) = serve(&env, Hold::None);
+    poll("resumed turn", || {
+        (env.last_state(&sid)["state"] != "running").then_some(())
+    });
+    stop_serve(&mut child);
+    let steps: Vec<_> = env
+        .records(&sid)
+        .iter()
+        .filter_map(|r| r["for_step"].as_u64())
+        .collect();
+    assert_eq!(steps, [1, 2]);
+    assert_eq!(env.last_state(&sid)["reason"], "step_limit");
+    assert_eq!(env.fake.requests().len(), 3);
+}
+
+#[test]
+fn failed_resume_runs_the_queued_model_switch() {
+    let env = Env::new("");
+    let (mut child, mut client) = stdio(&env, Hold::Long);
+    let created = client.ok(
+        "session.create",
+        &json!({"cwd":env.work(),"input":"start","model":BUDGET_MODEL,"effort":"high"}),
+    );
+    let sid = created["session"].as_str().expect("session");
+    assert_eq!(env.fake.wait_requests(1, WAIT).len(), 1);
+    let queued = client.ok(
+        "session.send",
+        &json!({"session":sid,"model":"fake-model","text":"continue"}),
+    );
+    assert_eq!(queued["position"], 1);
+    let pid = worker_pid(child.id(), sid, None);
+    child.kill().expect("stop");
+    child.wait().expect("reap");
+    wait_gone(pid);
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(env.tmp.path().join("etc/config.toml"))
+        .expect("config");
+    writeln!(config, "{LIMITED_MODEL}").expect("lower cap");
+    let (mut child, _, _) = serve(&env, Hold::None);
+    let requests = env.fake.wait_requests(2, WAIT);
+    assert_eq!(requests.len(), 2);
+    poll("next turn", || {
+        (env.last_state(sid)["state"] == "completed").then_some(())
+    });
+    stop_serve(&mut child);
+    assert!(
+        env.records(sid)
+            .iter()
+            .any(|r| r["turn"] == 1 && r["reason"] == "provider_unavailable")
+    );
+    assert_eq!(requests[1].json()["model"], "fake-model");
+    assert_eq!(env.last_state(sid)["turn"], 2);
+}

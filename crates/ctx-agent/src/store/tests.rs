@@ -3598,7 +3598,9 @@ fn instruction_tracking_limits_count_encoded_bytes_and_recent_reads() {
     assert_eq!(tracked, before);
     let mut extra = Told::default();
     extra.admit(Path::new(&"b".repeat(14 << 10)), entry(Source::Global));
-    assert_eq!(extra.rotated(&tracked), tracked);
+    let mut rotated = extra.rotation_candidates(&tracked);
+    rotated.finish_tail(&tracked);
+    assert_eq!(rotated, tracked);
     tracked.0.insert(
         PathBuf::from("a".repeat(16 << 10)),
         entry(Source::Workspace(0)),

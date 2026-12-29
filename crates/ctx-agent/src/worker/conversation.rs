@@ -3,7 +3,7 @@
 //! that apply to them, and per item a fixed-size entry that says where its
 //! line is and what it costs. Prior compactions index client text by id.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,7 @@ pub(super) enum Kind {
 }
 
 /// An item of the active segment without its content.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(super) struct Entry {
     pub(super) id: u64,
     pub(super) kind: Kind,
@@ -38,6 +38,7 @@ pub(super) struct Entry {
     estimate: Estimate,
     /// The cost of a tool result with its content cleared.
     cleared: Estimate,
+    retained: Box<[RetainedRange]>,
 }
 
 #[derive(Debug)]
@@ -48,7 +49,6 @@ pub(super) struct Conversation {
     entries: Vec<Entry>,
     /// Each item as requests render it.
     messages: Vec<Message>,
-    retained: HashMap<u64, Vec<RetainedRange>>,
     stripped_through: u64,
     /// The dialect for PDF input, or None for the inline text fallback.
     pdf: Option<Dialect>,
@@ -67,7 +67,7 @@ fn placeholder() -> Vec<StoredPart> {
     }]
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct RetainedRange {
     id: u64,
     /// The client text within the rendered compaction message.
@@ -153,9 +153,10 @@ impl Conversation {
                     let [StoredPart::Text { text }] = parts.as_slice() else {
                         continue;
                     };
-                    for prior in self.retained.get(&entry.id).into_iter().flatten() {
-                        candidates
-                            .insert(prior.id, ClientText::Retained(&text[prior.bytes.clone()]));
+                    for prior in &entry.retained {
+                        if let Some(value) = text.get(prior.bytes.clone()) {
+                            candidates.insert(prior.id, ClientText::Retained(value));
+                        }
                     }
                 }
                 _ => {}
@@ -193,7 +194,6 @@ impl Conversation {
             dir: dir.to_owned(),
             entries: Vec::new(),
             messages: Vec::new(),
-            retained: HashMap::new(),
             stripped_through: loaded.stripped_through,
             pdf: None,
             cleared,
@@ -378,13 +378,14 @@ impl Conversation {
             Item::ToolResult(r) => (Kind::ToolResult, r.turn, Estimate::record(&item, true)),
             Item::Compaction(r) => (Kind::Compaction, r.turn, record),
         };
+        let mut retained = Box::default();
         let mut message = match item {
             Item::User(r) => Message::from(r),
             Item::Assistant(r) => Message::from(r),
             Item::ToolResult(r) => Message::from(r),
             Item::Compaction(r) => {
                 let mut text = compaction_text(r.replaces, &r.summary, &[]);
-                let ranges = r
+                retained = r
                     .retained_client_messages
                     .iter()
                     .map(|prior| RetainedRange {
@@ -392,7 +393,6 @@ impl Conversation {
                         bytes: prior.append_to(&mut text),
                     })
                     .collect();
-                self.retained.insert(r.id, ranges);
                 Message::User(vec![StoredPart::Text { text }])
             }
         };
@@ -412,6 +412,7 @@ impl Conversation {
             line,
             estimate,
             cleared: cleared_estimate,
+            retained,
         };
         self.entries.insert(index, entry);
         self.messages.insert(index, message);
@@ -491,8 +492,6 @@ impl Conversation {
         } = rewritten;
         let entries = self.entries.split_off(tail);
         let messages = self.messages.split_off(tail);
-        self.retained
-            .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
         self.entries.truncate(1);
         self.messages.truncate(1);
         if let Some(context) = self.entries.first_mut() {
@@ -707,6 +706,29 @@ pub(super) mod tests {
             skipped: Vec::new(),
         };
         Conversation::from_loaded(Path::new("/nonexistent"), loaded)
+    }
+
+    #[test]
+    fn duplicate_compaction_ids_keep_distinct_client_ranges() {
+        let prior = |id, text: &str| {
+            let Record::Compaction(mut item) = compaction(7) else {
+                unreachable!()
+            };
+            item.retained_client_messages.push(RetainedClientMessage {
+                id,
+                text: text.into(),
+            });
+            Record::Compaction(item)
+        };
+        let history = conversation(&[
+            user(1, "context"),
+            prior(2, "a"),
+            prior(3, "a longer message"),
+        ]);
+        let kept = history.retain_clients(3, 100, Some(2));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].text, "a");
+        assert_eq!(kept[1].text, "a longer message");
     }
 
     #[test]

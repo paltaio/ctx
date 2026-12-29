@@ -361,11 +361,17 @@ impl Told {
         }
     }
 
-    pub(super) fn finish_tail(&mut self) {
+    pub(super) fn finish_tail(&mut self, initial: &Self) {
         self.0.retain(|_, file| file.state != Visibility::Removed);
         if !self.fits() {
-            for (path, file) in std::mem::take(&mut self.0) {
-                self.admit(&path, file);
+            let mut candidates = std::mem::take(&mut self.0);
+            for path in initial.0.keys() {
+                if let Some(file) = candidates.remove(path) {
+                    self.admit(path, file);
+                }
+            }
+            for (path, file) in candidates {
+                self.admit_unpinned(&path, file, initial);
             }
         }
     }
@@ -379,18 +385,20 @@ impl Told {
         }
     }
 
-    pub(super) fn rotated(&self, initial: &Self) -> Self {
+    // Both inputs are bounded. Apply the limits to their union only once
+    // surviving removals and reads have established the visible versions.
+    pub(super) fn rotation_candidates(&self, initial: &Self) -> Self {
         let mut base = initial.clone();
         for (path, file) in &self.0 {
             if let Some(original) = initial.0.get(path) {
                 if let Some(id) = file.last_read() {
-                    base.admit_unpinned(path, original.clone().with_read(Some(id)), initial);
+                    base.0
+                        .insert(path.clone(), original.clone().with_read(Some(id)));
                 }
             } else {
-                base.admit_unpinned(
-                    path,
+                base.0.insert(
+                    path.clone(),
                     Instruction::new(file.source, Visibility::Rotated).with_read(file.last_read()),
-                    initial,
                 );
             }
         }

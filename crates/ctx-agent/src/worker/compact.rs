@@ -42,7 +42,7 @@ pub(super) enum After {
     /// The step the pass ran before starts.
     Step,
     /// The step that overflowed is sent again.
-    Resend,
+    Resend { reduced: bool },
     /// The compact turn ends.
     EndTurn,
 }
@@ -58,6 +58,7 @@ pub(super) struct Summarize {
     span: Vec<Range<usize>>,
     /// The index of the first item kept after the summary.
     tail: usize,
+    open_exchange: bool,
     /// Groups of `span` the request leaves out, oldest first.
     dropped: usize,
     /// What the request is planned from.
@@ -131,11 +132,22 @@ struct Rest {
 }
 
 impl SpanCost {
-    fn new(conversation: &Conversation, span: &[Range<usize>], cleared: HashSet<usize>) -> Self {
+    fn new(
+        conversation: &Conversation,
+        span: &[Range<usize>],
+        tail: usize,
+        cleared: HashSet<usize>,
+    ) -> Option<Self> {
+        if Messages::summary_range(span)? != (1..tail)
+            || tail > conversation.messages().len()
+            || tail > conversation.entries().len()
+        {
+            return None;
+        }
         let from = sums(span, |group| {
             conversation.group_estimate(group.clone(), &cleared, false)
         });
-        Self { cleared, from }
+        Some(Self { cleared, from })
     }
 
     /// The fewest groups, at least `dropped`, the request leaves out, oldest
@@ -208,6 +220,7 @@ fn plan(
     conversation: &Conversation,
     budget: u64,
     open_exchange: bool,
+    reduced: bool,
 ) -> Option<(Vec<Range<usize>>, usize)> {
     let entries = conversation.entries();
     let groups = conversation.groups();
@@ -229,7 +242,7 @@ fn plan(
     let none = HashSet::new();
     let tokens = |g: &Range<usize>| {
         conversation
-            .group_estimate(g.clone(), &none, false)
+            .group_estimate(g.clone(), &none, reduced)
             .tokens()
     };
     let mut start = kept;
@@ -380,14 +393,23 @@ impl Worker {
             .keep_recent_tokens
             .min(self.ceiling(&binding) / 4);
         let open = self.caps(&binding).binding && self.conversation.open_exchange(turn);
-        let Some((span, tail)) = plan(&self.conversation, budget, open) else {
+        let reduced = matches!(after, After::Resend { reduced: true });
+        let Some((mut span, tail)) = plan(&self.conversation, budget, open, reduced) else {
             self.emit(&Event::Log(Log {
                 level: LogLevel::Info,
                 message: NOTHING_TO_COMPACT.to_owned(),
             }));
             return self.after_compaction(after);
         };
-        let cost = SpanCost::new(&self.conversation, &span, HashSet::new());
+        if cfg!(debug_assertions)
+            && std::env::var_os("CTX_AGENT_TEST_INVALID_SUMMARY_RANGE").is_some()
+            && let Some(group) = span.last_mut()
+        {
+            group.end = self.conversation.messages().len() + 1;
+        }
+        let Some(cost) = SpanCost::new(&self.conversation, &span, tail, HashSet::new()) else {
+            return self.invalid_summary();
+        };
         if let Some(turn) = &mut self.turn {
             turn.compaction = Some(Box::new(Summarize {
                 trigger,
@@ -395,6 +417,7 @@ impl Worker {
                 tokens_before,
                 span,
                 tail,
+                open_exchange: open,
                 dropped: 0,
                 cost,
                 halvings: 0,
@@ -405,6 +428,13 @@ impl Worker {
             }));
         }
         self.send_summary()
+    }
+
+    fn invalid_summary(&mut self) -> Result<(), StoreError> {
+        self.end_with(&End::failed(
+            Reason::CompactionFailed,
+            "invalid summary range",
+        ))
     }
 
     /// Sends the summary request, its oldest groups left out until it fits
@@ -428,6 +458,26 @@ impl Worker {
         let Some(summarize) = self.turn.as_mut().and_then(|t| t.compaction.as_deref_mut()) else {
             return Ok(());
         };
+        // Learning prefix binding can only extend the span. Keep all prior
+        // drops, cleared results and retry counters.
+        if caps.binding
+            && !summarize.open_exchange
+            && self.conversation.open_exchange(turn)
+            && let Some((span, tail)) = plan(&self.conversation, 0, true, false)
+        {
+            summarize.open_exchange = true;
+            summarize.tail = tail;
+            summarize.span = span;
+            let cleared = std::mem::take(&mut summarize.cost.cleared);
+            let Some(cost) = SpanCost::new(&self.conversation, &summarize.span, tail, cleared)
+            else {
+                return self.invalid_summary();
+            };
+            summarize.cost = cost;
+            if summarize.attempts.reduced() {
+                summarize.reduce(&self.conversation);
+            }
+        }
         let has_tail = summarize.tail < self.conversation.entries().len();
         let rest = rest_estimate(&self.conversation, overhead, |dropped| {
             summarize.prompt(dropped, has_tail)
@@ -444,12 +494,14 @@ impl Worker {
         let prompt = [StoredPart::Text {
             text: summarize.prompt(dropped > 0, has_tail),
         }];
-        let messages = Messages::summary(
+        let Some(messages) = Messages::summary(
             self.conversation.messages(),
             summarize.sent(),
             &summarize.cost.cleared,
             &prompt,
-        );
+        ) else {
+            return self.invalid_summary();
+        };
         let input = RequestInput {
             provider: &binding.provider,
             name: &binding.name,
@@ -594,16 +646,21 @@ impl Worker {
     fn retention(
         &self,
         binding: &Resolved,
-        tail: usize,
+        plan: &Summarize,
         replaces: ItemRange,
         summary: &str,
         notes: &[Item],
     ) -> (Vec<RetainedClientMessage>, u64) {
         let mut after = request_overhead(binding.provider.dialect, &self.system(), &self.tools);
-        after.add(self.conversation.estimate(0));
-        for index in tail..self.conversation.entries().len() {
-            after.add(self.conversation.estimate(index));
-        }
+        let tail = plan.tail;
+        let reduced = matches!(plan.after, After::Resend { reduced: true });
+        let none = HashSet::new();
+        after.add(self.conversation.group_estimate(0..1, &none, reduced));
+        after.add(self.conversation.group_estimate(
+            tail..self.conversation.entries().len(),
+            &none,
+            reduced,
+        ));
         for note in notes {
             after.add(Estimate::record(note, false));
         }
@@ -669,7 +726,7 @@ impl Worker {
             self.session.summary().next_item_id() + 1,
         );
         let (retained_client_messages, tokens_after) =
-            self.retention(&binding, summarize.tail, replaces, &summary, &notes);
+            self.retention(&binding, &summarize, replaces, &summary, &notes);
         let rewritten = self.session.rewrite_prepared(
             NewCompaction {
                 turn: number,
@@ -726,7 +783,7 @@ impl Worker {
     fn after_compaction(&mut self, after: After) -> Result<(), StoreError> {
         match after {
             After::Step => self.begin_step(),
-            After::Resend => self.send_attempt(),
+            After::Resend { .. } => self.send_attempt(),
             After::EndTurn => self.end_with(&End::Completed),
         }
     }
@@ -811,10 +868,10 @@ mod tests {
             assistant(8, &[]),
         ];
         let conversation = conversation(&records);
-        let (span, tail) = plan(&conversation, 600, false).expect("a span");
+        let (span, tail) = plan(&conversation, 600, false, false).expect("a span");
         assert_eq!(ids(&conversation, &span), [2, 3, 4, 5]);
         assert_eq!(conversation.entries()[tail].id, 6);
-        let (span, tail) = plan(&conversation, 0, false).expect("a span");
+        let (span, tail) = plan(&conversation, 0, false, false).expect("a span");
         assert_eq!(ids(&conversation, &span), [2, 3, 4, 5, 6, 7]);
         assert_eq!(conversation.entries()[tail].id, 8);
     }
@@ -830,7 +887,7 @@ mod tests {
                 user(5, "note"),
             ];
             let conversation = conversation(&records);
-            let (span, tail) = plan(&conversation, 0, false).expect("a span");
+            let (span, tail) = plan(&conversation, 0, false, false).expect("a span");
             assert_eq!(ids(&conversation, &span), [2, 3, 4]);
             assert_eq!(conversation.entries()[tail].id, 5);
         }
@@ -842,11 +899,11 @@ mod tests {
             result(4, 10),
         ];
         let conversation = conversation(&records);
-        assert_eq!(plan(&conversation, 1_000_000, false), None);
-        let (span, tail) = plan(&conversation, 0, false).expect("a span");
+        assert_eq!(plan(&conversation, 1_000_000, false, false), None);
+        let (span, tail) = plan(&conversation, 0, false, false).expect("a span");
         assert_eq!(ids(&conversation, &span), [2]);
         assert_eq!(tail, 2);
-        let (span, tail) = plan(&conversation, 1_000_000, true).expect("a span");
+        let (span, tail) = plan(&conversation, 1_000_000, true, false).expect("a span");
         assert_eq!(ids(&conversation, &span), [2, 3, 4]);
         assert_eq!(tail, 4);
     }
@@ -948,8 +1005,10 @@ mod tests {
             let span = &all[..groups];
             let keep = groups % 3;
             let instructions = groups.is_multiple_of(2).then_some("Keep the file names.");
-            let cleared = clearable(&conversation, 1..span[groups - 1].end, keep);
-            let cost = SpanCost::new(&conversation, span, cleared.into_iter().collect());
+            let tail = span[groups - 1].end;
+            let cleared = clearable(&conversation, 1..tail, keep);
+            let cost = SpanCost::new(&conversation, span, tail, cleared.into_iter().collect())
+                .expect("valid span");
             let rest = rest_estimate(&conversation, overhead, |dropped| {
                 summary_prompt(dropped, true, false, instructions)
             });
@@ -991,7 +1050,8 @@ mod tests {
                         &span[dropped..],
                         &cost.cleared,
                         &prompt,
-                    );
+                    )
+                    .expect("valid groups");
                     for dialect in [Dialect::Anthropic, Dialect::Responses, Dialect::Chat] {
                         assert_eq!(
                             String::from_utf8(test_support::body(dialect, messages)),
@@ -1055,8 +1115,8 @@ mod tests {
             turn_usage: Usage::default(),
         });
         let records = [user(1, "context"), compaction, assistant(8, &[])];
-        assert_eq!(plan(&conversation(&records), 0, false), None);
+        assert_eq!(plan(&conversation(&records), 0, false, false), None);
         let records = [user(1, "context"), user(2, "only input")];
-        assert_eq!(plan(&conversation(&records), 0, false), None);
+        assert_eq!(plan(&conversation(&records), 0, false, false), None);
     }
 }

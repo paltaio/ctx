@@ -176,6 +176,19 @@ fn replace_segment(
     Ok(replacement)
 }
 
+/// Discard an unsynced suffix when the active file cannot be truncated.
+pub(super) fn replace_prefix(dir: &Path, len: u64) -> io::Result<()> {
+    let path = dir.join(TRANSCRIPT);
+    replace_segment(&path, &dir.join(REPAIR_TMP), |replacement| {
+        let mut source = File::open(&path)?.take(len);
+        if io::copy(&mut source, replacement)? != len {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        replacement.sync_all()
+    })?;
+    File::open(dir)?.sync_all()
+}
+
 /// A failed writeback can leave clean pages in cache. Force new writes
 /// for the whole segment, including any records appended since the error.
 pub(super) fn rewrite_synced(dir: &Path, boundary: &str) -> Result<File, StoreError> {
