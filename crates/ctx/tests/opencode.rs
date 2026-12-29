@@ -12,8 +12,8 @@ use std::time::Duration;
 use ctx::config::EngineSettingsConfig;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ExecSpec, ForkPrefix, LoginCtx, LoginInputs,
-    LoginSink, NativeEnd, NativeOp, ProfileAuth, SteerAdvert, TurnCarry, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage,
+    LoginSink, NativeEnd, NativeOp, ProfileAuth, SteerAdvert, StopCause, TurnCarry, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -1382,6 +1382,130 @@ fn waiting_shells_follow_timestamps_in_every_captured_order() {
 }
 
 #[test]
+fn stop_cause_classification_run_acp_and_pending_retry() {
+    use TurnEnd::{Completed, Failed, Interrupted};
+
+    let step = |reason: &str| {
+        json!({"type":"step_finish","sessionID":"s","part":{"reason":reason}}).to_string()
+    };
+    let text = r#"{"type":"text","sessionID":"s","part":{"text":"done"}}"#;
+    let tool = r#"{"type":"tool_use","sessionID":"s","part":{"callID":"c","tool":"read","state":{"status":"completed"}}}"#;
+    let mut parser = OpencodeParser::default();
+    parser.feed_line(tool);
+    parser.feed_line(&step("tool-calls"));
+    let out = Box::new(parser).finish();
+    assert_eq!((out.end, out.stop_cause), (None, None));
+    for (first, reason, end, cause) in [
+        (Some(text), "stop", Completed, StopCause::Completed),
+        (Some(tool), "stop", Completed, StopCause::Completed),
+        (None, "stop", Failed, StopCause::EmptyReply),
+        (Some(text), "length", Failed, StopCause::OutputLimit),
+        (None, "error", Failed, StopCause::Error),
+        (None, "cancelled", Interrupted, StopCause::Interrupted),
+        (None, "other", Failed, StopCause::Unknown),
+    ] {
+        let mut parser = OpencodeParser::default();
+        if let Some(line) = first {
+            parser.feed_line(line);
+        }
+        parser.feed_line(&step(reason));
+        if matches!(
+            cause,
+            StopCause::Completed | StopCause::OutputLimit | StopCause::Interrupted
+        ) {
+            parser.feed_line(&step("error"));
+        }
+        assert_eq!(parser.background_wait(), end == Completed);
+        let out = Box::new(parser).finish();
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(end), Some(cause)),
+            "{reason}"
+        );
+    }
+    let mut parser = OpencodeParser::default();
+    parser.feed_line(r#"{"type":"step_finish","sessionID":"s","part":{}}"#);
+    assert_eq!(
+        Box::new(parser).finish().stop_cause,
+        Some(StopCause::Unknown)
+    );
+    for status in [429, 529] {
+        let mut parser = OpencodeParser::default();
+        parser.feed_line(&json!({"type":"retry","sessionID":"s","error":{"type":"provider.internal","status":status}}).to_string());
+        parser.feed_line(&step("error"));
+        let out = Box::new(parser).finish();
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(Failed), Some(StopCause::Error))
+        );
+        assert_eq!(out.rate_limit.is_some(), status == 429);
+        assert_eq!(out.overload.is_some(), status == 529);
+    }
+    assert_acp_stop_causes();
+    let mut parser = acp_parser_with_replay("s", Some(&acp_chunk("s", "old", "previous answer")));
+    for line in [
+        ACP_PROMPT_DONE,
+        ACP_IDLE_100,
+        r#"{"jsonrpc":"2.0","id":101,"result":{}}"#,
+    ] {
+        parser.feed_line(line);
+        parser.take_stdin();
+    }
+    assert!(parser.turn_over());
+    let out = Box::new(parser).finish();
+    assert_eq!(out.stop_cause, Some(StopCause::EmptyReply));
+    assert_eq!(out.final_text, None);
+}
+
+fn assert_acp_stop_causes() {
+    use TurnEnd::{Completed, Failed, Interrupted};
+
+    let text = acp_chunk("s", "m", "done");
+    let tool = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","name":"read","toolCallId":"c","status":"pending"}}}"#;
+    for (first, reason, end, cause) in [
+        (
+            Some(text.as_str()),
+            "end_turn",
+            Completed,
+            StopCause::Completed,
+        ),
+        (Some(tool), "end_turn", Completed, StopCause::Completed),
+        (None, "end_turn", Failed, StopCause::EmptyReply),
+        (
+            Some(text.as_str()),
+            "max_tokens",
+            Failed,
+            StopCause::OutputLimit,
+        ),
+        (None, "refusal", Failed, StopCause::Refusal),
+        (None, "max_turn_requests", Failed, StopCause::MaxTurns),
+        (None, "cancelled", Interrupted, StopCause::Interrupted),
+        (None, "other", Failed, StopCause::Unknown),
+    ] {
+        let mut parser = acp_parser_prompting("s");
+        if let Some(line) = first {
+            parser.feed_line(line);
+        }
+        parser.feed_line(&ACP_PROMPT_DONE.replace("end_turn", reason));
+        if reason == "end_turn" {
+            parser.take_stdin();
+            parser.feed_line(ACP_IDLE_100);
+            parser.take_stdin();
+            parser.feed_line(r#"{"jsonrpc":"2.0","id":101,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":1}"}}"#);
+        }
+        assert!(parser.turn_over(), "{reason}");
+        let out = Box::new(parser).finish();
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(end), Some(cause)),
+            "{reason}"
+        );
+        assert_eq!(out.stopped_commands, (end == Completed).then_some(1));
+        assert_eq!(out.usage.unwrap().output_tokens, 2);
+    }
+}
+
+#[test]
 fn late_error_step_finish_preserves_occupancy_and_background_wait() {
     let mut parser = OpencodeParser::default();
     for line in [
@@ -1414,7 +1538,8 @@ fn late_error_step_finish_preserves_occupancy_and_background_wait() {
     assert_eq!(err_only.occupancy(), None);
     assert!(!err_only.background_wait());
     let err_outcome = Box::new(err_only).finish();
-    assert_eq!(err_outcome.end, None);
+    assert_eq!(err_outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(err_outcome.stop_cause, Some(StopCause::Error));
     let err_usage = err_outcome.usage.unwrap();
     assert_eq!((err_usage.input_tokens, err_usage.output_tokens), (100, 10));
     assert!((err_usage.cost_usd.unwrap() - 0.05).abs() < 1e-9);
@@ -1505,7 +1630,7 @@ fn a_truncated_stream_leaves_the_end_unclassified() {
 }
 
 #[test]
-fn the_permission_stall_classifies_completed_with_the_denial_on_the_wire() {
+fn the_permission_stall_reports_the_denial_without_a_final_stop() {
     let (events, outcome) = parse_fixture("permission-denied-turn.jsonl");
 
     let [Event::ToolStarted(started), Event::ToolFinished(finished)] = events.as_slice() else {
@@ -1526,11 +1651,7 @@ fn the_permission_stall_classifies_completed_with_the_denial_on_the_wire() {
         "a rejected call loses state.metadata entirely"
     );
 
-    assert_eq!(
-        outcome.end,
-        Some(TurnEnd::Completed),
-        "the engine ended the turn by its own decision; the denial rides the tool error"
-    );
+    assert_eq!((outcome.end, outcome.stop_cause), (None, None));
     assert_eq!(outcome.final_text, None);
     let usage = outcome.usage.unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (6646, 25));
@@ -1662,6 +1783,7 @@ fn a_foreign_session_event_is_excluded_from_classification_and_usage() {
         // The foreign id is never adopted.
         assert_eq!(parser.engine_session().as_deref(), Some("ses_own"));
     }
+    parser.feed_line(r#"{"type":"text","sessionID":"ses_own","part":{"text":"done"}}"#);
     let events = parser.feed_line(owned_finish);
     assert!(events.is_empty());
     // A trailing foreign finish: a leaked harvest would leave 12345.
@@ -2270,20 +2392,10 @@ fn assert_acp_scenario_details() {
 }
 
 fn acp_parser_after_prompt(sid: &str) -> OpencodeAcpParser {
-    let mut p = OpencodeAcpParser::new(&watched_spec(None));
-    for line in [
-        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
-        format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
-        format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
-        ),
-        r#"{"jsonrpc":"2.0","id":3,"result":{"configOptions":[]}}"#.to_owned(),
-        r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error: {\"queued\":0,\"owed\":0,\"dropped\":0}","data":{"service":"command","errorName":"CommandExecutionError"}}}"#.to_owned(),
-        r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":2,"totalTokens":12}}}"#.to_owned(),
-    ] {
-        let _ = p.feed_line(&line);
-    }
-    p
+    let mut parser = acp_parser_prompting(sid);
+    parser.feed_line(&acp_chunk(sid, "m1", "done"));
+    parser.feed_line(ACP_PROMPT_DONE);
+    parser
 }
 
 fn assert_acp_multi_and_freeform_questions(parser: &mut OpencodeAcpParser) {
@@ -2603,6 +2715,7 @@ async fn assert_hung_hold_query_bounds() {
 
     // A query sent when the wait for a steer runs out gets time of its own.
     let mut p = acp_parser_prompting("ses_b7");
+    p.feed_line(&acp_chunk("ses_b7", "m1", "done"));
     assert!(p.steer_text("lost steer"));
     let _ = p.feed_line(ACP_PROMPT_DONE);
     let _ = p.feed_line(
@@ -3005,9 +3118,17 @@ fn an_acp_turn_without_an_effort_resets_the_sessions_own() {
 }
 
 fn acp_parser_prompting(sid: &str) -> OpencodeAcpParser {
-    let mut p = OpencodeAcpParser::new(&watched_spec(None));
+    acp_parser_with_replay(sid, None)
+}
+
+fn acp_parser_with_replay(sid: &str, replay: Option<&str>) -> OpencodeAcpParser {
+    let mut p = OpencodeAcpParser::new(&watched_spec(replay.map(|_| sid)));
+    p.feed_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#);
+    p.take_stdin();
+    if let Some(line) = replay {
+        p.feed_line(line);
+    }
     for line in [
-        r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
         format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
         format!(
             r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{{"name":"ctx-turn-hold","description":"2"}}]}}}}}}"#
@@ -3123,6 +3244,56 @@ async fn acp_ceiling_during_settle_logs_the_text_it_returns() {
             ["prompt answer", "wake answer"],
             "{step}"
         );
+    }
+}
+
+#[test]
+fn blank_root_text_with_a_live_child_cannot_complete_at_the_ceiling() {
+    for blank in ["", "   "] {
+        let mut parser = acp_parser_prompting("ses_c1");
+        parser.feed_line(r#"{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{"rootSessionId":"ses_c1","childSessionId":"ses_k1","parentSessionId":"ses_c1","depth":1,"title":"kid","type":"status","status":"running"}}"#);
+        parser.feed_line(&acp_chunk("ses_c1", "m1", blank));
+        assert!(parser.background_wait());
+        assert!(!parser.answer_waiting());
+        assert!(parser.on_ceiling().is_none());
+        assert!(parser.interrupt());
+        parser.on_deadline();
+        assert_eq!(
+            Box::new(parser).finish().stop_cause,
+            Some(StopCause::Interrupted)
+        );
+    }
+}
+
+#[test]
+fn whitespace_after_a_tool_or_thought_cannot_restore_a_ceiling_answer() {
+    for updates in [
+        vec![
+            json!({"sessionUpdate":"tool_call","toolCallId":"c","name":"read","status":"pending"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed"}),
+        ],
+        vec![
+            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}),
+        ],
+    ] {
+        let mut parser = acp_parser_prompting("ses_c1");
+        parser.feed_line(r#"{"jsonrpc":"2.0","method":"opencode/session/child_update","params":{"rootSessionId":"ses_c1","childSessionId":"ses_k1","parentSessionId":"ses_c1","depth":1,"title":"kid","type":"status","status":"running"}}"#);
+        parser.feed_line(&acp_chunk("ses_c1", "m1", "checking"));
+        assert!(parser.answer_waiting());
+        for update in updates {
+            parser.feed_line(
+                &json!({"jsonrpc":"2.0","method":"session/update",
+                    "params":{"sessionId":"ses_c1","update":update}})
+                .to_string(),
+            );
+        }
+        assert!(!parser.answer_waiting());
+        parser.feed_line(&acp_chunk("ses_c1", "m2", "   "));
+        assert!(parser.background_wait());
+        assert!(!parser.answer_waiting());
+        assert!(parser.on_ceiling().is_none());
+        parser.feed_line(&acp_chunk("ses_c1", "m2", "done"));
+        assert!(parser.answer_waiting());
     }
 }
 

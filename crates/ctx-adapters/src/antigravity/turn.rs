@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use ctx_engine::{
-    NativeOp, NativeQuestion, OWN_TRANSCRIPT_KEY, OverloadSignal, RateLimitSignal, TurnEnd,
+    NativeOp, NativeQuestion, OWN_TRANSCRIPT_KEY, OverloadSignal, RateLimitSignal, StopCause,
     TurnOutcome, TurnParser, TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT,
 };
 use ctx_wire::wire::{CarryDelivery, Event, Log, QuestionOption, QuestionSpec};
@@ -26,7 +26,9 @@ use super::subagents::{Subagents, transcript_path};
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::claude::is_uuid;
 use crate::codex_text;
-use crate::helpers::{PromptCarry, frame, now_unix_secs, rfc3339_secs};
+use crate::helpers::{
+    PromptCarry, Reply, frame, model_stop, now_unix_secs, rfc3339_secs, set_stop,
+};
 
 /// Request ids, one per step of the handshake. Prompts for the running
 /// turn count on from the last.
@@ -195,6 +197,14 @@ enum Since {
     /// A token count with no text for it.
     Count,
     Text,
+}
+
+#[derive(Debug)]
+enum PriorEnd {
+    Completed,
+    Interrupted,
+    Failure(Failure),
+    Stop(StopCause, String),
 }
 
 /// A `session/prompt` request without a result.
@@ -483,12 +493,14 @@ pub struct AntigravityAcpParser {
     /// The message the last text chunk belongs to.
     message: Option<String>,
     answer: Answer,
+    answer_has_text: bool,
+    reply: Reply,
     since_tool: Since,
     /// Since when an answered turn waits.
     waiting_since: Option<Instant>,
     error: Option<ErrorText>,
-    /// The failure of an older prompt, until the model does something again.
-    prior_failure: Option<Failure>,
+    /// A later prompt can still be refused after the earlier result arrives.
+    prior_end: Option<PriorEnd>,
     open_tools: BTreeMap<String, OpenTool>,
     /// The subagents the stream saw start. It never says that one ended.
     launched: usize,
@@ -524,11 +536,11 @@ impl AntigravityAcpParser {
         }
     }
 
-    /// Whether the root's last act is an answer with its token count, and no
-    /// steer came after it. The turn's completion, its waits and its deadlines
-    /// all rest on this.
+    /// Only a metered text can start a wait while the prompt is open.
     fn answered(&self) -> bool {
         matches!(self.answer, Answer::Metered { .. })
+            && self.answer_has_text
+            && self.reply == Reply::Text
             && self.error.is_none()
             && matches!(self.owed(), Owed::Nothing | Owed::Perhaps)
     }
@@ -536,9 +548,14 @@ impl AntigravityAcpParser {
     /// What the model owes to the steers. The last one that was not refused
     /// tells: an answer to it comes no sooner than one to those before it.
     fn owed(&self) -> Owed {
-        let mut steers = self.steers.iter().rev();
-        steers
-            .find(|steer| steer.fate != Fate::Refused)
+        self.owed_through(u64::MAX)
+    }
+
+    fn owed_through(&self, id: u64) -> Owed {
+        self.steers
+            .iter()
+            .rev()
+            .find(|steer| steer.id <= id && steer.fate != Fate::Refused)
             .map_or(Owed::Nothing, |steer| steer.owed)
     }
 
@@ -859,10 +876,9 @@ impl AntigravityAcpParser {
         let stop = result
             .and_then(|result| result.get("stopReason"))
             .and_then(Value::as_str);
-        let refused = error.is_some() && prompt.id != PROMPT_ID;
         self.mark_steers(prompt.id, error.is_some(), stop);
         if !self.open_prompts.is_empty() {
-            return self.on_older_end(prompt, error);
+            return self.on_older_end(prompt, error, stop);
         }
         if matches!(self.phase, Phase::Cancelling { .. }) || stop == Some("cancelled") {
             return self.interrupted();
@@ -870,28 +886,44 @@ impl AntigravityAcpParser {
         if let Some(text) = self.error.take() {
             return self.fail(&Failure::read(&text.raw));
         }
-        // A daemon command can still run here. It ends with the process. A
-        // refused steer leaves the answer before it as it was.
-        if (stop == Some("end_turn") || refused) && self.answered() {
-            let commands = self.open_commands();
-            return self.complete((commands > 0).then_some(commands));
+        let failure = if let Some(error) = error {
+            if prompt.id == PROMPT_ID {
+                return self.fail(&rpc_failure(error));
+            }
+            match self.prior_end.take() {
+                Some(PriorEnd::Failure(failure)) => return self.fail(&failure),
+                Some(PriorEnd::Interrupted) => return self.interrupted(),
+                Some(PriorEnd::Stop(cause, shown)) => Some((cause, shown)),
+                Some(PriorEnd::Completed) => None,
+                None => return self.fail(&rpc_failure(error)),
+            }
+        } else {
+            self.prompt_failure(stop, self.owed())
+        };
+        if let Some((cause, shown)) = failure {
+            let mut events = self.flush();
+            events.push(log("error", format!("antigravity turn failed: {shown}")));
+            self.end(cause);
+            return events;
         }
-        if let Some(error) = error {
-            return self.fail(&rpc_failure(error));
+        let commands = self.open_commands();
+        self.complete((commands > 0).then_some(commands))
+    }
+
+    fn prompt_failure(&self, stop: Option<&str>, owed: Owed) -> Option<(StopCause, String)> {
+        if stop == Some("end_turn") {
+            let counted =
+                matches!(self.answer, Answer::Metered { .. }) || self.since_tool == Since::Count;
+            let cause = if counted && matches!(owed, Owed::Nothing | Owed::Perhaps) {
+                self.reply.cause()
+            } else {
+                StopCause::Error
+            };
+            return (cause != StopCause::Completed)
+                .then(|| (cause, "ended without a metered answer".to_owned()));
         }
-        match stop {
-            Some("end_turn") => self.fail(&Failure {
-                cause: Cause::Other,
-                shown: "ended without a metered answer".to_owned(),
-            }),
-            other => self.fail(&Failure {
-                cause: Cause::Other,
-                shown: format!(
-                    "stopped with {}",
-                    codex_text::error_text(other.unwrap_or("no reason"))
-                ),
-            }),
-        }
+        let reason = codex_text::error_text(stop.unwrap_or("no reason"));
+        Some((model_stop(stop), format!("stopped with {reason}")))
     }
 
     /// Notes what the end of a prompt says about the steers. A result means
@@ -915,38 +947,46 @@ impl AntigravityAcpParser {
     }
 
     /// Handles the end of a prompt while a later one is open.
-    fn on_older_end(&mut self, prompt: &OpenPrompt, error: Option<&Value>) -> Vec<Event> {
-        match error {
-            // The turn's own input is not in the conversation, so a steer has
-            // nothing to join.
-            Some(error) if prompt.id == PROMPT_ID && self.phase == Phase::Prompting => {
+    fn on_older_end(
+        &mut self,
+        prompt: &OpenPrompt,
+        error: Option<&Value>,
+        stop: Option<&str>,
+    ) -> Vec<Event> {
+        if let Some(error) = error {
+            if prompt.id == PROMPT_ID && self.phase == Phase::Prompting {
                 self.stdin.push(acp::cancel(self.session()));
-                self.fail(&rpc_failure(error))
+                return self.fail(&rpc_failure(error));
             }
-            Some(_) => Vec::new(),
-            // The error was that of the older prompt. The CLI begins another
-            // model call for a newer one that came behind the failure, and may
-            // hang on one it took just before.
-            None => {
-                let Some(text) = self.error.take() else {
-                    return Vec::new();
-                };
-                let failure = Failure::read(&text.raw);
-                let mut events = Vec::new();
-                if self.phase == Phase::Prompting {
-                    events.push(log(
-                        "warn",
-                        format!(
-                            "an antigravity model call failed, and the turn goes on with the next \
-                             input: {}",
-                            failure.shown
-                        ),
-                    ));
-                }
-                self.prior_failure = Some(failure);
-                events
-            }
+            return Vec::new();
         }
+        let mut events = Vec::new();
+        self.prior_end = Some(if let Some(text) = self.error.take() {
+            let failure = Failure::read(&text.raw);
+            if self.phase == Phase::Prompting {
+                events.push(log(
+                    "warn",
+                    format!(
+                        "an antigravity model call failed, and the turn goes on with the next \
+                         input: {}",
+                        failure.shown
+                    ),
+                ));
+            }
+            PriorEnd::Failure(failure)
+        } else if stop == Some("cancelled") {
+            PriorEnd::Interrupted
+        } else if let Some((cause, shown)) = self.prompt_failure(stop, self.owed_through(prompt.id))
+        {
+            PriorEnd::Stop(cause, shown)
+        } else {
+            PriorEnd::Completed
+        });
+        self.reply = Reply::Empty;
+        if self.since_tool == Since::Text {
+            self.since_tool = Since::Nothing;
+        }
+        events
     }
 
     /// Ends the turn as failed, at once or when the reset time of its quota
@@ -966,7 +1006,7 @@ impl AntigravityAcpParser {
                     .to_owned(),
             ));
         }
-        self.end(TurnEnd::Failed);
+        self.end(StopCause::Error);
         if failure.cause == Cause::Quota && !self.limit_reported() {
             self.phase = Phase::Reporting {
                 deadline: Instant::now() + REPORT_GRACE,
@@ -1003,7 +1043,7 @@ impl AntigravityAcpParser {
 
     fn interrupted(&mut self) -> Vec<Event> {
         let events = self.flush();
-        self.end(TurnEnd::Interrupted);
+        self.end(StopCause::Interrupted);
         events
     }
 
@@ -1012,7 +1052,7 @@ impl AntigravityAcpParser {
     fn complete(&mut self, stopped: Option<u32>) -> Vec<Event> {
         let events = self.flush();
         self.outcome.stopped_commands = stopped;
-        self.end(TurnEnd::Completed);
+        self.end(StopCause::Completed);
         events
     }
 
@@ -1030,9 +1070,9 @@ impl AntigravityAcpParser {
         u32::try_from(commands).unwrap_or(u32::MAX)
     }
 
-    fn end(&mut self, end: TurnEnd) {
+    fn end(&mut self, cause: StopCause) {
         self.forms.clear();
-        self.outcome.end = Some(end);
+        set_stop(&mut self.outcome, cause);
         self.phase = Phase::Over;
     }
 
@@ -1062,6 +1102,7 @@ impl AntigravityAcpParser {
             },
             Some("agent_thought_chunk") => match acp::chunk_text(update) {
                 Some(text) => {
+                    self.prior_end = None;
                     let mut events = self.release_error();
                     self.leave_tools();
                     self.answer = Answer::None;
@@ -1088,17 +1129,19 @@ impl AntigravityAcpParser {
     /// Notes that the model did something, so the turn goes on. It wrote a
     /// text that is held back, which the stream gets after all.
     fn release_error(&mut self) -> Vec<Event> {
-        self.prior_failure = None;
         let Some(text) = self.error.take() else {
             return Vec::new();
         };
         self.message = text.message;
+        self.answer_has_text = true;
         self.answer = Answer::Unmetered;
         self.since_tool = Since::Text;
+        self.reply.text(&text.raw);
         self.runs.push_text(&text.raw)
     }
 
     fn on_text(&mut self, update: &Map<String, Value>, text: &str) -> Vec<Event> {
+        self.prior_end = None;
         let mut events = self.release_error();
         self.leave_tools();
         let message = update.get("messageId").and_then(Value::as_str);
@@ -1109,6 +1152,8 @@ impl AntigravityAcpParser {
                 Answer::Unmetered | Answer::Metered { ahead: true }
             );
         if goes_on {
+            self.reply.text(text);
+            self.answer_has_text |= !text.trim().is_empty();
             self.waiting_since = Some(Instant::now());
             events.extend(self.runs.push_text(text));
             return events;
@@ -1131,8 +1176,17 @@ impl AntigravityAcpParser {
             .filter(|_| follows)
             .unwrap_or(text);
         self.message = message.map(str::to_owned);
+        self.reply.text(text);
+        self.answer_has_text = !text.trim().is_empty();
         if std::mem::replace(&mut self.since_tool, Since::Text) == Since::Count {
-            self.meter(true);
+            // The count already advanced any steers written before it.
+            for steer in &mut self.steers {
+                if steer.owed == Owed::AfterThisCall {
+                    steer.owed = Owed::Perhaps;
+                }
+            }
+            self.answer = Answer::Metered { ahead: true };
+            self.waiting_since = Some(Instant::now());
         } else {
             self.answer = Answer::Unmetered;
         }
@@ -1147,15 +1201,13 @@ impl AntigravityAcpParser {
         }
     }
 
-    fn meter(&mut self, ahead: bool) {
+    fn advance_steers(&mut self) {
         for steer in &mut self.steers {
             steer.owed = match steer.owed {
                 Owed::AfterThisCall => Owed::Perhaps,
                 _ => Owed::Nothing,
             };
         }
-        self.answer = Answer::Metered { ahead };
-        self.waiting_since = Some(Instant::now());
     }
 
     fn on_usage(&mut self, update: &Map<String, Value>) -> Vec<Event> {
@@ -1185,13 +1237,22 @@ impl AntigravityAcpParser {
         }
         match self.answer {
             Answer::Unmetered => {
-                self.meter(false);
+                self.advance_steers();
+                self.answer = Answer::Metered { ahead: false };
+                self.waiting_since = Some(Instant::now());
                 events.extend(self.flush());
             }
-            Answer::None if self.since_tool == Since::Nothing => self.since_tool = Since::Count,
-            // The answer has its count, so another one is that of a later
-            // model call, whose text is still to come.
-            Answer::Metered { .. } if another => self.since_tool = Since::Count,
+            Answer::None if self.since_tool == Since::Nothing => {
+                self.since_tool = Since::Count;
+                if another {
+                    self.advance_steers();
+                }
+            }
+            Answer::Metered { .. } if another => {
+                self.advance_steers();
+                self.answer = Answer::None;
+                self.since_tool = Since::Count;
+            }
             Answer::Metered { .. } | Answer::None => {}
         }
         events
@@ -1222,6 +1283,7 @@ impl AntigravityAcpParser {
     }
 
     fn on_tool_call(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
+        self.prior_end = None;
         let mut events = self.release_error();
         events.extend(self.flush());
         self.on_tool(true);
@@ -1231,6 +1293,7 @@ impl AntigravityAcpParser {
             events.push(outside(line));
             return events;
         };
+        self.reply.tool();
         rename_args(&mut started.args);
         self.open_tools
             .insert(started.call_id.clone(), open_tool(update));
@@ -1460,7 +1523,7 @@ impl TurnParser for AntigravityAcpParser {
             }
             Phase::Cancelling { .. } => {}
             Phase::Over => return false,
-            _ => self.end(TurnEnd::Interrupted),
+            _ => self.end(StopCause::Interrupted),
         }
         true
     }
@@ -1505,7 +1568,8 @@ impl TurnParser for AntigravityAcpParser {
                     self.stdin.push(acp::cancel(self.session()));
                     self.fail(&Failure::read(&text.raw))
                 }
-                None => self.cut(),
+                None if self.wait_deadline().is_some() => self.cut(),
+                None => Vec::new(),
             },
             Phase::Reporting { .. } => {
                 self.end_reporting();
@@ -1518,7 +1582,7 @@ impl TurnParser for AntigravityAcpParser {
 
     fn background_wait(&self) -> bool {
         self.phase == Phase::Prompting
-            && self.prior_failure.is_none()
+            && !matches!(self.prior_end, Some(PriorEnd::Failure(_)))
             && (!self.open_tools.is_empty() || self.parked())
     }
 
@@ -1561,8 +1625,8 @@ impl TurnParser for AntigravityAcpParser {
         if self.outcome.end.is_none() {
             if let Some(text) = self.error.take() {
                 self.classify(&Failure::read(&text.raw));
-                self.outcome.end = Some(TurnEnd::Failed);
-            } else if let Some(failure) = self.prior_failure.take() {
+                set_stop(&mut self.outcome, StopCause::Error);
+            } else if let Some(PriorEnd::Failure(failure)) = self.prior_end.take() {
                 self.classify(&failure);
             }
         }

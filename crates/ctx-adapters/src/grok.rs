@@ -28,7 +28,7 @@
 //! path ([`effective_watched`], the one predicate every watched seam
 //! branches on).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -44,22 +44,24 @@ use ctx_engine::{
     LOGIN_CREDENTIAL_POLL, LOGIN_EXIT_GRACE, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow,
     LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp, NativeQuestion,
     OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile, ShadowEntry,
-    SilenceDeadline, SteerAdvert, SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
-    TurnUsage, UNRECOGNIZED_OUTPUT, UsageInfo, credentials_fresh, credentials_mtime, degraded,
-    failed, nonempty, oauth_status, proxy_env, read_credentials_json, remove_credentials_file,
-    run_login_scaffold, unsupported, uuid_v4,
+    SilenceDeadline, SteerAdvert, SteerClass, StopCause, TurnEnd, TurnOutcome, TurnParser,
+    TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT, UsageInfo, credentials_fresh, credentials_mtime,
+    degraded, failed, nonempty, oauth_status, proxy_env, read_credentials_json,
+    remove_credentials_file, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::cache::GROK_PIN;
 use ctx_sandbox::{ExecHandle, SandboxError, SandboxId};
 use ctx_wire::kits::ResolvedKit;
 use ctx_wire::wire::{
-    Event, Log, QuestionOption, QuestionSpec, TaskPhase, TaskUpdate, TaskUsage, error_chain,
+    AgentText, Event, Log, QuestionOption, QuestionSpec, TaskPhase, TaskUpdate, TaskUsage,
+    error_chain,
 };
 
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::codex_text;
 use crate::helpers::{
-    drain_lines, frame, now_unix_secs, rfc3339_secs, strip_ansi, verification_url,
+    Reply, drain_lines, frame, model_stop, now_unix_secs, rfc3339_secs, set_stop, strip_ansi,
+    verification_url,
 };
 
 pub const ENGINE_ID: &str = "grok";
@@ -1109,12 +1111,9 @@ fn scope_entry(scopes: BTreeMap<String, ScopeEntry>) -> Option<ScopeEntry> {
 /// `reasoning_tokens` is a subset of `output_tokens` and never an
 /// addend, `cost_usd` is `total_cost_usd` - while occupancy is
 /// `input_tokens + cache_read_input_tokens` of the latest `usage`
-/// line, a whole-conversation snapshot, latest wins. An `end` settles
-/// `end_turn`, `max_turn_requests` after `max_turns_reached`, or a
-/// discriminated `cancelled` (behind `max_turns_reached` or a
-/// permission-denial update) as completed; an undiscriminated
-/// `cancelled` (emitted on SIGTERM/SIGINT) settles interrupted; any
-/// other `stopReason` settles completed and degrades to a log warning.
+/// line, a whole-conversation snapshot, latest wins. A cancellation
+/// after a permission denial completes the turn. One after the turn
+/// limit fails it. Other cancellations interrupt the turn.
 /// An `error` event fails the turn: `Not signed in.` names a rejected
 /// credential, `http_status` 503 or 529 raises the overload signal,
 /// and a turn that ends before the session opened, by an error or
@@ -1127,6 +1126,7 @@ fn scope_entry(scopes: BTreeMap<String, ScopeEntry>) -> Option<ScopeEntry> {
 #[derive(Debug, Default)]
 pub struct GrokParser {
     outcome: TurnOutcome,
+    reply: Reply,
     /// The turn's streamed delta runs.
     runs: DeltaRuns,
     /// The latest `usage` line's occupancy snapshot.
@@ -1303,7 +1303,9 @@ impl GrokParser {
 
 impl TurnParser for GrokParser {
     fn feed_line(&mut self, line: &str) -> Vec<Event> {
-        fit_grok_events(self.read_line(line))
+        let events = self.read_line(line);
+        self.reply.observe(&events);
+        fit_grok_events(events)
     }
 
     fn feed_stderr_line(&mut self, line: &str) -> Vec<Event> {
@@ -1445,30 +1447,27 @@ impl GrokParser {
             .get("stopReason")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let interrupted = reason == "cancelled" && preceding == Preceding::Other;
+        let cause = match (reason, preceding) {
+            ("cancelled", Preceding::MaxTurns) => StopCause::MaxTurns,
+            ("cancelled", Preceding::Denial) => StopCause::Completed,
+            ("end_turn", _) => self.reply.cause(),
+            _ => model_stop(Some(reason)),
+        };
         let mut events = Vec::new();
         if let Some(usage) = fold_exec_usage(record) {
             self.outcome.usage = Some(usage);
-        } else if !interrupted {
+        } else if cause != StopCause::Interrupted {
             // Neither field carries a settlement; the line degrades
             // instead of folding a fabricated zero usage.
             events.push(degraded(line));
         }
-        if interrupted {
-            self.outcome.end = Some(TurnEnd::Interrupted);
-            return events;
+        set_stop(&mut self.outcome, cause);
+        if cause == StopCause::Unknown {
+            events.push(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("grok end: unmatched stopReason {reason:?}"),
+            }));
         }
-        self.outcome.end = Some(TurnEnd::Completed);
-        if reason == "end_turn"
-            || (reason == "max_turn_requests" && preceding == Preceding::MaxTurns)
-            || (reason == "cancelled" && preceding != Preceding::Other)
-        {
-            return events;
-        }
-        events.push(Event::Log(Log {
-            level: "warn".to_owned(),
-            message: format!("grok end: unmatched stopReason {reason:?} classified completed"),
-        }));
         events
     }
 
@@ -1478,7 +1477,7 @@ impl GrokParser {
     /// `http_status` 503/529 to `overload`, and scrubs provider bodies
     /// and credentials from the emitted log.
     fn on_error(&mut self, record: &Map<String, Value>) -> Vec<Event> {
-        self.outcome.end = Some(TurnEnd::Failed);
+        set_stop(&mut self.outcome, StopCause::Error);
         if let Some(usage) = fold_exec_usage(record) {
             self.outcome.usage = Some(usage);
         }
@@ -1749,18 +1748,10 @@ fn rpc_error_info(error: &Value) -> (String, Option<i64>, Option<u64>) {
     (detail, code, http_status)
 }
 
-/// Extracts a 503 or 529 HTTP status from an inline grok `API error (status N ...)`
-/// string when no structured `http_status` field is present.
-fn inline_overload_status(raw: &str) -> Option<u64> {
-    let at = raw.find("API error (status ")?;
-    let rest = &raw[at + "API error (status ".len()..];
-    if rest.starts_with("503 ") || rest.starts_with("503)") {
-        Some(503)
-    } else if rest.starts_with("529 ") || rest.starts_with("529)") {
-        Some(529)
-    } else {
-        None
-    }
+fn inline_http_status(raw: &str) -> Option<u64> {
+    let (_, rest) = raw.split_once("API error (status ")?;
+    let (code, _) = rest.split_once([' ', ')'])?;
+    code.parse().ok()
 }
 
 /// Whether a `runningPromptId` / `prompt_id` belongs to an engine-initiated
@@ -1851,8 +1842,8 @@ enum AcpPhase {
     Active,
     /// Initial prompt's `turn_completed` arrived; awaiting `session/prompt` result.
     InitialCompleted,
-    /// `session/prompt` result arrived; waiting on background work or wakes.
-    Answered,
+    /// The prompt result arrived. Pending wakes can still supply an answer.
+    Settling,
     /// Turn settled (`turn_over() == true`).
     Over,
 }
@@ -1865,9 +1856,8 @@ enum AcpPhase {
 /// session response with `session/prompt` carrying the composed text
 /// block. An error response to `initialize`, `session/new`, or
 /// `session/prompt` fails the turn, and a refused interject logs a
-/// warning. A `session/prompt` result with `MidTurnAbort` settles
-/// `Interrupted` immediately; any other result transitions the drive
-/// to `Answered` and settles `Completed` once idle with no live
+/// warning. Only a normal stop or a permission denial can complete
+/// the turn. The drive waits until it is idle with no live
 /// children, running background commands, promised wakes, or pending
 /// post-initial steers. Model-backgrounded commands (`requested`) hold
 /// 5 s after the last answer, engine-backgrounded or unknown commands
@@ -1899,7 +1889,7 @@ enum AcpPhase {
 /// raises `rate_limit`, inline HTTP 503/529 raises `overload`, and
 /// other causes clear stale signals. `session/prompt` and initial
 /// `turn_completed` errors classify via code `-32003`, `http_status`
-/// 503/529, or inline 503/529, clearing stale signals otherwise, and
+/// 429/503/529, or inline HTTP status, clearing stale signals otherwise, and
 /// model or tool progress clears transient faults. A wake turn that
 /// fails after an answer keeps the last completed answer and logs a
 /// warning. `auto_compact_completed` records a compaction;
@@ -1942,6 +1932,8 @@ enum AcpPhase {
 #[derive(Debug)]
 pub struct GrokAcpParser {
     outcome: TurnOutcome,
+    reply: Reply,
+    wake_reply: Reply,
     /// The composed `session/prompt` text block.
     prompt: String,
     /// The session request, held until the `initialize` response.
@@ -2001,8 +1993,10 @@ pub struct GrokAcpParser {
     initial_usage: Option<TurnUsage>,
     /// Summed usage across subsequent own-session wake and steer turns.
     wake_usage: Option<TurnUsage>,
-    /// Last completed turn's `final_text`, preserved if a later wake fails.
-    last_completed_final_text: Option<String>,
+    pending_wake_failure: Option<StopCause>,
+    /// A failed wake leaves the preceding answer on the stream.
+    wake_finals: VecDeque<AgentText>,
+    wake_final_bytes: usize,
     /// Compactions observed via `auto_compact_completed`.
     compactions: Vec<Compaction>,
     /// Tracks multiline provider response bodies on stderr.
@@ -2064,6 +2058,8 @@ impl GrokAcpParser {
     pub fn new(t: &TurnSpec) -> Self {
         Self {
             outcome: TurnOutcome::default(),
+            reply: Reply::Empty,
+            wake_reply: Reply::Empty,
             prompt: composed_prompt(t).to_owned(),
             session_request: Some(session_request(t)),
             pending_stdin: Vec::new(),
@@ -2090,7 +2086,9 @@ impl GrokAcpParser {
             interrupted: false,
             initial_usage: None,
             wake_usage: None,
-            last_completed_final_text: None,
+            pending_wake_failure: None,
+            wake_finals: VecDeque::new(),
+            wake_final_bytes: 0,
             compactions: Vec::new(),
             stderr_lines: codex_text::Lines::default(),
             gate_open: false,
@@ -2110,18 +2108,64 @@ impl GrokAcpParser {
         self.phase == AcpPhase::Over
     }
 
-    fn is_answered(&self) -> bool {
-        matches!(self.phase, AcpPhase::Answered | AcpPhase::Over)
+    fn has_prompt_result(&self) -> bool {
+        matches!(self.phase, AcpPhase::Settling | AcpPhase::Over)
+    }
+
+    fn current_reply(&mut self) -> &mut Reply {
+        if self.initial_completed() {
+            &mut self.wake_reply
+        } else {
+            &mut self.reply
+        }
     }
 
     fn initial_completed(&self) -> bool {
         self.phase != AcpPhase::Active
     }
 
-    /// Flushes both delta runs; any non-delta line of the turn's own
-    /// session ends them.
     fn flush(&mut self) -> Vec<Event> {
-        self.runs.flush(&mut self.outcome.final_text)
+        self.flush_runs(None)
+    }
+
+    fn flush_runs(&mut self, thought: Option<&str>) -> Vec<Event> {
+        let wake = self.initial_completed();
+        let mut candidate = None;
+        let target = if wake {
+            &mut candidate
+        } else {
+            &mut self.outcome.final_text
+        };
+        let mut events = match thought {
+            Some(text) => self.runs.push_thought(text, target),
+            None => self.runs.flush(target),
+        };
+        if wake && candidate.is_some() {
+            events = events
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::AgentText(text) if text.r#final == Some(true) => {
+                        self.stage_wake_text(text);
+                        None
+                    }
+                    other => Some(other),
+                })
+                .collect();
+        }
+        events
+    }
+
+    fn stage_wake_text(&mut self, text: AgentText) {
+        // Keep the newest messages if a wake never ends. Deltas still stream live.
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        let size = |message: &AgentText| size_of::<AgentText>() + message.text.capacity();
+        self.wake_final_bytes += size(&text);
+        while self.wake_final_bytes > MAX_BYTES
+            && let Some(oldest) = self.wake_finals.pop_front()
+        {
+            self.wake_final_bytes -= size(&oldest);
+        }
+        self.wake_finals.push_back(text);
     }
 
     /// Ends the turn failed and over: the engine stays up after an
@@ -2137,7 +2181,7 @@ impl GrokAcpParser {
         self.open_tools.clear();
         self.pending_steers.clear();
         self.asks.clear();
-        self.outcome.end = Some(TurnEnd::Failed);
+        set_stop(&mut self.outcome, StopCause::Error);
         vec![Event::Log(Log {
             level: "error".to_owned(),
             message: format!("grok turn failed: {message}"),
@@ -2182,7 +2226,7 @@ impl GrokAcpParser {
 
     /// Arms or clears the 1 s grace deadline for owed wakes and pending steers.
     fn arm_wake_deadline(&mut self) {
-        if self.phase == AcpPhase::Answered
+        if self.phase == AcpPhase::Settling
             && !self.interrupted
             && self.running.is_none()
             && (!self.owed.is_empty() || !self.wait_steers.is_empty())
@@ -2199,7 +2243,7 @@ impl GrokAcpParser {
     fn sync_shell_deadline(&mut self) {
         if self.is_over()
             || self.interrupted
-            || !self.is_answered()
+            || !self.has_prompt_result()
             || self.running.is_some()
             || !self.kids.is_empty()
             || self.tasks.is_empty()
@@ -2233,25 +2277,24 @@ impl GrokAcpParser {
     /// owed wakes, or pending steers remain, and either no running
     /// commands remain or their wait deadline already expired.
     fn check_settle(&mut self) -> Vec<Event> {
-        if self.is_over() || self.interrupted || !self.is_answered() || self.running.is_some() {
+        if self.is_over() || self.interrupted || !self.has_prompt_result() || self.running.is_some()
+        {
             return Vec::new();
         }
-        if self.kids.is_empty() && self.owed.is_empty() && self.wait_steers.is_empty() {
-            if self.tasks.is_empty() {
-                self.phase = AcpPhase::Over;
-                self.wake_deadline = None;
-                self.shell_wait = ShellWait::Idle;
-                self.outcome.end = Some(TurnEnd::Completed);
-                return self.close_gate();
-            }
-            if matches!(self.shell_wait, ShellWait::Expired) {
-                self.phase = AcpPhase::Over;
-                self.wake_deadline = None;
-                self.shell_wait = ShellWait::Idle;
+        if self.kids.is_empty()
+            && self.owed.is_empty()
+            && self.wait_steers.is_empty()
+            && (self.tasks.is_empty() || matches!(self.shell_wait, ShellWait::Expired))
+        {
+            self.phase = AcpPhase::Over;
+            self.wake_deadline = None;
+            self.shell_wait = ShellWait::Idle;
+            let cause = self.reply.cause();
+            if cause == StopCause::Completed && !self.tasks.is_empty() {
                 self.outcome.stopped_commands = u32::try_from(self.tasks.len()).ok();
-                self.outcome.end = Some(TurnEnd::Completed);
-                return self.close_gate();
             }
+            set_stop(&mut self.outcome, cause);
+            return self.close_gate();
         }
         Vec::new()
     }
@@ -2264,7 +2307,7 @@ impl GrokAcpParser {
         if inflight {
             self.model_call_inflight = true;
         }
-        if self.is_answered() {
+        if self.has_prompt_result() {
             self.shell_wait = ShellWait::Idle;
             self.sync_shell_deadline();
         }
@@ -2295,14 +2338,25 @@ impl GrokAcpParser {
     /// status text) onto the mutually exclusive `rate_limit` / `overload`
     /// outcome signals, clearing any stale transient signal on other errors.
     fn classify_rpc_error(&mut self, detail: &str, code: Option<i64>, http_status: Option<u64>) {
-        if code == Some(-32003) {
+        let status = http_status.or_else(|| inline_http_status(detail));
+        if code == Some(-32003) || status == Some(429) {
             self.set_rate_limit(detail.to_owned());
-        } else if matches!(http_status, Some(503 | 529)) || inline_overload_status(detail).is_some()
-        {
+        } else if matches!(status, Some(503 | 529)) {
             self.set_overload(detail.to_owned());
         } else {
-            self.outcome.rate_limit = None;
-            self.outcome.overload = None;
+            self.clear_transient_faults();
+        }
+    }
+
+    fn classify_turn_error(&mut self, stop: Option<&str>, update: &Map<String, Value>) {
+        if stop == Some("rate_limit") {
+            let detail = update
+                .get("error")
+                .map_or_else(|| "rate limited".to_owned(), |e| rpc_error_info(e).0);
+            self.set_rate_limit(detail);
+        } else if let Some(error) = update.get("error") {
+            let (detail, code, http_status) = rpc_error_info(error);
+            self.classify_rpc_error(&detail, code, http_status);
         }
     }
 
@@ -2390,7 +2444,7 @@ impl GrokAcpParser {
                         level: "warn".to_owned(),
                         message: format!("grok interject rejected: {detail}"),
                     })];
-                    if removed_wait && self.is_answered() {
+                    if removed_wait && self.has_prompt_result() {
                         self.arm_wake_deadline();
                         self.sync_shell_deadline();
                         events.extend(self.check_settle());
@@ -2447,7 +2501,7 @@ impl GrokAcpParser {
                 if promote_wait {
                     self.wait_steers.insert(id);
                 }
-                if self.is_answered() && self.wait_steers.contains(&id) {
+                if self.has_prompt_result() && self.wait_steers.contains(&id) {
                     self.arm_wake_deadline();
                 }
                 Vec::new()
@@ -2462,7 +2516,7 @@ impl GrokAcpParser {
                     }
                 }
                 self.steered = self.steered.max(id - STEER_ID_BASE);
-                if self.is_answered() && self.wait_steers.contains(&id) {
+                if self.has_prompt_result() && self.wait_steers.contains(&id) {
                     self.arm_wake_deadline();
                 }
                 Vec::new()
@@ -2547,19 +2601,37 @@ impl GrokAcpParser {
         {
             self.occupancy = Some(input);
         }
-        if (stop, category) == ("cancelled", Some("MidTurnAbort")) {
-            self.outcome.end = Some(TurnEnd::Interrupted);
-            self.phase = AcpPhase::Over;
-            self.wake_deadline = None;
-            self.shell_wait = ShellWait::Idle;
-            self.cancel_deadline = None;
-            events.extend(self.close_gate());
+        let cause = match (stop, category) {
+            ("cancelled", Some("PermissionRejected")) => {
+                // The denial settles a tool call even when its start is absent.
+                self.reply.tool();
+                StopCause::Completed
+            }
+            ("cancelled", Some("MidTurnAbort")) => StopCause::Interrupted,
+            ("cancelled", None) if self.interrupted => StopCause::Interrupted,
+            ("cancelled", _) => StopCause::Unknown,
+            _ => model_stop(Some(stop)),
+        };
+        if cause == StopCause::Unknown {
+            events.push(Event::Log(Log {
+                level: "warn".to_owned(),
+                message: format!("grok session/prompt result: unmatched stopReason {stop:?}"),
+            }));
+        }
+        let wake_faults = self.pending_wake_failure == Some(StopCause::Error)
+            || self.running.as_deref().is_some_and(is_wake_prompt_id);
+        if cause != StopCause::Completed || !wake_faults {
+            self.clear_transient_faults();
+        }
+        if cause != StopCause::Completed {
+            events.extend(self.stop_turn(cause));
             return events;
         }
-        self.phase = AcpPhase::Answered;
-        if self.last_completed_final_text.is_none() {
-            self.last_completed_final_text = self.outcome.final_text.clone();
+        if let Some(wake_cause) = self.pending_wake_failure.take() {
+            events.extend(self.stop_turn(wake_cause));
+            return events;
         }
+        self.phase = AcpPhase::Settling;
         if self.running.is_some() && self.running == self.initial_prompt_id {
             self.running = None;
         }
@@ -2568,24 +2640,13 @@ impl GrokAcpParser {
             self.shell_wait = ShellWait::Idle;
             if self.running.is_none() {
                 self.cancel_deadline = None;
-                self.outcome.end = Some(TurnEnd::Interrupted);
+                set_stop(&mut self.outcome, StopCause::Interrupted);
                 self.phase = AcpPhase::Over;
                 events.extend(self.close_gate());
             } else if self.cancel_deadline.is_none() {
                 self.cancel_deadline = Some(Instant::now() + CANCEL_WAIT);
             }
             return events;
-        }
-        if !matches!(
-            (stop, category),
-            ("end_turn", _) | ("cancelled", Some("PermissionRejected"))
-        ) {
-            events.push(Event::Log(Log {
-                level: "warn".to_owned(),
-                message: format!(
-                    "grok session/prompt result: unmatched stopReason {stop:?} classified completed"
-                ),
-            }));
         }
         self.arm_wake_deadline();
         self.sync_shell_deadline();
@@ -2914,7 +2975,10 @@ impl GrokAcpParser {
         else {
             return;
         };
-        if self.running.as_deref() == Some(r) {
+        if self.running.as_deref() == Some(r)
+            || self.ended_prompts.contains(r)
+            || self.pending_wake_failure.is_some()
+        {
             return;
         }
         let is_wake = is_wake_prompt_id(r);
@@ -2984,22 +3048,31 @@ impl GrokAcpParser {
         let Some(id) = bound_id else {
             return;
         };
-        let confirm_gen = Some(self.model_call_gen);
         self.wait_steers.remove(&id);
         for steer in &mut self.pending_steers {
             if steer.id == id {
                 steer.injected = true;
-                steer.confirm_gen = confirm_gen;
+                steer.confirm_gen = None;
                 steer.fallback_prompt = Some(prompt_id.to_owned());
             }
         }
         for inject in &mut self.pending_injects {
             if inject.id == id && !inject.rejected {
                 inject.injected = true;
-                inject.confirm_gen = confirm_gen;
+                inject.confirm_gen = None;
                 inject.fallback_prompt = Some(prompt_id.to_owned());
             }
         }
+    }
+
+    fn confirm_fallback(&mut self, prompt_id: Option<&str>) {
+        let Some(id) = prompt_id.or(self.running.as_deref()) else {
+            return;
+        };
+        self.pending_steers
+            .retain(|s| s.fallback_prompt.as_deref() != Some(id));
+        self.pending_injects
+            .retain(|p| p.rejected || p.fallback_prompt.as_deref() != Some(id));
     }
 
     /// Records a background command's wait class from `task_backgrounded`.
@@ -3103,6 +3176,7 @@ impl GrokAcpParser {
 
     fn on_response_completed(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
         let mut events = self.flush();
+        self.confirm_fallback(None);
         self.clear_transient_faults();
         self.model_call_gen += 1;
         self.model_call_inflight = false;
@@ -3146,6 +3220,8 @@ impl GrokAcpParser {
         let mut events = self.flush();
         match acp::tool_call_event(update, tool_name) {
             Some(event) => {
+                self.confirm_fallback(None);
+                self.current_reply().tool();
                 if let Some(call_id) = update
                     .get("toolCallId")
                     .and_then(Value::as_str)
@@ -3195,12 +3271,16 @@ impl GrokAcpParser {
 
     /// One of the turn's own session updates.
     fn on_update(&mut self, update: &Map<String, Value>, line: &str) -> Vec<Event> {
+        if self.pending_wake_failure.is_some() {
+            return Vec::new();
+        }
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("agent_message_chunk") => {
                 let Some(text) = acp::chunk_text(update) else {
                     return vec![degraded(line)];
                 };
                 self.note_progress(true);
+                self.current_reply().text(text);
                 self.runs.push_text(text)
             }
             Some("agent_thought_chunk") => {
@@ -3208,7 +3288,7 @@ impl GrokAcpParser {
                     return vec![degraded(line)];
                 };
                 self.note_progress(true);
-                self.runs.push_thought(text, &mut self.outcome.final_text)
+                self.flush_runs(Some(text))
             }
             Some("tool_call_delta_chunk") => {
                 self.note_progress(true);
@@ -3278,20 +3358,20 @@ impl GrokAcpParser {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
         let stop_reason = update.get("stop_reason").and_then(Value::as_str);
-        // The text a failed wake left open does not replace the answer the
-        // turn has, so it must not be the last final message in the log.
-        if self.initial_completed()
-            && prompt_id.is_none_or(is_wake_prompt_id)
-            && !self.interrupted
-            && matches!(stop_reason, Some("error" | "rate_limit"))
-            && self.last_completed_final_text.is_some()
-        {
-            self.runs = DeltaRuns::default();
-        }
-        let mut events = self.flush();
-        if let Some(pid) = prompt_id {
-            self.ended_prompts.insert(pid.to_owned());
+        let mut events = Vec::new();
+        let completed_id = prompt_id
+            .map(str::to_owned)
+            .or_else(|| self.running.clone());
+        if let Some(pid) = completed_id.as_deref() {
+            if !self.ended_prompts.insert(pid.to_owned()) {
+                if self.running.as_deref() == Some(pid) {
+                    self.running = None;
+                }
+                return events;
+            }
             self.owed.remove(pid);
+        } else if self.initial_completed() {
+            return events;
         }
         let is_wake = prompt_id.is_some_and(is_wake_prompt_id);
         let is_initial = if self.initial_completed() {
@@ -3310,6 +3390,7 @@ impl GrokAcpParser {
         if !is_initial && !is_wake && prompt_id.is_some() {
             return events;
         }
+        events.extend(self.flush());
         if self.running.is_none() || prompt_id.is_none() || self.running.as_deref() == prompt_id {
             self.running = None;
         }
@@ -3326,17 +3407,11 @@ impl GrokAcpParser {
             self.phase = AcpPhase::InitialCompleted;
             self.announced_stop = stop_reason.map(str::to_owned);
             self.announced_usage = update.get("usage").cloned();
-            if stop_reason == Some("rate_limit") {
-                let detail = update
-                    .get("error")
-                    .map_or_else(|| "rate limited".to_owned(), |e| rpc_error_info(e).0);
-                self.set_rate_limit(detail);
-            } else if let Some(error) = update.get("error") {
-                let (detail, code, http_status) = rpc_error_info(error);
-                self.classify_rpc_error(&detail, code, http_status);
-            }
-            if stop_reason == Some("end_turn") {
-                self.last_completed_final_text = self.outcome.final_text.clone();
+            if !matches!(stop_reason, Some("error" | "rate_limit")) && update.get("error").is_none()
+            {
+                self.clear_transient_faults();
+            } else {
+                self.classify_turn_error(stop_reason, update);
             }
             for steer in &self.pending_steers {
                 if steer.acknowledged {
@@ -3354,7 +3429,7 @@ impl GrokAcpParser {
             return events;
         }
 
-        events.extend(self.on_wake_completed(prompt_id, stop_reason, update));
+        events.extend(self.on_wake_completed(completed_id.as_deref(), stop_reason, update));
         events
     }
 
@@ -3374,18 +3449,33 @@ impl GrokAcpParser {
             });
             self.refresh_usage();
         }
-        if self.interrupted {
-            self.cancel_deadline = None;
-            self.wake_deadline = None;
-            self.shell_wait = ShellWait::Idle;
-            self.outcome.end = Some(TurnEnd::Interrupted);
-            self.phase = AcpPhase::Over;
-            events.extend(self.close_gate());
-            return events;
-        }
-        if matches!(stop_reason, Some("error" | "rate_limit")) {
-            self.outcome.final_text = self.last_completed_final_text.clone();
+        self.wake_final_bytes = 0;
+        let reply = std::mem::take(&mut self.wake_reply);
+        let cause = if self.interrupted {
+            StopCause::Interrupted
+        } else {
+            match stop_reason {
+                Some("end_turn") => reply.cause(),
+                Some("error" | "rate_limit") => StopCause::Error,
+                other => model_stop(other),
+            }
+        };
+        let fallback = prompt_id.is_some_and(|id| id.starts_with("interject-fallback-"));
+        let terminal = self.interrupted || self.reply == Reply::Empty || fallback;
+        if cause == StopCause::Error && terminal {
+            self.classify_turn_error(stop_reason, update);
+        } else {
             self.clear_transient_faults();
+        }
+        if cause == StopCause::Completed {
+            self.confirm_fallback(prompt_id);
+            self.reply = reply;
+            if let Some(last) = self.wake_finals.back() {
+                self.outcome.final_text = Some(last.text.clone());
+            }
+            events.extend(self.wake_finals.drain(..).map(Event::AgentText));
+        } else {
+            self.wake_finals.clear();
             let scrubbed = update
                 .get("error")
                 .map(|e| rpc_error_info(e).0)
@@ -3395,41 +3485,34 @@ impl GrokAcpParser {
                         .and_then(Value::as_str)
                         .map(scrub_grok_text)
                 })
-                .unwrap_or_else(|| "wake turn failed".to_owned());
+                .unwrap_or_else(|| format!("{cause:?}"));
             events.push(Event::Log(Log {
                 level: "warn".to_owned(),
                 message: format!("grok wake turn failed: {scrubbed}"),
             }));
-        } else {
-            self.clear_transient_faults();
-            self.last_completed_final_text = self.outcome.final_text.clone();
-            if let Some(pid) = prompt_id.filter(|p| p.starts_with("interject-fallback-")) {
-                let bound: BTreeSet<u64> = self
-                    .pending_steers
-                    .iter()
-                    .filter(|s| s.fallback_prompt.as_deref() == Some(pid))
-                    .map(|s| s.id)
-                    .chain(
-                        self.pending_injects
-                            .iter()
-                            .filter(|p| !p.rejected && p.fallback_prompt.as_deref() == Some(pid))
-                            .map(|p| p.id),
-                    )
-                    .collect();
-                if !bound.is_empty() {
-                    self.pending_steers.retain(|s| !bound.contains(&s.id));
-                    self.pending_injects
-                        .retain(|p| p.rejected || !bound.contains(&p.id));
-                    for id in &bound {
-                        self.wait_steers.remove(id);
-                    }
+            if terminal {
+                if self.has_prompt_result() {
+                    events.extend(self.stop_turn(cause));
+                } else {
+                    self.pending_wake_failure = Some(cause);
+                    events.extend(self.close_gate());
                 }
+                return events;
             }
         }
         self.arm_wake_deadline();
         self.sync_shell_deadline();
         events.extend(self.check_settle());
         events
+    }
+
+    fn stop_turn(&mut self, cause: StopCause) -> Vec<Event> {
+        set_stop(&mut self.outcome, cause);
+        self.phase = AcpPhase::Over;
+        self.wake_deadline = None;
+        self.shell_wait = ShellWait::Idle;
+        self.cancel_deadline = None;
+        self.close_gate()
     }
 
     /// Maps `retry_state` updates per cause: only `error_type == "rate_limited"`
@@ -3462,7 +3545,7 @@ impl GrokAcpParser {
         let rate_limited = error_type == Some("rate_limited") || is_rate_limited;
         if rate_limited {
             self.set_rate_limit(detail.clone());
-        } else if inline_overload_status(raw_detail).is_some() {
+        } else if matches!(inline_http_status(raw_detail), Some(503 | 529)) {
             self.set_overload(detail.clone());
         } else {
             self.outcome.rate_limit = None;
@@ -3756,18 +3839,19 @@ impl TurnParser for GrokAcpParser {
         self.interrupted = true;
         // Idle in background wait: close stdin immediately instead of
         // sending `session/cancel` (which leaves background commands running).
-        if self.is_answered() && self.running.is_none() {
+        if self.has_prompt_result() && self.running.is_none() {
+            self.clear_transient_faults();
             self.phase = AcpPhase::Over;
             self.wake_deadline = None;
             self.shell_wait = ShellWait::Idle;
             self.cancel_deadline = None;
             self.gate_open = false;
             self.asks.clear();
-            self.outcome.end = Some(TurnEnd::Interrupted);
+            set_stop(&mut self.outcome, StopCause::Interrupted);
             return true;
         }
         self.pending_stdin.push(acp::cancel(&session));
-        if self.is_answered() && self.cancel_deadline.is_none() {
+        if self.has_prompt_result() && self.cancel_deadline.is_none() {
             self.cancel_deadline = Some(Instant::now() + CANCEL_WAIT);
         }
         true
@@ -3797,12 +3881,8 @@ impl TurnParser for GrokAcpParser {
         let now = Instant::now();
         let mut events = Vec::new();
         if self.cancel_deadline.is_some_and(|at| at <= now) {
-            self.cancel_deadline = None;
-            self.wake_deadline = None;
-            self.shell_wait = ShellWait::Idle;
-            self.outcome.end = Some(TurnEnd::Interrupted);
-            self.phase = AcpPhase::Over;
-            events.extend(self.close_gate());
+            self.clear_transient_faults();
+            events.extend(self.stop_turn(StopCause::Interrupted));
             return fit_grok_events(events);
         }
         if self.wake_deadline.is_some_and(|at| at <= now) {
@@ -3812,7 +3892,7 @@ impl TurnParser for GrokAcpParser {
         }
         if self.shell_wait.deadline().is_some_and(|at| at <= now) {
             self.shell_wait =
-                if self.is_answered() && self.running.is_none() && self.kids.is_empty() {
+                if self.has_prompt_result() && self.running.is_none() && self.kids.is_empty() {
                     ShellWait::Expired
                 } else {
                     ShellWait::Idle
@@ -3823,7 +3903,7 @@ impl TurnParser for GrokAcpParser {
     }
 
     fn background_wait(&self) -> bool {
-        self.phase == AcpPhase::Answered
+        self.phase == AcpPhase::Settling
             && self.running.is_none()
             && !self.interrupted
             && (!self.kids.is_empty()
@@ -3833,7 +3913,8 @@ impl TurnParser for GrokAcpParser {
     }
 
     fn answer_waiting(&self) -> bool {
-        self.is_answered()
+        self.reply != Reply::Empty
+            && self.has_prompt_result()
             && self.running.is_none()
             && !self.interrupted
             && !matches!(

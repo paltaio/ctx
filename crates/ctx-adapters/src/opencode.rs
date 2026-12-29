@@ -31,8 +31,8 @@ use ctx_engine::{
     AccountInfo, AuthStatus, Compaction, Engine, EngineError, EngineId, ExecSpec, HealthReport,
     LoginCtx, LoginFlow, ModelInfo, NativeEnd, NativeOp, NativeQuestion, OverloadSignal, Profile,
     ProfileAuth, RateLimitSignal, Sandbox, SessionFile, ShadowEntry, SteerAdvert, SteerClass,
-    TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT, UsageInfo,
-    degraded, proxy_env, unsupported,
+    StopCause, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage, UNRECOGNIZED_OUTPUT,
+    UsageInfo, degraded, proxy_env, unsupported,
 };
 use ctx_image::cache::OPENCODE_PIN;
 use ctx_image::config::EngineSettingsConfig;
@@ -45,7 +45,10 @@ use ctx_wire::wire::{
 
 use crate::acp::{self, CommandEnd, DeltaRuns, Inbound, ToolUpdate};
 use crate::codex_text;
-use crate::helpers::{PromptCarry, frame, is_bare_tool_name, now_unix_secs, strip_ansi};
+use crate::helpers::{
+    PromptCarry, Reply, clear_stop, frame, is_bare_tool_name, model_stop, now_unix_secs, set_stop,
+    strip_ansi,
+};
 
 pub const ENGINE_ID: &str = "opencode";
 
@@ -825,9 +828,7 @@ fn effective_prompt(t: &TurnSpec) -> String {
     }
 }
 
-/// A rate-limit or overload signal recorded from a `retry` record,
-/// applied only if the turn stalls or dies without a later progress
-/// record or terminal error.
+/// A retry signal retained until progress or a more specific failure.
 #[derive(Debug)]
 enum PendingRetry {
     RateLimit(RateLimitSignal),
@@ -917,6 +918,7 @@ impl StreamPhase {
 #[derive(Debug, Default)]
 pub struct OpencodeParser {
     outcome: TurnOutcome,
+    reply: Reply,
     usage: UsageSum,
     /// Stored session-cumulative cost prior to this `run` turn, so
     /// `reported_totals` carries the updated running total for any
@@ -927,8 +929,7 @@ pub struct OpencodeParser {
     /// Turn-stream lifecycle phase and bound session ID.
     phase: StreamPhase,
     /// Pending rate-limit or overload signal from the latest `retry`,
-    /// cleared on progress and applied in `finish` only if the turn
-    /// ends without a terminal classification.
+    /// cleared on progress and applied on truncation or a failed step.
     pending_retry: Option<PendingRetry>,
     /// Marker emitted by the resume lookup wrapper on stderr, if any.
     lookup_marker: Option<LookupMarker>,
@@ -1025,6 +1026,7 @@ impl TurnParser for OpencodeParser {
                 if text.is_empty() {
                     return Vec::new();
                 }
+                self.reply.text(text);
                 self.outcome.final_text = Some(text.to_owned());
                 vec![Event::AgentText(AgentText {
                     agent_id: String::new(),
@@ -1049,7 +1051,10 @@ impl TurnParser for OpencodeParser {
             Some("tool_use") => {
                 self.on_progress(&record);
                 match part.and_then(tool_pair) {
-                    Some(events) => events,
+                    Some(events) => {
+                        self.reply.tool();
+                        events
+                    }
                     None => vec![fit_opencode_event(degraded(line))],
                 }
             }
@@ -1066,7 +1071,7 @@ impl TurnParser for OpencodeParser {
             _ => {
                 // Unknown owned shapes degrade, and as the last owned
                 // event still classify truncation under the total rule.
-                self.outcome.end = None;
+                clear_stop(&mut self.outcome);
                 self.phase.set_active();
                 vec![fit_opencode_event(degraded(line))]
             }
@@ -1138,7 +1143,9 @@ impl TurnParser for OpencodeParser {
     }
 
     fn finish(mut self: Box<Self>) -> TurnOutcome {
-        if self.outcome.end.is_none()
+        if (self.outcome.end.is_none()
+            || (self.outcome.end == Some(TurnEnd::Failed)
+                && self.outcome.stop_cause == Some(StopCause::Error)))
             && let Some(pending) = self.pending_retry.take()
         {
             match pending {
@@ -1199,27 +1206,38 @@ impl OpencodeParser {
         if moved_on {
             self.waiting_shells = None;
         }
-        self.outcome.end = None;
+        clear_stop(&mut self.outcome);
         self.phase.set_active();
         self.pending_retry = None;
     }
 
-    /// Processes a `step_finish` part. Late `reason == "error"` steps
-    /// following a final `stop` still fold into cumulative usage without
-    /// overwriting occupancy or disturbing the completed state.
+    /// Late error steps contribute usage but leave the terminal result intact.
     fn on_step_finish(&mut self, part: Option<&Map<String, Value>>) {
         let reason = part.and_then(|p| p.get("reason")).and_then(Value::as_str);
         let is_error = reason == Some("error");
         self.settle(part, !is_error);
+        if is_error && self.outcome.end.is_some() {
+            return;
+        }
         if !is_error {
             self.pending_retry = None;
-            self.outcome.end = Some(TurnEnd::Completed);
-            if reason == Some("stop") {
-                self.phase.set_waiting_bg();
-            } else {
-                self.phase.set_active();
-            }
         }
+        self.phase.set_active();
+        let cause = match reason {
+            Some("tool-calls") => {
+                clear_stop(&mut self.outcome);
+                return;
+            }
+            Some("stop") => self.reply.cause(),
+            Some("length") => StopCause::OutputLimit,
+            Some("error") => StopCause::Error,
+            Some("cancelled") => StopCause::Interrupted,
+            _ => StopCause::Unknown,
+        };
+        if cause == StopCause::Completed {
+            self.phase.set_waiting_bg();
+        }
+        set_stop(&mut self.outcome, cause);
     }
 
     /// Folds one `step_finish` into the turn's usage sums and restates
@@ -1278,7 +1296,7 @@ impl OpencodeParser {
     /// and next retry time (never a response body) and records a
     /// pending rate-limit or overload signal for the stall/death path.
     fn on_retry(&mut self, record: &Map<String, Value>) -> Vec<Event> {
-        self.outcome.end = None;
+        clear_stop(&mut self.outcome);
         self.phase.set_active();
         let error = record.get("error");
         let parsed = parse_v2_error(error);
@@ -1310,7 +1328,7 @@ impl OpencodeParser {
     /// is present); status 503/529 or capacity wording sets `overload`.
     fn fail(&mut self, error: Option<&Value>) -> Vec<Event> {
         self.pending_retry = None;
-        self.outcome.end = Some(TurnEnd::Failed);
+        set_stop(&mut self.outcome, StopCause::Error);
         match self.phase {
             StreamPhase::PreSession => {
                 self.outcome.input_undelivered = true;
@@ -1772,6 +1790,7 @@ struct AcpUsageAcc {
 #[derive(Debug)]
 pub struct OpencodeAcpParser {
     outcome: TurnOutcome,
+    reply: Reply,
     prompt: String,
     model: String,
     effort: Option<String>,
@@ -1794,6 +1813,7 @@ pub struct OpencodeAcpParser {
     /// Root shell commands the engine moved to the background. Their ends
     /// are not on the stream, so it counts those that ended as well.
     moved_shells: u32,
+    dropped_shells: u32,
     live_children: BTreeSet<String>,
     opened_children: BTreeSet<String>,
     child_states: BTreeMap<String, ChildState>,
@@ -1825,6 +1845,7 @@ impl OpencodeAcpParser {
     pub fn new(t: &TurnSpec) -> Self {
         Self {
             outcome: TurnOutcome::default(),
+            reply: Reply::Empty,
             prompt: effective_prompt(t),
             model: t.model.clone(),
             effort: t.effort.clone(),
@@ -1843,6 +1864,7 @@ impl OpencodeAcpParser {
             last_root_frame_is_text: false,
             root_shell_hold_until: None,
             moved_shells: 0,
+            dropped_shells: 0,
             live_children: BTreeSet::new(),
             opened_children: BTreeSet::new(),
             child_states: BTreeMap::new(),
@@ -1900,22 +1922,25 @@ impl OpencodeAcpParser {
         self.root_shell_hold_until = None;
         self.elicitations.clear();
         self.pending_retry = None;
-        self.outcome.end = Some(TurnEnd::Failed);
+        set_stop(&mut self.outcome, StopCause::Error);
         vec![Event::Log(Log {
             level: "error".to_owned(),
             message: format!("opencode turn failed: {scrubbed_message}"),
         })]
     }
 
-    /// Ends the turn as completed and returns the text still buffered, so
-    /// the log ends with the text the outcome carries.
+    /// Checks the reply after all wakes and returns any buffered text.
     fn settle_completed(&mut self) -> Vec<Event> {
         self.phase = AcpPhase::Over;
         self.gate_open = false;
         self.root_shell_hold_until = None;
         self.elicitations.clear();
         self.pending_retry = None;
-        self.outcome.end = Some(TurnEnd::Completed);
+        let cause = self.reply.cause();
+        if cause == StopCause::Completed && self.dropped_shells > 0 {
+            self.outcome.stopped_commands = Some(self.dropped_shells);
+        }
+        set_stop(&mut self.outcome, cause);
         self.flush_root()
     }
 
@@ -2248,7 +2273,22 @@ impl OpencodeAcpParser {
             }
             return Vec::new();
         }
-        match update.get("sessionUpdate").and_then(Value::as_str) {
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        // A resume can replay earlier messages before the prompt goes out.
+        if self.prompt_delivery == PromptDelivery::NotQueued
+            && matches!(
+                kind,
+                Some(
+                    "agent_message_chunk"
+                        | "agent_thought_chunk"
+                        | "tool_call"
+                        | "tool_call_update"
+                )
+            )
+        {
+            return Vec::new();
+        }
+        match kind {
             Some("available_commands_update") => {
                 if commands_contain_marker(update) {
                     self.plugin_marker_seen = true;
@@ -2285,6 +2325,9 @@ impl OpencodeAcpParser {
                 self.last_root_frame_is_text = false;
                 let mut events = self.flush_root();
                 events.extend(handle_tool_call(&mut self.open_root_tools, update, line));
+                if !self.open_root_tools.is_empty() {
+                    self.reply.tool();
+                }
                 events
             }
             Some("tool_call_update") => self.on_root_tool_call_update(update, line),
@@ -2308,15 +2351,18 @@ impl OpencodeAcpParser {
         };
         self.pending_retry = None;
         self.refresh_shell_hold();
-        self.last_root_frame_is_text = true;
+        self.reply.text(text);
         let message_id = root_message_id(update);
         let begun_before_steer = matches!(
             &self.steer_reply,
             SteerReply::Unanswered { accepted_message_id: Some(accepted) }
                 if message_id == Some(accepted.as_str())
         );
-        if !begun_before_steer {
-            self.steer_reply = SteerReply::Clear;
+        if !text.trim().is_empty() {
+            self.last_root_frame_is_text = true;
+            if !begun_before_steer {
+                self.steer_reply = SteerReply::Clear;
+            }
         }
         let mut events = Vec::new();
         if let Some(msg_id) = message_id
@@ -2692,7 +2738,7 @@ impl OpencodeAcpParser {
                     self.fold_prompt_usage(record.get("result"));
                 }
                 let events = self.flush_root();
-                self.outcome.end = Some(TurnEnd::Interrupted);
+                set_stop(&mut self.outcome, StopCause::Interrupted);
                 self.phase = AcpPhase::Over;
                 events
             }
@@ -2918,9 +2964,10 @@ impl OpencodeAcpParser {
         let stop_reason = result
             .and_then(|r| r.get("stopReason"))
             .and_then(Value::as_str);
-        if stop_reason == Some("cancelled") {
+        let cause = model_stop(stop_reason);
+        if cause != StopCause::Completed {
             self.pending_retry = None;
-            self.outcome.end = Some(TurnEnd::Interrupted);
+            set_stop(&mut self.outcome, cause);
             self.phase = AcpPhase::Over;
             return events;
         }
@@ -2981,14 +3028,8 @@ impl OpencodeAcpParser {
         let Some(query) = record.get("error").and_then(parse_hold_query) else {
             return self.settle_completed();
         };
-        if query.dropped > 0 {
-            let dropped = u32::try_from(query.dropped).unwrap_or(u32::MAX);
-            self.outcome.stopped_commands = Some(
-                self.outcome
-                    .stopped_commands
-                    .map_or(dropped, |prev| prev.max(dropped)),
-            );
-        }
+        let dropped = u32::try_from(query.dropped).unwrap_or(u32::MAX);
+        self.dropped_shells = self.dropped_shells.max(dropped);
         if let Some(dead) = query.dead
             && query.owed > 0
         {
@@ -3137,7 +3178,7 @@ impl TurnParser for OpencodeAcpParser {
             | AcpPhase::ConfiguringEffort
             | AcpPhase::WaitingMarker { .. }
             | AcpPhase::PrePromptCheck => {
-                self.outcome.end = Some(TurnEnd::Interrupted);
+                set_stop(&mut self.outcome, StopCause::Interrupted);
                 self.phase = AcpPhase::Over;
                 true
             }
@@ -3153,7 +3194,7 @@ impl TurnParser for OpencodeAcpParser {
                         deadline: Instant::now() + ACP_CANCEL_GRACE,
                     };
                 } else {
-                    self.outcome.end = Some(TurnEnd::Interrupted);
+                    set_stop(&mut self.outcome, StopCause::Interrupted);
                     self.phase = AcpPhase::Over;
                 }
                 true
@@ -3162,7 +3203,7 @@ impl TurnParser for OpencodeAcpParser {
                 if let Some(session) = &self.outcome.engine_session {
                     self.pending_stdin.push(acp::cancel(session));
                 }
-                self.outcome.end = Some(TurnEnd::Interrupted);
+                set_stop(&mut self.outcome, StopCause::Interrupted);
                 self.phase = AcpPhase::Over;
                 true
             }
@@ -3270,7 +3311,7 @@ impl TurnParser for OpencodeAcpParser {
             ),
             AcpPhase::Cancelling { .. } => {
                 let events = self.flush_root();
-                self.outcome.end = Some(TurnEnd::Interrupted);
+                set_stop(&mut self.outcome, StopCause::Interrupted);
                 self.phase = AcpPhase::Over;
                 events
             }
@@ -3355,7 +3396,10 @@ impl TurnParser for OpencodeAcpParser {
     }
 
     fn answer_waiting(&self) -> bool {
-        if self.steer_reply != SteerReply::Clear || self.has_in_flight_steers() {
+        if self.reply != Reply::Text
+            || self.steer_reply != SteerReply::Clear
+            || self.has_in_flight_steers()
+        {
             return false;
         }
         match self.phase {

@@ -39,9 +39,9 @@ use ctx_engine::{
     HealthReport, InputCap, IoStep, LOGIN_SILENCE_TIMEOUT, LoginCtx, LoginEnv, LoginFlow,
     LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo, NativeEnd, NativeOp,
     NativeQuestion, OverloadSignal, Profile, ProfileAuth, RateLimitSignal, Sandbox, SessionFile,
-    ShadowEntry, SilenceDeadline, SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded, error_message,
-    line_echoes_value, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
+    ShadowEntry, SilenceDeadline, SteerAdvert, SteerClass, StopCause, TurnCarry, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, TurnUsage, UsageInfo, credentials_mtime, degraded,
+    error_message, line_echoes_value, now_unix_ms, oauth_status, proxy_env, read_credentials_json,
     remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported, uuid_v4,
 };
 use ctx_image::cache::CODEX_PIN;
@@ -57,7 +57,8 @@ use ctx_wire::wire::{
 
 use crate::codex_text::{Lines, error_text, fit_events, fit_op, fit_outcome, shown, split_prefix};
 use crate::helpers::{
-    days_from_civil, drain_lines, frame, now_unix_secs, strip_ansi, turn_usage, verification_url,
+    days_from_civil, drain_lines, frame, now_unix_secs, set_stop, strip_ansi, turn_usage,
+    verification_url,
 };
 
 pub const ENGINE_ID: &str = "codex";
@@ -2078,6 +2079,15 @@ impl TurnParser for CodexParser {
     }
 }
 
+fn terminal_cause(status: Option<&str>) -> StopCause {
+    match status {
+        Some("completed") => StopCause::Completed,
+        Some("interrupted") => StopCause::Interrupted,
+        Some("failed") => StopCause::Error,
+        _ => StopCause::Unknown,
+    }
+}
+
 impl CodexParser {
     fn read_line(&mut self, line: &str) -> Vec<Event> {
         let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line) else {
@@ -2099,13 +2109,16 @@ impl CodexParser {
             Some("turn.started") => {
                 self.prompt_delivery = PromptDelivery::Accepted;
                 if self.outcome.end.is_none() {
-                    self.outcome.end = Some(TurnEnd::Interrupted);
+                    set_stop(&mut self.outcome, StopCause::Interrupted);
                 }
                 Vec::new()
             }
             Some("turn.completed") => {
                 self.prompt_delivery = PromptDelivery::Accepted;
-                self.settle(TurnEnd::Completed);
+                let cause = record.get("status").map_or(StopCause::Completed, |status| {
+                    terminal_cause(status.as_str())
+                });
+                self.settle(cause);
                 let usage = record.get("usage").and_then(Value::as_object);
                 usage.map_or_else(Vec::new, |usage| {
                     self.on_thread_totals(token_usage(
@@ -2113,6 +2126,11 @@ impl CodexParser {
                         ["input_tokens", "cached_input_tokens", "output_tokens"],
                     ))
                 })
+            }
+            Some("turn.interrupted") => {
+                self.prompt_delivery = PromptDelivery::Accepted;
+                self.settle(StopCause::Interrupted);
+                Vec::new()
             }
             Some("turn.failed") => {
                 self.prompt_delivery = PromptDelivery::Accepted;
@@ -2226,9 +2244,13 @@ impl CodexParser {
     }
 
     /// Codex reported how the turn ended, so no wait of its own counts.
-    fn settle(&mut self, end: TurnEnd) {
+    fn settle(&mut self, cause: StopCause) {
         self.waiting = None;
-        self.outcome.end = Some(end);
+        if cause != StopCause::Error {
+            self.outcome.rate_limit = None;
+            self.outcome.overload = None;
+        }
+        set_stop(&mut self.outcome, cause);
     }
 
     /// Codex repeats a request that failed for `cause`, after a wait it
@@ -2268,7 +2290,7 @@ impl CodexParser {
 
     /// Ends the turn failed on an engine-reported error.
     fn fail(&mut self, message: Option<&str>, info: Option<&Value>) -> Vec<Event> {
-        self.settle(TurnEnd::Failed);
+        self.settle(StopCause::Error);
         self.on_failure(message, info)
     }
 
@@ -2288,7 +2310,12 @@ impl CodexParser {
             self.on_counters_reset();
         }
         let message = error_text(raw);
-        if let Some(limit) = limit_in(info, raw) {
+        if self
+            .outcome
+            .stop_cause
+            .is_none_or(|cause| cause == StopCause::Error)
+            && let Some(limit) = limit_in(info, raw)
+        {
             self.flag(limit, message.clone());
         }
         if self.fatal_logged.as_deref() == Some(message.as_str()) {
@@ -2969,7 +2996,7 @@ impl CodexAppServerParser {
         }
         if self.interrupted {
             self.state = DriveState::Over;
-            self.exec.settle(TurnEnd::Interrupted);
+            self.exec.settle(StopCause::Interrupted);
             return;
         }
         if self.has_live_children() {
@@ -2998,7 +3025,7 @@ impl CodexAppServerParser {
             return;
         }
         self.state = DriveState::Over;
-        self.exec.settle(TurnEnd::Completed);
+        self.exec.settle(StopCause::Completed);
     }
 
     /// Takes the inject in flight, leaving any other state untouched, so
@@ -3080,7 +3107,7 @@ impl CodexAppServerParser {
             // server down instead of letting the turn burn on.
             INTERRUPT_REQ_ID => {
                 self.state = DriveState::Over;
-                self.exec.settle(TurnEnd::Interrupted);
+                self.exec.settle(StopCause::Interrupted);
                 vec![Event::Log(Log {
                     level: "warn".to_owned(),
                     message: format!(
@@ -3271,7 +3298,9 @@ impl CodexAppServerParser {
                 self.exec.on_reroute(from, to)
             }
             "turn/completed" => self.on_turn_completed(params),
-            "turn/failed" => self.fail_error(params.and_then(|p| p.get("error")), None),
+            "turn/failed" => {
+                self.fail_error(params.and_then(|p| p.get("error")), None, StopCause::Error)
+            }
             "error" => self.on_error_report(params, line),
             "account/rateLimits/updated" => self.on_rate_limits(params),
             "configWarning" => warning_log(params, "summary", line),
@@ -3366,22 +3395,23 @@ impl CodexAppServerParser {
             .and_then(Value::as_str)
             .unwrap_or("");
         self.turn = None;
-        match status {
-            "completed" => {
+        match terminal_cause(Some(status)) {
+            StopCause::Completed => {
                 self.exec.waiting = None;
                 self.state = DriveState::Idle;
                 self.unseen_children.v1 = false;
                 self.settle_if_idle();
                 Vec::new()
             }
-            "interrupted" => {
+            StopCause::Interrupted => {
                 self.state = DriveState::Over;
-                self.exec.settle(TurnEnd::Interrupted);
+                self.exec.settle(StopCause::Interrupted);
                 Vec::new()
             }
-            other => self.fail_error(
+            cause => self.fail_error(
                 turn.and_then(|t| t.get("error")),
-                Some(&format!("turn ended with status {other:?}")),
+                Some(&format!("turn ended with status {status:?}")),
+                cause,
             ),
         }
     }
@@ -3410,12 +3440,20 @@ impl CodexAppServerParser {
     }
 
     /// Ends the turn failed on the engine's error object.
-    fn fail_error(&mut self, error: Option<&Value>, fallback: Option<&str>) -> Vec<Event> {
+    fn fail_error(
+        &mut self,
+        error: Option<&Value>,
+        fallback: Option<&str>,
+        cause: StopCause,
+    ) -> Vec<Event> {
         let message = error
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
             .or(fallback);
-        self.fatal(message, error.and_then(|e| e.get("codexErrorInfo")))
+        self.state = DriveState::Over;
+        self.exec.settle(cause);
+        self.exec
+            .on_failure(message, error.and_then(|e| e.get("codexErrorInfo")))
     }
 
     /// A rolling rate-limit snapshot: a routine usage update carries
@@ -4249,7 +4287,7 @@ impl TurnParser for CodexAppServerParser {
         if self.state == DriveState::Idle {
             self.interrupted = true;
             self.state = DriveState::Over;
-            self.exec.settle(TurnEnd::Interrupted);
+            self.exec.settle(StopCause::Interrupted);
             return true;
         }
         let (Some(thread), Some(turn)) = (self.exec.outcome.engine_session.clone(), &self.turn)

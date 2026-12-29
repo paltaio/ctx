@@ -3,9 +3,76 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ctx_engine::{TurnSpec, TurnUsage};
-use ctx_wire::wire::CarryDelivery;
+use ctx_engine::{StopCause, TurnEnd, TurnOutcome, TurnSpec, TurnUsage};
+use ctx_wire::wire::{CarryDelivery, Event};
 use serde_json::{Map, Value, json};
+
+pub(crate) fn set_stop(outcome: &mut TurnOutcome, cause: StopCause) {
+    outcome.end = Some(match cause {
+        StopCause::Completed => TurnEnd::Completed,
+        StopCause::Interrupted => TurnEnd::Interrupted,
+        _ => TurnEnd::Failed,
+    });
+    outcome.stop_cause = Some(cause);
+}
+
+pub(crate) fn clear_stop(outcome: &mut TurnOutcome) {
+    outcome.end = None;
+    outcome.stop_cause = None;
+}
+
+/// Output from the turn's own stream, retained across message and tool boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Reply {
+    #[default]
+    Empty,
+    ToolOnly,
+    Text,
+}
+
+impl Reply {
+    pub(crate) fn observe(&mut self, events: &[Event]) {
+        for event in events {
+            match event {
+                Event::AgentText(text) => self.text(&text.text),
+                Event::ToolStarted(_) => self.tool(),
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn text(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            *self = Self::Text;
+        }
+    }
+
+    pub(crate) fn tool(&mut self) {
+        if *self == Self::Empty {
+            *self = Self::ToolOnly;
+        }
+    }
+
+    pub(crate) fn cause(self) -> StopCause {
+        match self {
+            Self::Empty => StopCause::EmptyReply,
+            Self::ToolOnly | Self::Text => StopCause::Completed,
+        }
+    }
+}
+
+/// Shared stop reasons on ACP and Grok's exec stream. Each drive checks
+/// for an empty reply once its pending work has settled.
+pub(crate) fn model_stop(reason: Option<&str>) -> StopCause {
+    match reason {
+        Some("end_turn") => StopCause::Completed,
+        Some("max_tokens") => StopCause::OutputLimit,
+        Some("refusal") => StopCause::Refusal,
+        Some("max_turn_requests") => StopCause::MaxTurns,
+        Some("cancelled") => StopCause::Interrupted,
+        _ => StopCause::Unknown,
+    }
+}
 
 /// The engine-switch carry of a turn whose prompt goes out some time after
 /// its process started, so the parser is the one to tell when.

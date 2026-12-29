@@ -37,7 +37,7 @@ use ctx_engine::{
     LoginEnv, LoginFlow, LoginInputs, LoginIoOutcome, LoginPromptDetail, LoginSink, ModelInfo,
     NativeEnd, NativeOp, OverloadSignal, PermissionHook, Profile, ProfileAuth, RateLimitSignal,
     Sandbox, SessionFile, SettingsFile, ShadowEntry, SilenceDeadline, SteerAdvert, SteerClass,
-    SteerFiles, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
+    SteerFiles, StopCause, ToolSurface, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
     UNRECOGNIZED_OUTPUT, UsageInfo, credentials_fresh, credentials_mtime, degraded, error_message,
     failed, line_echoes_value, nonempty, now_unix_ms, oauth_status, proxy_env,
     read_credentials_json, remove_credentials_file, rfc3339_utc, run_login_scaffold, unsupported,
@@ -53,7 +53,7 @@ use ctx_wire::wire::{
 };
 
 use crate::codex_text;
-use crate::helpers::{is_bare_tool_name, turn_usage};
+use crate::helpers::{Reply, clear_stop, is_bare_tool_name, set_stop, turn_usage};
 
 pub const ENGINE_ID: &str = "claude";
 
@@ -1755,6 +1755,7 @@ enum PendingRetry {
 )]
 pub struct ClaudeParser {
     outcome: TurnOutcome,
+    reply: Reply,
     /// Tool calls already announced: tool use id to normalized tool name.
     tools_started: HashMap<String, String>,
     /// The `command` input of every `Bash` call seen this turn, keyed by
@@ -1942,6 +1943,7 @@ impl TurnParser for ClaudeParser {
             Some("rate_limit_event") => self.on_rate_limit(&record),
             _ => vec![degraded(line)],
         };
+        self.reply.observe(&events);
         fit_claude_events(events)
     }
 
@@ -2158,7 +2160,7 @@ impl ClaudeParser {
             self.root_answered = false;
             self.bg_deadline = None;
             self.turn_over = false;
-            self.outcome.end = None;
+            clear_stop(&mut self.outcome);
             self.outcome.stopped_commands = None;
         }
     }
@@ -2703,7 +2705,7 @@ impl ClaudeParser {
             for event in &normalized {
                 if let Event::AgentText(text) = event {
                     self.outcome.final_text = Some(text.text.clone());
-                    has_text = true;
+                    has_text |= !text.text.trim().is_empty();
                 }
             }
             if has_text && !has_tool_use {
@@ -2802,13 +2804,8 @@ impl ClaudeParser {
     }
 
     fn on_result(&mut self, record: &Map<String, Value>) -> Vec<Event> {
-        let end = classify_result(record);
-        let is_error = record
-            .get("is_error")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if !is_error
-            && end == TurnEnd::Completed
+        let cause = classify_result(record, std::mem::take(&mut self.reply));
+        if cause == StopCause::Completed
             && let Some(text) = record.get("result").and_then(Value::as_str)
         {
             self.outcome.final_text = Some(text.to_owned());
@@ -2852,13 +2849,23 @@ impl ClaudeParser {
         }
         events.extend(self.harvest_runtime_window(record));
         self.open_root_tools.clear();
-        self.outcome.end = Some(end);
-        if is_error || end != TurnEnd::Completed {
+        set_stop(&mut self.outcome, cause);
+        if cause == StopCause::Completed {
+            self.clear_pending_retry_signals();
+            self.post_result = true;
+            self.sync_bg_wait();
+        } else {
             self.post_result = false;
             self.root_answered = false;
             self.bg_deadline = None;
             let err_text = result_error_text(record);
-            if is_overloaded_result(record, self.pending_retry == Some(PendingRetry::Overloaded)) {
+            if cause != StopCause::Error {
+                self.rejected_rate_limit = false;
+                self.clear_pending_retry_signals();
+            } else if is_overloaded_result(
+                record,
+                self.pending_retry == Some(PendingRetry::Overloaded),
+            ) {
                 let detail = err_text.clone().unwrap_or_else(|| "overloaded".to_owned());
                 self.rejected_rate_limit = false;
                 self.outcome.rate_limit = None;
@@ -2890,13 +2897,9 @@ impl ClaudeParser {
                     message: format!("claude turn failed: {detail}"),
                 }));
             }
-            if !self.saw_init && is_lost_session(record) {
+            if cause == StopCause::Error && !self.saw_init && is_lost_session(record) {
                 self.outcome.lost_session = true;
             }
-        } else {
-            self.clear_pending_retry_signals();
-            self.post_result = true;
-            self.sync_bg_wait();
         }
         events
     }
@@ -3579,21 +3582,37 @@ fn is_overload_text(error: &str) -> bool {
     error.contains("overloaded") || error.contains("529")
 }
 
-/// How the `result` line ends the turn. Non-error success completes the
-/// turn; API errors fail; the rest is classified by curated error-text
-/// patterns, since the stream reports interruptions and cancellations
-/// through the same error subtypes as real failures.
-fn classify_result(record: &Map<String, Value>) -> TurnEnd {
-    let subtype = record.get("subtype").and_then(Value::as_str).unwrap_or("");
-    let is_error = record
-        .get("is_error")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if subtype == "success" && !is_error {
-        return TurnEnd::Completed;
+fn classify_result(record: &Map<String, Value>, mut reply: Reply) -> StopCause {
+    let subtype = record.get("subtype").and_then(Value::as_str);
+    let terminal = record.get("terminal_reason").and_then(Value::as_str);
+    let is_error = record.get("is_error").and_then(Value::as_bool);
+    let stop = record.get("stop_reason").filter(|value| !value.is_null());
+    match stop.and_then(Value::as_str) {
+        Some("refusal") => return StopCause::Refusal,
+        Some("max_tokens") => return StopCause::OutputLimit,
+        _ if subtype == Some("error_max_turns") || terminal == Some("max_turns") => {
+            return StopCause::MaxTurns;
+        }
+        Some("end_turn" | "tool_use") => {}
+        None if stop.is_none() => {}
+        _ => return StopCause::Unknown,
     }
-    if record.get("terminal_reason").and_then(Value::as_str) == Some("api_error") {
-        return TurnEnd::Failed;
+    if subtype == Some("success") && is_error != Some(true) {
+        if record
+            .get("num_turns")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+            && record.get("local_command").is_none_or(Value::is_null)
+        {
+            if let Some(text) = record.get("result").and_then(Value::as_str) {
+                reply.text(text);
+            }
+            return reply.cause();
+        }
+        return StopCause::Completed;
+    }
+    if terminal == Some("api_error") {
+        return StopCause::Error;
     }
     let mut errors = String::new();
     if let Some(list) = record.get("errors").and_then(Value::as_array) {
@@ -3609,15 +3628,15 @@ fn classify_result(record: &Map<String, Value>) -> TurnEnd {
     }
     let errors = errors.to_lowercase();
     if errors.contains("interrupt") || errors.contains("cancel") {
-        return TurnEnd::Interrupted;
+        return StopCause::Interrupted;
     }
-    if subtype == "error_during_execution"
-        && record.get("is_error").and_then(Value::as_bool) == Some(false)
+    if subtype == Some("error_during_execution")
+        && is_error == Some(false)
         && errors.contains("aborted")
     {
-        return TurnEnd::Interrupted;
+        return StopCause::Interrupted;
     }
-    TurnEnd::Failed
+    StopCause::Error
 }
 
 /// The error text carried by a failed `result` line, from `result` or the

@@ -13,8 +13,8 @@ use std::fs;
 use ctx::engine::claude::is_uuid;
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, ForkPrefix, LoginCtx, LoginInputs, LoginSink,
-    NativeEnd, NativeOp, NativeQuestion, ProfileAuth, SteerAdvert, SteerClass, TurnCarry, TurnEnd,
-    TurnOutcome, TurnParser, TurnSpec,
+    NativeEnd, NativeOp, NativeQuestion, ProfileAuth, SteerAdvert, SteerClass, StopCause,
+    TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::kits::{KitManifest, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -1477,10 +1477,108 @@ fn the_permission_denial_completes_with_the_failed_tool_event() {
 }
 
 #[test]
-fn a_max_turns_stop_completes_through_the_bare_marker() {
+fn stop_cause_classification_exec_and_acp() {
+    use TurnEnd::{Completed, Failed, Interrupted};
+    use serde_json::json;
+
+    let denial = r#"{"type":"tool_call_update","toolCallId":"c","status":"failed","content":[{"type":"content","content":{"type":"text","text":"User cancelled the execution"}}]}"#;
+    let marker = r#"{"type":"max_turns_reached"}"#;
+    let text = r#"{"type":"text","data":"done"}"#;
+    let tool = r#"{"type":"tool_call","toolCallId":"c","toolName":"read_file"}"#;
+    for (first, reason, end, cause) in [
+        (Some(denial), "cancelled", Completed, StopCause::Completed),
+        (Some(marker), "cancelled", Failed, StopCause::MaxTurns),
+        (None, "cancelled", Interrupted, StopCause::Interrupted),
+        (None, "max_turn_requests", Failed, StopCause::MaxTurns),
+        (Some(text), "end_turn", Completed, StopCause::Completed),
+        (Some(tool), "end_turn", Completed, StopCause::Completed),
+        (None, "end_turn", Failed, StopCause::EmptyReply),
+        (Some(text), "max_tokens", Failed, StopCause::OutputLimit),
+        (None, "refusal", Failed, StopCause::Refusal),
+        (None, "other", Failed, StopCause::Unknown),
+    ] {
+        let mut parser = GrokParser::default();
+        if let Some(line) = first {
+            parser.feed_line(line);
+        }
+        parser.feed_line(
+            &json!({"type":"end","stopReason":reason,"usage":{"output_tokens":2}}).to_string(),
+        );
+        let out = Box::new(parser).finish();
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(end), Some(cause)),
+            "{reason}"
+        );
+    }
+    let text = text_chunk_line("done");
+    let tool = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"c","title":"read_file"}}}"#;
+    for (first, reason, category, end, cause) in [
+        (
+            None,
+            "cancelled",
+            Some("MidTurnAbort"),
+            Interrupted,
+            StopCause::Interrupted,
+        ),
+        (
+            None,
+            "cancelled",
+            Some("PermissionRejected"),
+            Completed,
+            StopCause::Completed,
+        ),
+        (None, "cancelled", None, Failed, StopCause::Unknown),
+        (None, "cancelled", Some("other"), Failed, StopCause::Unknown),
+        (
+            Some(text.as_str()),
+            "end_turn",
+            None,
+            Completed,
+            StopCause::Completed,
+        ),
+        (
+            Some(tool),
+            "end_turn",
+            None,
+            Completed,
+            StopCause::Completed,
+        ),
+        (None, "end_turn", None, Failed, StopCause::EmptyReply),
+        (
+            Some(text.as_str()),
+            "max_tokens",
+            None,
+            Failed,
+            StopCause::OutputLimit,
+        ),
+        (None, "refusal", None, Failed, StopCause::Refusal),
+        (None, "max_turn_requests", None, Failed, StopCause::MaxTurns),
+        (None, "other", None, Failed, StopCause::Unknown),
+    ] {
+        let mut parser = started_acp_drive();
+        if let Some(line) = first {
+            parser.feed_line(line);
+        }
+        let result = json!({"stopReason":reason,"_meta":{"cancellationCategory":category,"usage":{"outputTokens":2}}});
+        parser.feed_line(&json!({"jsonrpc":"2.0","id":4,"result":result}).to_string());
+        assert!(parser.turn_over());
+        let out = Box::new(parser).finish();
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(end), Some(cause)),
+            "{reason} {category:?}"
+        );
+        assert_eq!(out.usage.unwrap().output_tokens, 2);
+    }
+}
+
+#[test]
+fn a_max_turns_stop_fails_through_the_bare_marker() {
     let (events, outcome) = parse_fixture("max-turns.jsonl");
 
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.stop_cause, Some(StopCause::MaxTurns));
     assert!(
         !events.iter().any(|e| matches!(
             e, Event::Log(log) if log.message.contains("stopReason")
@@ -1511,7 +1609,7 @@ fn a_max_turns_stop_completes_through_the_bare_marker() {
 }
 
 #[test]
-fn an_undiscriminated_or_unknown_stop_reason_completes_and_logs() {
+fn an_unknown_stop_fails_and_an_undiscriminated_cancel_interrupts() {
     let end = |reason: &str| {
         format!(
             r#"{{"type":"end","stopReason":"{reason}","sessionId":"a1b2","usage":{{"input_tokens":10,"output_tokens":2,"cache_read_input_tokens":5,"cache_creation_input_tokens":0,"reasoning_tokens":1}},"num_turns":1,"total_cost_usd":0.01}}"#
@@ -1525,12 +1623,9 @@ fn an_undiscriminated_or_unknown_stop_reason_completes_and_logs() {
         panic!("unexpected event shape: {events:?}");
     };
     assert_eq!(log.level, "warn");
-    assert_eq!(
-        log.message,
-        "grok end: unmatched stopReason \"aborted\" classified completed"
-    );
+    assert_eq!(log.message, "grok end: unmatched stopReason \"aborted\"");
     let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
     assert_eq!(folded(&outcome), (15, 2));
 
     // A cancelled with neither discriminator preceding it classifies
@@ -1565,7 +1660,8 @@ fn an_end_with_neither_usage_nor_cost_settles_no_usage() {
         "{log:?}"
     );
     let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.stop_cause, Some(StopCause::EmptyReply));
     assert_eq!(outcome.usage, None);
 }
 
@@ -1773,7 +1869,8 @@ fn a_failed_resume_flags_lost_session_only_for_missing_session_errors() {
 #[test]
 fn a_max_turns_stop_at_1_0_116_uses_max_turn_requests() {
     let (events, outcome) = parse_fixture("max-turns-1.0.116.jsonl");
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.stop_cause, Some(StopCause::MaxTurns));
     assert!(
         !events.iter().any(|e| matches!(
             e, Event::Log(log) if log.message.contains("stopReason")
@@ -2259,6 +2356,7 @@ fn unknown_lines_degrade_to_log_without_failing_the_turn() {
         assert_eq!(log.level, "warn");
         assert!(log.message.contains(line));
     }
+    parser.feed_line(r#"{"type":"text","data":"done"}"#);
     let _ = parser.feed_line(
         r#"{"type":"end","stopReason":"end_turn","sessionId":"a1b2","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"total_cost_usd":0.001}"#,
     );
@@ -2632,14 +2730,13 @@ fn the_watched_parser_is_the_acp_drive() {
 #[test]
 fn the_drive_settles_completed_on_the_prompt_result() {
     let mut parser = started_acp_drive();
+    parser.feed_line(&text_chunk_line("done"));
     // The two announcements are cross-checks and settle nothing.
-    assert!(
-        parser
-            .feed_line(
-                r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn","usage":{"inputTokens":9188,"outputTokens":19,"totalTokens":9207,"costUsdTicks":62126160}}}}"#
-            )
-            .is_empty()
+    let events = parser.feed_line(
+        r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn","usage":{"inputTokens":9188,"outputTokens":19,"totalTokens":9207,"costUsdTicks":62126160}}}}"#
     );
+    assert_eq!(final_texts(&events), ["done"]);
+    assert!(log_messages(&events).is_empty());
     assert!(!parser.turn_over());
     assert!(
         parser
@@ -2693,7 +2790,8 @@ fn a_prompt_result_without_usage_settles_no_usage() {
     assert!(parser.turn_over());
     assert_eq!(parser.occupancy(), None, "no _meta.inputTokens to settle");
     let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
+    assert_eq!(outcome.stop_cause, Some(StopCause::EmptyReply));
     assert_eq!(outcome.usage, None);
 }
 
@@ -2791,7 +2889,11 @@ fn child_frames_are_consumed_untyped() {
             )
             .is_empty()
     );
-    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+    let out = Box::new(parser).finish();
+    assert_eq!(
+        (out.end, out.stop_cause),
+        (Some(TurnEnd::Failed), Some(StopCause::EmptyReply))
+    );
 }
 
 #[test]
@@ -2835,6 +2937,7 @@ fn an_unexpected_client_request_degrades_to_log_unanswered() {
 #[test]
 fn an_announced_stop_reason_disagreeing_with_the_result_logs_and_the_result_wins() {
     let mut parser = started_acp_drive();
+    parser.feed_line(&text_chunk_line("done"));
     let _ = parser.feed_line(
         r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"cancelled"}}}"#,
     );
@@ -2874,8 +2977,7 @@ fn a_cancelled_result_classifies_by_category() {
     );
     assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
 
-    // A bare cancel is unreachable by construction and classifies
-    // completed with the shape logged, the exec default arm.
+    // A bare cancel leaves the cause unknown.
     let mut parser = started_acp_drive();
     let events =
         parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}"#);
@@ -2884,11 +2986,30 @@ fn a_cancelled_result_classifies_by_category() {
     };
     assert_eq!(log.level, "warn");
     assert!(log.message.contains("cancelled"), "{}", log.message);
-    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+    let out = Box::new(parser).finish();
+    assert_eq!(
+        (out.end, out.stop_cause),
+        (Some(TurnEnd::Failed), Some(StopCause::Unknown))
+    );
+
+    let mut parser = started_acp_drive();
+    assert!(parser.interrupt());
+    assert!(
+        parser
+            .take_stdin()
+            .iter()
+            .any(|frame| frame.contains("session/cancel"))
+    );
+    parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}"#);
+    let out = Box::new(parser).finish();
+    assert_eq!(
+        (out.end, out.stop_cause),
+        (Some(TurnEnd::Interrupted), Some(StopCause::Interrupted))
+    );
 }
 
 #[test]
-fn an_unknown_stop_reason_or_category_on_the_result_completes_and_logs() {
+fn an_unknown_stop_reason_or_category_on_the_result_fails_and_logs() {
     // Synthetic: no capture carries either shape.
     let mut parser = started_acp_drive();
     let events = parser.feed_line(
@@ -2900,11 +3021,10 @@ fn an_unknown_stop_reason_or_category_on_the_result_completes_and_logs() {
         "{events:?}"
     );
     let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.end, Some(TurnEnd::Failed));
     assert_eq!(folded(&outcome), (10, 2));
 
-    // A cancelled with an unrecognized category is not the drive's
-    // interrupt and classifies completed with the shape logged.
+    // An unrecognized category leaves the cause unknown too.
     let mut parser = started_acp_drive();
     let events = parser.feed_line(
         r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled","_meta":{"cancellationCategory":"SomethingNew"}}}"#,
@@ -2914,7 +3034,7 @@ fn an_unknown_stop_reason_or_category_on_the_result_completes_and_logs() {
             if log.level == "warn" && log.message.contains("\"cancelled\"")),
         "{events:?}"
     );
-    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Failed));
 }
 
 /// What one captured drive stream yields when replayed as the turn
@@ -4362,6 +4482,59 @@ fn a_session_new_meta_model_stays_ignored_and_nothing_chases_it() {
 }
 
 #[test]
+fn model_stops_clear_pending_retries() {
+    for (status, kind) in [(429, "rate_limited"), (529, "api")] {
+        let retry = serde_json::json!({"jsonrpc":"2.0","method":"_x.ai/session_notification",
+            "params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"retrying",
+            "attempt":1,"max_retries":15,"reason":format!("API error (status {status}): busy"),
+            "error_type":kind}}})
+        .to_string();
+        let mut parser = started_acp_drive();
+        parser.feed_line(&retry);
+        parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
+        let out = Box::new(parser).finish();
+        assert_eq!(out.stop_cause, Some(StopCause::Unknown));
+        assert_eq!((out.rate_limit, out.overload), (None, None));
+        for (stop, cause) in [
+            ("refusal", StopCause::Refusal),
+            ("max_tokens", StopCause::OutputLimit),
+            ("end_turn", StopCause::EmptyReply),
+        ] {
+            let mut parser = started_acp_drive();
+            parser.feed_line(&retry);
+            parser.feed_line(
+                &serde_json::json!({"jsonrpc":"2.0","id":4,"result":{"stopReason":stop}})
+                    .to_string(),
+            );
+            let out = Box::new(parser).finish();
+            assert_eq!(out.stop_cause, Some(cause));
+            assert_eq!(
+                (out.rate_limit, out.overload),
+                (None, None),
+                "{status} {stop}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn blank_text_with_a_running_task_never_counts_as_an_answer() {
+    for blank in ["", " \t"] {
+        let mut parser = started_acp_drive();
+        parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#);
+        parser.feed_line(&text_chunk_line(blank));
+        parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+        assert!(!parser.answer_waiting());
+        assert!(parser.on_ceiling().is_none());
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        parser.on_deadline();
+        let out = Box::new(parser).finish();
+        assert_eq!(out.stop_cause, Some(StopCause::EmptyReply));
+        assert_eq!(out.stopped_commands, None);
+    }
+}
+
+#[test]
 fn retry_state_maps_only_rate_limited_and_clears_on_other_causes() {
     let mut parser = started_acp_drive();
     let events = parser.feed_line(
@@ -4376,11 +4549,8 @@ fn retry_state_maps_only_rate_limited_and_clears_on_other_causes() {
         "grok rate limited: API error (status 429 Too Many Requests) (attempt 1 of 15)"
     );
     assert!(!parser.turn_over(), "the signal never classifies");
-    let _ = parser.feed_line(
-        r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#,
-    );
     let outcome = Box::new(parser).finish();
-    assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!((outcome.end, outcome.stop_cause), (None, None));
     assert_eq!(
         outcome.rate_limit,
         Some(ctx::engine::RateLimitSignal {
@@ -4736,10 +4906,17 @@ async fn settle_captures_replay_without_premature_settles_or_dropped_wakes() {
 }
 
 /// A wake that fails after it streamed some text leaves the answer before it
-/// as the last final message, for either stop reason.
+/// as the last final message.
 #[tokio::test(start_paused = true)]
 async fn a_failed_wake_leaves_the_answer_as_the_last_final_text() {
-    for stop_reason in ["error", "rate_limit"] {
+    for stop_reason in [
+        "error",
+        "rate_limit",
+        "max_tokens",
+        "refusal",
+        "max_turn_requests",
+        "other",
+    ] {
         let file = "wake-fail400.jsonl";
         let mut entries = settle_capture(file);
         let failed = entries
@@ -4760,8 +4937,19 @@ async fn a_failed_wake_leaves_the_answer_as_the_last_final_text() {
                     "content": {"type": "text", "text": "I will now"}}}}),
         };
         entries.insert(failed, partial);
+        entries.insert(
+            failed + 1,
+            TimedSettleFrame {
+                t: entries[failed].t,
+                dir: "in".to_owned(),
+                frame: serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{
+                    "sessionId":entries[failed].frame["params"]["sessionId"],
+                    "update":{"sessionUpdate":"tool_call","toolCallId":"c","title":"read_file"}}}),
+            },
+        );
         let (outcome, events, ..) = replay_settle_frames(file, &entries, true).await;
         assert_eq!(outcome.end, Some(TurnEnd::Completed), "{stop_reason}");
+        assert_eq!((outcome.rate_limit, outcome.overload), (None, None));
         assert_eq!(
             outcome.final_text.as_deref(),
             Some("THE ANSWER"),
@@ -4772,6 +4960,359 @@ async fn a_failed_wake_leaves_the_answer_as_the_last_final_text() {
             _ => None,
         });
         assert_eq!(last, Some("THE ANSWER"), "{stop_reason}");
+    }
+}
+
+const FALLBACK_START: &str = r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"interject-fallback-1","runningText":"again"}}"#;
+
+fn fallback_turn(prompt_answered: bool) -> GrokAcpParser {
+    let mut parser = started_acp_drive();
+    parser.feed_line(&text_chunk_line("THE ANSWER"));
+    assert!(parser.steer_text("again"));
+    parser.take_stdin();
+    parser.feed_line(r#"{"jsonrpc":"2.0","id":1000001,"result":{"result":{"status":"queued"}}}"#);
+    parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","prompt_id":"p-1","stop_reason":"end_turn"}}}"#);
+    if prompt_answered {
+        parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+    }
+    parser.feed_line(FALLBACK_START);
+    parser
+}
+
+fn fallback_end(stop: &str, error: serde_json::Value) -> String {
+    turn_end(Some("interject-fallback-1"), stop, error)
+}
+
+fn turn_end(prompt: Option<&str>, stop: &str, error: serde_json::Value) -> String {
+    let mut update = serde_json::json!({"sessionUpdate":"turn_completed","stop_reason":stop,
+        "usage":{"inputTokens":10,"outputTokens":2}});
+    if let Some(id) = prompt {
+        update["prompt_id"] = id.into();
+    }
+    if !error.is_null() {
+        update["error"] = error;
+    }
+    serde_json::json!({"jsonrpc":"2.0","method":"_x.ai/session_notification",
+        "params":{"sessionId":"s-1","update":update}})
+    .to_string()
+}
+
+#[test]
+fn duplicate_fallback_completion_before_the_prompt_result_counts_once() {
+    let mut parser = fallback_turn(false);
+    parser.feed_line(&text_chunk_line("second"));
+    let done = fallback_end("end_turn", serde_json::Value::Null);
+    assert_eq!(final_texts(&parser.feed_line(&done)), ["second"]);
+    parser.feed_line(&done);
+    assert!(!parser.turn_over());
+    parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":100,"outputTokens":20}}}}"#);
+    assert!(parser.turn_over());
+    let out = Box::new(parser).finish();
+    assert_eq!(
+        (out.stop_cause, folded(&out)),
+        (Some(StopCause::Completed), (110, 22))
+    );
+}
+
+#[test]
+fn duplicate_fallback_completion_while_a_task_runs_counts_once() {
+    let mut parser = fallback_turn(true);
+    parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#);
+    parser.feed_line(&text_chunk_line("second"));
+    let done = fallback_end("end_turn", serde_json::Value::Null);
+    assert_eq!(final_texts(&parser.feed_line(&done)), ["second"]);
+    assert!(!parser.turn_over());
+    parser.feed_line(&done);
+    parser.feed_line(FALLBACK_START);
+    parser.feed_line(&done);
+    parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":false}}"#);
+    assert!(parser.turn_over());
+    let out = Box::new(parser).finish();
+    assert_eq!(out.end, Some(TurnEnd::Completed));
+    assert_eq!(
+        (out.stop_cause, folded(&out)),
+        (Some(StopCause::Completed), (10, 2))
+    );
+}
+
+#[test]
+fn a_wake_error_does_not_inherit_the_initial_prompts_rate_limit() {
+    let mut parser = started_acp_drive();
+    parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#);
+    parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"retrying","error_type":"rate_limited","reason":"API error (status 429): slow"}}}"#);
+    parser.feed_line(&turn_end(Some("p-1"), "end_turn", serde_json::Value::Null));
+    parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/task_completed","params":{"sessionId":"s-1","task_id":"sh-1","will_wake":true}}"#);
+    parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/queue/changed","params":{"sessionId":"s-1","entries":[],"runningPromptId":"task-completed-sh-1"}}"#);
+    parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+    assert!(!parser.turn_over());
+    parser.feed_line(&turn_end(
+        Some("task-completed-sh-1"),
+        "error",
+        serde_json::Value::Null,
+    ));
+    assert!(parser.turn_over());
+    let out = Box::new(parser).finish();
+    assert_eq!(out.stop_cause, Some(StopCause::Error));
+    assert_eq!((out.rate_limit, out.overload), (None, None));
+}
+
+#[test]
+fn running_fallback_faults_survive_only_a_successful_prompt_result() {
+    for (stop, cause) in [
+        ("max_tokens", StopCause::OutputLimit),
+        ("end_turn", StopCause::Error),
+    ] {
+        let faults = [429, 529].map(|status| {
+            let mut parser = fallback_turn(false);
+            parser.feed_line(
+                &serde_json::json!({"jsonrpc":"2.0","method":"_x.ai/session_notification",
+                    "params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state",
+                        "type":"failed","is_rate_limited":status == 429,
+                        "message":format!("API error (status {status}): busy")}}})
+                .to_string(),
+            );
+            parser.feed_line(
+                &serde_json::json!({"jsonrpc":"2.0","id":4,"result":{"stopReason":stop}})
+                    .to_string(),
+            );
+            assert_eq!(parser.turn_over(), stop == "max_tokens");
+            parser.feed_line(&fallback_end("error", serde_json::Value::Null));
+            let out = Box::new(parser).finish();
+            assert_eq!(out.stop_cause, Some(cause));
+            (out.rate_limit.is_some(), out.overload.is_some())
+        });
+        let keep = stop == "end_turn";
+        assert_eq!(faults, [(keep, false), (false, keep)]);
+    }
+}
+
+#[test]
+fn a_fallback_without_a_completion_id_still_fails_the_turn() {
+    let mut parser = fallback_turn(true);
+    parser.feed_line(&turn_end(None, "error", serde_json::Value::Null));
+    assert_eq!(parser.unconfirmed_steers(), [0]);
+    let out = Box::new(parser).finish();
+    assert_eq!(out.stop_cause, Some(StopCause::Error));
+}
+
+#[test]
+fn a_fallback_without_a_completion_id_still_confirms_the_steer() {
+    let mut parser = fallback_turn(true);
+    parser.feed_line(&text_chunk_line("second"));
+    parser.feed_line(&turn_end(None, "end_turn", serde_json::Value::Null));
+    assert!(parser.unconfirmed_steers().is_empty());
+    let out = Box::new(parser).finish();
+    assert_eq!(out.stop_cause, Some(StopCause::Completed));
+    assert_eq!(out.final_text.as_deref(), Some("second"));
+}
+
+#[test]
+fn a_stray_completion_without_a_running_prompt_adds_no_usage() {
+    let mut parser = fallback_turn(false);
+    parser.feed_line(&text_chunk_line("second"));
+    parser.feed_line(&fallback_end("end_turn", serde_json::Value::Null));
+    let stray = turn_end(None, "end_turn", serde_json::Value::Null);
+    let events = parser.feed_line(&stray);
+    parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+    let out = Box::new(parser).finish();
+    assert_eq!(folded(&out), (10, 2));
+    assert!(events.is_empty());
+    assert_eq!(out.stop_cause, Some(StopCause::Completed));
+}
+
+#[test]
+fn a_wake_publishes_its_final_messages_together_only_on_success() {
+    for stop in ["end_turn", "error"] {
+        let mut parser = fallback_turn(true);
+        let mut live = Vec::new();
+        for (text, update) in [
+            (
+                "first",
+                serde_json::json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}),
+            ),
+            (
+                "second",
+                serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"c","title":"read_file"}),
+            ),
+            (
+                "third",
+                serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed"}),
+            ),
+            (
+                "fourth",
+                serde_json::json!({"sessionUpdate":"response_completed","usage":{"output_tokens":2}}),
+            ),
+        ] {
+            live.extend(parser.feed_line(&text_chunk_line(text)));
+            live.extend(
+                parser.feed_line(
+                    &serde_json::json!({"jsonrpc":"2.0","method":"session/update",
+                    "params":{"sessionId":"s-1","update":update}})
+                    .to_string(),
+                ),
+            );
+        }
+        live.extend(parser.feed_line(&text_chunk_line("last")));
+        assert!(final_texts(&live).is_empty());
+        assert_eq!(agent_texts(&live).len(), 5);
+        assert!(live.iter().any(|e| matches!(e, Event::AgentReasoning(_))));
+        assert!(live.iter().any(|e| matches!(e, Event::ToolStarted(_))));
+        assert!(live.iter().any(|e| matches!(e, Event::ToolFinished(_))));
+        let events = parser.feed_line(&fallback_end(stop, serde_json::Value::Null));
+        let out = Box::new(parser).finish();
+        if stop == "end_turn" {
+            assert_eq!(
+                final_texts(&events),
+                ["first", "second", "third", "fourth", "last"]
+            );
+            assert_eq!(out.final_text.as_deref(), Some("last"));
+        } else {
+            assert!(final_texts(&events).is_empty());
+            assert_eq!(out.final_text.as_deref(), Some("THE ANSWER"));
+        }
+    }
+}
+
+#[test]
+fn a_long_wake_keeps_the_latest_final_text_and_streams_every_delta() {
+    let mut parser = fallback_turn(true);
+    for index in 0..6 {
+        let text = index.to_string().repeat(1024 * 1024);
+        let events = parser.feed_line(&text_chunk_line(&text));
+        assert_eq!(agent_texts(&events), [(text.as_str(), Some(false))]);
+        let events = parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"output_tokens":2}}}}"#);
+        assert!(final_texts(&events).is_empty());
+    }
+    let events = parser.feed_line(&fallback_end("end_turn", serde_json::Value::Null));
+    let finals = final_texts(&events);
+    assert!(finals.len() < 6);
+    assert_eq!(
+        finals.last().copied(),
+        Some("5".repeat(1024 * 1024).as_str())
+    );
+    assert_eq!(
+        Box::new(parser).finish().final_text.as_deref(),
+        finals.last().copied()
+    );
+}
+
+#[test]
+fn a_failed_fallback_keeps_only_terminal_provider_limits() {
+    for status in [429, 503, 529, 400] {
+        let mut parser = fallback_turn(true);
+        parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"failed","error_type":"rate_limited","message":"too many requests"}}}"#);
+        let error = serde_json::json!({"message":"failed","data":{"http_status":status}});
+        parser.feed_line(&fallback_end("error", error));
+        let out = Box::new(parser).finish();
+        assert_eq!(out.stop_cause, Some(StopCause::Error));
+        assert_eq!(out.rate_limit.is_some(), status == 429, "{status}");
+        assert_eq!(
+            out.overload.is_some(),
+            matches!(status, 503 | 529),
+            "{status}"
+        );
+    }
+    let mut parser = fallback_turn(true);
+    parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"retry_state","type":"failed","error_type":"rate_limited","message":"too many requests"}}}"#);
+    parser.feed_line(&fallback_end("error", serde_json::Value::Null));
+    assert!(Box::new(parser).finish().rate_limit.is_some());
+
+    let mut parser = fallback_turn(true);
+    parser.feed_line(&fallback_end("rate_limit", serde_json::Value::Null));
+    assert!(Box::new(parser).finish().rate_limit.is_some());
+}
+
+#[test]
+fn a_failed_fallback_reads_inline_provider_status_without_a_structured_code() {
+    for status in [429, 503, 529, 400] {
+        let mut parser = fallback_turn(true);
+        let error = serde_json::json!({"message":format!("API error (status {status}): failed")});
+        parser.feed_line(&fallback_end("error", error));
+        let out = Box::new(parser).finish();
+        assert_eq!(out.stop_cause, Some(StopCause::Error));
+        assert_eq!(out.rate_limit.is_some(), status == 429, "{status}");
+        assert_eq!(
+            out.overload.is_some(),
+            matches!(status, 503 | 529),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_fallback_waits_for_prompt_usage_and_stop() {
+    for (stop, cause) in [
+        ("end_turn", StopCause::Error),
+        ("max_tokens", StopCause::OutputLimit),
+    ] {
+        let mut parser = fallback_turn(false);
+        let error = serde_json::json!({"message":"busy","data":{"http_status":529}});
+        let failed = fallback_end("error", error);
+        parser.feed_line(&failed);
+        assert!(!parser.turn_over());
+        parser.feed_line(&failed);
+        parser.feed_line(&text_chunk_line("late"));
+        assert!(!parser.turn_over());
+        parser.feed_line(
+            &serde_json::json!({"jsonrpc":"2.0","id":4,"result":{"stopReason":stop,
+                "_meta":{"usage":{"inputTokens":100,"outputTokens":20}}}})
+            .to_string(),
+        );
+        assert!(parser.turn_over());
+        let out = Box::new(parser).finish();
+        assert_eq!(folded(&out), (110, 22));
+        assert_eq!(out.end, Some(TurnEnd::Failed));
+        assert_eq!(out.stop_cause, Some(cause));
+        assert_eq!(out.overload.is_some(), stop == "end_turn");
+        assert_eq!(out.final_text.as_deref(), Some("THE ANSWER"));
+    }
+}
+
+#[test]
+fn a_tool_call_consumes_the_steer_even_if_the_fallback_fails() {
+    let mut parser = fallback_turn(true);
+    parser.feed_line(&text_chunk_line("partial"));
+    let events = parser.feed_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-1","update":{"sessionUpdate":"tool_call","toolCallId":"c","title":"write_file"}}}"#);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolStarted(_))));
+    assert!(parser.unconfirmed_steers().is_empty());
+    parser.feed_line(&fallback_end("error", serde_json::Value::Null));
+    let out = Box::new(parser).finish();
+    assert_eq!(out.stop_cause, Some(StopCause::Error));
+    assert_eq!(out.final_text.as_deref(), Some("THE ANSWER"));
+}
+
+#[test]
+fn a_failed_fallback_confirms_only_a_consumed_steer_and_keeps_partial_text_out() {
+    for (stop, cause) in [
+        ("max_tokens", StopCause::OutputLimit),
+        ("refusal", StopCause::Refusal),
+        ("max_turn_requests", StopCause::MaxTurns),
+        ("other", StopCause::Unknown),
+        ("end_turn", StopCause::EmptyReply),
+    ] {
+        let mut parser = fallback_turn(true);
+        if stop != "end_turn" {
+            parser.feed_line(&text_chunk_line("partial"));
+            let events = parser.feed_line(r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"response_completed","usage":{"output_tokens":2}}}}"#);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::AgentText(t) if t.r#final == Some(true)))
+            );
+        }
+        parser.feed_line(&fallback_end(stop, serde_json::Value::Null));
+        assert!(parser.turn_over());
+        if stop == "end_turn" {
+            assert_eq!(parser.unconfirmed_steers(), [0]);
+        } else {
+            assert!(parser.unconfirmed_steers().is_empty());
+        }
+        let out = Box::new(parser).finish();
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(TurnEnd::Failed), Some(cause))
+        );
+        assert_eq!(out.final_text.as_deref(), Some("THE ANSWER"));
     }
 }
 
@@ -4789,7 +5330,11 @@ fn an_interjection_echo_is_consumed_as_drive_bookkeeping() {
     let _ = parser.feed_line(
         r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","_meta":{"usage":{"inputTokens":1,"outputTokens":1,"costUsdTicks":0}}}}"#,
     );
-    assert_eq!(Box::new(parser).finish().end, Some(TurnEnd::Completed));
+    let out = Box::new(parser).finish();
+    assert_eq!(
+        (out.end, out.stop_cause),
+        (Some(TurnEnd::Failed), Some(StopCause::EmptyReply))
+    );
 }
 
 #[test]
@@ -4824,6 +5369,7 @@ fn unknown_drive_frames_degrade_to_log() {
         };
         assert_eq!(log.level, "warn");
     }
+    parser.feed_line(&text_chunk_line("done"));
     let _ = parser.feed_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
     assert_eq!(
         Box::new(parser).finish().end,
@@ -4999,6 +5545,7 @@ fn a_rejected_interject_logs_and_leaves_the_step_unacknowledged() {
         log.message
     );
     assert_eq!(parser.steered(), 0, "the step re-delivers at the boundary");
+    parser.feed_line(&text_chunk_line("done"));
     let events = parser.feed_line(
         r#"{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"s-1","update":{"sessionUpdate":"turn_completed","stop_reason":"end_turn"}}}"#,
     );
@@ -5370,6 +5917,7 @@ fn an_interrupt_mid_capture_settles_midturnabort_and_repeats_stay_idempotent() {
 #[tokio::test(start_paused = true)]
 async fn shell_deadline_expired_during_owed_wake_settles_after_wake_grace() {
     let mut parser = started_acp_drive();
+    parser.feed_line(&text_chunk_line("done"));
     let _ = parser.feed_line(
         r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
     );
@@ -5921,6 +6469,7 @@ async fn background_tasks_completed_snapshot_ahead_of_task_completed_holds_wake(
 
     // Part 3: non-waking completed snapshot without a wake settles after 1 s WAKE_GRACE.
     let mut non_waking = started_acp_drive();
+    non_waking.feed_line(&text_chunk_line("done"));
     let _ = non_waking.feed_line(
         r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
     );
@@ -6396,6 +6945,7 @@ async fn background_tasks_failed_snapshot_ahead_of_task_completed_holds_wake() {
     // Part 2: task_completed(will_wake: false) clears the owed wake from a
     // prior "failed" snapshot and settles immediately.
     let mut cleared = started_acp_drive();
+    cleared.feed_line(&text_chunk_line("done"));
     let _ = cleared.feed_line(
         r#"{"jsonrpc":"2.0","method":"_x.ai/task_backgrounded","params":{"sessionId":"s-1","task_id":"sh-1","background_reason":"requested"}}"#,
     );

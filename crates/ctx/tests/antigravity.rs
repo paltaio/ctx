@@ -18,7 +18,7 @@ use std::time::Duration;
 use ctx::engine::antigravity::{AntigravityAcpParser, AntigravityEngine, AntigravitySettings};
 use ctx::engine::{
     AuthStatus, Engine, ExecSpec, InputCap, OWN_TRANSCRIPT_KEY, Profile, ProfileAuth, SteerAdvert,
-    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    SteerClass, StopCause, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
 };
 use ctx::image::cache::ANTIGRAVITY_PIN;
 use ctx::image::config::EngineSettingsConfig;
@@ -778,7 +778,7 @@ fn captured_turns_end_as_they_should() {
 
 /// How a turn with these frames ends once the prompt is answered. Up to
 /// then the parser told the same.
-fn end_of(lines: Vec<String>) -> (TurnEnd, Vec<Event>) {
+fn end_of(lines: Vec<String>) -> (TurnOutcome, Vec<Event>) {
     let mut parser = prompted();
     let mut events = feed(&mut parser, lines);
     let answered = parser.answer_waiting();
@@ -786,7 +786,75 @@ fn end_of(lines: Vec<String>) -> (TurnEnd, Vec<Event>) {
     assert!(parser.turn_over());
     let outcome = finish(parser);
     assert_eq!(answered, outcome.end == Some(TurnEnd::Completed));
-    (outcome.end.unwrap(), events)
+    (outcome, events)
+}
+
+#[test]
+fn stop_cause_classification_acp() {
+    use TurnEnd::{Completed, Failed, Interrupted};
+
+    let tally = || count(600, 400, 50);
+    let call = || tool("t1", "read_file", &json!({}));
+    for (lines, stop, end, cause) in [
+        (
+            vec![text(1, "done"), tally()],
+            "end_turn",
+            Completed,
+            StopCause::Completed,
+        ),
+        (
+            vec![call(), tally()],
+            "end_turn",
+            Completed,
+            StopCause::Completed,
+        ),
+        (
+            vec![text(1, "Checking..."), tally(), call(), tally()],
+            "end_turn",
+            Completed,
+            StopCause::Completed,
+        ),
+        (vec![], "end_turn", Failed, StopCause::Error),
+        (vec![thought(1, "hm")], "end_turn", Failed, StopCause::Error),
+        (vec![tally()], "end_turn", Failed, StopCause::EmptyReply),
+        (
+            vec![thought(1, "thinking"), tally()],
+            "end_turn",
+            Failed,
+            StopCause::EmptyReply,
+        ),
+        (vec![text(1, "done")], "end_turn", Failed, StopCause::Error),
+        (vec![call()], "end_turn", Failed, StopCause::Error),
+        (
+            vec![text(1, "partial"), tally()],
+            "max_tokens",
+            Failed,
+            StopCause::OutputLimit,
+        ),
+        (vec![], "refusal", Failed, StopCause::Refusal),
+        (vec![], "max_turn_requests", Failed, StopCause::MaxTurns),
+        (vec![], "cancelled", Interrupted, StopCause::Interrupted),
+        (vec![], "other", Failed, StopCause::Unknown),
+    ] {
+        let mut parser = prompted();
+        feed(&mut parser, lines);
+        feed(&mut parser, [ended(stop)]);
+        assert!(parser.turn_over());
+        let out = finish(parser);
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(end), Some(cause)),
+            "{stop} {out:?}"
+        );
+        assert!(out.usage.is_some());
+    }
+    let mut parser = prompted();
+    feed(&mut parser, [error(PROMPT_ID, -32603, "failed")]);
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::Error));
+    let mut parser = prompted();
+    assert!(parser.interrupt());
+    feed(&mut parser, [ended("end_turn")]);
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::Interrupted));
 }
 
 #[test]
@@ -798,8 +866,7 @@ fn antigravity_needs_a_metered_answer() {
 
     for (name, lines) in [
         ("nothing", vec![]),
-        ("only a count", vec![tally()]),
-        ("only a thought", vec![thought(1, "hm"), tally()]),
+        ("unmetered thought", vec![thought(1, "hm")]),
         ("no count", vec![hi()]),
         (
             "a tool after the answer",
@@ -872,8 +939,12 @@ fn antigravity_needs_a_metered_answer() {
             ],
         ),
     ] {
-        let (end, events) = end_of(lines);
-        assert_eq!(end, TurnEnd::Failed, "{name}");
+        let (outcome, events) = end_of(lines);
+        assert_eq!(
+            (outcome.end, outcome.stop_cause),
+            (Some(TurnEnd::Failed), Some(StopCause::Error)),
+            "{name}"
+        );
         assert_eq!(
             errors(&events),
             ["antigravity turn failed: ended without a metered answer"],
@@ -888,6 +959,307 @@ fn antigravity_needs_a_metered_answer() {
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(outcome.stopped_commands, None);
     assert_eq!(final_texts(&events), ["WAITING"]);
+}
+
+#[test]
+fn blank_text_never_arms_an_answer_deadline() {
+    for blank in ["", " \t"] {
+        let mut parser = prompted();
+        feed(&mut parser, answer(1, blank));
+        assert!(!parser.answer_waiting());
+        assert_eq!(parser.deadline(), None);
+        assert!(parser.on_ceiling().is_none());
+        parser.on_deadline();
+        assert!(!parser.turn_over());
+        feed(&mut parser, [ended("end_turn")]);
+        assert_eq!(finish(parser).stop_cause, Some(StopCause::EmptyReply));
+    }
+}
+
+#[test]
+fn a_metered_tool_finishes_with_or_without_earlier_text() {
+    let call = || tool("t1", "read_file", &json!({}));
+    let tally = || count(600, 0, 5);
+    for prior in [vec![], vec![text(1, "Checking..."), tally()]] {
+        for endings in [
+            vec![ended("end_turn")],
+            vec![ended("end_turn"), refused(STEER_ID)],
+            vec![refused(STEER_ID), ended("end_turn")],
+        ] {
+            let mut parser = prompted();
+            feed(&mut parser, prior.clone());
+            feed(&mut parser, [call(), tally()]);
+            assert!(!parser.answer_waiting());
+            assert_eq!(parser.deadline(), None);
+            assert!(parser.on_ceiling().is_none());
+            if endings.len() == 2 {
+                assert!(parser.steer_text("again"));
+                assert!(!parser.answer_waiting());
+            }
+            feed(&mut parser, endings);
+            assert_eq!(finish(parser).stop_cause, Some(StopCause::Completed));
+        }
+    }
+    let (out, _) = end_of(vec![call(), tally(), thought(2, "hm")]);
+    assert_eq!(out.stop_cause, Some(StopCause::Error));
+}
+
+#[test]
+fn tool_counts_do_not_arm_answer_deadlines() {
+    for (file, line) in [
+        ("count-before-text.jsonl", 9),
+        ("count-before-text.jsonl", 12),
+        ("denied-tools.jsonl", 10),
+        ("file-writes.jsonl", 10),
+    ] {
+        let path = common_turn::fixture_path("antigravity-acp", file);
+        let stream = fs::read_to_string(path).unwrap();
+        let mut parser = AntigravityAcpParser::new(&spec(None));
+        for frame in stream.lines().take(line) {
+            parser.feed_line(frame);
+            parser.take_stdin();
+        }
+        assert!(parser.occupancy().is_some());
+        assert!(!parser.answer_waiting(), "{file} line {line}");
+        assert_eq!(parser.deadline(), None, "{file} line {line}");
+    }
+}
+
+#[test]
+fn only_nonblank_text_after_a_tool_can_arm_a_wait() {
+    let mut parser = prompted();
+    feed(&mut parser, answer(1, "checking"));
+    feed(&mut parser, [tool("t1", "read_file", &json!({}))]);
+    feed(&mut parser, answer(2, "  "));
+    assert!(!parser.answer_waiting());
+    assert_eq!(parser.deadline(), None);
+    feed(
+        &mut parser,
+        [count(800, 0, 10), text(3, " "), text(3, "done")],
+    );
+    assert!(parser.answer_waiting());
+}
+
+#[test]
+fn an_early_count_and_its_text_advance_a_steer_once() {
+    let mut parser = prompted();
+    assert!(parser.steer_text("again"));
+    feed(
+        &mut parser,
+        [
+            ended("end_turn"),
+            count(600, 0, 5),
+            count(600, 0, 5),
+            text(1, "first"),
+        ],
+    );
+    assert!(!parser.answer_waiting());
+    assert_eq!(parser.deadline(), None);
+    feed(&mut parser, [count(700, 0, 10), text(2, "second")]);
+    assert!(parser.answer_waiting());
+}
+
+#[test]
+fn a_steer_between_count_and_text_can_finish_only_at_prompt_end() {
+    let mut parser = prompted();
+    feed(&mut parser, [count(600, 0, 5)]);
+    assert!(parser.steer_text("again"));
+    feed(&mut parser, [ended("end_turn"), text(1, "done")]);
+    assert!(!parser.answer_waiting());
+    assert!(parser.on_ceiling().is_none());
+    feed(&mut parser, [ended_as(STEER_ID, "end_turn")]);
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::Completed));
+}
+
+#[test]
+fn a_count_alone_cannot_reuse_the_answer_before_a_steer() {
+    for (frames, end, cause) in [
+        (vec![refused(STEER_ID)], DONE, StopCause::Completed),
+        (
+            vec![count(700, 0, 5), ended_as(STEER_ID, "end_turn")],
+            FAILED,
+            StopCause::EmptyReply,
+        ),
+    ] {
+        let mut parser = prompted();
+        feed(&mut parser, answer(1, "first"));
+        assert!(parser.steer_text("again"));
+        feed(&mut parser, [ended("end_turn")]);
+        feed(&mut parser, frames);
+        let out = finish(parser);
+        assert_eq!((out.end, out.stop_cause), (Some(end), Some(cause)));
+    }
+}
+
+#[test]
+fn flushing_an_older_answer_does_not_answer_a_steer() {
+    let outcomes = [thought(2, "hm"), text(2, " \t")].map(|next| {
+        let mut parser = prompted();
+        feed(&mut parser, [count(600, 0, 5), text(1, "first")]);
+        assert!(parser.steer_text("again"));
+        feed(
+            &mut parser,
+            [
+                ended("end_turn"),
+                next,
+                count(700, 0, 5),
+                ended_as(STEER_ID, "end_turn"),
+            ],
+        );
+        let out = finish(parser);
+        (out.end, out.stop_cause)
+    });
+    assert_eq!(outcomes, [(Some(FAILED), Some(StopCause::EmptyReply)); 2]);
+}
+
+#[test]
+fn a_metered_tool_can_finish_an_accepted_steer() {
+    let mut parser = prompted();
+    assert!(parser.steer_text("read it"));
+    feed(
+        &mut parser,
+        [
+            ended("end_turn"),
+            tool("t1", "read_file", &json!({})),
+            count(600, 0, 5),
+            ended_as(STEER_ID, "end_turn"),
+        ],
+    );
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::Completed));
+}
+
+#[test]
+fn a_refused_steer_preserves_provider_failures_in_either_order() {
+    for code in [429, 503] {
+        for ends in [
+            [refused(STEER_ID), ended("end_turn")],
+            [ended("end_turn"), refused(STEER_ID)],
+        ] {
+            let mut parser = prompted();
+            assert!(parser.steer_text("again"));
+            feed(
+                &mut parser,
+                [failure(1, &format!("Error {code}, Message: busy"))],
+            );
+            feed(&mut parser, ends);
+            if code == 429 {
+                assert!(parser.deadline().is_some());
+                parser.on_deadline();
+            }
+            assert!(parser.turn_over());
+            let out = finish(parser);
+            assert_eq!(out.stop_cause, Some(StopCause::Error));
+            assert_eq!(out.rate_limit.is_some(), code == 429);
+            assert_eq!(out.overload.is_some(), code == 503);
+        }
+    }
+}
+
+#[test]
+fn late_counts_preserve_the_output_limit_on_steer_refusal() {
+    let mut parser = prompted();
+    feed(&mut parser, answer(1, "partial"));
+    assert!(parser.steer_text("again"));
+    feed(
+        &mut parser,
+        [
+            ended("max_tokens"),
+            count(600, 400, 50),
+            count(600, 400, 50),
+            refused(STEER_ID),
+        ],
+    );
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::OutputLimit));
+}
+
+#[test]
+fn late_counts_preserve_the_rate_limit_on_steer_refusal() {
+    let mut parser = prompted();
+    assert!(parser.steer_text("again"));
+    feed(
+        &mut parser,
+        [
+            failure(1, "Error 429, Message: busy"),
+            ended("end_turn"),
+            count(600, 400, 50),
+            refused(STEER_ID),
+        ],
+    );
+    parser.on_deadline();
+    let out = finish(parser);
+    assert_eq!(out.stop_cause, Some(StopCause::Error));
+    assert!(out.rate_limit.is_some());
+}
+
+#[test]
+fn a_refused_steer_preserves_cancellation_in_either_order() {
+    for ends in [
+        [refused(STEER_ID), ended("cancelled")],
+        [ended("cancelled"), refused(STEER_ID)],
+    ] {
+        let mut parser = prompted();
+        feed(&mut parser, answer(1, "hi"));
+        assert!(parser.steer_text("again"));
+        feed(&mut parser, ends);
+        assert_eq!(finish(parser).stop_cause, Some(StopCause::Interrupted));
+    }
+}
+
+#[test]
+fn a_late_count_cannot_meter_an_earlier_prompt() {
+    let mut parser = prompted();
+    assert!(parser.steer_text("again"));
+    feed(
+        &mut parser,
+        [ended("end_turn"), count(600, 0, 5), refused(STEER_ID)],
+    );
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::Error));
+}
+
+#[test]
+fn a_refused_steer_preserves_the_original_stop_in_either_order() {
+    for (stop, cause) in [
+        ("max_tokens", StopCause::OutputLimit),
+        ("refusal", StopCause::Refusal),
+        ("max_turn_requests", StopCause::MaxTurns),
+        ("other", StopCause::Unknown),
+        ("end_turn", StopCause::EmptyReply),
+    ] {
+        for ends in [
+            [ended(stop), refused(STEER_ID)],
+            [refused(STEER_ID), ended(stop)],
+        ] {
+            let mut parser = prompted();
+            if cause == StopCause::EmptyReply {
+                feed(&mut parser, [count(600, 0, 5)]);
+            } else {
+                feed(&mut parser, answer(1, "partial"));
+            }
+            assert!(parser.steer_text("again"));
+            feed(&mut parser, ends);
+            let out = finish(parser);
+            assert_eq!(
+                (out.end, out.stop_cause),
+                (Some(TurnEnd::Failed), Some(cause))
+            );
+        }
+    }
+    let mut parser = prompted();
+    feed(&mut parser, [count(600, 0, 5)]);
+    assert!(parser.steer_text("again"));
+    feed(
+        &mut parser,
+        [ended("end_turn"), ended_as(STEER_ID, "end_turn")],
+    );
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::Error));
+
+    let mut parser = prompted();
+    feed(&mut parser, answer(1, "partial"));
+    assert!(parser.steer_text("again"));
+    feed(&mut parser, [ended("max_tokens")]);
+    feed(&mut parser, answer(2, "done"));
+    feed(&mut parser, [ended_as(STEER_ID, "end_turn")]);
+    assert_eq!(finish(parser).stop_cause, Some(StopCause::Completed));
 }
 
 #[test]
@@ -966,9 +1338,9 @@ fn an_answer_is_complete_with_its_count_and_survives_a_killed_command() {
 
 /// Checks that a turn with these frames completes with these texts.
 fn completes_with(lines: Vec<String>, texts: &[&str]) {
-    let (end, events) = end_of(lines);
+    let (outcome, events) = end_of(lines);
     assert_eq!(errors(&events), [""; 0]);
-    assert_eq!(end, TurnEnd::Completed);
+    assert_eq!(outcome.end, Some(TurnEnd::Completed));
     assert_eq!(final_texts(&events), texts);
 }
 
@@ -2468,7 +2840,6 @@ fn a_failure_behind_a_steer_is_kept_until_the_turn_goes_on() {
         ("a text", text(3, "on it")),
         ("a thought", thought(3, "hm")),
         ("a tool call", command("c3", 500)),
-        ("a count", count(70, 0, 5)),
     ] {
         let mut parser = failed(busy);
         feed(&mut parser, [frame]);

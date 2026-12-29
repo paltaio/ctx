@@ -12,7 +12,7 @@ use ctx::config::EngineSettingsConfig;
 use ctx::engine::claude::{ClaudeEngine, ClaudeParser, ClaudeSettings, is_uuid, run_login_flow};
 use ctx::engine::{
     AccountInfo, Compaction, Engine, EngineError, NativeEnd, NativeOp, PermissionHook, ProfileAuth,
-    SteerClass, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
+    SteerClass, StopCause, TurnEnd, TurnOutcome, TurnParser, TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, KitSkill, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -876,6 +876,192 @@ fn settings_file_omits_auto_compact_window_and_stop_classification() {
     assert_eq!(
         merged.as_object().unwrap().keys().collect::<Vec<_>>(),
         ["autoCompactWindow", "hooks"]
+    );
+    assert_claude_result_causes();
+    assert_claude_retry_causes();
+    assert_claude_reply_frames();
+}
+
+fn assert_claude_result_causes() {
+    use TurnEnd::{Completed, Failed, Interrupted};
+    use serde_json::json;
+
+    for (fields, end, cause) in [
+        (
+            json!({"stop_reason":"refusal","is_error":true,"terminal_reason":"api_error"}),
+            Failed,
+            StopCause::Refusal,
+        ),
+        (json!({"stop_reason":"refusal"}), Failed, StopCause::Refusal),
+        (
+            json!({"stop_reason":"max_tokens","is_error":true,"terminal_reason":"max_turns"}),
+            Failed,
+            StopCause::OutputLimit,
+        ),
+        (
+            json!({"stop_reason":"max_tokens"}),
+            Failed,
+            StopCause::OutputLimit,
+        ),
+        (
+            json!({"subtype":"error_max_turns","is_error":true}),
+            Failed,
+            StopCause::MaxTurns,
+        ),
+        (
+            json!({"terminal_reason":"max_turns"}),
+            Failed,
+            StopCause::MaxTurns,
+        ),
+        (
+            json!({"stop_reason":"end_turn","result":"done"}),
+            Completed,
+            StopCause::Completed,
+        ),
+        (
+            json!({"stop_reason":null,"result":""}),
+            Failed,
+            StopCause::EmptyReply,
+        ),
+        (
+            json!({"local_command":"compact"}),
+            Completed,
+            StopCause::Completed,
+        ),
+        (json!({"num_turns":0}), Completed, StopCause::Completed),
+        (
+            json!({"subtype":"error_during_execution","errors":["aborted"]}),
+            Interrupted,
+            StopCause::Interrupted,
+        ),
+        (
+            json!({"is_error":true,"errors":["interrupted"]}),
+            Interrupted,
+            StopCause::Interrupted,
+        ),
+        (
+            json!({"is_error":true,"result":"canceled"}),
+            Interrupted,
+            StopCause::Interrupted,
+        ),
+        (
+            json!({"is_error":true,"terminal_reason":"api_error"}),
+            Failed,
+            StopCause::Error,
+        ),
+        (
+            json!({"stop_reason":"unexpected","result":"partial"}),
+            Failed,
+            StopCause::Unknown,
+        ),
+        (
+            json!({"stop_reason":42,"is_error":true}),
+            Failed,
+            StopCause::Unknown,
+        ),
+    ] {
+        let mut frame = json!({"type":"result","subtype":"success","num_turns":1,"is_error":false});
+        for (field, value) in fields.as_object().unwrap() {
+            frame[field] = value.clone();
+        }
+        let line = frame.to_string();
+        let (_, out) = feed(Box::new(ClaudeParser::default()), &[&line]);
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(end), Some(cause)),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn model_stops_clear_pending_retries() {
+    use serde_json::json;
+
+    for status in [429, 529] {
+        let retry =
+            json!({"type":"system","subtype":"api_retry","error_status":status}).to_string();
+        for (stop, cause) in [
+            ("refusal", StopCause::Refusal),
+            ("max_tokens", StopCause::OutputLimit),
+            ("end_turn", StopCause::EmptyReply),
+        ] {
+            let result = json!({"type":"result","subtype":"success","num_turns":1,
+                "stop_reason":stop,"is_error":stop != "end_turn","terminal_reason":"api_error"})
+            .to_string();
+            let (_, out) = feed(Box::new(ClaudeParser::default()), &[&retry, &result]);
+            assert_eq!(out.stop_cause, Some(cause));
+            assert_eq!(
+                (out.rate_limit, out.overload),
+                (None, None),
+                "{status} {stop}"
+            );
+        }
+    }
+}
+
+#[test]
+fn blank_root_text_with_a_live_task_never_counts_as_an_answer() {
+    for blank in ["", " \t"] {
+        let mut parser = ClaudeParser::default();
+        parser.feed_line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"ag-1","task_type":"local_agent"}]}"#);
+        parser.feed_line(&serde_json::json!({"type":"assistant","message":{"content":[{"type":"text","text":blank}]}}).to_string());
+        assert!(!parser.answer_waiting());
+        assert!(parser.on_ceiling().is_none());
+        parser.on_deadline();
+        assert!(!parser.turn_over());
+        parser.feed_line(
+            r#"{"type":"result","subtype":"success","num_turns":1,"stop_reason":"end_turn"}"#,
+        );
+        assert_eq!(
+            Box::new(parser).finish().stop_cause,
+            Some(StopCause::EmptyReply)
+        );
+    }
+}
+
+fn assert_claude_retry_causes() {
+    use serde_json::json;
+
+    for status in [429, 529] {
+        let line =
+            json!({"type":"result","is_error":true,"terminal_reason":"other","api_error_status":status}).to_string();
+        let (_, out) = feed(Box::new(ClaudeParser::default()), &[&line]);
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(TurnEnd::Failed), Some(StopCause::Error))
+        );
+        assert_eq!(out.overload.is_some(), status == 529);
+        assert_eq!(out.rate_limit.is_some(), status == 429);
+    }
+}
+
+fn assert_claude_reply_frames() {
+    let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#;
+    let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"Read"}]}}"#;
+    let delta = r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}}"#;
+    let preliminary = r#"{"type":"result","subtype":"success","num_turns":0,"result":""}"#;
+    let done = r#"{"type":"result","subtype":"success","num_turns":1}"#;
+    let used = r#"{"type":"result","subtype":"success","num_turns":1,"stop_reason":"tool_use"}"#;
+    for lines in [
+        &[text, delta, done][..],
+        &[tool, used],
+        &[preliminary, text, done],
+    ] {
+        let (_, out) = feed(baseline_parser(Some(CUMULATIVE_SESSION), None), lines);
+        assert_eq!(
+            (out.end, out.stop_cause),
+            (Some(TurnEnd::Completed), Some(StopCause::Completed))
+        );
+    }
+    let (_, out) = feed(Box::new(ClaudeParser::default()), &[text, done, delta]);
+    assert_eq!((out.end, out.stop_cause), (None, None));
+    let child = r#"{"type":"assistant","parent_tool_use_id":"t","message":{"content":[{"type":"text","text":"done"}]}}"#;
+    let (_, out) = feed(Box::new(ClaudeParser::default()), &[child, done]);
+    assert_eq!(out.stop_cause, Some(StopCause::EmptyReply));
+    assert_eq!(
+        parse_fixture("lost-session.jsonl").1.stop_cause,
+        Some(StopCause::Error)
     );
 }
 

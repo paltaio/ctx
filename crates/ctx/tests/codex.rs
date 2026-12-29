@@ -18,8 +18,8 @@ use ctx::engine::codex::{
 };
 use ctx::engine::{
     AccountInfo, AuthStatus, Compaction, Engine, EngineError, ExecSpec, LoginCtx, LoginInputs,
-    LoginSink, NativeEnd, NativeOp, NativeQuestion, ProfileAuth, TurnCarry, TurnEnd, TurnOutcome,
-    TurnParser, TurnSpec, TurnUsage,
+    LoginSink, NativeEnd, NativeOp, NativeQuestion, ProfileAuth, StopCause, TurnCarry, TurnEnd,
+    TurnOutcome, TurnParser, TurnSpec, TurnUsage,
 };
 use ctx::kits::{KitManifest, McpServer, McpTransport, ResolvedKit};
 use ctx::profiles::ProfileKind;
@@ -803,6 +803,7 @@ fn unknown_stream_shapes_degrade_to_log_without_failing_the_turn() {
     for line in [
         "not json at all",
         r#"{"type":"brand.new.thing","data":1}"#,
+        r#"{"type":"turn.progress","data":1}"#,
         r#"{"type":"item.started","item":{"id":"item_9","type":"novel_item"}}"#,
         r#"{"type":"item.completed","payload":"no item object"}"#,
     ] {
@@ -3365,6 +3366,51 @@ fn app_server_items_normalize_like_the_exec_stream() {
 }
 
 #[test]
+fn stop_cause_classification_exec_and_app_server() {
+    use TurnEnd::{Completed, Failed, Interrupted};
+
+    for (status, end, cause) in [
+        ("completed", Completed, StopCause::Completed),
+        ("interrupted", Interrupted, StopCause::Interrupted),
+        ("failed", Failed, StopCause::Error),
+        ("unexpected", Failed, StopCause::Unknown),
+    ] {
+        let mut parser = started_drive();
+        parser.feed_line(
+            &json!({"method":"turn/completed","params":{"turn":{"id":"tu-1","status":status}}})
+                .to_string(),
+        );
+        assert!(parser.turn_over());
+        let app = Box::new(parser).finish();
+        let terminal = json!({"type":"turn.completed","status":status});
+        let (_, exec) = parse_lines(&[r#"{"type":"turn.started"}"#, &terminal.to_string()]);
+        for out in [app, exec] {
+            assert_eq!(
+                (out.end, out.stop_cause),
+                (Some(end), Some(cause)),
+                "{status}"
+            );
+        }
+    }
+    for (line, cause) in [
+        (
+            r#"{"type":"turn.completed","usage":{"input_tokens":2,"output_tokens":1}}"#,
+            StopCause::Completed,
+        ),
+        (
+            r#"{"type":"turn.failed","error":{"message":"failed"}}"#,
+            StopCause::Error,
+        ),
+        (r#"{"type":"turn.interrupted"}"#, StopCause::Interrupted),
+        (r#"{"type":"error","message":"failed"}"#, StopCause::Error),
+    ] {
+        assert_eq!(parse_lines(&[line]).1.stop_cause, Some(cause));
+    }
+    let (_, truncated) = parse_fixture("exec/interrupt.jsonl");
+    assert_eq!(truncated.stop_cause, Some(StopCause::Interrupted));
+}
+
+#[test]
 fn token_usage_feeds_occupancy_the_runtime_window_and_the_turn_usage() {
     let mut parser = started_drive();
     assert_eq!(parser.occupancy(), None);
@@ -3381,6 +3427,7 @@ fn token_usage_feeds_occupancy_the_runtime_window_and_the_turn_usage() {
     assert!(parser.turn_over(), "turn/completed ends the stream");
     let outcome = Box::new(parser).finish();
     assert_eq!(outcome.end, Some(TurnEnd::Completed));
+    assert_eq!(outcome.stop_cause, Some(StopCause::Completed));
     let usage = outcome.usage.unwrap();
     assert_eq!(
         (usage.input_tokens, usage.output_tokens),
@@ -3787,6 +3834,28 @@ fn benign_app_server_chatter_is_silent_and_unknown_shapes_degrade() {
     );
     let plain = parser.feed_line("not json");
     assert!(matches!(&plain[..], [Event::Log(_)]));
+}
+
+#[test]
+fn an_unknown_status_clears_limits_even_when_the_error_names_one() {
+    for error in [
+        json!(null),
+        json!({"message":"busy","codexErrorInfo":"usageLimitExceeded"}),
+    ] {
+        let mut parser = started_drive();
+        parser.feed_line(
+            r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"rateLimitReachedType":"rate_limit_reached"}}}"#,
+        );
+        parser.feed_line(
+            &json!({"method":"turn/completed","params":{"turn":{
+                "id":"tu-1","status":"unexpected","error":error
+            }}})
+            .to_string(),
+        );
+        let out = Box::new(parser).finish();
+        assert_eq!(out.stop_cause, Some(StopCause::Unknown));
+        assert_eq!((out.rate_limit, out.overload), (None, None));
+    }
 }
 
 #[test]
