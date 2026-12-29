@@ -612,6 +612,8 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
         ending: None,
         config: grok_spec("earlier work"),
         state: SessionState::Running,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::from([(
             "a1".to_owned(),
             AgentMeta {
@@ -625,6 +627,8 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
                 system_prompt_extra: None,
                 depth: 0,
                 status: None,
+                handoff_triggered: false,
+                stop_cause: None,
                 engine_sessions: BTreeMap::from([("grok".to_owned(), stored.to_owned())]),
                 engine_marks: BTreeMap::new(),
                 turns_used: 1,
@@ -646,24 +650,16 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
         pins: BTreeMap::from([("grok".to_owned(), ctx::image::cache::GROK_PIN.to_owned())]),
         kit: None,
     };
+    let sid = "s-grok-resume";
     rig.store
-        .create_session("s-grok-resume", &meta, &BTreeMap::new())
+        .create_session(sid, &meta, &BTreeMap::new())
         .unwrap();
-    rig.manager.adopt_session("s-grok-resume").await.unwrap();
+    rig.manager.adopt_session(sid).await.unwrap();
     rig.manager
-        .send(
-            "s-grok-resume",
-            None,
-            "carry on",
-            None,
-            None,
-            None,
-            true,
-            false,
-        )
+        .send(sid, None, "carry on", None, None, None, true, false)
         .await
         .unwrap();
-    wait_state(&rig.store, "s-grok-resume", SessionState::Failed).await;
+    wait_state(&rig.store, sid, SessionState::Failed).await;
 
     // The resume composes the harness prologue as its rules value, so
     // it runs the exec path: the stored id rides -r beside --rules, and

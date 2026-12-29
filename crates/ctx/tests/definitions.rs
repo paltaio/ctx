@@ -469,6 +469,8 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         system_prompt_extra: definition.map(|_| "WORKER EXTRA".to_owned()),
         depth: u32::from(definition.is_some()),
         status: None,
+        handoff_triggered: false,
+        stop_cause: None,
         engine_sessions: definition
             .map(|_| BTreeMap::from([("fake".to_owned(), "es-2".to_owned())]))
             .unwrap_or_default(),
@@ -494,6 +496,8 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         ending: None,
         config: create_spec("adopted"),
         state: SessionState::Suspended,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::from([
             ("a1".to_owned(), agent(None)),
             ("a2".to_owned(), agent(Some("worker"))),

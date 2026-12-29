@@ -36,6 +36,7 @@ use ctx_wire::profiles::ProfileKind;
 use ctx_wire::wire::{CarryDelivery, Event, Log, QuestionSpec, TaskUpdate, error_chain};
 
 pub use ctx_sandbox::{ExecSpec, Sandbox};
+pub use ctx_wire::wire::StopCause;
 
 /// The engine ids ctx ships adapters for. Kit manifests validate their
 /// skill `engines` lists against the union of this set and the
@@ -1181,6 +1182,8 @@ pub struct TurnOutcome {
     /// or a round and then go on, so a turn cut at its time limit completes
     /// by [`TurnParser::answer_waiting`] alone.
     pub end: Option<TurnEnd>,
+    /// The reason for the turn's end, when known.
+    pub stop_cause: Option<StopCause>,
     /// A rate-limit signal seen during the turn. When the turn then fails
     /// or dies, the session applies its rate-limit policy instead of the
     /// engine-death policy.
@@ -1250,7 +1253,7 @@ pub struct TurnUsage {
 }
 
 /// How a turn ended, as classified from the engine stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnEnd {
     Completed,

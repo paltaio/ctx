@@ -598,6 +598,7 @@ impl ForkStaging {
             sid,
             &Event::SessionState(SessionStateChange {
                 state: SessionState::Created,
+                stop_cause: None,
                 reason: Some("session forked".to_owned()),
             }),
         )?);
@@ -653,6 +654,7 @@ impl ForkStaging {
             sid,
             &Event::SessionState(SessionStateChange {
                 state: SessionState::WaitingInput,
+                stop_cause: None,
                 reason: Some("fork awaits its first message".to_owned()),
             }),
         )?);
@@ -718,6 +720,8 @@ impl ForkStaging {
             system_prompt_extra: None,
             depth: 0,
             status: None,
+            handoff_triggered: false,
+            stop_cause: None,
             engine_sessions,
             engine_marks,
             turns_used: 0,
@@ -1194,6 +1198,8 @@ impl SessionManager {
             .mint_session(&SessionMeta {
                 config: spec.clone(),
                 state: SessionState::Created,
+                applied_seq: 0,
+                stop_cause: None,
                 agents: BTreeMap::new(),
                 pins: pins.clone(),
                 kit: kit.clone(),
@@ -1323,6 +1329,8 @@ impl SessionManager {
         let meta = SessionMeta {
             config,
             state: SessionState::Created,
+            applied_seq: 0,
+            stop_cause: None,
             agents: BTreeMap::new(),
             pins,
             kit: parent_meta.kit.clone(),
@@ -1663,11 +1671,14 @@ impl SessionManager {
     ) {
         let event = Event::SessionState(SessionStateChange {
             state: SessionState::Failed,
+            stop_cause: None,
             reason: Some(error_chain(error)),
         });
         let meta = SessionMeta {
             config: spec.clone(),
             state: SessionState::Failed,
+            applied_seq: 0,
+            stop_cause: None,
             agents: BTreeMap::new(),
             pins: pins.clone(),
             kit,
@@ -1943,6 +1954,7 @@ impl SessionManager {
     ) -> Result<(), SessionError> {
         let event = Event::SessionState(SessionStateChange {
             state: SessionState::Orphaned,
+            stop_cause: None,
             reason: Some("daemon restarted while the sandbox lived".to_owned()),
         });
         meta.state = SessionState::Orphaned;
@@ -3216,6 +3228,7 @@ fn log_kill(
             events.push(Event::AgentFinished(AgentFinished {
                 agent_id: id.clone(),
                 status,
+                stop_cause: None,
                 message: (status == AgentStatus::Killed).then(|| "session killed".to_owned()),
             }));
         }
@@ -3229,6 +3242,7 @@ fn log_kill(
     if !killed {
         events.push(Event::SessionState(SessionStateChange {
             state: SessionState::Killed,
+            stop_cause: None,
             reason: Some(reason.to_owned()),
         }));
     }

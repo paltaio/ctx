@@ -4002,6 +4002,8 @@ mod tests {
                 context: None,
             },
             state: SessionState::Running,
+            applied_seq: 0,
+            stop_cause: None,
             agents: BTreeMap::new(),
             pins: BTreeMap::new(),
             kit: None,

@@ -468,6 +468,8 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
         ending: None,
         config: create_spec("adopt me"),
         state: SessionState::Running,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::from([(
             "a1".to_owned(),
             AgentMeta {
@@ -481,6 +483,8 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
                 system_prompt_extra: None,
                 depth: 0,
                 status: None,
+                handoff_triggered: false,
+                stop_cause: None,
                 engine_sessions: BTreeMap::from([("fake".to_owned(), "es-old".to_owned())]),
                 engine_marks: BTreeMap::new(),
                 turns_used: 1,

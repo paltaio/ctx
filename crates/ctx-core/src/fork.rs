@@ -579,6 +579,8 @@ mod tests {
         SessionMeta {
             config: SessionCreate::default(),
             state: SessionState::WaitingInput,
+            applied_seq: 0,
+            stop_cause: None,
             agents: BTreeMap::from([(
                 "a1".to_owned(),
                 AgentMeta {
@@ -592,6 +594,8 @@ mod tests {
                     system_prompt_extra: None,
                     depth: 0,
                     status: None,
+                    handoff_triggered: false,
+                    stop_cause: None,
                     engine_sessions: BTreeMap::new(),
                     engine_marks: BTreeMap::new(),
                     turns_used: 0,

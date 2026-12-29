@@ -14,8 +14,8 @@ use ctx::engine::fake::{FakeParser, SCRIPT_ENV, plant_fork_prefix, resolve_fork_
 use ctx::engine::{
     AccountInfo, AuthStatus, Engine, EngineError, EngineId, ExecSpec, ForkPrefix, HealthReport,
     InputCap, LoginCtx, LoginFlow, ModelInfo, NativeOp, PermissionHook, Profile, ProfileAuth,
-    Sandbox, SessionFile, SteerAdvert, SteerFiles, ToolSurface, TurnOutcome, TurnParser, TurnSpec,
-    TurnUsage, UsageInfo,
+    Sandbox, SessionFile, SteerAdvert, SteerFiles, StopCause, ToolSurface, TurnEnd, TurnOutcome,
+    TurnParser, TurnSpec, TurnUsage, UsageInfo,
 };
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::kits::ResolvedKit;
@@ -27,7 +27,7 @@ use ctx::session::{
 };
 use ctx::store::{AgentMeta, FsStore, RawTurn, SessionListing, SessionMeta, Store, StoreError};
 use ctx::wire::{Event, EventFrame, SessionCreate, SessionState};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 
 /// An engine whose turns play queued scripts through the fake engine CLI,
 /// recording every [`TurnSpec`] it is asked to run.
@@ -1235,6 +1235,7 @@ pub(crate) struct FaultStore {
     cap_next_events_after: Mutex<Option<u64>>,
     crash_at: Mutex<Option<Crash>>,
     crashed: AtomicBool,
+    crash_notify: Notify,
     next_raw: Mutex<Option<Box<dyn std::io::Write + Send>>>,
     fail_next_scan: AtomicBool,
     /// How many more turn starts have their queue write fail.
@@ -1248,8 +1249,14 @@ pub(crate) struct FaultStore {
 struct Crash {
     /// Accepts the event it dies at.
     pick: fn(&Event) -> bool,
-    /// Whether that event is stored.
-    stored: bool,
+    point: CrashPoint,
+}
+
+#[derive(Clone, Copy)]
+enum CrashPoint {
+    BeforeAppend,
+    LostReply,
+    AfterAppend,
 }
 
 impl FaultStore {
@@ -1262,6 +1269,7 @@ impl FaultStore {
             cap_next_events_after: Mutex::new(None),
             crash_at: Mutex::new(None),
             crashed: AtomicBool::new(false),
+            crash_notify: Notify::new(),
             next_raw: Mutex::new(None),
             fail_next_scan: AtomicBool::new(false),
             failing_drains: AtomicUsize::new(0),
@@ -1275,23 +1283,45 @@ impl FaultStore {
     pub(crate) fn crash_before(&self, pick: fn(&Event) -> bool) {
         *self.crash_at.lock().unwrap() = Some(Crash {
             pick,
-            stored: false,
+            point: CrashPoint::BeforeAppend,
         });
     }
 
     /// Stores nothing after the first event `pick` accepts, as if the
     /// daemon was killed right after it.
     pub(crate) fn crash_after(&self, pick: fn(&Event) -> bool) {
-        *self.crash_at.lock().unwrap() = Some(Crash { pick, stored: true });
+        *self.crash_at.lock().unwrap() = Some(Crash {
+            pick,
+            point: CrashPoint::LostReply,
+        });
+    }
+
+    /// Returns the durable frame to the caller, then rejects all later
+    /// event and metadata writes, including the next projection sync.
+    pub(crate) fn crash_after_append(&self, pick: fn(&Event) -> bool) {
+        *self.crash_at.lock().unwrap() = Some(Crash {
+            pick,
+            point: CrashPoint::AfterAppend,
+        });
     }
 
     /// Stores nothing from now on, as if the daemon was killed here.
     pub(crate) fn crash(&self) {
         self.crashed.store(true, Ordering::SeqCst);
+        self.crash_notify.notify_waiters();
     }
 
     pub(crate) fn crashed(&self) -> bool {
         self.crashed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_crash(&self) {
+        let notified = self.crash_notify.notified();
+        if !self.crashed() {
+            tokio::time::timeout(Duration::from_secs(10), notified)
+                .await
+                .expect("timed out waiting for the injected crash");
+        }
     }
 
     /// Writes the next turn's raw log to `out`.
@@ -1376,11 +1406,16 @@ impl Store for FaultStore {
         }
         let crash = *self.crash_at.lock().unwrap();
         if let Some(crash) = crash.filter(|crash| (crash.pick)(event)) {
-            if crash.stored {
-                self.inner.append_event(sid, event)?;
-            }
-            self.crashed.store(true, Ordering::SeqCst);
-            return Err(injected_fault());
+            let result = match crash.point {
+                CrashPoint::BeforeAppend => Err(injected_fault()),
+                CrashPoint::LostReply => {
+                    self.inner.append_event(sid, event)?;
+                    Err(injected_fault())
+                }
+                CrashPoint::AfterAppend => Ok(self.inner.append_event(sid, event)?),
+            };
+            self.crash();
+            return result;
         }
         let left = self.failing_drains.load(Ordering::SeqCst);
         if left > 0 && matches!(event, Event::TurnStarted(_)) {
@@ -1849,6 +1884,11 @@ pub(crate) fn spawn_spec(prompt: &str) -> SpawnSpec {
 pub(crate) const EXIT_OK: &str = r#"{"exit":"completed"}"#;
 
 pub(crate) const EXIT_FAILED: &str = r#"{"exit":"failed"}"#;
+
+pub(crate) fn exit_lines(end: TurnEnd, stop_cause: Option<StopCause>, exit_ok: bool) -> String {
+    let record = serde_json::json!({"exit": end, "stop_cause": stop_cause});
+    format!("{record}\n#exit {}", u8::from(!exit_ok))
+}
 
 pub(crate) fn lines<T: AsRef<str>>(parts: &[T]) -> String {
     let mut script = parts

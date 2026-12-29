@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::kits::ResolvedKit;
 use crate::profiles::ShadowMap;
-use ctx_engine::{ShadowKind, TurnUsage};
+use ctx_engine::{ShadowKind, StopCause, TurnUsage};
 use ctx_sandbox::grant_to_sandbox_user;
 use ctx_wire::wire::{AgentStatus, Event, EventFrame, Lineage, SessionCreate, SessionState};
 
@@ -70,6 +70,11 @@ fn json_err(path: &Path, source: serde_json::Error) -> StoreError {
 pub struct SessionMeta {
     pub config: SessionCreate,
     pub state: SessionState,
+    /// The last event sequence reflected in this projection.
+    #[serde(default)]
+    pub applied_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<StopCause>,
     #[serde(default)]
     pub agents: BTreeMap<String, AgentMeta>,
     /// The engine-binary version pinned per engine, resolved once at
@@ -150,6 +155,10 @@ pub struct AgentMeta {
     pub depth: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentStatus>,
+    #[serde(default)]
+    pub handoff_triggered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<StopCause>,
     /// Engine-native session ids keyed by engine id: each engine the
     /// agent has run on keeps a resumable session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -440,6 +449,10 @@ struct AgentMetaCompat {
     depth: u32,
     #[serde(default)]
     status: Option<AgentStatus>,
+    #[serde(default)]
+    handoff_triggered: bool,
+    #[serde(default)]
+    stop_cause: Option<StopCause>,
     #[serde(default, alias = "engine_session")]
     engine_sessions: EngineSessionsCompat,
     #[serde(default)]
@@ -501,6 +514,8 @@ impl From<AgentMetaCompat> for AgentMeta {
             system_prompt_extra: raw.system_prompt_extra,
             depth: raw.depth,
             status: raw.status,
+            handoff_triggered: raw.handoff_triggered,
+            stop_cause: raw.stop_cause,
             engine_sessions,
             engine_marks: raw.engine_marks,
             turns_used: raw.turns_used,

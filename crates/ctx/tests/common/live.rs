@@ -362,6 +362,8 @@ fn session_meta(
             kit: None,
         },
         state: SessionState::Created,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::new(),
         pins: engine.pins(),
         kit: None,

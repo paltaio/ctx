@@ -4,6 +4,7 @@
     reason = "tests unwrap and panic on failure"
 )]
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 
 use ctx::carry::{CarryFraming, CarryOutput};
@@ -22,7 +23,7 @@ use ctx::wire::{
     SessionAttachOk, SessionBroken, SessionCreate, SessionCreateOk, SessionFork, SessionForkOk,
     SessionForked, SessionInterrupt, SessionKit, SessionLineage, SessionListOk, SessionRun,
     SessionSend, SessionState, SessionStateChange, SessionSteer, SessionSteerOk, SteerCapability,
-    TaskPhase, TaskUpdate, TaskUsage, ToolDenied, ToolRegister, ToolSpec, ToolStarted,
+    StopCause, TaskPhase, TaskUpdate, TaskUsage, ToolDenied, ToolRegister, ToolSpec, ToolStarted,
     TurnInterrupted, TurnStarted, TurnUsage, Usage,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -746,6 +747,7 @@ fn event_payload_round_trips() {
     let events = [
         Event::SessionState(SessionStateChange {
             state: SessionState::WaitingInput,
+            stop_cause: None,
             reason: Some("question q1 pending".into()),
         }),
         Event::AgentText(AgentText {
@@ -794,6 +796,7 @@ fn event_payload_round_trips() {
         Event::AgentFinished(AgentFinished {
             agent_id: "a2".into(),
             status: AgentStatus::CapExceeded,
+            stop_cause: None,
             message: Some("max_turns_per_agent reached".into()),
         }),
         Event::Usage(Usage {
@@ -1491,10 +1494,65 @@ fn an_agent_started_event_round_trips() {
 }
 
 #[test]
+fn stop_cause_roundtrip() {
+    let events = |stop_cause| {
+        [
+            Event::AgentFinished(AgentFinished {
+                agent_id: "a1".into(),
+                status: AgentStatus::Completed,
+                stop_cause,
+                message: None,
+            }),
+            Event::SessionState(SessionStateChange {
+                state: SessionState::Completed,
+                stop_cause,
+                reason: None,
+            }),
+        ]
+    };
+    for (cause, name) in [
+        (StopCause::Completed, "completed"),
+        (StopCause::ContextHandoff, "context_handoff"),
+        (StopCause::OutputLimit, "output_limit"),
+        (StopCause::EmptyReply, "empty_reply"),
+        (StopCause::Refusal, "refusal"),
+        (StopCause::MaxTurns, "max_turns"),
+        (StopCause::CapExceeded, "cap_exceeded"),
+        (StopCause::Orphaned, "orphaned"),
+        (StopCause::Interrupted, "interrupted"),
+        (StopCause::Error, "error"),
+        (StopCause::Unknown, "unknown"),
+    ] {
+        assert_eq!(serde_json::to_value(cause).unwrap(), name);
+        assert_eq!(
+            serde_json::from_value::<StopCause>(json!(name)).unwrap(),
+            cause
+        );
+        for event in events(Some(cause)) {
+            let data = event.to_data().unwrap();
+            assert_eq!(data["stop_cause"], name);
+            assert_eq!(Event::decode(event.wire_type(), &data).unwrap(), event);
+        }
+    }
+    assert!(serde_json::from_value::<StopCause>(json!("other")).is_err());
+    for event in events(None) {
+        let mut data = event.to_data().unwrap();
+        assert!(data.get("stop_cause").is_none());
+        assert_eq!(Event::decode(event.wire_type(), &data).unwrap(), event);
+        data["stop_cause"] = json!("other");
+        assert_matches!(
+            Event::decode(event.wire_type(), &data),
+            Err(DecodeError::Payload(_))
+        );
+    }
+}
+
+#[test]
 fn an_orphaned_agent_finish_round_trips() {
     let event = Event::AgentFinished(AgentFinished {
         agent_id: "a2".into(),
         status: AgentStatus::Orphaned,
+        stop_cause: None,
         message: None,
     });
     assert_eq!(
@@ -2456,6 +2514,7 @@ async fn writer_reader_round_trip() {
                 1,
                 &Event::SessionState(SessionStateChange {
                     state: SessionState::Running,
+                    stop_cause: None,
                     reason: None,
                 }),
             )

@@ -48,6 +48,8 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
         ending: None,
         config: create_spec("recover me"),
         state,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::from([(
             "a1".to_owned(),
             AgentMeta {
@@ -61,6 +63,8 @@ fn stored_meta(state: SessionState, engine_session: Option<&str>) -> SessionMeta
                 system_prompt_extra: None,
                 depth: 0,
                 status: None,
+                handoff_triggered: false,
+                stop_cause: None,
                 engine_sessions: engine_session
                     .map(|s| BTreeMap::from([("fake".to_owned(), s.to_owned())]))
                     .unwrap_or_default(),

@@ -1690,6 +1690,8 @@ fn start_meta(start: &Start) -> (SessionMeta, SessionState, u32) {
             SessionMeta {
                 config: config.clone(),
                 state: SessionState::Created,
+                applied_seq: 0,
+                stop_cause: None,
                 agents: BTreeMap::new(),
                 pins: pins.clone(),
                 kit: kit.clone(),
@@ -3377,6 +3379,7 @@ impl SessionTask {
         self.write_session_files().await;
         self.emit(Event::SessionState(SessionStateChange {
             state: SessionState::Created,
+            stop_cause: None,
             reason: Some("session created".to_owned()),
         }))
         .await;
@@ -5131,6 +5134,7 @@ impl SessionTask {
         }
         self.emit(Event::SessionState(SessionStateChange {
             state: SessionState::Killed,
+            stop_cause: None,
             reason: Some(reason),
         }))
         .await;
@@ -9816,6 +9820,7 @@ impl SessionTask {
         self.emit(Event::AgentFinished(AgentFinished {
             agent_id: id.to_owned(),
             status,
+            stop_cause: None,
             message,
         }))
         .await;
@@ -9951,6 +9956,7 @@ impl SessionTask {
         self.meta.state = state;
         self.emit(Event::SessionState(SessionStateChange {
             state,
+            stop_cause: None,
             reason: Some(reason.to_owned()),
         }))
         .await;
@@ -10042,6 +10048,8 @@ impl SessionTask {
                         system_prompt_extra: a.system_prompt_extra.clone(),
                         depth: a.depth,
                         status: a.finished,
+                        handoff_triggered: false,
+                        stop_cause: None,
                         engine_sessions: a.engine_sessions.clone(),
                         usage_baselines: a.usage_baselines.clone(),
                         engine_marks: a.engine_marks.clone(),

@@ -56,10 +56,29 @@ wire_enum! {
     }
 }
 
+/// Why a turn or conversation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopCause {
+    Completed,
+    ContextHandoff,
+    OutputLimit,
+    EmptyReply,
+    Refusal,
+    MaxTurns,
+    CapExceeded,
+    Orphaned,
+    Interrupted,
+    Error,
+    Unknown,
+}
+
 /// A session state transition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStateChange {
     pub state: SessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<StopCause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -754,6 +773,8 @@ pub struct BridgeCancel {}
 pub struct AgentFinished {
     pub agent_id: String,
     pub status: AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<StopCause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }

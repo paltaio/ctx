@@ -78,7 +78,7 @@ pub use event::{
     EngineAttempt, Event, ForkInitiator, ForkMechanism, LockConflict, Log, LoginDone, LoginPrompt,
     Notify, QuestionAsked, QuestionExpired, QuestionOption, QuestionSpec, RateLimited,
     RateLimitedAction, SessionBroken, SessionForked, SessionKit, SessionLineage, SessionProfile,
-    SessionResult, SessionState, SessionStateChange, TaskPhase, TaskUpdate, TaskUsage,
+    SessionResult, SessionState, SessionStateChange, StopCause, TaskPhase, TaskUpdate, TaskUsage,
     ToolCallback, ToolDenied, ToolFinished, ToolOutput, ToolStarted, TurnInterrupted, TurnStarted,
     TurnUsage, Usage,
 };

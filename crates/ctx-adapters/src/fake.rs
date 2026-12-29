@@ -14,7 +14,8 @@
 //!   occupancy snapshot, latest wins.
 //! - `{"final": "<text>"}` records the final assistant text.
 //! - `{"exit": "completed" | "failed" | "interrupted"}` records the turn
-//!   end classification.
+//!   end classification. An optional `stop_cause` (for example,
+//!   `"output_limit"`) can appear on the same line or on its own.
 //! - `{"rate_limit": {"reset_unix": <secs>?, "detail": "<text>"}}` flags
 //!   the turn as rate limited.
 //! - `{"overload": {"detail": "<text>"}}` flags the turn as failed on a
@@ -82,6 +83,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
@@ -567,14 +569,19 @@ impl TurnParser for FakeParser {
             self.outcome.final_text = Some(text.to_owned());
             return Vec::new();
         }
-        if let Some(end) = record.get("exit") {
-            return match serde_json::from_value(end.clone()) {
-                Ok(end) => {
-                    self.outcome.end = Some(end);
-                    Vec::new()
-                }
-                Err(_) => vec![degraded(line)],
+        if record.contains_key("exit") || record.contains_key("stop_cause") {
+            let end = record.get("exit").map(Deserialize::deserialize);
+            let cause = record.get("stop_cause").map(Deserialize::deserialize);
+            let (Ok(end), Ok(cause)) = (end.transpose(), cause.transpose()) else {
+                return vec![degraded(line)];
             };
+            if let Some(end) = end {
+                self.outcome.end = Some(end);
+            }
+            if let Some(cause) = cause {
+                self.outcome.stop_cause = cause;
+            }
+            return Vec::new();
         }
         if let Some(lost) = record.get("lost_session") {
             return match lost.as_bool() {
@@ -703,5 +710,48 @@ impl TurnParser for FakeParser {
 
     fn finish(self: Box<Self>) -> TurnOutcome {
         self.outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+    use ctx_engine::{StopCause, TurnEnd};
+
+    #[test]
+    fn scripted_exit_and_stop_cause() {
+        let mut parser = Box::<FakeParser>::default();
+        assert!(parser.feed_line(r#"{"exit":"completed"}"#).is_empty());
+        let legacy = parser.finish();
+        assert_eq!(legacy.end, Some(TurnEnd::Completed));
+        assert_eq!(legacy.stop_cause, None);
+
+        let failed = r#"{"exit":"failed","stop_cause":"output_limit"}"#;
+        for invalid in [
+            r#"{"exit":"completed","stop_cause":"typo"}"#,
+            r#"{"exit":"typo","stop_cause":"refusal"}"#,
+        ] {
+            let mut parser = Box::<FakeParser>::default();
+            assert!(parser.feed_line(failed).is_empty());
+            assert_matches!(parser.feed_line(invalid).as_slice(), [Event::Log(_)]);
+            let outcome = parser.finish();
+            assert_eq!(outcome.end, Some(TurnEnd::Failed));
+            assert_eq!(outcome.stop_cause, Some(StopCause::OutputLimit));
+        }
+
+        let mut parser = Box::<FakeParser>::default();
+        assert!(parser.feed_line(failed).is_empty());
+        let cleared = r#"{"exit":"completed","stop_cause":null}"#;
+        assert!(parser.feed_line(cleared).is_empty());
+        let outcome = parser.finish();
+        assert_eq!(outcome.end, Some(TurnEnd::Completed));
+        assert_eq!(outcome.stop_cause, None);
+
+        let mut parser = Box::<FakeParser>::default();
+        assert!(parser.feed_line(r#"{"stop_cause":"refusal"}"#).is_empty());
+        assert!(parser.feed_line(r#"{"exit":"failed"}"#).is_empty());
+        assert_eq!(parser.finish().stop_cause, Some(StopCause::Refusal));
     }
 }

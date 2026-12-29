@@ -953,6 +953,8 @@ fn session_creation_pre_creates_the_shadow_targets() {
             kit: None,
         },
         state: SessionState::Created,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::new(),
         pins: BTreeMap::new(),
         kit: None,

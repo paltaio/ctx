@@ -714,6 +714,8 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         system_prompt_extra: None,
         depth,
         status: None,
+        handoff_triggered: false,
+        stop_cause: None,
         engine_sessions: BTreeMap::new(),
         engine_marks: BTreeMap::new(),
         turns_used: 0,
@@ -737,6 +739,8 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         ending: None,
         config: create_spec("recover"),
         state: SessionState::Running,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::from([
             ("a1".to_owned(), row(None, 0, None)),
             (

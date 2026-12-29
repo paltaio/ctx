@@ -498,6 +498,8 @@ async fn the_event_stream_skips_a_stored_flat_question_asked_without_ending() {
                 ending: None,
                 config: spec("old log"),
                 state: SessionState::Completed,
+                applied_seq: 0,
+                stop_cause: None,
                 agents: BTreeMap::new(),
                 pins: BTreeMap::new(),
                 kit: None,

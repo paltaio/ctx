@@ -149,6 +149,8 @@ impl Turn {
         let meta = SessionMeta {
             config: serde_json::from_value(config).unwrap(),
             state: SessionState::Running,
+            applied_seq: 0,
+            stop_cause: None,
             agents: BTreeMap::new(),
             pins: BTreeMap::new(),
             kit: None,

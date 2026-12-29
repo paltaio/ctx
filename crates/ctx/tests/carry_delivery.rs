@@ -1230,6 +1230,8 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
         ending: None,
         config,
         state: SessionState::Running,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::from([(
             "a1".to_owned(),
             AgentMeta {
@@ -1243,6 +1245,8 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
                 system_prompt_extra: None,
                 depth: 0,
                 status: None,
+                handoff_triggered: false,
+                stop_cause: None,
                 engine_sessions: engine_sessions
                     .iter()
                     .map(|&(engine, session)| (engine.to_owned(), session.to_owned()))

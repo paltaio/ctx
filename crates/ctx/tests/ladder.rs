@@ -410,6 +410,8 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
         ending: None,
         config: create_spec("the original task"),
         state: SessionState::Completed,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::from([(
             "a1".to_owned(),
             AgentMeta {
@@ -423,6 +425,8 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 system_prompt_extra: None,
                 depth: 0,
                 status: Some(AgentStatus::Completed),
+                handoff_triggered: false,
+                stop_cause: None,
                 engine_sessions: BTreeMap::from([("fake".to_owned(), "es-old".to_owned())]),
                 engine_marks: BTreeMap::new(),
                 turns_used: 1,

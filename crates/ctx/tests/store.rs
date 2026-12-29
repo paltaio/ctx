@@ -1,21 +1,30 @@
 #![expect(clippy::unwrap_used, reason = "tests unwrap on failure")]
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use ctx::engine::TurnUsage;
+use ctx::engine::{TurnEnd, TurnUsage};
 use ctx::store::{
     AgentMeta, Binding, ForkAnchor, FsStore, InputTurnMeta, QueuedInput, RetryMeta, SessionMeta,
     Store, StoreError, UsageBaseline,
 };
-use ctx::wire::{Event, Log, SessionCreate, SessionState};
+use ctx::wire::{
+    AgentFinished, AgentStatus, Event, Log, SessionCreate, SessionState, SessionStateChange,
+    StopCause,
+};
 use tempfile::TempDir;
+use tokio::task::spawn_blocking;
 
+#[path = "common/fake.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_fake;
 #[path = "common/store.rs"]
 mod common_store;
+use common_fake::{FaultStore, create_spec, exit_lines, final_line, lines, rig_fault};
 use common_store::CreateBare;
 
 fn meta() -> SessionMeta {
@@ -43,6 +52,8 @@ fn meta() -> SessionMeta {
             kit: None,
         },
         state: SessionState::Created,
+        applied_seq: 0,
+        stop_cause: None,
         agents: BTreeMap::new(),
         pins: BTreeMap::from([("claude".into(), "2.1.201".into())]),
         kit: None,
@@ -87,6 +98,150 @@ fn create_materializes_layout_and_meta_roundtrips() {
     assert_eq!(mode & 0o777, 0o700);
 
     assert_eq!(store.read_meta("s1").unwrap(), meta);
+}
+
+#[test]
+fn session_meta_applied_seq_and_stop_cause_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let mut running = meta();
+    running.state = SessionState::Running;
+    running
+        .agents
+        .insert("a1".into(), agent_meta(BTreeMap::new()));
+    store.create_bare("s1", &running).unwrap();
+
+    let started = Event::SessionState(SessionStateChange {
+        state: SessionState::Running,
+        stop_cause: None,
+        reason: None,
+    });
+    running.applied_seq = store.append_event("s1", &started).unwrap().seq;
+    store.write_meta("s1", &running).unwrap();
+
+    let cause = Some(StopCause::ContextHandoff);
+    let finished = Event::AgentFinished(AgentFinished {
+        agent_id: "a1".into(),
+        status: AgentStatus::Completed,
+        stop_cause: cause,
+        message: None,
+    });
+    let completed = Event::SessionState(SessionStateChange {
+        state: SessionState::Completed,
+        stop_cause: cause,
+        reason: None,
+    });
+    let fault = FaultStore::new(store.into());
+    fault.crash_after_append(|event| matches!(event, Event::AgentFinished(_)));
+    let frame = fault.append_event("s1", &finished).unwrap();
+    let mut settled = running.clone();
+    settled.applied_seq = frame.seq;
+    let root = settled.agents.get_mut("a1").unwrap();
+    root.status = Some(AgentStatus::Completed);
+    root.handoff_triggered = true;
+    root.stop_cause = cause;
+    assert!(fault.write_meta("s1", &settled).is_err());
+    assert!(fault.append_event("s1", &completed).is_err());
+    drop(fault);
+
+    let store = FsStore::open(tmp.path()).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap(), running);
+    assert_eq!(frame.seq, running.applied_seq + 1);
+    assert_eq!(
+        store.events_after("s1", running.applied_seq).unwrap(),
+        [frame]
+    );
+    store.write_meta("s1", &settled).unwrap();
+
+    let fault = FaultStore::new(store.into());
+    fault.crash_after_append(|event| matches!(event, Event::SessionState(_)));
+    let frame = fault.append_event("s1", &completed).unwrap();
+    let mut done = settled.clone();
+    done.applied_seq = frame.seq;
+    done.state = SessionState::Completed;
+    done.stop_cause = cause;
+    assert!(fault.write_meta("s1", &done).is_err());
+    drop(fault);
+
+    let store = FsStore::open(tmp.path()).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap(), settled);
+    assert_eq!(frame.seq, settled.applied_seq + 1);
+    assert_eq!(
+        store.events_after("s1", settled.applied_seq).unwrap(),
+        [frame]
+    );
+    store.write_meta("s1", &done).unwrap();
+    assert_eq!(
+        FsStore::open(tmp.path()).unwrap().read_meta("s1").unwrap(),
+        done
+    );
+}
+
+#[test]
+fn legacy_meta_defaults_missing_stop_fields() {
+    let mut expected = meta();
+    expected
+        .agents
+        .insert("a1".into(), agent_meta(BTreeMap::new()));
+    let mut data = serde_json::to_value(&expected).unwrap();
+    assert!(data.get("stop_cause").is_none());
+    assert!(data["agents"]["a1"].get("stop_cause").is_none());
+    data.as_object_mut().unwrap().remove("applied_seq");
+    data["agents"]["a1"]
+        .as_object_mut()
+        .unwrap()
+        .remove("handoff_triggered");
+    assert_eq!(
+        serde_json::from_value::<SessionMeta>(data).unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn session_writes_stop_after_the_selected_terminal_event() {
+    for after_finish in [true, false] {
+        let script = lines(&[
+            final_line("done"),
+            exit_lines(TurnEnd::Completed, Some(StopCause::Completed), true),
+        ]);
+        let rig = spawn_blocking(move || rig_fault(&[script])).await.unwrap();
+        if after_finish {
+            rig.fault
+                .crash_after_append(|e| matches!(e, Event::AgentFinished(_)));
+        } else {
+            rig.fault.crash_after_append(
+                |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed),
+            );
+        }
+        let sid = rig
+            .manager
+            .create_session(create_spec("finish"))
+            .await
+            .unwrap();
+        rig.fault.wait_for_crash().await;
+        // The session answers after it attempts the remaining writes for this event.
+        rig.manager.session_state(&sid).await.unwrap();
+        let (events, meta) = spawn_blocking(move || {
+            let frames = rig.store.events_after(&sid, 0).unwrap();
+            let meta = rig.store.read_meta(&sid).unwrap();
+            assert!(frames.last().unwrap().seq > meta.applied_seq);
+            drop(rig);
+            (common_fake::decode(&frames), meta)
+        })
+        .await
+        .unwrap();
+        assert_eq!(meta.state, SessionState::Running);
+        if after_finish {
+            assert_matches!(events.last(), Some(Event::AgentFinished(_)));
+            assert_eq!(meta.agents["a1"].status, None);
+        } else {
+            assert_matches!(
+                events.last(),
+                Some(Event::SessionState(s)) if s.state == SessionState::Completed
+            );
+            assert_eq!(meta.agents["a1"].status, Some(AgentStatus::Completed));
+        }
+    }
 }
 
 #[test]
@@ -145,6 +300,8 @@ fn meta_rewrite_on_state_change_is_atomic() {
             system_prompt_extra: Some("review only".into()),
             depth: 0,
             status: None,
+            handoff_triggered: false,
+            stop_cause: None,
             engine_sessions: BTreeMap::from([(
                 "claude".into(),
                 "11111111-2222-3333-4444-555555555555".into(),
@@ -227,6 +384,8 @@ fn agent_meta_without_effort_deserializes_with_none() {
             system_prompt_extra: None,
             depth: 0,
             status: None,
+            handoff_triggered: false,
+            stop_cause: None,
             engine_sessions: BTreeMap::new(),
             engine_marks: BTreeMap::new(),
             turns_used: 0,
@@ -395,6 +554,8 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         system_prompt_extra: None,
         depth: 0,
         status: None,
+        handoff_triggered: false,
+        stop_cause: None,
         engine_sessions,
         engine_marks: BTreeMap::new(),
         turns_used: 0,
