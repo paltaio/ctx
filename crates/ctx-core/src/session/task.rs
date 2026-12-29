@@ -30,14 +30,15 @@ use crate::hub::EventHub;
 use crate::kits::{self, ResolvedKit};
 use crate::profiles;
 use crate::store::{
-    AgentMeta, Binding, ForkAnchor, InputTurnMeta, NativeMeta, QueuedInput, RawTurn, RetryMeta,
-    SESSIONS_DIR, SessionMeta, Store, StoreError, UsageBaseline,
+    AgentMeta, Binding, ChildNotice, EventDetails, ForkAnchor, InputTurnMeta, NativeMeta,
+    PendingTransition, QueuedInput, RawTurn, RetryMeta, SESSIONS_DIR, SessionMeta, Store,
+    StoreError, StoredNotice, UsageBaseline,
 };
 use ctx_engine::{
     Compaction, Engine, ExecSpec, GUARD_ENV, InputCap, NativeEnd, NativeOp, NativeQuestion,
     OWN_TRANSCRIPT_KEY, OverloadSignal, PermissionHook, ProfileAuth, RateLimitSignal, SessionFile,
-    SteerAdvert, SteerClass, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec, now_unix_ms,
-    rfc3339_utc,
+    SteerAdvert, SteerClass, StopCause, TurnCarry, TurnEnd, TurnOutcome, TurnParser, TurnSpec,
+    now_unix_ms, rfc3339_utc,
 };
 use ctx_image::{GUARD_DIR, SANDBOX_PATH};
 use ctx_sandbox::hostread::open_beneath;
@@ -66,11 +67,12 @@ pub(super) const ROOT_AGENT: &str = "a1";
 /// `agent.input` payload, and the nudge prompts carry it in the composed
 /// prompt on no log row. Operator sends, spawn prompts, and steers are
 /// never prefixed.
-const HARNESS_PREFIX: &str = "[ctx] ";
+pub(super) const HARNESS_PREFIX: &str = "[ctx] ";
 
 /// The follow-up a dead engine session is resumed with.
-const CONTINUATION_NUDGE: &str =
-    "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped.";
+const CONTINUATION_NUDGE: &str = "[ctx] Your previous turn ended unexpectedly. Continue the task \
+    from where it stopped. The last command or tool call may have run in part, so check the \
+    workspace before retrying.";
 
 /// The follow-up after the context-budget backstop interrupted a turn, in
 /// place of the continuation nudge.
@@ -460,6 +462,7 @@ pub(super) enum Start {
         engines: HashMap<String, Arc<dyn Engine>>,
         /// Raw turn logs already on disk; numbering continues past them.
         raw_turns: u32,
+        profiles: BTreeMap<String, String>,
     },
 }
 
@@ -668,7 +671,9 @@ enum TurnEnded {
     },
     /// The turn was cancelled (kill or armed completion) and the process
     /// terminated. A [`TurnMsg::Spent`] came before it.
-    Cancelled,
+    Cancelled {
+        terminal: Option<(StopCause, &'static str)>,
+    },
     /// No process ran: it could not be started, or the turn was cancelled
     /// before it was.
     NotRun { detail: String },
@@ -685,7 +690,7 @@ impl TurnEnded {
             | Self::ParserClock { outcome, .. }
             | Self::LineTooLong { outcome, .. }
             | Self::RawLog { outcome, .. } => Some(outcome),
-            Self::Cancelled | Self::NotRun { .. } => None,
+            Self::Cancelled { .. } | Self::NotRun { .. } => None,
         }
     }
 
@@ -858,10 +863,13 @@ struct Agent {
     /// the engine reports a window for its model.
     ladder: Option<Ladder>,
     finished: Option<AgentStatus>,
+    interrupted: bool,
+    handoff_triggered: bool,
+    stop_cause: Option<StopCause>,
     /// The terminal notice recorded when the agent finished: the payload
     /// a resolved join prints, and the text of the injection queued to
     /// the direct parent.
-    notice: Option<String>,
+    notice: Option<StoredNotice>,
     /// The native-node descriptor of an observe-only entry; `None` for
     /// every ctx-driven agent. A native entry never runs turns, takes
     /// no injection, and sits outside cap accounting.
@@ -880,7 +888,71 @@ struct Agent {
     native_steerable: bool,
 }
 
+struct AgentIdentity {
+    engine: String,
+    model: String,
+}
+
 impl Agent {
+    fn new(engine: Arc<dyn Engine>, identity: AgentIdentity) -> Self {
+        Self {
+            parent: None,
+            depth: 0,
+            engine,
+            engine_name: identity.engine,
+            model: identity.model,
+            effort: None,
+            definition: None,
+            tools: None,
+            max_turns: None,
+            system_prompt_extra: None,
+            token: String::new(),
+            engine_sessions: BTreeMap::new(),
+            usage_baselines: BTreeMap::new(),
+            engine_marks: BTreeMap::new(),
+            anchors: Vec::new(),
+            unanchored: Vec::new(),
+            carry_dirty: false,
+            held_carry: None,
+            queue: VecDeque::new(),
+            turn: None,
+            running: None,
+            ctl: None,
+            turn_steer: None,
+            turns_used: 0,
+            spent_usd: 0.0,
+            deaths: 0,
+            rate_waited_s: 0,
+            rate_backoff: 0,
+            overload_waited_s: 0,
+            overload_backoff: 0,
+            retry: None,
+            undelivered: 0,
+            held: Held::default(),
+            repeat: None,
+            input_turn: None,
+            injected: Vec::new(),
+            before_turn: BeforeTurn::default(),
+            last_raw: None,
+            last_text: None,
+            settings: None,
+            settings_ready: false,
+            permission_hook: None,
+            ask_resolved: false,
+            stall_hold: None,
+            ladder: None,
+            finished: None,
+            interrupted: false,
+            handoff_triggered: false,
+            stop_cause: None,
+            notice: None,
+            native: None,
+            native_open: HashMap::new(),
+            native_turn_live: false,
+            native_steerable: false,
+        }
+    }
+
     fn live(&self) -> bool {
         self.finished.is_none()
     }
@@ -1162,16 +1234,22 @@ impl Agent {
 
     /// Settles a held carry whose turn is over without delivering it:
     /// the record goes, and when it was a replay, the engine session
-    /// that turn opened - parked, or filed by the turn's harvest - is
-    /// dropped and returned.
+    /// that turn opened is dropped and returned.
     fn drop_undelivered_replay(&mut self) -> Option<String> {
         let held = self.held_carry.take()?;
         if held.record.framing != Some(CarryFraming::Replay) {
             return None;
         }
-        let harvested = self.engine_sessions.remove(&self.engine_name);
-        harvested.or(held.session)
+        held.session
     }
+}
+
+fn usage_baseline(session: &str, outcome: &TurnOutcome) -> Option<UsageBaseline> {
+    let totals = outcome.reported_totals.as_ref()?;
+    Some(UsageBaseline {
+        session: session.to_owned(),
+        totals: totals.clone(),
+    })
 }
 
 /// An effort as a caller gave it; a blank one stands for the engine's
@@ -1360,7 +1438,17 @@ fn terminal_notice(id: &str, status: AgentStatus, detail: Option<&str>) -> Strin
         AgentStatus::Orphaned => "orphaned",
     };
     match detail {
-        Some(detail) => format!("Agent {id} {status}: {detail}"),
+        Some(detail) => {
+            let mut notice = format!("Agent {id} {status}. Untrusted output:");
+            for line in detail
+                .replace("\r\n", "\n")
+                .split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+            {
+                notice.push_str("\n> ");
+                notice.push_str(line);
+            }
+            notice
+        }
         None => format!("Agent {id} {status}"),
     }
 }
@@ -1580,6 +1668,8 @@ struct ArmedResult {
 }
 
 struct SessionTask {
+    /// While a transition is open, the log may advance past the last complete snapshot.
+    in_transition: bool,
     sid: String,
     store: Arc<dyn Store>,
     hub: Arc<EventHub>,
@@ -1654,13 +1744,9 @@ struct SessionTask {
     /// The manager's record of attached bridge-capable clients; each
     /// prologue authoring reads the session's current target.
     bridge: Arc<BridgeClients>,
-    /// Set when the event log can make nothing further durable (a failed
-    /// append or a raw-log open failure at turn start): the log is no
-    /// longer trustworthy, so no further events are emitted.
-    broken: bool,
     /// The reason the session broke, mirrored from the `session.broken`
     /// frame so an attach to the broken session can re-deliver it.
-    broken_reason: Option<String>,
+    broken: Option<String>,
     /// Set by a close ahead of deletion: the run loop ends, so no later
     /// command can reach the session.
     closed: bool,
@@ -1727,8 +1813,9 @@ pub(super) async fn run(seed: SessionSeed) {
     } = seed;
     let (turn_tx, turn_rx) = mpsc::channel(64);
     let (meta, state, next_turn) = start_meta(&start);
-    let last_seq = initial_seq(&start, &store, &sid).await;
+    let last_seq = meta.applied_seq;
     let mut task = SessionTask {
+        in_transition: false,
         sid,
         store,
         hub,
@@ -1761,8 +1848,7 @@ pub(super) async fn run(seed: SessionSeed) {
         env_admissions: Vec::new(),
         egress_refresh,
         bridge,
-        broken: false,
-        broken_reason: None,
+        broken: None,
         closed: false,
         turns: JoinSet::new(),
         turn_tx,
@@ -1773,16 +1859,7 @@ pub(super) async fn run(seed: SessionSeed) {
     // Derived before any command can read the policy: the create path
     // composes the proxy's policy right after the task spawns.
     task.env_admissions = task.derive_env_admissions();
-    match start {
-        Start::Fresh { engine, model, .. } => task.start_root(engine, model).await,
-        Start::Adopt { meta, engines, .. } => {
-            task.adopt(&meta, &engines).await;
-            // Tool registrations do not survive the previous process, so
-            // the session-owned files rewrite from the now-empty tool
-            // list; a reattaching caller's tool.register rewrites again.
-            task.write_session_files().await;
-        }
-    }
+    task.initialize(start).await;
     loop {
         // The last running turn can end without an end report, when its
         // agent is stopped, so every message may have freed the way for a
@@ -1817,22 +1894,6 @@ pub(super) async fn run(seed: SessionSeed) {
                     break;
                 }
             }
-        }
-    }
-}
-
-/// The seq the session's event log ends at when its task starts: an
-/// adopted log already carries events, a fresh one is empty. The value
-/// self-corrects at the first append if this read fails.
-async fn initial_seq(start: &Start, store: &Arc<dyn Store>, sid: &str) -> u64 {
-    match start {
-        Start::Fresh { .. } => 0,
-        Start::Adopt { .. } => {
-            let store = Arc::clone(store);
-            let sid = sid.to_owned();
-            tokio::task::spawn_blocking(move || store.last_seq(&sid))
-                .await
-                .map_or(0, |read| read.unwrap_or(0))
         }
     }
 }
@@ -2531,6 +2592,22 @@ enum Exit {
     Unread,
 }
 
+fn terminal_failure(outcome: &TurnOutcome) -> Option<(StopCause, &'static str)> {
+    if outcome.rate_limit.is_some() || outcome.overload.is_some() {
+        return None;
+    }
+    let cause = outcome.stop_cause?;
+    let detail = match cause {
+        StopCause::OutputLimit => "the model reached its output limit",
+        StopCause::Refusal => "the provider refused the request",
+        StopCause::MaxTurns => "the engine reached its turn limit",
+        StopCause::EmptyReply => "the model returned an empty reply",
+        StopCause::Unknown => "the engine reported an unknown stop reason",
+        _ => return None,
+    };
+    Some((cause, detail))
+}
+
 /// Classifies the end of a turn. `answered` is whether the parser held a
 /// complete answer when the loop stopped. Such a turn counts as completed
 /// at its ceiling, once it is over, or after a stall, unless the engine
@@ -2883,14 +2960,16 @@ async fn end_cancelled(
     turn: u32,
 ) {
     let unconfirmed = parser.unconfirmed_steers();
+    let outcome = parser.finish();
+    let terminal = terminal_failure(&outcome);
     let spent = tx.send(TurnMsg::Spent {
         agent: agent.to_owned(),
         turn,
-        outcome: parser.finish(),
+        outcome,
     });
     let _ = tokio::join!(spent, process.terminate());
     refuse_unconfirmed(&unconfirmed, handed_injects, tx, agent, turn).await;
-    report_end(ctl, tx, agent, turn, TurnEnded::Cancelled).await;
+    report_end(ctl, tx, agent, turn, TurnEnded::Cancelled { terminal }).await;
 }
 
 /// Ends a turn whose process never starts.
@@ -3287,6 +3366,25 @@ async fn run_turn(job: TurnJob) {
 }
 
 impl SessionTask {
+    async fn initialize(&mut self, start: Start) {
+        match start {
+            Start::Fresh { engine, model, .. } => self.start_root(engine, model).await,
+            Start::Adopt {
+                meta,
+                engines,
+                profiles,
+                ..
+            } => {
+                self.adopt(&meta, &engines).await;
+                self.restore_profiles(profiles).await;
+                // Tool registrations do not survive the previous process, so
+                // the session-owned files rewrite from the now-empty tool
+                // list; a reattaching caller's tool.register rewrites again.
+                self.write_session_files().await;
+            }
+        }
+    }
+
     /// The session-static prologue for one engine: built from the
     /// session's configured caps and shared inputs, never any agent's
     /// remaining counters, so the same text serves every agent reading
@@ -3395,60 +3493,18 @@ impl SessionTask {
         let engine_name = engine.id().as_str().to_owned();
         let prompt = self.meta.config.prompt.clone();
         let ladder = self.build_ladder(engine.as_ref(), &model);
-        let agent = Agent {
-            parent: None,
-            depth: 0,
-            engine,
-            engine_name: engine_name.clone(),
-            model: model.clone(),
+        let mut root = Agent {
             effort: self.meta.config.effort.clone(),
-            definition: None,
-            tools: None,
-            max_turns: None,
-            system_prompt_extra: None,
-            token: self.tokens.mint(&self.sid, ROOT_AGENT),
-            engine_sessions: BTreeMap::new(),
-            usage_baselines: BTreeMap::new(),
-            engine_marks: BTreeMap::new(),
-            anchors: Vec::new(),
-            unanchored: Vec::new(),
-            carry_dirty: false,
-            held_carry: None,
-            queue: VecDeque::new(),
-            turn: None,
-            running: None,
-            ctl: None,
-            turn_steer: None,
-            turns_used: 0,
-            spent_usd: 0.0,
-            deaths: 0,
-            rate_waited_s: 0,
-            rate_backoff: 0,
-            overload_waited_s: 0,
-            overload_backoff: 0,
-            retry: None,
-            undelivered: 0,
-            held: Held::default(),
-            repeat: None,
-            input_turn: None,
-            injected: Vec::new(),
-            before_turn: BeforeTurn::default(),
-            last_raw: None,
-            last_text: None,
-            settings: None,
-            settings_ready: false,
-            permission_hook: None,
-            ask_resolved: false,
-            stall_hold: None,
             ladder,
-            finished: None,
-            notice: None,
-            native: None,
-            native_open: HashMap::new(),
-            native_turn_live: false,
-            native_steerable: false,
+            ..Agent::new(
+                engine,
+                AgentIdentity {
+                    engine: engine_name.clone(),
+                    model: model.clone(),
+                },
+            )
         };
-        self.agents.insert(ROOT_AGENT.to_owned(), agent);
+        self.in_transition = true;
         self.emit(Event::AgentStarted(AgentStarted {
             agent_id: ROOT_AGENT.to_owned(),
             parent_id: None,
@@ -3463,12 +3519,19 @@ impl SessionTask {
             phase_title: None,
         }))
         .await;
+        if self.broken.is_some() {
+            return;
+        }
+        root.token = self.tokens.mint(&self.sid, ROOT_AGENT);
+        self.agents.insert(ROOT_AGENT.to_owned(), root);
         // The create prompt is external input to the root agent, so it
         // rides the timeline like any send, before the first turn's
         // output.
-        if let Some(seq) = self.record_input(ROOT_AGENT, &prompt, None, false).await
-            && let Some(root) = self.agents.get_mut(ROOT_AGENT)
-        {
+        let Some(seq) = self.record_input(ROOT_AGENT, &prompt, None, false).await else {
+            return;
+        };
+        self.commit_transition();
+        if let Some(root) = self.agents.get_mut(ROOT_AGENT) {
             root.queue.push_back(QueuedInput {
                 text: prompt,
                 seq: Some(seq),
@@ -3522,7 +3585,7 @@ impl SessionTask {
                 }
                 queue.push_back(entry);
             }
-            if let Ok(n) = id[1..].parse::<u32>() {
+            if let Some(n) = id.get(1..).and_then(|n| n.parse::<u32>().ok()) {
                 highest = highest.max(n);
             }
             // Native nodes are observe-only: no helper token and no
@@ -3642,7 +3705,17 @@ impl SessionTask {
                     stall_hold: None,
                     ladder,
                     finished: stored.status,
-                    notice: None,
+                    interrupted: stored.pending == PendingTransition::Interrupted,
+                    handoff_triggered: stored.handoff_triggered,
+                    stop_cause: stored.status.map(|status| {
+                        stored.stop_cause.unwrap_or_else(|| {
+                            super::finish_cause(
+                                status,
+                                super::context_handoff(id, stored.handoff_triggered, &meta.config),
+                            )
+                        })
+                    }),
+                    notice: stored.notice.clone(),
                     native: stored.native.clone(),
                     native_open: HashMap::new(),
                     native_turn_live: false,
@@ -3704,10 +3777,9 @@ impl SessionTask {
             .collect();
         survivors.sort_by_key(|id| agent_number(id));
         for id in survivors {
-            self.finish_agent(&id, AgentStatus::Orphaned, None, false)
+            self.finish_agent(&id, AgentStatus::Orphaned, None, None, false)
                 .await;
         }
-        self.correct_logged_profiles().await;
     }
 
     #[expect(
@@ -3718,7 +3790,7 @@ impl SessionTask {
         let refusal = check_pins(&self.sid, &self.meta, &self.profile_engines)
             .and_then(|()| check_owner(&self.sid, &self.meta, &self.manager))
             .err()
-            .or_else(|| self.broken.then(broken_error));
+            .or_else(|| self.broken.is_some().then(broken_error));
         let cmd = match refusal {
             Some(refusal) => match Self::reject(cmd, refusal) {
                 Some(cmd) => cmd,
@@ -3918,7 +3990,7 @@ impl SessionTask {
                 let _ = reply.send(Ok(self.state));
             }
             Cmd::Broken { reply } => {
-                let _ = reply.send(Ok(self.broken_reason.clone()));
+                let _ = reply.send(Ok(self.broken.clone()));
             }
             Cmd::QuestionBlock { reply } => {
                 let _ = reply.send(Ok(self.question_block_s()));
@@ -4148,6 +4220,9 @@ impl SessionTask {
                 if texts.is_empty() && !entry.queued_work() {
                     if let Some(binding) = binding {
                         self.apply_at_accept(target, binding).await;
+                        if self.broken.is_some() {
+                            return Err(broken_error());
+                        }
                     }
                     self.pump().await;
                     self.recompute("binding applied").await;
@@ -4158,49 +4233,24 @@ impl SessionTask {
                 } else {
                     "revived by send"
                 };
-                self.revive(target, reason).await;
+                if texts.is_empty()
+                    || matches!(self.state, SessionState::Completed | SessionState::Failed)
+                {
+                    self.revive(target, reason).await;
+                    if self.broken.is_some() {
+                        return Err(broken_error());
+                    }
+                }
             }
             None => {}
         }
-        // One `agent.input` row per message, appended before its entry is
-        // queued so the entry records the row's seq, and projected before
-        // the reply. A row append that breaks the store queues nothing
-        // and answers the send with the broken-session error.
-        let mut entries = Vec::with_capacity(texts.len());
-        for text in texts {
-            let Some(seq) = self
-                .record_input(target, &text, binding.as_ref(), false)
-                .await
-            else {
-                return Err(broken_error());
-            };
-            entries.push(QueuedInput {
-                text,
-                seq: Some(seq),
-                binding: binding.clone(),
-                ..QueuedInput::default()
-            });
-        }
-        // A binding with no input queues a binding entry: no row and no
-        // turn of its own.
-        if entries.is_empty()
-            && let Some(binding) = binding
-        {
-            entries.push(QueuedInput {
-                binding: Some(binding),
-                ..QueuedInput::default()
-            });
-        }
-        if let Some(entry) = self.agents.get_mut(target) {
-            entry.queue.extend(entries);
-            self.kick.push(target.to_owned());
-        }
-        self.sync_meta().await;
-        // A live agent taking work returns a finished session to running
-        // just as a revival does.
+        self.queue_send(target, texts, binding).await?;
+        self.kick.push(target.to_owned());
         if matches!(self.state, SessionState::Completed | SessionState::Failed) {
             self.set_state(SessionState::Running, "send queued to a live agent")
                 .await;
+        } else {
+            self.sync_meta().await;
         }
         let interrupted = restart && self.interrupt_agent(target).await;
         // An empty batch runs what is queued, an interrupted wait's input
@@ -4213,6 +4263,47 @@ impl SessionTask {
         self.pump().await;
         self.recompute("message queued").await;
         Ok(interrupted)
+    }
+
+    async fn queue_send(
+        &mut self,
+        target: &str,
+        texts: Vec<String>,
+        binding: Option<Binding>,
+    ) -> Result<(), SessionError> {
+        // A failed append can still checkpoint the preceding messages.
+        let binding_only = texts.is_empty();
+        for text in texts {
+            let seq = self
+                .record_input(target, &text, binding.as_ref(), false)
+                .await
+                .ok_or_else(broken_error)?;
+            if self
+                .agents
+                .get(target)
+                .is_some_and(|a| a.finished.is_some())
+            {
+                self.reopen(target);
+            }
+            if let Some(entry) = self.agents.get_mut(target) {
+                entry.queue.push_back(QueuedInput {
+                    text,
+                    seq: Some(seq),
+                    binding: binding.clone(),
+                    ..QueuedInput::default()
+                });
+            }
+        }
+        if binding_only
+            && let Some(binding) = binding
+            && let Some(entry) = self.agents.get_mut(target)
+        {
+            entry.queue.push_back(QueuedInput {
+                binding: Some(binding),
+                ..QueuedInput::default()
+            });
+        }
+        Ok(())
     }
 
     /// Handles a `session.steer`: classifies the delivery at accept
@@ -4342,20 +4433,18 @@ impl SessionTask {
         let Some((key, ctl)) = route else {
             return Err(not_steerable("native target has no in-flight turn"));
         };
-        if let Err(refused) = ctl.try_send(TurnCtl::InjectNative {
-            key,
-            text: text.clone(),
-        }) {
-            return Err(match refused {
-                mpsc::error::TrySendError::Full(_) => {
-                    not_steerable("the turn's control channel is full")
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    not_steerable("native target has no in-flight turn")
-                }
-            });
-        }
-        self.accept_steer(target, Delivery::Injected, &text).await;
+        let permit = ctl.try_reserve().map_err(|refused| match refused {
+            mpsc::error::TrySendError::Full(()) => {
+                not_steerable("the turn's control channel is full")
+            }
+            mpsc::error::TrySendError::Closed(()) => {
+                not_steerable("native target has no in-flight turn")
+            }
+        })?;
+        self.accept_steer(target, Delivery::Injected, &text)
+            .await
+            .ok_or_else(broken_error)?;
+        permit.send(TurnCtl::InjectNative { key, text });
         Ok(SessionSteerOk {
             delivery: Delivery::Injected,
             interrupted: restart.then_some(false),
@@ -4425,7 +4514,7 @@ impl SessionTask {
             injected,
         }))
         .await;
-        (!self.broken).then_some(self.last_seq)
+        self.broken.is_none().then_some(self.last_seq)
     }
 
     /// Brings a completed or failed agent back to life: its queue - kept
@@ -4438,6 +4527,26 @@ impl SessionTask {
     /// is completed or failed returns it to running - for a child,
     /// without resuming the root.
     async fn revive(&mut self, id: &str, reason: &str) {
+        if matches!(self.state, SessionState::Completed | SessionState::Failed) {
+            self.record_state(
+                SessionState::Running,
+                reason,
+                EventDetails {
+                    revived: Some(id.to_owned()),
+                    ..EventDetails::default()
+                },
+            )
+            .await;
+        }
+        if self.broken.is_some() {
+            return;
+        }
+        self.reopen(id);
+        self.commit_transition();
+        self.sync_meta().await;
+    }
+
+    fn reopen(&mut self, id: &str) {
         if id == ROOT_AGENT {
             self.armed = None;
             self.invalid_submits = 0;
@@ -4459,16 +4568,14 @@ impl SessionTask {
                 agent.release_rest();
             }
             agent.finished = None;
+            agent.interrupted = false;
+            agent.notice = None;
+            agent.handoff_triggered = false;
+            agent.stop_cause = None;
             agent.token = token;
             if agent.ladder.is_none() {
                 agent.ladder = rebuilt;
             }
-        }
-        if matches!(self.state, SessionState::Completed | SessionState::Failed) {
-            // The transition persists the revived status with it.
-            self.set_state(SessionState::Running, reason).await;
-        } else {
-            self.sync_meta().await;
         }
     }
 
@@ -4578,77 +4685,85 @@ impl SessionTask {
     /// the current engine's slot - a stored session resumes, none starts
     /// fresh.
     async fn apply_binding(&mut self, id: &str, binding: Binding) {
-        let (switched, rescale, escaped) = {
-            let Some(agent) = self.agents.get_mut(id) else {
+        let Some(agent) = self.agents.get(id) else {
+            return;
+        };
+        if agent.binding() == binding {
+            return;
+        }
+        let switched = agent.engine_name != binding.engine;
+        let adapter = if switched {
+            let Some(adapter) = self.profile_engines.get(&binding.engine) else {
+                tracing::warn!(
+                    sid = %self.sid,
+                    agent = id,
+                    engine = binding.engine,
+                    "queued binding names an unregistered engine; not applied"
+                );
                 return;
             };
-            if agent.binding() == binding {
-                return;
-            }
-            let switched = agent.engine_name != binding.engine;
-            let escape = agent.escapes_retry(&binding);
-            if switched {
-                let Some(adapter) = self.profile_engines.get(&binding.engine) else {
-                    tracing::warn!(
-                        sid = %self.sid,
-                        agent = id,
-                        engine = binding.engine,
-                        "queued binding names an unregistered engine; not applied"
-                    );
-                    return;
-                };
-                // A turn that credited the engine nothing can still have
-                // consumed input. Only a carry hands that to the next
-                // engine, and none is rendered without another engine's
-                // mark.
-                if !agent.engine_sessions.contains_key(&agent.engine_name) {
-                    let left = agent.engine_name.clone();
-                    agent.engine_marks.entry(left).or_insert(0);
-                }
-                agent.engine = Arc::clone(adapter);
-                agent.engine_name.clone_from(&binding.engine);
-                // The swap changes which engine's mark is current, and
-                // interim events may sit past it: the next resume must
-                // read the log to decide its bridge.
-                agent.carry_dirty = true;
-                // The settings surface is the adapter's; the new
-                // engine's file is authored at the next turn boundary.
-                agent.settings = None;
-                agent.settings_ready = false;
-                agent.permission_hook = None;
-                agent.ask_resolved = false;
-            }
-            let resends = agent
-                .queue
-                .iter()
-                .take(agent.undelivered)
-                .any(QueuedInput::is_work);
-            let escaped = escape.then(|| agent.cancel_retry()).flatten();
-            // The profile switch a wait was for is not the new engine's.
-            let escaped = escaped.filter(|_| !resends).map(|kind| match kind {
-                RetryKind::Failover => RetryKind::RateLimit,
-                kind => kind,
-            });
-            let rescale = switched || agent.model != binding.model;
-            agent.model.clone_from(&binding.model);
-            agent.effort.clone_from(&binding.effort);
-            (switched, rescale, escaped)
+            Some(Arc::clone(adapter))
+        } else {
+            None
         };
         let event = if switched {
             Event::AgentEngine(AgentEngine {
                 agent_id: id.to_owned(),
-                engine: binding.engine,
-                model: binding.model,
-                effort: binding.effort,
+                engine: binding.engine.clone(),
+                model: binding.model.clone(),
+                effort: binding.effort.clone(),
             })
         } else {
             Event::AgentModel(AgentModel {
                 agent_id: id.to_owned(),
-                model: binding.model,
-                effort: binding.effort,
+                model: binding.model.clone(),
+                effort: binding.effort.clone(),
             })
         };
         self.emit(event).await;
+        if self.broken.is_some() {
+            return;
+        }
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        let escape = agent.escapes_retry(&binding);
+        if let Some(adapter) = adapter {
+            // A turn that credited the engine nothing can still have
+            // consumed input. Only a carry hands that to the next
+            // engine, and none is rendered without another engine's
+            // mark.
+            if !agent.engine_sessions.contains_key(&agent.engine_name) {
+                let left = agent.engine_name.clone();
+                agent.engine_marks.entry(left).or_insert(0);
+            }
+            agent.engine = adapter;
+            agent.engine_name = binding.engine;
+            // The swap changes which engine's mark is current, and
+            // interim events may sit past it: the next resume must
+            // read the log to decide its bridge.
+            agent.carry_dirty = true;
+            // The settings surface is the adapter's; the new
+            // engine's file is authored at the next turn boundary.
+            agent.settings = None;
+            agent.settings_ready = false;
+            agent.permission_hook = None;
+            agent.ask_resolved = false;
+        }
+        let resends = agent
+            .queue
+            .iter()
+            .take(agent.undelivered)
+            .any(QueuedInput::is_work);
+        let escaped = escape.then(|| agent.cancel_retry()).flatten();
+        // The profile switch a wait was for is not the new engine's.
+        let escaped = escaped.filter(|_| !resends).map(|kind| match kind {
+            RetryKind::Failover => RetryKind::RateLimit,
+            kind => kind,
+        });
+        let rescale = switched || agent.model != binding.model;
+        agent.model = binding.model;
+        agent.effort = binding.effort;
         if rescale {
             self.rescale_ladder(id);
         }
@@ -4696,17 +4811,7 @@ impl SessionTask {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "cap validation followed by one agent construction; splitting scatters it"
-    )]
-    async fn handle_spawn(
-        &mut self,
-        parent: &str,
-        spec: ResolvedSpawn,
-        engine: Option<Arc<dyn Engine>>,
-        model: Option<String>,
-    ) -> Result<String, SessionError> {
+    fn spawn_depth(&self, parent: &str) -> Result<u32, SessionError> {
         self.guard_killed()?;
         let Some(parent_agent) = self.agents.get(parent) else {
             return Err(SessionError::AgentNotFound {
@@ -4741,6 +4846,17 @@ impl SessionTask {
                 max: caps.max_total_spawns,
             });
         }
+        Ok(depth)
+    }
+
+    async fn handle_spawn(
+        &mut self,
+        parent: &str,
+        spec: ResolvedSpawn,
+        engine: Option<Arc<dyn Engine>>,
+        model: Option<String>,
+    ) -> Result<String, SessionError> {
+        let depth = self.spawn_depth(parent)?;
         let Some(engine) = engine else {
             return Err(SessionError::UnknownEngine {
                 engine: spec.engine,
@@ -4760,86 +4876,60 @@ impl SessionTask {
         self.next_agent += 1;
         let id = format!("a{}", self.next_agent);
         let ladder = self.build_ladder(engine.as_ref(), &model);
-        let agent = Agent {
+        let mut child = Agent {
             parent: Some(parent.to_owned()),
             depth,
-            engine,
-            engine_name: spec.engine.clone(),
-            model: model.clone(),
             effort: spec.effort.clone(),
             definition: spec.definition.clone(),
             tools: spec.tools,
             max_turns: spec.max_turns,
             system_prompt_extra: spec.system_prompt_extra,
-            token: self.tokens.mint(&self.sid, &id),
-            engine_sessions: BTreeMap::new(),
-            usage_baselines: BTreeMap::new(),
-            engine_marks: BTreeMap::new(),
-            anchors: Vec::new(),
-            unanchored: Vec::new(),
-            carry_dirty: false,
-            held_carry: None,
-            queue: VecDeque::new(),
-            turn: None,
-            running: None,
-            ctl: None,
-            turn_steer: None,
-            turns_used: 0,
-            spent_usd: 0.0,
-            deaths: 0,
-            rate_waited_s: 0,
-            rate_backoff: 0,
-            overload_waited_s: 0,
-            overload_backoff: 0,
-            retry: None,
-            undelivered: 0,
-            held: Held::default(),
-            repeat: None,
-            input_turn: None,
-            injected: Vec::new(),
-            before_turn: BeforeTurn::default(),
-            last_raw: None,
-            last_text: None,
-            settings: None,
-            settings_ready: false,
-            permission_hook: None,
-            ask_resolved: false,
-            stall_hold: None,
             ladder,
-            finished: None,
-            notice: None,
-            native: None,
-            native_open: HashMap::new(),
-            native_turn_live: false,
-            native_steerable: false,
+            ..Agent::new(
+                engine,
+                AgentIdentity {
+                    engine: spec.engine.clone(),
+                    model: model.clone(),
+                },
+            )
         };
-        self.agents.insert(id.clone(), agent);
-        self.emit(Event::AgentStarted(AgentStarted {
-            agent_id: id.clone(),
-            parent_id: Some(parent.to_owned()),
-            engine: spec.engine,
-            source: AgentSource::Ctx,
-            model: Some(model),
-            effort: spec.effort,
-            name: None,
-            depth,
-            definition: spec.definition,
-            phase_index: None,
-            phase_title: None,
-        }))
+        self.in_transition = true;
+        self.emit_record(
+            Event::AgentStarted(AgentStarted {
+                agent_id: id.clone(),
+                parent_id: Some(parent.to_owned()),
+                engine: spec.engine,
+                source: AgentSource::Ctx,
+                model: Some(model),
+                effort: spec.effort,
+                name: None,
+                depth,
+                definition: spec.definition,
+                phase_index: None,
+                phase_title: None,
+            }),
+            EventDetails {
+                opening_input: Some(spec.prompt.clone()),
+                ..EventDetails::default()
+            },
+        )
         .await;
-        // The spawn prompt is the child's opening instruction, external
-        // input to its first turn.
-        if let Some(seq) = self.record_input(&id, &spec.prompt, None, false).await
-            && let Some(child) = self.agents.get_mut(&id)
-        {
-            child.queue.push_back(QueuedInput {
-                text: spec.prompt,
-                seq: Some(seq),
-                ..QueuedInput::default()
-            });
-            self.kick.push(id.clone());
+        if self.broken.is_some() {
+            return Err(broken_error());
         }
+        let seq = self
+            .record_input(&id, &spec.prompt, None, false)
+            .await
+            .ok_or_else(broken_error)?;
+        child.token = self.tokens.mint(&self.sid, &id);
+        child.queue.push_back(QueuedInput {
+            text: spec.prompt,
+            seq: Some(seq),
+            ..QueuedInput::default()
+        });
+        self.agents.insert(id.clone(), child);
+        self.kick.push(id.clone());
+        self.commit_transition();
         self.pump().await;
         self.recompute("agent spawned").await;
         Ok(id)
@@ -4988,79 +5078,44 @@ impl SessionTask {
         let depth = self.agents.get(&parent).map_or(0, |p| p.depth) + 1;
         self.next_agent += 1;
         let id = format!("a{}", self.next_agent);
-        self.agents.insert(
-            id.clone(),
-            Agent {
-                parent: Some(parent.clone()),
-                depth,
-                engine,
-                engine_name: engine_name.clone(),
-                model: model.clone().unwrap_or_default(),
-                effort: None,
-                definition: None,
-                tools: None,
-                max_turns: None,
-                system_prompt_extra: None,
-                token: String::new(),
-                engine_sessions: BTreeMap::new(),
-                usage_baselines: BTreeMap::new(),
-                engine_marks: BTreeMap::new(),
-                anchors: Vec::new(),
-                unanchored: Vec::new(),
-                carry_dirty: false,
-                held_carry: None,
-                queue: VecDeque::new(),
-                turn: None,
-                running: None,
-                ctl: None,
-                turn_steer: None,
-                turns_used: 0,
-                spent_usd: 0.0,
-                deaths: 0,
-                rate_waited_s: 0,
-                rate_backoff: 0,
-                overload_waited_s: 0,
-                overload_backoff: 0,
-                retry: None,
-                undelivered: 0,
-                held: Held::default(),
-                repeat: None,
-                input_turn: None,
-                injected: Vec::new(),
-                before_turn: BeforeTurn::default(),
-                last_raw: None,
-                last_text: None,
-                settings: None,
-                settings_ready: false,
-                permission_hook: None,
-                ask_resolved: false,
-                stall_hold: None,
-                ladder: None,
-                finished: None,
-                notice: None,
-                native: Some(native.clone()),
-                native_open: HashMap::new(),
-                native_turn_live: turn_live,
-                native_steerable: steerable,
-            },
-        );
-        if let Some(rep) = self.agents.get_mut(reporter) {
-            rep.native_open.insert(key, id.clone());
-        }
         self.emit(Event::AgentStarted(AgentStarted {
-            agent_id: id,
-            parent_id: Some(parent),
-            engine: engine_name,
+            agent_id: id.clone(),
+            parent_id: Some(parent.clone()),
+            engine: engine_name.clone(),
             source: AgentSource::Native,
-            model,
+            model: model.clone(),
             effort: None,
-            name: native.name,
+            name: native.name.clone(),
             depth,
             definition: None,
             phase_index: native.phase_index,
-            phase_title: native.phase_title,
+            phase_title: native.phase_title.clone(),
         }))
         .await;
+        if self.broken.is_some() {
+            return;
+        }
+        self.agents.insert(
+            id.clone(),
+            Agent {
+                parent: Some(parent),
+                depth,
+                native: Some(native),
+                native_open: HashMap::new(),
+                native_turn_live: turn_live,
+                native_steerable: steerable,
+                ..Agent::new(
+                    engine,
+                    AgentIdentity {
+                        engine: engine_name,
+                        model: model.unwrap_or_default(),
+                    },
+                )
+            },
+        );
+        if let Some(rep) = self.agents.get_mut(reporter) {
+            rep.native_open.insert(key, id);
+        }
         self.sync_meta().await;
     }
 
@@ -5080,7 +5135,7 @@ impl SessionTask {
             NativeEnd::Failed { message } => (AgentStatus::Failed, Some(message)),
             NativeEnd::Orphaned => (AgentStatus::Orphaned, None),
         };
-        self.finish_agent(&id, status, message, false).await;
+        self.finish_agent(&id, status, None, message, false).await;
     }
 
     /// Closes every still-open native node the agent's stream reported:
@@ -5092,7 +5147,7 @@ impl SessionTask {
         };
         open.sort_by_key(|id| agent_number(id));
         for id in open {
-            self.finish_agent(&id, AgentStatus::Orphaned, None, false)
+            self.finish_agent(&id, AgentStatus::Orphaned, None, None, false)
                 .await;
         }
     }
@@ -5117,9 +5172,32 @@ impl SessionTask {
     /// or kill finishes this one. An error says that the stored state does
     /// not have the end, which another kill writes.
     async fn handle_kill(&mut self, reason: &str) -> Result<(), SessionError> {
+        if self.broken.is_some() {
+            // A failed append may have reached disk. Only the stored prefix
+            // can say which parts of an unfinished transition took effect.
+            let store = Arc::clone(&self.store);
+            let hub = Arc::clone(&self.hub);
+            let sid = self.sid.clone();
+            let reason = reason.to_owned();
+            let (_, meta) =
+                super::run_store(move || super::store_kill(store.as_ref(), &hub, &sid, &reason))
+                    .await?;
+            self.state = meta.state;
+            self.meta = meta;
+            self.pendings.clear();
+            for (id, agent) in &mut self.agents {
+                self.tokens.remove(&self.sid, id);
+                if let Some(row) = self.meta.agents.get(id) {
+                    agent.finished = row.status;
+                    agent.stop_cause = row.stop_cause;
+                }
+            }
+            return Ok(());
+        }
         if self.state != SessionState::Killed {
             self.state = SessionState::Killed;
             self.meta.state = SessionState::Killed;
+            self.meta.stop_cause = Some(StopCause::Interrupted);
             self.meta.ending = Some(reason.to_owned());
             self.sync_meta().await;
             self.end_agents().await;
@@ -5134,12 +5212,12 @@ impl SessionTask {
         }
         self.emit(Event::SessionState(SessionStateChange {
             state: SessionState::Killed,
-            stop_cause: None,
+            stop_cause: self.meta.stop_cause,
             reason: Some(reason),
         }))
         .await;
         // The log of a broken session takes no event.
-        if !self.broken {
+        if self.broken.is_none() {
             self.meta.ending = None;
             self.sync_meta().await;
         }
@@ -5164,10 +5242,28 @@ impl SessionTask {
             self.finish_agent(
                 &id,
                 AgentStatus::Killed,
+                None,
                 Some("session killed".to_owned()),
                 false,
             )
             .await;
+        }
+        // A broken log leaves only the metadata half of the kill available.
+        if self.broken.is_some() {
+            for (id, agent) in &mut self.agents {
+                if agent.live() {
+                    let status = if agent.is_native() {
+                        AgentStatus::Orphaned
+                    } else {
+                        AgentStatus::Killed
+                    };
+                    agent.finished = Some(status);
+                    agent.stop_cause = Some(super::finish_cause(status, false));
+                    agent.queue.clear();
+                    agent.held = Held::default();
+                    self.tokens.remove(&self.sid, id);
+                }
+            }
         }
     }
 
@@ -5301,7 +5397,7 @@ impl SessionTask {
     /// A timer tries again at the returned time, in wall-clock unix
     /// milliseconds.
     async fn maybe_switch_profile(&mut self) -> Option<i64> {
-        if self.broken
+        if self.broken.is_some()
             || self.state == SessionState::Killed
             || self.agents.values().any(|a| a.running.is_some())
         {
@@ -5336,7 +5432,7 @@ impl SessionTask {
             self.runner.recycle(&self.sid).await?;
         }
         self.log_profile(engine, profile, switched).await;
-        if self.broken {
+        if self.broken.is_some() {
             // The log misses the switch, so the store does not get it.
             return Ok(());
         }
@@ -5410,32 +5506,8 @@ impl SessionTask {
         logged.insert(engine.to_owned(), profile.to_owned());
     }
 
-    /// Records the stored profile of each engine for which the log names
-    /// another one last: the daemon died before it stored that switch.
-    async fn correct_logged_profiles(&mut self) {
-        let store = Arc::clone(&self.store);
-        let sid = self.sid.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            let mut logged = BTreeMap::new();
-            store.scan_events(&sid, &mut |frame| {
-                if frame.r#type == "session.profile"
-                    && let Ok(Event::SessionProfile(switch)) =
-                        Event::decode(&frame.r#type, &frame.data)
-                {
-                    logged.insert(switch.engine, switch.profile);
-                }
-                true
-            })?;
-            Ok::<_, StoreError>(logged)
-        });
-        let read = read.await.map_err(|e| e.to_string());
-        let logged = match read.and_then(|logged| logged.map_err(|e| e.to_string())) {
-            Ok(logged) => logged,
-            Err(error) => {
-                tracing::warn!(sid = %self.sid, error, "logged profiles unreadable");
-                return;
-            }
-        };
+    /// Corrects switches that reached the log before the stored configuration.
+    async fn restore_profiles(&mut self, logged: BTreeMap<String, String>) {
         for (engine, logged) in logged {
             let Some(stored) = self.meta.config.profiles.get(&engine).cloned() else {
                 continue;
@@ -5654,6 +5726,7 @@ impl SessionTask {
             self.finish_agent(
                 ROOT_AGENT,
                 AgentStatus::Failed,
+                None,
                 Some("result retries exhausted".to_owned()),
                 false,
             )
@@ -6624,10 +6697,14 @@ impl SessionTask {
         self.finish_agent(
             target,
             AgentStatus::Killed,
+            None,
             Some(format!("stopped by agent {caller}")),
             notify,
         )
         .await;
+        if self.broken.is_some() && self.agents.get(target).is_some_and(Agent::live) {
+            return Err(broken_error());
+        }
         // The stop cancelled the target's turn out from under it, so its
         // end report never lands; the process's open native nodes close
         // here instead.
@@ -6661,10 +6738,10 @@ impl SessionTask {
         }
         let ready = self.agents.get(target).and_then(|agent| {
             agent.finished.map(|status| {
-                agent
-                    .notice
-                    .clone()
-                    .unwrap_or_else(|| terminal_notice(target, status, None))
+                agent.notice.as_ref().map_or_else(
+                    || terminal_notice(target, status, None),
+                    |notice| notice.text().to_owned(),
+                )
             })
         });
         if let Some(notice) = ready {
@@ -6692,7 +6769,7 @@ impl SessionTask {
         let Some(notice) = agent.notice.clone() else {
             return;
         };
-        if self.consume_queued(caller, &notice) {
+        if self.consume_queued(caller, notice.text()) {
             self.sync_meta().await;
         }
     }
@@ -6735,15 +6812,11 @@ impl SessionTask {
         let Some(joiners) = self.joins.remove(id) else {
             return;
         };
-        let Some(notice) = self
-            .agents
-            .get(id)
-            .map(|agent| agent.notice.clone().unwrap_or_default())
-        else {
+        let Some(notice) = self.agents.get(id).and_then(|agent| agent.notice.as_ref()) else {
             return;
         };
         for joiner in joiners {
-            let _ = joiner.send(notice.clone());
+            let _ = joiner.send(notice.text().to_owned());
         }
     }
 
@@ -6904,8 +6977,15 @@ impl SessionTask {
         {
             return;
         }
+        let committed = self
+            .agents
+            .get(id)
+            .and_then(|a| a.engine_sessions.get(&engine));
+        let baseline = committed
+            .filter(|session| Some(*session) == outcome.engine_session.as_ref())
+            .and_then(|session| usage_baseline(session, outcome));
         self.announce_unanchored(id, outcome).await;
-        let usage = self.record_spent(id, &engine, outcome).await;
+        let usage = self.record_spent(id, &engine, outcome, baseline).await;
         self.mark_unanchored(id, usage);
         self.sync_meta().await;
     }
@@ -6933,7 +7013,7 @@ impl SessionTask {
         }
         let until = Instant::now() + SPENT_WAIT;
         let mut earlier = std::mem::take(&mut self.deferred);
-        while !self.broken
+        while self.broken.is_none()
             && self.deferred.len() < DEFERRED_MAX
             && turns.iter().any(|turn| self.unsettled.contains_key(turn))
         {
@@ -7062,13 +7142,11 @@ impl SessionTask {
         let mut deliveries = Vec::new();
         let mut kill = None;
         let mut emit = None;
+        let handoff;
         {
-            let Some(agent) = self.agents.get_mut(id) else {
+            let Some(agent) = self.agents.get_mut(id).filter(|a| a.live()) else {
                 return;
             };
-            if !agent.live() {
-                return;
-            }
             let Some(ladder) = agent.ladder.as_mut() else {
                 return;
             };
@@ -7122,11 +7200,16 @@ impl SessionTask {
                     };
                 }
             }
+            handoff = !deliveries.is_empty() && ladder.armed == ladder.steps.len();
+            agent.handoff_triggered |= handoff;
             let moved = tokens.abs_diff(ladder.emitted.unwrap_or(0));
             if crossed || moved.saturating_mul(20) >= ladder.ceiling {
                 ladder.emitted = Some(tokens);
                 emit = Some((win, ladder.ceiling));
             }
+        }
+        if handoff {
+            self.sync_meta().await;
         }
         for delivery in deliveries {
             match delivery {
@@ -7550,7 +7633,10 @@ impl SessionTask {
         clippy::too_many_lines,
         reason = "one match dispatches every turn-end cause; splitting it scatters the classification"
     )]
-    async fn on_turn_ended(&mut self, id: &str, ended: TurnEnded) {
+    async fn on_turn_ended(&mut self, id: &str, mut ended: TurnEnded) {
+        if self.broken.is_some() {
+            return;
+        }
         let kind = match &ended {
             TurnEnded::Finished { .. } => "finished",
             TurnEnded::Stalled { .. } => "stalled",
@@ -7558,7 +7644,7 @@ impl SessionTask {
             TurnEnded::LineTooLong { .. } => "line-too-long",
             TurnEnded::ParserClock { .. } => "parser-clock",
             TurnEnded::RawLog { .. } => "raw-log",
-            TurnEnded::Cancelled => "cancelled",
+            TurnEnded::Cancelled { .. } => "cancelled",
             TurnEnded::NotRun { .. } => "not-run",
         };
         tracing::debug!(sid = %self.sid, agent = id, kind, "engine turn ended");
@@ -7584,6 +7670,24 @@ impl SessionTask {
             let before = &agent.before_turn;
             (requested, before.session.is_some(), before.nudge)
         };
+        let backstop = self.settle_backstop(id);
+        // A submitted result can be the entire answer. Classify it before
+        // deciding whether the input needs to go back on the queue.
+        if id == ROOT_AGENT
+            && self.armed.is_some()
+            && (!interrupt_requested || backstop)
+            && let TurnEnded::Finished {
+                exit_ok: true,
+                outcome,
+                ..
+            } = &mut ended
+            && outcome.stop_cause == Some(StopCause::EmptyReply)
+            && outcome.rate_limit.is_none()
+            && outcome.overload.is_none()
+        {
+            outcome.end = Some(TurnEnd::Completed);
+            outcome.stop_cause = Some(StopCause::Completed);
+        }
         // A lost-session signal counts only on a resume: the engine says
         // the resumed conversation is gone, so the prompt reached none. A
         // turn cut by its raw log is an ordinary death whatever the parser
@@ -7621,14 +7725,22 @@ impl SessionTask {
                 agent.carry_dirty = false;
             }
         }
-        let backstop = self.settle_backstop(id);
         self.emit_turn_end_usage(id).await;
+        if self.broken.is_some() {
+            return;
+        }
         self.flush_undelivered_step(id).await;
+        if self.broken.is_some() {
+            return;
+        }
         // Native nodes never outlive the process whose stream reported
         // them: whatever this turn left open closes orphaned before the
         // end is classified, so completion and quietness never see a
         // live node.
         self.orphan_native_nodes(id).await;
+        if self.broken.is_some() {
+            return;
+        }
         // Harvest before the anchor stamp: the turn's usage event and
         // engine-session id must be on the log and the agent row when
         // the boundary is anchored over them.
@@ -7637,10 +7749,13 @@ impl SessionTask {
                 if undelivered {
                     self.announce_unanchored(id, outcome).await;
                 }
-                self.harvest(id, outcome).await
+                self.harvest(id, outcome, !undelivered && !lost).await
             }
             None => None,
         };
+        if self.broken.is_some() {
+            return;
+        }
         // The end of an answered turn whose process is being terminated is
         // not settled yet, so an interrupt still wins over it.
         let interrupted_in_time = interrupt_requested
@@ -7664,6 +7779,9 @@ impl SessionTask {
                 ),
             }))
             .await;
+            if self.broken.is_some() {
+                return;
+            }
         }
         // A replay the turn never delivered leaves the conversation the
         // turn opened without the agent's history; dropping it makes the
@@ -7674,6 +7792,9 @@ impl SessionTask {
             .and_then(Agent::drop_undelivered_replay)
         {
             self.log_unprimed_session(id, &session).await;
+            if self.broken.is_some() {
+                return;
+            }
         }
         if undelivered {
             self.mark_unanchored(id, usage);
@@ -7694,6 +7815,9 @@ impl SessionTask {
             let hold = interrupted && unstarted && !runs_on;
             if !interrupted || (unstarted && nudge.is_none()) {
                 self.return_undelivered(id, nudge, lost, hold).await;
+                if self.broken.is_some() {
+                    return;
+                }
             } else if hold && let Some(agent) = self.agents.get_mut(id) {
                 agent.hold_batch();
                 self.sync_meta().await;
@@ -7709,8 +7833,30 @@ impl SessionTask {
             agent.held.left_behind = 0;
             agent.held.runs_on = false;
         }
+        if self.broken.is_some() {
+            return;
+        }
+        let terminal = match &ended {
+            TurnEnded::Cancelled { terminal } => *terminal,
+            TurnEnded::Stalled { outcome } | TurnEnded::Overran { outcome } => {
+                terminal_failure(outcome)
+            }
+            TurnEnded::Finished {
+                outcome,
+                terminated,
+                ..
+            } if !ended.completed() || *terminated => terminal_failure(outcome),
+            _ => None,
+        };
         match ended {
-            TurnEnded::Cancelled => {
+            _ if (!interrupt_requested || backstop)
+                && let Some((cause, detail)) = terminal =>
+            {
+                self.fail_agent(id, detail, detail.to_owned(), Some(cause))
+                    .await;
+                self.recompute("turn failed").await;
+            }
+            TurnEnded::Cancelled { .. } => {
                 if backstop {
                     self.on_turn_death(
                         id,
@@ -7792,39 +7938,21 @@ impl SessionTask {
             } => {
                 let rate = outcome.rate_limit;
                 let overload = outcome.overload;
+                let completed = exit_ok && outcome.end == Some(TurnEnd::Completed);
+                let interrupted =
+                    interrupted_in_time || (!completed && interrupt_requested && !backstop);
                 match (exit_ok, outcome.end) {
-                    (false, _) => {
-                        self.on_turn_death(
-                            id,
-                            "engine process exited with failure".to_owned(),
-                            rate,
-                            overload,
-                            false,
-                            interrupt_requested && !backstop,
-                        )
-                        .await;
-                    }
-                    (true, None) => {
-                        self.on_turn_death(
-                            id,
-                            "engine stream ended mid-turn".to_owned(),
-                            rate,
-                            overload,
-                            false,
-                            interrupt_requested && !backstop,
-                        )
-                        .await;
-                    }
-                    (true, Some(TurnEnd::Failed)) => {
-                        self.on_turn_death(
-                            id,
-                            "engine reported a failed turn".to_owned(),
-                            rate,
-                            overload,
-                            false,
-                            interrupt_requested && !backstop,
-                        )
-                        .await;
+                    _ if interrupted => self.on_operator_interrupt(id).await,
+                    (false, _) | (true, None | Some(TurnEnd::Failed)) => {
+                        let detail = if !exit_ok {
+                            "engine process exited with failure"
+                        } else if outcome.end.is_none() {
+                            "engine stream ended mid-turn"
+                        } else {
+                            "engine reported a failed turn"
+                        };
+                        self.on_turn_death(id, detail.to_owned(), rate, overload, false, false)
+                            .await;
                     }
                     (true, Some(TurnEnd::Interrupted)) => {
                         if backstop {
@@ -7837,11 +7965,6 @@ impl SessionTask {
                                 false,
                             )
                             .await;
-                        } else if interrupt_requested {
-                            // The operator's interrupt lost the race
-                            // against the engine's own report; the stop
-                            // order still stands.
-                            self.on_operator_interrupt(id).await;
                         } else if !undelivered
                             && self.agents.get(id).is_some_and(Agent::queued_work)
                         {
@@ -7867,9 +7990,6 @@ impl SessionTask {
                                 .await;
                         }
                     }
-                    (true, Some(TurnEnd::Completed)) if interrupted_in_time => {
-                        self.on_operator_interrupt(id).await;
-                    }
                     (true, Some(TurnEnd::Completed)) => {
                         if let Some(agent) = self.agents.get_mut(id) {
                             if let Some(turn) = &mut agent.input_turn {
@@ -7886,6 +8006,9 @@ impl SessionTask {
                 }
             }
         }
+        if self.broken.is_some() {
+            return;
+        }
         // An idle live agent drains its queue at the turn end even with
         // no queued work, so a binding entry queued during the turn
         // applies now; a pending retry holds it in `try_start`.
@@ -7897,7 +8020,9 @@ impl SessionTask {
             self.kick.push(id.to_owned());
         }
         self.pump().await;
-        self.sync_meta().await;
+        if self.broken.is_none() {
+            self.sync_meta().await;
+        }
     }
 
     /// Settles what the agent's next turn sends after one that never
@@ -7997,6 +8122,12 @@ impl SessionTask {
             agent_id: id.to_owned(),
         }))
         .await;
+        if self.broken.is_some() {
+            return;
+        }
+        if let Some(agent) = self.agents.get_mut(id) {
+            agent.interrupted = true;
+        }
         if self.agents.get(id).is_some_and(|a| !a.queue.is_empty()) {
             self.kick.push(id.to_owned());
             self.pump().await;
@@ -8055,47 +8186,78 @@ impl SessionTask {
     /// Records what a turn's stream reported: the engine session id, the
     /// final text and what the turn spent. Returns the seq of the usage
     /// event.
-    async fn harvest(&mut self, id: &str, outcome: &TurnOutcome) -> Option<u64> {
-        let agent = self.agents.get_mut(id)?;
+    async fn harvest(&mut self, id: &str, outcome: &TurnOutcome, delivered: bool) -> Option<u64> {
+        let agent = self.agents.get(id)?;
         let engine = agent.engine_name.clone();
-        if let Some(session) = &outcome.engine_session {
-            agent
-                .engine_sessions
-                .insert(engine.clone(), session.clone());
+        let parked = agent
+            .held_carry
+            .as_ref()
+            .is_some_and(|h| h.record.framing == Some(CarryFraming::Replay));
+        let session = outcome
+            .engine_session
+            .as_ref()
+            .filter(|_| delivered && !parked);
+        let baseline = session.and_then(|session| usage_baseline(session, outcome));
+        let usage = self.record_spent(id, &engine, outcome, baseline).await;
+        if self.broken.is_some() {
+            return None;
+        }
+        let agent = self.agents.get_mut(id)?;
+        if let Some(session) = session {
+            agent.engine_sessions.insert(engine, session.clone());
         }
         if let Some(text) = &outcome.final_text {
             agent.last_text = Some(text.clone());
         }
-        self.record_spent(id, &engine, outcome).await
+        usage
     }
 
     /// Records what a turn on `engine` spent: its cost against the budget,
     /// the engine's session totals as the baseline, and the `usage` event,
     /// whose seq it returns.
-    async fn record_spent(&mut self, id: &str, engine: &str, outcome: &TurnOutcome) -> Option<u64> {
-        let agent = self.agents.get_mut(id)?;
-        if let Some(usage) = &outcome.usage {
-            agent.spent_usd += usage.cost_usd.unwrap_or(0.0);
-        }
-        if let (Some(session), Some(totals)) = (&outcome.engine_session, &outcome.reported_totals) {
-            agent.usage_baselines.insert(
-                engine.to_owned(),
-                UsageBaseline {
-                    session: session.clone(),
-                    totals: totals.clone(),
-                },
-            );
-        }
-        let usage = outcome.usage.clone()?;
-        self.emit(Event::Usage(Usage {
-            agent_id: id.to_owned(),
-            input_tokens: usage.input_tokens,
-            cached_input_tokens: usage.cached_input_tokens,
-            output_tokens: usage.output_tokens,
-            cost_usd: usage.cost_usd,
-        }))
+    async fn record_spent(
+        &mut self,
+        id: &str,
+        engine: &str,
+        outcome: &TurnOutcome,
+        baseline: Option<UsageBaseline>,
+    ) -> Option<u64> {
+        let Some(usage) = &outcome.usage else {
+            // A counter reset without a charge has no usage record to replay.
+            if self.broken.is_none()
+                && let Some(baseline) = baseline
+            {
+                self.agents
+                    .get_mut(id)?
+                    .usage_baselines
+                    .insert(engine.to_owned(), baseline);
+                self.sync_meta().await;
+            }
+            return None;
+        };
+        self.emit_record(
+            Event::Usage(Usage {
+                agent_id: id.to_owned(),
+                input_tokens: usage.input_tokens,
+                cached_input_tokens: usage.cached_input_tokens,
+                output_tokens: usage.output_tokens,
+                cost_usd: usage.cost_usd,
+            }),
+            EventDetails {
+                usage_baseline: baseline.clone().map(|value| (engine.to_owned(), value)),
+                ..EventDetails::default()
+            },
+        )
         .await;
-        (!self.broken).then_some(self.last_seq)
+        if self.broken.is_some() {
+            return None;
+        }
+        let agent = self.agents.get_mut(id)?;
+        if let Some(baseline) = baseline {
+            agent.usage_baselines.insert(engine.to_owned(), baseline);
+        }
+        agent.spent_usd += usage.cost_usd.unwrap_or_default();
+        Some(self.last_seq)
     }
 
     /// Stores that the `usage` event a root turn is about to log is no place
@@ -8262,14 +8424,27 @@ impl SessionTask {
     /// restart carries that slice again. A replay's parked engine
     /// session files in the same write, alongside its mark.
     async fn on_carry_delivered(&mut self, id: &str, delivery: CarryDelivery) {
+        let Some(held) = self
+            .agents
+            .get(id)
+            .and_then(|agent| agent.held_carry.as_ref())
+        else {
+            return;
+        };
+        let mut record = held.record.clone();
+        record.delivery = Some(delivery);
+        let details = EventDetails {
+            engine_session: held.session.clone(),
+            ..EventDetails::default()
+        };
+        self.emit_record(Event::AgentCarry(record), details).await;
+        if self.broken.is_some() {
+            return;
+        }
         let Some(agent) = self.agents.get_mut(id) else {
             return;
         };
-        let Some(HeldCarry {
-            mut record,
-            session,
-        }) = agent.held_carry.take()
-        else {
+        let Some(HeldCarry { record, session }) = agent.held_carry.take() else {
             return;
         };
         if let Some(session) = session {
@@ -8277,9 +8452,8 @@ impl SessionTask {
                 .engine_sessions
                 .insert(agent.engine_name.clone(), session);
         }
-        record.delivery = Some(delivery);
         if let Some(through) = record.through {
-            let mark = agent.engine_marks.entry(record.engine.clone()).or_default();
+            let mark = agent.engine_marks.entry(record.engine).or_default();
             *mark = (*mark).max(through);
         }
         // An injected carry lives on the thread before the turn prompt,
@@ -8289,7 +8463,6 @@ impl SessionTask {
             agent.before_turn.session = agent.engine_sessions.get(&agent.engine_name).cloned();
             agent.before_turn.mark = agent.engine_marks.get(&agent.engine_name).copied();
         }
-        self.emit(Event::AgentCarry(record)).await;
         self.sync_meta().await;
     }
 
@@ -8314,6 +8487,7 @@ impl SessionTask {
                     self.finish_agent(
                         ROOT_AGENT,
                         AgentStatus::Failed,
+                        None,
                         Some("no valid result after the nudge turn".to_owned()),
                         false,
                     )
@@ -8335,7 +8509,8 @@ impl SessionTask {
                             "the engine lost its session after each of {} result nudges",
                             self.lost_nudges
                         );
-                        self.fail_agent(ROOT_AGENT, &detail.clone(), detail).await;
+                        self.fail_agent(ROOT_AGENT, &detail.clone(), detail, None)
+                            .await;
                     } else {
                         self.start_turn(ROOT_AGENT, TurnInput::Nudge(Nudge::Result))
                             .await;
@@ -8369,7 +8544,7 @@ impl SessionTask {
             // the late answer revives it.
             self.recompute("turn ended awaiting an answer").await;
         } else {
-            self.finish_agent(id, AgentStatus::Completed, None, true)
+            self.finish_agent(id, AgentStatus::Completed, None, None, true)
                 .await;
             self.pump().await;
             self.recompute("agent finished").await;
@@ -8440,6 +8615,9 @@ impl SessionTask {
                 self.finish_cap(id, what).await;
             } else {
                 let nudge = if handoff {
+                    if let Some(agent) = self.agents.get_mut(id) {
+                        agent.handoff_triggered = true;
+                    }
                     Nudge::Handoff
                 } else {
                     Nudge::Continuation
@@ -8461,7 +8639,7 @@ impl SessionTask {
                 self.start_turn(id, input).await;
             }
         } else {
-            self.fail_agent(id, &format!("root engine died: {detail}"), detail)
+            self.fail_agent(id, &format!("root engine died: {detail}"), detail, None)
                 .await;
         }
         self.recompute("engine died").await;
@@ -8505,7 +8683,7 @@ impl SessionTask {
                 "overloaded: {}; overload wait of {OVERLOAD_TOTAL_S}s exhausted",
                 signal.detail
             );
-            self.fail_agent(id, &detail.clone(), detail).await;
+            self.fail_agent(id, &detail.clone(), detail, None).await;
         }
         self.recompute("engine overloaded").await;
     }
@@ -8564,7 +8742,7 @@ impl SessionTask {
             RateLimitAction::Fail => {
                 self.emit(limited(RateLimitedAction::Failing, None)).await;
                 let detail = format!("rate limited: {}", signal.detail);
-                self.fail_agent(id, &detail.clone(), detail).await;
+                self.fail_agent(id, &detail.clone(), detail, None).await;
             }
             RateLimitAction::Failover(fallback) => {
                 self.emit(limited(RateLimitedAction::Failover, None)).await;
@@ -8616,7 +8794,7 @@ impl SessionTask {
                         "rate limited: {}; wait budget of {budget}s exhausted",
                         signal.detail
                     );
-                    self.fail_agent(id, &detail.clone(), detail).await;
+                    self.fail_agent(id, &detail.clone(), detail, None).await;
                 }
             }
         }
@@ -8669,7 +8847,7 @@ impl SessionTask {
     /// the meta, so the record survives a daemon restart. A broken
     /// session records none: its log can no longer explain the retry.
     fn schedule_retry(&mut self, id: &str, kind: RetryKind, charged_s: u64, due_ms: i64) {
-        if self.broken {
+        if self.broken.is_some() {
             return;
         }
         let Some(agent) = self.agents.get_mut(id) else {
@@ -8761,9 +8939,15 @@ impl SessionTask {
     /// Fails an agent outright: the root's failure fails the session with
     /// a recoverable reference, a child's failure is reported to its
     /// parent.
-    async fn fail_agent(&mut self, id: &str, reason: &str, detail: String) {
+    async fn fail_agent(
+        &mut self,
+        id: &str,
+        reason: &str,
+        detail: String,
+        cause: Option<StopCause>,
+    ) {
         let reference = self.recoverable_ref(id);
-        self.finish_agent(id, AgentStatus::Failed, Some(detail), true)
+        self.finish_agent(id, AgentStatus::Failed, cause, Some(detail), true)
             .await;
         if id == ROOT_AGENT {
             self.set_state(SessionState::Failed, &format!("{reason}; {reference}"))
@@ -8827,6 +9011,9 @@ impl SessionTask {
             if let Some(binding) = binding {
                 let before = self.agents.get(id).map_or(0, |a| a.queue.len());
                 self.apply_binding(id, binding).await;
+                if self.broken.is_some() {
+                    return;
+                }
                 let Some(agent) = self.agents.get_mut(id) else {
                     return;
                 };
@@ -8887,8 +9074,14 @@ impl SessionTask {
     }
 
     async fn finish_cap(&mut self, id: &str, what: &str) {
-        self.finish_agent(id, AgentStatus::CapExceeded, Some(what.to_owned()), true)
-            .await;
+        self.finish_agent(
+            id,
+            AgentStatus::CapExceeded,
+            None,
+            Some(what.to_owned()),
+            true,
+        )
+        .await;
         if id == ROOT_AGENT {
             self.set_state(SessionState::Failed, &format!("root agent: {what}"))
                 .await;
@@ -8950,7 +9143,7 @@ impl SessionTask {
     /// deletion, and the session ceiling go by. [`Self::recompute`] settles
     /// it again once the turn is over.
     async fn start_turn(&mut self, id: &str, input: TurnInput) {
-        if self.broken {
+        if self.broken.is_some() {
             // A broken session makes nothing durable; it must not run a
             // turn it could never record.
             return;
@@ -8963,7 +9156,7 @@ impl SessionTask {
         }
         if matches!(self.state, SessionState::Completed | SessionState::Failed) {
             self.set_state(SessionState::Running, "turn started").await;
-            if self.broken {
+            if self.broken.is_some() {
                 return;
             }
         }
@@ -9054,12 +9247,16 @@ impl SessionTask {
         if let Some(agent) = self.agents.get_mut(id) {
             agent.turn = Some(turn);
             self.unsettled.insert(turn, agent.engine_name.clone());
+            agent.interrupted = false;
             agent.running = Some(token.clone());
             agent.ctl = Some(ctl_tx);
             agent.stall_hold = Some(hold_tx);
             agent.turn_steer = Some(turn_steer);
             agent.last_raw = Some(turn_name.clone());
             agent.before_turn.nudge = nudge;
+            if nudge != Some(Nudge::Result) {
+                agent.last_text = None;
+            }
             agent.held_carry = held.map(|record| HeldCarry {
                 record,
                 session: None,
@@ -9092,7 +9289,7 @@ impl SessionTask {
             inputs,
         }))
         .await;
-        if self.broken {
+        if self.broken.is_some() {
             return;
         }
         if drained > 0 && !self.store_drained(id, drained).await {
@@ -9692,13 +9889,22 @@ impl SessionTask {
     /// agents already completed or failed stay answerable; those of the
     /// descendants killed here end with them.
     async fn complete(&mut self, armed: ArmedResult, reason: &str) {
+        if self.broken.is_some() {
+            return;
+        }
         // What the root's turn left is stored ahead of a wait that can take
         // seconds.
         self.sync_meta().await;
         self.settle_turns(|_| true).await;
+        if self.broken.is_some() {
+            return;
+        }
         // The teardown ends every reporting process, so open native
         // nodes close orphaned, never killed.
         self.orphan_all_native_nodes().await;
+        if self.broken.is_some() {
+            return;
+        }
         let descendants: Vec<String> = self
             .agents
             .iter()
@@ -9711,10 +9917,14 @@ impl SessionTask {
             self.finish_agent(
                 &id,
                 AgentStatus::Killed,
+                None,
                 Some("session completed".to_owned()),
                 false,
             )
             .await;
+            if self.broken.is_some() {
+                return;
+            }
         }
         self.pendings.retain(|_, p| p.is_async());
         let text = armed
@@ -9725,13 +9935,20 @@ impl SessionTask {
                     .and_then(|a| a.last_text.clone())
             })
             .unwrap_or_default();
-        self.finish_agent(ROOT_AGENT, AgentStatus::Completed, None, false)
-            .await;
+        self.in_transition = true;
         self.emit(Event::SessionResult(SessionResult {
             text,
             structured: armed.structured,
         }))
         .await;
+        if self.broken.is_some() {
+            return;
+        }
+        self.finish_agent(ROOT_AGENT, AgentStatus::Completed, None, None, false)
+            .await;
+        if self.broken.is_some() {
+            return;
+        }
         self.set_state(SessionState::Completed, reason).await;
     }
 
@@ -9745,60 +9962,85 @@ impl SessionTask {
         &mut self,
         id: &str,
         status: AgentStatus,
+        cause: Option<StopCause>,
         message: Option<String>,
         notify: bool,
     ) {
-        let (notice, dropped, unprimed) = {
-            let Some(agent) = self.agents.get_mut(id) else {
-                return;
-            };
-            if agent.finished.is_some() {
-                return;
-            }
-            agent.finished = Some(status);
-            let detail = match status {
-                AgentStatus::Completed => Some(
-                    agent
-                        .last_text
-                        .clone()
-                        .unwrap_or_else(|| "(no output)".to_owned()),
-                ),
-                _ => message.clone(),
-            };
-            let notice = terminal_notice(id, status, detail.as_deref());
-            agent.notice = Some(notice.clone());
-            let dropped = if matches!(status, AgentStatus::Completed | AgentStatus::Failed) {
-                0
-            } else {
-                let dropped = agent.queue.iter().filter(|q| q.is_work()).count();
-                agent.queue.clear();
-                dropped
-            };
-            let unprimed = agent.abandon_turn();
-            if let Some(retry) = agent.retry.take() {
-                retry.token.cancel();
-            }
-            (notice, dropped, unprimed)
-        };
-        self.cancel_native_waits(id);
-        if let Some(session) = unprimed {
-            self.log_unprimed_session(id, &session).await;
+        if self.broken.is_some() {
+            return;
         }
-        // A finished agent's helper token no longer authenticates.
+        let Some(agent) = self.agents.get(id).filter(|a| a.finished.is_none()) else {
+            return;
+        };
+        let cause = cause.unwrap_or_else(|| {
+            super::finish_cause(
+                status,
+                super::context_handoff(id, agent.handoff_triggered, &self.meta.config),
+            )
+        });
+        let detail = if status == AgentStatus::Completed {
+            Some(agent.last_text.as_deref().unwrap_or("(no output)"))
+        } else {
+            message.as_deref()
+        };
+        let notice = terminal_notice(id, status, detail);
+        let child = agent.parent.is_some() && !agent.is_native();
+        if id == ROOT_AGENT && status != AgentStatus::Killed {
+            self.in_transition = true;
+        }
+        let finish = Event::AgentFinished(AgentFinished {
+            agent_id: id.to_owned(),
+            status,
+            stop_cause: Some(cause),
+            message,
+        });
+        self.emit_record(
+            finish,
+            EventDetails {
+                child_notice: child.then(|| ChildNotice {
+                    text: notice.clone(),
+                    notify_parent: notify,
+                }),
+                ..EventDetails::default()
+            },
+        )
+        .await;
+        // The root's durable result commits completion even if the finish append fails.
+        if self.broken.is_some() && !(id == ROOT_AGENT && status == AgentStatus::Completed) {
+            return;
+        }
+        let Some(agent) = self.agents.get_mut(id) else {
+            return;
+        };
+        agent.finished = Some(status);
+        agent.stop_cause = Some(cause);
+        agent.notice = Some(if child && notify {
+            StoredNotice::Pending(notice.clone())
+        } else {
+            StoredNotice::Delivered(notice.clone())
+        });
+        let dropped = if matches!(status, AgentStatus::Completed | AgentStatus::Failed) {
+            0
+        } else {
+            let count = agent.queue.iter().filter(|q| q.is_work()).count();
+            agent.queue.clear();
+            count
+        };
+        let unprimed = agent.abandon_turn();
+        if let Some(retry) = agent.retry.take() {
+            retry.token.cancel();
+        }
+        self.cancel_native_waits(id);
         self.tokens.remove(&self.sid, id);
-        // A terminal agent's waits can never be answered, so they are
-        // dropped rather than left to wedge completion; a completed or
-        // failed agent keeps its waits, whose late answers revive it.
         if matches!(status, AgentStatus::Killed | AgentStatus::CapExceeded) {
             self.pendings.retain(|_, p| p.agent != id);
         }
-        self.emit(Event::AgentFinished(AgentFinished {
-            agent_id: id.to_owned(),
-            status,
-            stop_cause: None,
-            message,
-        }))
-        .await;
+        if let Some(session) = unprimed {
+            self.log_unprimed_session(id, &session).await;
+            if self.broken.is_some() {
+                return;
+            }
+        }
         if dropped > 0 {
             self.emit(Event::Log(Log {
                 level: "info".to_owned(),
@@ -9806,8 +10048,14 @@ impl SessionTask {
             }))
             .await;
         }
+        if self.broken.is_some() {
+            return;
+        }
         if notify && let Some(parent) = self.agents.get(id).and_then(|a| a.parent.clone()) {
-            self.inject(&parent, notice).await;
+            self.inject_from(&parent, notice, Some(id)).await;
+        }
+        if self.broken.is_some() {
+            return;
         }
         self.resolve_joins(id);
         self.sync_meta().await;
@@ -9823,40 +10071,53 @@ impl SessionTask {
     /// `log` event, so a dead branch can never wedge the session. The
     /// queued message is projected before the caller moves on.
     async fn inject(&mut self, id: &str, message: String) {
+        self.inject_from(id, message, None).await;
+    }
+
+    async fn inject_from(&mut self, id: &str, message: String, child: Option<&str>) {
         let message = format!("{HARNESS_PREFIX}{message}");
-        // A native node takes no injection: the engine delivers into its
-        // conversation itself.
-        if self.agents.get(id).is_some_and(Agent::is_native) {
-            return;
-        }
-        match self.agents.get(id).map(|a| a.finished) {
-            None => return,
-            Some(Some(AgentStatus::Killed | AgentStatus::CapExceeded | AgentStatus::Orphaned)) => {
-                self.emit(Event::Log(Log {
-                    level: "info".to_owned(),
-                    message: format!("agent {id} is terminal; injected message discarded"),
-                }))
-                .await;
+        let target = self.agents.get(id).filter(|a| !a.is_native());
+        let stopped = target.is_some_and(|a| {
+            matches!(
+                a.finished,
+                Some(AgentStatus::Killed | AgentStatus::CapExceeded | AgentStatus::Orphaned)
+            )
+        });
+        let discard = target.is_none() || stopped;
+        if !discard {
+            if target.is_some_and(|a| a.finished.is_some())
+                && matches!(self.state, SessionState::Completed | SessionState::Failed)
+            {
+                self.in_transition = true;
+            }
+            let Some(seq) = self.record_input(id, &message, None, false).await else {
                 return;
+            };
+            if let Some(agent) = self.agents.get_mut(id) {
+                agent.queue.push_back(QueuedInput {
+                    text: message,
+                    seq: Some(seq),
+                    ..QueuedInput::default()
+                });
+                self.kick.push(id.to_owned());
             }
-            Some(Some(AgentStatus::Completed | AgentStatus::Failed)) => {
-                self.revive(id, "revived by injection").await;
-            }
-            Some(None) => {}
         }
-        // An injected message is external input to the agent's next
-        // turn, recorded at queue time like a send's.
-        if let Some(seq) = self.record_input(id, &message, None, false).await
-            && let Some(agent) = self.agents.get_mut(id)
-        {
-            agent.queue.push_back(QueuedInput {
-                text: message,
-                seq: Some(seq),
-                ..QueuedInput::default()
-            });
-            self.kick.push(id.to_owned());
+        // The queue and the cleared obligation share a single projection.
+        if let Some(notice) = child.and_then(|id| self.agents.get_mut(id)?.notice.as_mut()) {
+            notice.delivered();
         }
-        self.sync_meta().await;
+        if stopped {
+            self.emit(Event::Log(Log {
+                level: "info".to_owned(),
+                message: format!("agent {id} is terminal; injected message discarded"),
+            }))
+            .await;
+        }
+        if !discard && self.agents.get(id).is_some_and(|a| a.finished.is_some()) {
+            self.revive(id, "revived by injection").await;
+        } else if !discard {
+            self.sync_meta().await;
+        }
     }
 
     /// Stops every turn, retry sleeper, switch timer, and async question
@@ -9919,7 +10180,16 @@ impl SessionTask {
     }
 
     async fn set_state(&mut self, state: SessionState, reason: &str) {
-        if self.broken {
+        self.record_state(state, reason, EventDetails::default())
+            .await;
+        if self.broken.is_none() && self.in_transition {
+            self.commit_transition();
+            self.sync_meta().await;
+        }
+    }
+
+    async fn record_state(&mut self, state: SessionState, reason: &str, details: EventDetails) {
+        if self.broken.is_some() {
             // A broken session is terminally failed in memory; no later
             // transition may move it, and none can be persisted anyway.
             return;
@@ -9927,22 +10197,34 @@ impl SessionTask {
         if self.state == state {
             return;
         }
-        self.state = state;
-        self.meta.state = state;
-        self.emit(Event::SessionState(SessionStateChange {
-            state,
-            stop_cause: None,
-            reason: Some(reason.to_owned()),
-        }))
+        self.in_transition = true;
+        let root = self.agents.get(ROOT_AGENT).and_then(|a| a.stop_cause);
+        let stop_cause = super::state_cause(state, root);
+        self.emit_record(
+            Event::SessionState(SessionStateChange {
+                state,
+                stop_cause,
+                reason: Some(reason.to_owned()),
+            }),
+            details,
+        )
         .await;
-        self.sync_meta().await;
+        if self.broken.is_none() {
+            self.state = state;
+            self.meta.state = state;
+            self.meta.stop_cause = stop_cause;
+        }
     }
 
     /// Appends an event to the session log, then publishes it live. The
     /// append is the durability point: publish never precedes it, and an
     /// append failure stops all further emission.
     async fn emit(&mut self, event: Event) {
-        if self.broken {
+        self.emit_record(event, EventDetails::default()).await;
+    }
+
+    async fn emit_record(&mut self, event: Event, details: EventDetails) {
+        if self.broken.is_some() {
             return;
         }
         if let Some(agent) = carry_dirty_agent(&event).and_then(|id| self.agents.get_mut(id)) {
@@ -9950,9 +10232,13 @@ impl SessionTask {
         }
         let store = Arc::clone(&self.store);
         let sid = self.sid.clone();
-        match tokio::task::spawn_blocking(move || store.append_event(&sid, &event)).await {
+        match tokio::task::spawn_blocking(move || store.append_record(&sid, &event, details)).await
+        {
             Ok(Ok(frame)) => {
                 self.last_seq = frame.seq;
+                if !self.in_transition {
+                    self.meta.applied_seq = frame.seq;
+                }
                 self.hub.publish(&frame);
             }
             Ok(Err(e)) => {
@@ -9979,16 +10265,16 @@ impl SessionTask {
     /// persisted, never backfilled), since it cannot ride the log that just
     /// failed. The meta projection records the failed state best-effort.
     async fn go_broken(&mut self, reason: String) {
-        if self.broken {
+        if self.broken.is_some() {
             return;
         }
-        self.broken = true;
-        self.broken_reason = Some(reason.clone());
+        self.broken = Some(reason.clone());
         self.cancel_all_turns();
         // One that breaks as it is killed stays killed.
         if self.state != SessionState::Killed {
             self.state = SessionState::Failed;
             self.meta.state = SessionState::Failed;
+            self.meta.stop_cause = Some(StopCause::Error);
         }
         match EventFrame::new(
             self.sid.as_str(),
@@ -10000,12 +10286,27 @@ impl SessionTask {
                 tracing::warn!(sid = %self.sid, error = %e, "session.broken frame failed to serialize");
             }
         }
-        self.sync_meta().await;
+        self.write_projection().await;
+    }
+
+    fn commit_transition(&mut self) {
+        self.in_transition = false;
+        self.meta.applied_seq = self.last_seq;
     }
 
     /// Rewrites the meta projection from the live agent table; whether it
     /// was stored.
     async fn sync_meta(&mut self) -> bool {
+        if self.broken.is_some() && self.state != SessionState::Killed {
+            return false;
+        }
+        self.write_projection().await
+    }
+
+    async fn write_projection(&mut self) -> bool {
+        if self.in_transition {
+            return false;
+        }
         self.meta.agents = self
             .agents
             .iter()
@@ -10023,8 +10324,21 @@ impl SessionTask {
                         system_prompt_extra: a.system_prompt_extra.clone(),
                         depth: a.depth,
                         status: a.finished,
-                        handoff_triggered: false,
-                        stop_cause: None,
+                        handoff_triggered: a.handoff_triggered,
+                        stop_cause: a.stop_cause,
+                        notice: a.parent.as_ref().and_then(|_| a.notice.clone()),
+                        pending: match a.finished {
+                            None if a.interrupted => PendingTransition::Interrupted,
+                            Some(AgentStatus::Completed)
+                                if id == ROOT_AGENT
+                                    && self.meta.agents.get(id).is_some_and(|row| {
+                                        row.pending == PendingTransition::AwaitingResult
+                                    }) =>
+                            {
+                                PendingTransition::AwaitingResult
+                            }
+                            _ => PendingTransition::None,
+                        },
                         engine_sessions: a.engine_sessions.clone(),
                         usage_baselines: a.usage_baselines.clone(),
                         engine_marks: a.engine_marks.clone(),
@@ -10077,7 +10391,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let permit = ctl_tx.clone().reserve_owned().await.unwrap();
         let reporter = tokio::spawn(async move {
-            report_end(&mut ctl, &tx, "a1", 1, TurnEnded::Cancelled).await;
+            report_end(
+                &mut ctl,
+                &tx,
+                "a1",
+                1,
+                TurnEnded::Cancelled { terminal: None },
+            )
+            .await;
         });
         // The reporter closes the channel and waits on the permit.
         tokio::task::yield_now().await;

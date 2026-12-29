@@ -49,7 +49,7 @@ mod common_fake;
 use common_antigravity as agy;
 use common_events::{assert_carry_follows_turn_started, completions};
 use common_fake::{
-    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, RecordingRunner, Rig, ScriptEngine,
+    ALPHA_WINDOW, BETA_WINDOW, EXIT_OK, NUDGE, RecordingRunner, Rig, ScriptEngine,
     counting_two_engine_rig, decode, final_line, gate_line, lines, session_line, sleep_line,
     text_line, two_engine_rig, two_engine_spec, wait_root_row, wait_state, wait_text, wait_until,
 };
@@ -1266,6 +1266,7 @@ fn stored_meta(config: SessionCreate, engine_sessions: &[(&str, &str)]) -> Sessi
                 input_turn: None,
                 held: 0,
                 unanchored: Vec::new(),
+                ..AgentMeta::default()
             },
         )]),
         pins: BTreeMap::new(),
@@ -1388,6 +1389,7 @@ async fn adoption_restores_engine_marks_and_the_bridge_slices_from_them() {
         .collect();
     meta.agents.get_mut("a1").unwrap().engine_marks =
         BTreeMap::from([("beta".to_owned(), seqs[2]), ("alpha".to_owned(), seqs[6])]);
+    meta.applied_seq = seqs[6];
     rig.store.write_meta("s-marks", &meta).unwrap();
 
     rig.manager.adopt_session("s-marks").await.unwrap();
@@ -1493,6 +1495,7 @@ async fn an_adopted_agent_starts_dirty_so_a_due_bridge_still_delivers() {
         .collect();
     meta.agents.get_mut("a1").unwrap().engine_marks =
         BTreeMap::from([("alpha".to_owned(), seqs[2]), ("beta".to_owned(), seqs[6])]);
+    meta.applied_seq = seqs[6];
     rig.store.write_meta("s-dirty", &meta).unwrap();
 
     rig.manager.adopt_session("s-dirty").await.unwrap();
@@ -1744,7 +1747,7 @@ async fn a_first_turn_on_another_engine_is_not_taken_for_the_engines_own() {
         said("alpha work"),
     ];
     for event in &history {
-        rig.store.append_event("s-zero", event).unwrap();
+        meta.applied_seq = rig.store.append_event("s-zero", event).unwrap().seq;
     }
     meta.agents.get_mut("a1").unwrap().engine_marks =
         BTreeMap::from([("alpha".to_owned(), 0), ("beta".to_owned(), 4)]);
@@ -2156,12 +2159,7 @@ async fn a_delivered_bridge_is_not_carried_again_after_its_turn_dies() {
     // second bridge: the dead turn credited alpha.
     assert_eq!(a[2].engine_session.as_deref(), Some("alpha-s1"));
     assert!(!a[2].prompt.contains(BRIDGE_BEGIN), "got {}", a[2].prompt);
-    assert!(
-        a[2].prompt
-            .ends_with("Continue the task from where it stopped."),
-        "got {}",
-        a[2].prompt
-    );
+    assert_eq!(a[2].prompt, NUDGE);
     let carried = carries(&events);
     assert_eq!(carried.len(), 2, "beta's replay and the one bridge");
     assert_eq!(carried[1].framing, Some(CarryFraming::Bridge));
@@ -3195,6 +3193,7 @@ async fn a_session_stored_without_an_output_policy_carries_no_command_output() {
         last = rig.store.append_event("s-legacy", event).unwrap().seq;
     }
     meta.agents.get_mut("a1").unwrap().engine_marks = BTreeMap::from([("alpha".to_owned(), last)]);
+    meta.applied_seq = last;
     rig.store.write_meta("s-legacy", &meta).unwrap();
 
     rig.manager.adopt_session("s-legacy").await.unwrap();
@@ -3224,4 +3223,87 @@ async fn a_session_stored_without_an_output_policy_carries_no_command_output() {
     assert!(!replay.contains("[output tail]"), "got {replay}");
     assert!(!replay.contains("LEGACY-OUTPUT"), "got {replay}");
     assert!(replay.contains("Tool outputs are omitted; the workspace"));
+}
+
+#[tokio::test]
+async fn boundary_replay_delivery_survives_a_crash_before_projection() {
+    let alpha = ScriptEngine::configured_windowed(
+        "alpha",
+        ALPHA_WINDOW,
+        &[lines(&[
+            session_line("alpha-s1"),
+            final_line("earlier answer"),
+            EXIT_OK.to_owned(),
+        ])],
+    );
+    let beta = ScriptEngine::app_server_named(
+        "beta",
+        &[
+            app_server_turn("th-1", Some(INJECT_OK), "first"),
+            app_server_turn("th-1", None, "next"),
+        ],
+    );
+    let rig = common_fake::rig_fault_with(alpha.clone());
+    rig.manager.register_engine(beta.clone());
+    let sid = rig
+        .manager
+        .create_session(two_engine_spec("start", "beta"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Completed).await;
+    rig.fault
+        .crash_after_append(|e| matches!(e, Event::AgentCarry(_)));
+    rig.manager
+        .send(
+            &sid,
+            None,
+            "switch",
+            Some("fake-2"),
+            None,
+            Some("beta"),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    rig.fault.wait_for_crash().await;
+    drop(rig.manager);
+    drop(rig.harness);
+    let frames = rig.store.events_after(&sid, 0).unwrap();
+    let [(seq, carry)] = &carry_frames(&frames)[..] else {
+        unreachable!("expected one delivery");
+    };
+    let through = carry.through.unwrap();
+    let before = rig.store.read_meta(&sid).unwrap();
+    assert!(before.applied_seq < *seq);
+    assert!(!before.agents["a1"].engine_sessions.contains_key("beta"));
+    let manager = SessionManager::new(
+        rig.store.clone(),
+        Arc::new(EventHub::default()),
+        RecordingRunner::new(),
+        ManagerConfig {
+            state_dir: rig.dir.path().to_owned(),
+            ..ManagerConfig::default()
+        },
+    );
+    manager.register_engine(alpha);
+    manager.register_engine(beta.clone());
+    manager.adopt_session(&sid).await.unwrap();
+    let meta = rig.store.read_meta(&sid).unwrap();
+    let root = &meta.agents["a1"];
+    assert_eq!(
+        root.engine_sessions.get("beta").map(String::as_str),
+        Some("th-1")
+    );
+    assert_eq!(root.engine_marks.get("beta"), Some(&through));
+    manager
+        .send(&sid, None, "continue", None, None, None, true, false)
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| completions(events) == 2).await;
+    assert_eq!(carries(&events).len(), 1);
+    assert_eq!(
+        beta.specs().last().unwrap().engine_session.as_deref(),
+        Some("th-1")
+    );
 }

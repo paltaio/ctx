@@ -2539,3 +2539,13 @@ async fn writer_reader_round_trip() {
     }
     assert_eq!(seen, frames);
 }
+
+#[test]
+fn session_list_round_trips_optional_stop_causes() {
+    let rows = json!({"sessions":[
+        {"session":"s1","engine":"fake","state":"failed","pins":{},"stop_cause":"refusal"},
+        {"session":"s2","engine":"fake","state":"running","pins":{}}
+    ]});
+    let listed: SessionListOk = serde_json::from_value(rows.clone()).unwrap();
+    assert_eq!(serde_json::to_value(listed).unwrap(), rows);
+}

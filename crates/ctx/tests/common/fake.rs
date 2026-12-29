@@ -82,6 +82,7 @@ pub(crate) struct ScriptEngine {
     /// [`CodexAppServerParser`], and the exec keeps stdin open for the
     /// drive's frames.
     app_server: bool,
+    claude: bool,
     /// Whether watched turns run the grok ACP drive: watched turns parse
     /// through [`GrokAcpParser`] and the exec keeps stdin open for frames.
     grok_acp: bool,
@@ -112,9 +113,11 @@ pub(crate) struct ScriptEngine {
     /// engine's reported session totals too, standing in for an engine
     /// whose report is cumulative across invocations.
     reports_totals: bool,
+    carry_ack: CarryAck,
     /// Whether the fake parser accepts an engine-level interrupt, so the
     /// turn keeps streaming and its script reports how it ended.
     accepts_interrupt: bool,
+    before_finish: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Reserved env keys the engine declares beyond [`SCRIPT_ENV`].
     extra_reserved: Vec<String>,
     /// Whether each turn declares one per-agent prompt file through
@@ -137,6 +140,14 @@ pub(crate) const FAKE_STANDARD: [&str; 4] = ["Shell", "Read", "Write", "Search"]
 pub(crate) const FAKE_CONTAINMENT: [&str; 2] = ["Subagent", "Plan"];
 
 impl ScriptEngine {
+    pub(crate) fn before_finish(
+        mut self: Arc<Self>,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().before_finish = Some(Arc::new(hook));
+        self
+    }
+
     pub(crate) fn new(scripts: &[String]) -> Arc<Self> {
         Self::configured("fake", &[], scripts)
     }
@@ -159,6 +170,7 @@ impl ScriptEngine {
             question_resolutions: Arc::new(Mutex::new(Vec::new())),
             parser: None,
             app_server: false,
+            claude: false,
             grok_acp: false,
             opencode: None,
             antigravity_acp: false,
@@ -169,7 +181,9 @@ impl ScriptEngine {
             shell_ceiling: None,
             reports_cost: true,
             reports_totals: false,
+            carry_ack: CarryAck::Spawn,
             accepts_interrupt: false,
+            before_finish: None,
             extra_reserved: Vec::new(),
             turn_files: false,
             base_urls: &[],
@@ -240,6 +254,12 @@ impl ScriptEngine {
     /// as well; call on a freshly built engine, before it is shared.
     pub(crate) fn with_reported_totals(mut self: Arc<Self>) -> Arc<Self> {
         Arc::get_mut(&mut self).unwrap().reports_totals = true;
+        self
+    }
+
+    /// Waits for a prompt acknowledgement that the script never sends.
+    pub(crate) fn holding_carry(mut self: Arc<Self>) -> Arc<Self> {
+        Arc::get_mut(&mut self).unwrap().carry_ack = CarryAck::Pending;
         self
     }
 
@@ -425,7 +445,7 @@ impl ScriptEngine {
     /// claude stream-json output.
     pub(crate) fn claude_parsed(window: u64, scripts: &[String]) -> Arc<Self> {
         Arc::new(Self {
-            parser: Some(|| Box::new(ctx::engine::claude::ClaudeParser::default())),
+            claude: true,
             window: Some(window),
             runtime_window: true,
             ..Self::base(scripts)
@@ -579,7 +599,9 @@ impl Engine for ScriptEngine {
                 refuses: self.refuses_steer,
                 resolutions: Arc::clone(&self.question_resolutions),
                 reports_totals: self.reports_totals,
+                carry_ack: self.carry_ack,
                 accepts_interrupt: self.accepts_interrupt,
+                before_finish: self.before_finish.clone(),
             }),
         }
     }
@@ -600,7 +622,9 @@ impl Engine for ScriptEngine {
     }
 
     fn turn_parser(&self, t: &TurnSpec) -> Box<dyn TurnParser> {
-        if self.app_server && t.watched {
+        if self.claude {
+            ctx::engine::claude::ClaudeEngine::new().turn_parser(t)
+        } else if self.app_server && t.watched {
             Box::new(ctx::engine::codex::CodexAppServerParser::new(t))
         } else if self.grok_acp && t.watched {
             Box::new(ctx::engine::grok::GrokAcpParser::new(t))
@@ -753,6 +777,12 @@ impl Engine for ScriptEngine {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CarryAck {
+    Spawn,
+    Pending,
+}
+
 /// The fake parser plus recording `steer_text`/`steer_native_text`
 /// channels, so a test can prove an injected steer reached the engine
 /// seam; native texts record as `<key>:<text>`.
@@ -763,10 +793,16 @@ struct SteerRecordingParser {
     refuses: bool,
     resolutions: Arc<Mutex<Vec<String>>>,
     reports_totals: bool,
+    carry_ack: CarryAck,
     accepts_interrupt: bool,
+    before_finish: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TurnParser for SteerRecordingParser {
+    fn reports_carry(&self) -> bool {
+        matches!(self.carry_ack, CarryAck::Pending)
+    }
+
     fn feed_line(&mut self, line: &str) -> Vec<ctx::wire::Event> {
         self.inner.feed_line(line)
     }
@@ -860,6 +896,9 @@ impl TurnParser for SteerRecordingParser {
     }
 
     fn finish(self: Box<Self>) -> TurnOutcome {
+        if let Some(before_finish) = self.before_finish {
+            before_finish();
+        }
         let mut outcome = Box::new(self.inner).finish();
         if self.reports_totals {
             outcome.reported_totals.clone_from(&outcome.usage);
@@ -1254,8 +1293,10 @@ pub(crate) struct FaultStore {
     crash_at: Mutex<Option<Crash>>,
     crashed: AtomicBool,
     crash_notify: Notify,
+    append_failed: Notify,
     next_raw: Mutex<Option<Box<dyn std::io::Write + Send>>>,
     fail_next_scan: AtomicBool,
+    fail_next_suffix: AtomicBool,
     /// How many more turn starts have their queue write fail.
     failing_drains: AtomicUsize,
     fail_next_meta: AtomicBool,
@@ -1272,6 +1313,8 @@ struct Crash {
 
 #[derive(Clone, Copy)]
 enum CrashPoint {
+    FailOnce,
+    FailAfterWrite,
     BeforeAppend,
     LostReply,
     AfterAppend,
@@ -1288,12 +1331,28 @@ impl FaultStore {
             crash_at: Mutex::new(None),
             crashed: AtomicBool::new(false),
             crash_notify: Notify::new(),
+            append_failed: Notify::new(),
             next_raw: Mutex::new(None),
             fail_next_scan: AtomicBool::new(false),
+            fail_next_suffix: AtomicBool::new(false),
             failing_drains: AtomicUsize::new(0),
             fail_next_meta: AtomicBool::new(false),
             fail_metas: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn fail_after_write(&self, pick: fn(&Event) -> bool) {
+        *self.crash_at.lock().unwrap() = Some(Crash {
+            pick,
+            point: CrashPoint::FailAfterWrite,
+        });
+    }
+
+    pub(crate) fn fail_once(&self, pick: fn(&Event) -> bool) {
+        *self.crash_at.lock().unwrap() = Some(Crash {
+            pick,
+            point: CrashPoint::FailOnce,
+        });
     }
 
     /// Stores nothing from the first event `pick` accepts on, as if the
@@ -1333,6 +1392,12 @@ impl FaultStore {
         self.crashed.load(Ordering::SeqCst)
     }
 
+    pub(crate) async fn wait_for_append_failure(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.append_failed.notified())
+            .await
+            .expect("timed out waiting for an append failure");
+    }
+
     pub(crate) async fn wait_for_crash(&self) {
         let notified = self.crash_notify.notified();
         if !self.crashed() {
@@ -1345,6 +1410,10 @@ impl FaultStore {
     /// Writes the next turn's raw log to `out`.
     pub(crate) fn write_next_raw_to(&self, out: impl std::io::Write + Send + 'static) {
         *self.next_raw.lock().unwrap() = Some(Box::new(out));
+    }
+
+    pub(crate) fn fail_next_suffix(&self) {
+        self.fail_next_suffix.store(true, Ordering::SeqCst);
     }
 
     /// Makes the next [`Store::scan_events`] fail.
@@ -1408,6 +1477,10 @@ impl Store for FaultStore {
         self.inner.read_meta(sid)
     }
 
+    fn read_checkpoint(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        self.inner.read_checkpoint(sid)
+    }
+
     fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
         if self.crashed()
             || self.fail_metas.load(Ordering::SeqCst)
@@ -1418,19 +1491,35 @@ impl Store for FaultStore {
         self.inner.write_meta(sid, meta)
     }
 
-    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+    fn append_record(
+        &self,
+        sid: &str,
+        event: &Event,
+        details: ctx::store::EventDetails,
+    ) -> Result<EventFrame, StoreError> {
         if self.crashed() {
             return Err(injected_fault());
         }
         let crash = *self.crash_at.lock().unwrap();
         if let Some(crash) = crash.filter(|crash| (crash.pick)(event)) {
             let result = match crash.point {
+                CrashPoint::FailAfterWrite => {
+                    self.crash_at.lock().unwrap().take();
+                    self.inner.append_record(sid, event, details)?;
+                    self.append_failed.notify_one();
+                    return Err(injected_fault());
+                }
+                CrashPoint::FailOnce => {
+                    self.crash_at.lock().unwrap().take();
+                    self.append_failed.notify_one();
+                    return Err(injected_fault());
+                }
                 CrashPoint::BeforeAppend => Err(injected_fault()),
                 CrashPoint::LostReply => {
-                    self.inner.append_event(sid, event)?;
+                    self.inner.append_record(sid, event, details)?;
                     Err(injected_fault())
                 }
-                CrashPoint::AfterAppend => Ok(self.inner.append_event(sid, event)?),
+                CrashPoint::AfterAppend => Ok(self.inner.append_record(sid, event, details)?),
             };
             self.crash();
             return result;
@@ -1448,7 +1537,7 @@ impl Store for FaultStore {
         if self.fail_append.load(Ordering::SeqCst) {
             return Err(injected_fault());
         }
-        self.inner.append_event(sid, event)
+        self.inner.append_record(sid, event, details)
     }
 
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
@@ -1459,15 +1548,21 @@ impl Store for FaultStore {
         Ok(frames)
     }
 
-    fn scan_events(
+    fn scan_records(
         &self,
         sid: &str,
-        visit: &mut dyn FnMut(EventFrame) -> bool,
+        after: Option<u64>,
+        visit: &mut dyn FnMut(EventFrame, ctx::store::EventDetails) -> bool,
     ) -> Result<(), StoreError> {
-        if self.fail_next_scan.swap(false, Ordering::SeqCst) {
+        let fault = if after.is_some() {
+            &self.fail_next_suffix
+        } else {
+            &self.fail_next_scan
+        };
+        if fault.swap(false, Ordering::SeqCst) {
             return Err(injected_fault());
         }
-        self.inner.scan_events(sid, visit)
+        self.inner.scan_records(sid, after, visit)
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
@@ -1559,11 +1654,20 @@ impl Store for GateStore {
         self.inner.read_meta(sid)
     }
 
+    fn read_checkpoint(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        self.inner.read_checkpoint(sid)
+    }
+
     fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
         self.inner.write_meta(sid, meta)
     }
 
-    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+    fn append_record(
+        &self,
+        sid: &str,
+        event: &Event,
+        details: ctx::store::EventDetails,
+    ) -> Result<EventFrame, StoreError> {
         let text = match event {
             Event::AgentText(text) => Some(&text.text),
             Event::AgentFinished(end) => end.message.as_ref(),
@@ -1577,19 +1681,20 @@ impl Store for GateStore {
                 open = cvar.wait(open).unwrap();
             }
         }
-        self.inner.append_event(sid, event)
+        self.inner.append_record(sid, event, details)
     }
 
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
         self.inner.events_after(sid, after_seq)
     }
 
-    fn scan_events(
+    fn scan_records(
         &self,
         sid: &str,
-        visit: &mut dyn FnMut(EventFrame) -> bool,
+        after: Option<u64>,
+        visit: &mut dyn FnMut(EventFrame, ctx::store::EventDetails) -> bool,
     ) -> Result<(), StoreError> {
-        self.inner.scan_events(sid, visit)
+        self.inner.scan_records(sid, after, visit)
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
@@ -1698,12 +1803,21 @@ impl Store for CountingStore {
         self.inner.read_meta(sid)
     }
 
+    fn read_checkpoint(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        self.inner.read_checkpoint(sid)
+    }
+
     fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
         self.inner.write_meta(sid, meta)
     }
 
-    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
-        self.inner.append_event(sid, event)
+    fn append_record(
+        &self,
+        sid: &str,
+        event: &Event,
+        details: ctx::store::EventDetails,
+    ) -> Result<EventFrame, StoreError> {
+        self.inner.append_record(sid, event, details)
     }
 
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
@@ -1711,12 +1825,13 @@ impl Store for CountingStore {
         self.inner.events_after(sid, after_seq)
     }
 
-    fn scan_events(
+    fn scan_records(
         &self,
         sid: &str,
-        visit: &mut dyn FnMut(EventFrame) -> bool,
+        after: Option<u64>,
+        visit: &mut dyn FnMut(EventFrame, ctx::store::EventDetails) -> bool,
     ) -> Result<(), StoreError> {
-        self.inner.scan_events(sid, visit)
+        self.inner.scan_records(sid, after, visit)
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
@@ -1792,17 +1907,21 @@ pub(crate) struct FaultRig {
     pub(crate) store: Arc<FsStore>,
     pub(crate) fault: Arc<FaultStore>,
     pub(crate) hub: Arc<EventHub>,
+    pub(crate) runner: Arc<RecordingRunner>,
     pub(crate) engine: Arc<ScriptEngine>,
-    _dir: tempfile::TempDir,
+    pub(crate) dir: tempfile::TempDir,
 }
 
 pub(crate) fn rig_fault(scripts: &[String]) -> FaultRig {
+    rig_fault_with(ScriptEngine::new(scripts))
+}
+
+pub(crate) fn rig_fault_with(engine: Arc<ScriptEngine>) -> FaultRig {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(FsStore::open(dir.path()).unwrap());
     let fault = FaultStore::new(Arc::clone(&store));
     let hub = Arc::new(EventHub::default());
     let runner = RecordingRunner::new();
-    let engine = ScriptEngine::new(scripts);
     let manager = Arc::new(SessionManager::new(
         Arc::clone(&fault) as Arc<dyn Store>,
         Arc::clone(&hub),
@@ -1821,8 +1940,9 @@ pub(crate) fn rig_fault(scripts: &[String]) -> FaultRig {
         store,
         fault,
         hub,
+        runner,
         engine,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -1904,6 +2024,10 @@ pub(crate) fn spawn_spec(prompt: &str) -> SpawnSpec {
 }
 
 // Script building. One line per record, played by ctx-fake-engine.
+
+pub(crate) const NUDGE: &str = "[ctx] Your previous turn ended unexpectedly. Continue the task \
+    from where it stopped. The last command or tool call may have run in part, so check the \
+    workspace before retrying.";
 
 pub(crate) const EXIT_OK: &str = r#"{"exit":"completed"}"#;
 

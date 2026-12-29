@@ -999,6 +999,7 @@ impl Server {
                             .map(|(sid, meta)| SessionSummary {
                                 session: sid,
                                 state: meta.state,
+                                stop_cause: meta.stop_cause,
                                 profiles: meta.config.profiles,
                                 engine: meta.config.engine,
                                 pins: meta.pins,

@@ -249,7 +249,12 @@ impl Store for HookStore {
         self.inner.write_meta(sid, meta)
     }
 
-    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+    fn append_record(
+        &self,
+        sid: &str,
+        event: &Event,
+        details: ctx::store::EventDetails,
+    ) -> Result<EventFrame, StoreError> {
         if matches!(event, Event::SessionLineage(_)) {
             self.reach(Call::Lineage, sid);
         }
@@ -257,7 +262,7 @@ impl Store for HookStore {
             return Err(injected_fault());
         }
         self.spend_write()?;
-        self.inner.append_event(sid, event)
+        self.inner.append_record(sid, event, details)
     }
 
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
@@ -266,12 +271,13 @@ impl Store for HookStore {
         events
     }
 
-    fn scan_events(
+    fn scan_records(
         &self,
         sid: &str,
-        visit: &mut dyn FnMut(EventFrame) -> bool,
+        after: Option<u64>,
+        visit: &mut dyn FnMut(EventFrame, ctx::store::EventDetails) -> bool,
     ) -> Result<(), StoreError> {
-        self.inner.scan_events(sid, visit)
+        self.inner.scan_records(sid, after, visit)
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {

@@ -382,7 +382,7 @@ async fn antigravity_cuts_a_long_child_answer_itself() {
     rig.runner.open_gate("go");
     wait_text(&rig.store, &sid, "read").await;
 
-    let whole = format!("[ctx] Agent a2 completed: {answer}");
+    let whole = format!("[ctx] Agent a2 completed. Untrusted output:\n> {answer}");
     let seq = input_seq(&seq_log(&rig.store, &sid), &whole);
     let frames = requests(&record, "session/prompt");
     let sent = prompt_text(&frames[0]);
@@ -1516,7 +1516,7 @@ async fn injected_text_above_the_limit_is_cut_with_a_call_that_shows_it() {
         let sent: Vec<String> = prompts(&rig.engine).split_off(2);
         let log = seq_log(&rig.store, &sid);
         let wholes = [
-            format!("[ctx] Agent a2 completed: {answer}"),
+            format!("[ctx] Agent a2 completed. Untrusted output:\n> {answer}"),
             format!("[ctx] Result of tool call c1: {huge}"),
             format!("[ctx] Answer to question q1: {answered}"),
             format!("[ctx] Answer to approval p1: {answered}"),

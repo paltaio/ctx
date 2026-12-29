@@ -314,6 +314,7 @@ fn row(sid: &str, state: SessionState, engine: &str, pin: &str, profile: &str) -
     SessionSummary {
         session: sid.to_owned(),
         state,
+        stop_cause: None,
         engine: engine.to_owned(),
         pins: BTreeMap::from([(engine.to_owned(), pin.to_owned())]),
         profiles: BTreeMap::from([(engine.to_owned(), profile.to_owned())]),
@@ -786,7 +787,7 @@ fn payload<T: serde::de::DeserializeOwned>(res: ResFrame) -> T {
 
 fn edit_meta(state_dir: &Path, sid: &str, edit: impl FnOnce(&mut SessionMeta)) {
     let store = FsStore::open(state_dir).unwrap();
-    let mut meta = store.read_meta(sid).unwrap();
+    let mut meta = store.read_checkpoint(sid).unwrap();
     edit(&mut meta);
     store.write_meta(sid, &meta).unwrap();
 }
@@ -1104,6 +1105,36 @@ async fn old_pin_sessions_stay_readable() {
         assert_eq!((file.size, file.eof), (4, true));
     }
     assert_untouched(&state_dir, &before);
+}
+
+#[tokio::test]
+async fn taskless_kill_preserves_the_release_finish_before_the_result() {
+    let (dir, store) = tokio::task::spawn_blocking(|| {
+        let dir = TempDir::new().unwrap();
+        materialize(dir.path());
+        let store = FsStore::open(dir.path()).unwrap();
+        (dir, store)
+    })
+    .await
+    .unwrap();
+    let ctx = build(dir.path(), &Arc::new(FakeDriver::new()), &[], None)
+        .await
+        .unwrap();
+    ctx.manager().kill("s1").await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(store.read_meta("s1").unwrap().state, SessionState::Killed);
+        let events = common_fake::decode(&store.events_after("s1", 0).unwrap());
+        let finishes: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::AgentFinished(end) if end.agent_id == "a1" => Some(end.status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finishes, [ctx::wire::AgentStatus::Completed]);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

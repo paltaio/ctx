@@ -612,6 +612,7 @@ mod tests {
                     input_turn: None,
                     held: 0,
                     unanchored: Vec::new(),
+                    ..AgentMeta::default()
                 },
             )]),
             pins: BTreeMap::new(),

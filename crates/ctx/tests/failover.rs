@@ -39,13 +39,11 @@ mod common_fake;
 
 use common_events::{completions, nth_turn_start};
 use common_fake::{
-    EXIT_FAILED, EXIT_OK, FaultStore, RecordingRunner, ScriptEngine, create_spec, final_line,
-    gate_line, interrupts, lines, overload_line, rate_limit_line, seq_log, session_line,
-    spawn_spec, text_line, two_engine_spec, unix_now, wait_root_row, wait_state, wait_until,
+    EXIT_FAILED, EXIT_OK, FaultStore, NUDGE, RecordingRunner, ScriptEngine, create_spec,
+    final_line, gate_line, interrupts, lines, overload_line, rate_limit_line, seq_log,
+    session_line, spawn_spec, text_line, two_engine_spec, unix_now, wait_root_row, wait_state,
+    wait_until,
 };
-
-const NUDGE: &str =
-    "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped.";
 
 /// Long enough for a turn that is not held back to start.
 const SETTLE: Duration = Duration::from_millis(300);
@@ -414,7 +412,7 @@ async fn a_failover_waits_for_the_other_turns_and_then_runs_under_the_fallback()
         .unwrap();
     assert!(nth_turn_start(&events, "a2", 0).unwrap() < switch);
     assert!(nth_turn_start(&events, "a2", 1).unwrap() > switch);
-    let notice = "[ctx] Agent a2 completed: helped";
+    let notice = "[ctx] Agent a2 completed. Untrusted output:\n> helped";
     assert_eq!(world.prompts(0), ["orchestrate", "help out", NUDGE, notice]);
     assert_eq!(world.row(&sid, "a2").retry, None);
     let mounted = world.container.profiles();
@@ -945,7 +943,7 @@ async fn an_interrupted_root_beside_a_waiting_child_leaves_the_session_running()
             .iter()
             .any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::WaitingInput));
         assert!(!rested, "{kind}: the session read waiting_input");
-        let notice = "[ctx] Agent a2 completed: helped";
+        let notice = "[ctx] Agent a2 completed. Untrusted output:\n> helped";
         let prompts = world.prompts(0);
         assert_eq!(prompts, ["orchestrate", "help out", NUDGE, notice]);
     }

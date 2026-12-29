@@ -178,6 +178,53 @@ fn session_meta_applied_seq_and_stop_cause_roundtrip() {
 }
 
 #[test]
+fn only_a_missing_watermark_inherits_the_log_tail() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
+    append_n(&store, "s1", 2);
+    assert_eq!(store.read_checkpoint("s1").unwrap().applied_seq, 0);
+
+    let path = tmp.path().join("sessions/s1/meta.json");
+    let mut value = serde_json::to_value(meta()).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("applied_seq")
+        .unwrap();
+    fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    assert_eq!(store.read_meta("s1").unwrap().applied_seq, 0);
+    assert_eq!(store.read_checkpoint("s1").unwrap().applied_seq, 2);
+    append_n(&store, "s1", 1);
+    assert_eq!(store.read_checkpoint("s1").unwrap().applied_seq, 2);
+}
+
+#[test]
+fn stored_lifecycle_flags_only_apply_to_their_own_state() {
+    for (parent, status, expected) in [
+        (None, Some(AgentStatus::Completed), Some("awaiting_result")),
+        (Some("a1"), Some(AgentStatus::Completed), None),
+        (Some("a1"), None, Some("interrupted")),
+        (None, Some(AgentStatus::Failed), None),
+    ] {
+        let mut value = serde_json::to_value(agent_meta(BTreeMap::new())).unwrap();
+        value["parent_id"] = serde_json::json!(parent);
+        value["status"] = serde_json::json!(status);
+        value["interrupted"] = true.into();
+        value["awaiting_result"] = true.into();
+        let row: AgentMeta = serde_json::from_value(value).unwrap();
+        let written = serde_json::to_value(&row).unwrap();
+        for field in ["interrupted", "awaiting_result"] {
+            assert_eq!(
+                written.get(field).and_then(serde_json::Value::as_bool),
+                (expected == Some(field)).then_some(true)
+            );
+        }
+        assert_eq!(serde_json::from_value::<AgentMeta>(written).unwrap(), row);
+    }
+}
+
+#[test]
 fn legacy_meta_defaults_missing_stop_fields() {
     let mut expected = meta();
     expected
@@ -231,15 +278,14 @@ async fn session_writes_stop_after_the_selected_terminal_event() {
         .await
         .unwrap();
         assert_eq!(meta.state, SessionState::Running);
+        assert_eq!(meta.agents["a1"].status, None);
         if after_finish {
             assert_matches!(events.last(), Some(Event::AgentFinished(_)));
-            assert_eq!(meta.agents["a1"].status, None);
         } else {
             assert_matches!(
                 events.last(),
                 Some(Event::SessionState(s)) if s.state == SessionState::Completed
             );
-            assert_eq!(meta.agents["a1"].status, Some(AgentStatus::Completed));
         }
     }
 }
@@ -321,6 +367,7 @@ fn meta_rewrite_on_state_change_is_atomic() {
             input_turn: None,
             held: 0,
             unanchored: Vec::new(),
+            ..AgentMeta::default()
         },
     );
     store.write_meta("s1", &updated).unwrap();
@@ -402,6 +449,7 @@ fn agent_meta_without_effort_deserializes_with_none() {
             input_turn: None,
             held: 0,
             unanchored: Vec::new(),
+            ..AgentMeta::default()
         },
     );
     store.create_bare("s1", &meta).unwrap();
@@ -572,6 +620,7 @@ fn agent_meta(engine_sessions: BTreeMap<String, String>) -> AgentMeta {
         input_turn: None,
         held: 0,
         unanchored: Vec::new(),
+        ..AgentMeta::default()
     }
 }
 
@@ -920,14 +969,24 @@ fn invalid_final_complete_line_is_truncated() {
     file.write_all(b"{\"v\":1,\"sid\":\"s1\"\n").unwrap();
     drop(file);
 
+    let torn = fs::read(&path).unwrap();
+    let permissions = fs::metadata(&path).unwrap().permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
     let store = FsStore::open(tmp.path()).unwrap();
     let backfill = store.events_after("s1", 0).unwrap();
     assert_eq!(
         backfill.iter().map(|f| f.seq).collect::<Vec<_>>(),
         vec![1, 2]
     );
-    assert_eq!(fs::read(&path).unwrap(), intact);
+    assert_eq!(store.last_seq("s1").unwrap(), 2);
+    assert_eq!(fs::read(&path).unwrap(), torn);
+    fs::set_permissions(&path, permissions).unwrap();
     let frame = store.append_event("s1", &log_event("after crash")).unwrap();
+    let line = serde_json::to_string(&frame).unwrap();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [intact, format!("{line}\n").into_bytes()].concat()
+    );
     assert_eq!(frame.seq, 3);
 }
 
@@ -1166,4 +1225,254 @@ fn appends_land_during_a_scan_and_stay_out_of_it() {
         })
         .unwrap();
     assert_eq!(seen, [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn recovery_skips_the_applied_prefix_and_repairs_only_the_torn_tail() {
+    for fragment in ["partial", "partial\n", "\n"] {
+        let tmp = TempDir::new().unwrap();
+        let store = FsStore::open(tmp.path()).unwrap();
+        store.create_bare("s1", &meta()).unwrap();
+        append_n(&store, "s1", 4);
+        drop(store);
+        let path = events_path(tmp.path(), "s1");
+        let data = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<_> = data.lines().collect();
+        lines[0] = "invalid applied record";
+        let prefix = lines.join("\n") + "\n";
+        fs::write(&path, format!("{prefix}{fragment}")).unwrap();
+
+        let store = FsStore::open(tmp.path()).unwrap();
+        for after in [2, 4] {
+            let mut seen = Vec::new();
+            store
+                .scan_unapplied("s1", after, &mut |frame| {
+                    seen.push(frame.seq);
+                    true
+                })
+                .unwrap();
+            assert_eq!(seen, (after + 1..=4).collect::<Vec<_>>());
+        }
+        let frame = store
+            .append_recovered("s1", &log_event("recovered"))
+            .unwrap();
+        assert_eq!(frame.seq, 5);
+        let line = serde_json::to_string(&frame).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{prefix}{line}\n")
+        );
+    }
+}
+
+#[test]
+fn recovery_rejects_missing_and_short_logs() {
+    for count in 0..=2 {
+        let tmp = TempDir::new().unwrap();
+        let store = FsStore::open(tmp.path()).unwrap();
+        store.create_bare("s1", &meta()).unwrap();
+        append_n(&store, "s1", 3);
+        drop(store);
+        let path = events_path(tmp.path(), "s1");
+        if count == 0 {
+            fs::remove_file(&path).unwrap();
+        } else {
+            let data = fs::read_to_string(&path).unwrap();
+            fs::write(
+                path,
+                data.lines().take(count - 1).collect::<Vec<_>>().join("\n") + "\n",
+            )
+            .unwrap();
+        }
+        let store = FsStore::open(tmp.path()).unwrap();
+        assert_matches!(
+            store.scan_unapplied("s1", 3, &mut |_| true),
+            Err(StoreError::Corrupt { .. })
+        );
+    }
+}
+
+#[test]
+fn recovery_append_preserves_full_validation() {
+    for (sid, seq) in [("s1", 4), ("s2", 2)] {
+        for append in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let store = FsStore::open(tmp.path()).unwrap();
+            store.create_bare("s1", &meta()).unwrap();
+            append_n(&store, "s1", 3);
+            drop(store);
+            let path = events_path(tmp.path(), "s1");
+            let data = fs::read_to_string(&path).unwrap();
+            let mut lines: Vec<_> = data.lines().collect();
+            let bad = ctx::wire::EventFrame::new(sid, seq, &log_event("bad")).unwrap();
+            let line = serde_json::to_string(&bad).unwrap();
+            lines[1] = &line;
+            fs::write(path, lines.join("\n") + "\n").unwrap();
+            let store = FsStore::open(tmp.path()).unwrap();
+            store.append_recovered("s1", &log_event("repair")).unwrap();
+            let result = if append {
+                store.append_event("s1", &log_event("next")).map(drop)
+            } else {
+                store.events_after("s1", 0).map(drop)
+            };
+            assert_matches!(result, Err(StoreError::Corrupt { .. }));
+        }
+    }
+}
+
+#[test]
+fn recovery_reads_both_notice_formats_without_exposing_them() {
+    let tmp = TempDir::new().unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    store.create_bare("s1", &meta()).unwrap();
+    let finish = Event::AgentFinished(AgentFinished {
+        agent_id: "a2".into(),
+        status: AgentStatus::Completed,
+        stop_cause: Some(StopCause::Completed),
+        message: None,
+    });
+    let notice = ctx::store::ChildNotice {
+        text: "report".into(),
+        notify_parent: true,
+    };
+    let frame = store
+        .append_with_notice("s1", &finish, Some(&notice))
+        .unwrap();
+    assert!(frame.data.get("child_notice").is_none());
+    drop(store);
+    let path = events_path(tmp.path(), "s1");
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record["child_notice"]["text"], "report");
+    let legacy = record
+        .as_object_mut()
+        .unwrap()
+        .remove("child_notice")
+        .unwrap();
+    record["data"]["child_notice"] = legacy;
+    record["seq"] = 2.into();
+    writeln!(
+        fs::OpenOptions::new().append(true).open(path).unwrap(),
+        "{record}"
+    )
+    .unwrap();
+    let store = FsStore::open(tmp.path()).unwrap();
+    let frames = store.events_after("s1", 0).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|f| f.data == frame.data));
+    let mut saved = Vec::new();
+    store
+        .scan_records("s1", Some(0), &mut |_, details| {
+            saved.push(details.child_notice.unwrap().text);
+            true
+        })
+        .unwrap();
+    assert_eq!(saved, ["report", "report"]);
+}
+
+#[tokio::test]
+async fn recovery_rejects_a_duplicate_at_the_watermark() {
+    let (rig, before) = spawn_blocking(|| {
+        let rig = rig_fault(&[]);
+        let store = &rig.store;
+        let mut before = meta();
+        before.applied_seq = 1;
+        store.create_bare("s1", &before).unwrap();
+        let mut file = fs::File::create(events_path(rig.dir.path(), "s1")).unwrap();
+        let refusal = Event::AgentFinished(AgentFinished {
+            agent_id: "a1".into(),
+            status: AgentStatus::Failed,
+            stop_cause: Some(StopCause::Refusal),
+            message: None,
+        });
+        for (seq, event) in [
+            (1, log_event("first")),
+            (2, refusal),
+            (2, log_event("last")),
+        ] {
+            let frame = ctx::wire::EventFrame::new("s1", seq, &event).unwrap();
+            serde_json::to_writer(&mut file, &frame).unwrap();
+            writeln!(file).unwrap();
+        }
+        let mut visited = false;
+        let result = store.scan_unapplied("s1", before.applied_seq, &mut |_| {
+            visited = true;
+            true
+        });
+        assert_matches!(result, Err(StoreError::Corrupt { .. }));
+        assert!(!visited);
+        (rig, before)
+    })
+    .await
+    .unwrap();
+    assert_matches!(
+        rig.manager.adopt_unchecked("s1").await,
+        Err(ctx::session::SessionError::Store(
+            StoreError::Corrupt { .. }
+        ))
+    );
+    spawn_blocking(move || assert_eq!(rig.store.read_meta("s1").unwrap(), before))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn recovery_reads_legacy_notices_and_rejects_missing_payloads() {
+    use ctx::store::StoredNotice;
+    let mut data = serde_json::to_value(agent_meta(BTreeMap::new())).unwrap();
+    data["pending_notice_delivery"] = true.into();
+    assert!(serde_json::from_value::<AgentMeta>(data.clone()).is_err());
+    data["notice"] = "report".into();
+    for pending in [true, false] {
+        data["pending_notice_delivery"] = pending.into();
+        let row: AgentMeta = serde_json::from_value(data.clone()).unwrap();
+        let expected = if pending {
+            StoredNotice::Pending("report".into())
+        } else {
+            StoredNotice::Delivered("report".into())
+        };
+        assert_eq!(row.notice, Some(expected));
+        let encoded = serde_json::to_value(&row).unwrap();
+        assert!(encoded.get("pending_notice_delivery").is_none());
+        assert_eq!(serde_json::from_value::<AgentMeta>(encoded).unwrap(), row);
+    }
+}
+
+#[test]
+fn boundary_concurrent_inspection_preserves_every_append() {
+    let tmp = TempDir::new().unwrap();
+    let writer = FsStore::open(tmp.path()).unwrap();
+    writer.create_bare("s1", &meta()).unwrap();
+    let reader = FsStore::open(tmp.path()).unwrap();
+    let event = log_event(&"x".repeat(4096));
+    for _ in 0..32 {
+        writer.append_event("s1", &event).unwrap();
+    }
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for seq in 33..=128 {
+                assert_eq!(writer.append_event("s1", &event).unwrap().seq, seq);
+            }
+        });
+        start.wait();
+        for _ in 0..8 {
+            let last = reader.last_seq("s1").unwrap();
+            let mut count = 0;
+            reader
+                .scan_events("s1", &mut |frame| {
+                    count += 1;
+                    assert_eq!(frame.seq, count);
+                    true
+                })
+                .unwrap();
+            assert!(count >= last);
+            assert!(reader.events_after("s1", 0).unwrap().len() as u64 >= count);
+        }
+    });
+    let frames = reader.events_after("s1", 0).unwrap();
+    assert_eq!(frames.len(), 128);
+    for (seq, frame) in (1..).zip(frames) {
+        assert_eq!(frame.seq, seq);
+    }
 }

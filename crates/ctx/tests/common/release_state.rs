@@ -94,7 +94,7 @@ pub(crate) fn hold_retry(state_dir: &Path) -> i64 {
     let due = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + Duration::from_hours(1);
     let due_ms = i64::try_from(due.as_millis()).unwrap();
     let store = FsStore::open(state_dir).unwrap();
-    let mut meta = store.read_meta(KEYED).unwrap();
+    let mut meta = store.read_checkpoint(KEYED).unwrap();
     let agent = meta.agents.get_mut("a1").unwrap();
     agent.retry.as_mut().unwrap().due_ms = due_ms;
     store.write_meta(KEYED, &meta).unwrap();

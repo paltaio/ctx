@@ -3593,7 +3593,7 @@ fn classify_result(record: &Map<String, Value>, mut reply: Reply) -> StopCause {
         _ if subtype == Some("error_max_turns") || terminal == Some("max_turns") => {
             return StopCause::MaxTurns;
         }
-        Some("end_turn" | "tool_use") => {}
+        Some("end_turn" | "tool_use" | "stop_sequence") => {}
         None if stop.is_none() => {}
         _ => return StopCause::Unknown,
     }

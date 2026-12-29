@@ -501,6 +501,7 @@ async fn anchors_survive_adoption_and_later_settles_append_to_them() {
                 input_turn: None,
                 held: 0,
                 unanchored: Vec::new(),
+                ..AgentMeta::default()
             },
         )]),
         pins: BTreeMap::new(),

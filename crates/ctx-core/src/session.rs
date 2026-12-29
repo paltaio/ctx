@@ -29,7 +29,8 @@ use crate::kits::{self, KitError, ResolvedKit};
 use crate::profiles::ShadowMap;
 use crate::remote;
 use crate::store::{
-    AgentMeta, ForkAnchor, SESSIONS_DIR, SessionMeta, Store, StoreError, UsageBaseline,
+    AgentMeta, Binding, ChildNotice, EventDetails, ForkAnchor, NativeMeta, PendingTransition,
+    QueuedInput, SESSIONS_DIR, SessionMeta, Store, StoreError, StoredNotice, UsageBaseline,
     WORKSPACE_DIR,
 };
 use ctx_engine::{
@@ -41,11 +42,11 @@ use ctx_wire::carry::CarryOutput;
 use ctx_wire::egress::{EgressMode, EgressPolicy};
 use ctx_wire::waits::Waits;
 use ctx_wire::wire::{
-    AgentDefinition, AgentFinished, AgentSource, AgentStarted, AgentStatus, ApprovalTimeout,
-    ContextBudgetPolicy, Delivery, ErrorCode, Event, EventFrame, ForkInitiator, ForkMechanism,
-    ForkWorkspace, KitSurface, Lineage, Log, Policies, QuestionSpec, SessionCreate, SessionForked,
-    SessionKit, SessionLineage, SessionState, SessionStateChange, SessionSteerOk, SteerCapability,
-    ToolSpec, error_chain,
+    AgentDefinition, AgentFinished, AgentInput, AgentSource, AgentStarted, AgentStatus,
+    ApprovalTimeout, ContextBudgetPolicy, Delivery, ErrorCode, Event, EventFrame, ForkInitiator,
+    ForkMechanism, ForkWorkspace, KitSurface, Lineage, Log, Policies, QuestionSpec, SessionCreate,
+    SessionForked, SessionKit, SessionLineage, SessionState, SessionStateChange, SessionSteerOk,
+    SteerCapability, StopCause, ToolSpec, error_chain,
 };
 
 #[cfg(test)]
@@ -497,9 +498,10 @@ impl StagedFork {
     /// session's claim.
     fn store(self, store: &dyn Store) -> Result<StoredFork, StoreError> {
         let mut staging = self.staging;
-        let (frames, anchor_seq) = staging.append_opening(store, &self.degradations)?;
+        let (frames, anchor) = staging.append_opening(store, &self.degradations, self.native)?;
         staging.meta.state = SessionState::WaitingInput;
-        let row = staging.root_row(anchor_seq, self.native.as_deref());
+        staging.meta.applied_seq = frames.last().map_or(0, |frame| frame.seq);
+        let row = fork_root(anchor, staging.effort);
         let agents = &mut staging.meta.agents;
         agents.insert(task::ROOT_AGENT.to_owned(), row);
         store.write_meta(&staging.sid, &staging.meta)?;
@@ -589,7 +591,8 @@ impl ForkStaging {
         &self,
         store: &dyn Store,
         degradations: &[String],
-    ) -> Result<(Vec<EventFrame>, u64), StoreError> {
+        native: Option<String>,
+    ) -> Result<(Vec<EventFrame>, ForkAnchor), StoreError> {
         let sid = &self.sid;
         let engine = &self.meta.config.engine;
         let model = self.meta.config.model.clone().unwrap_or_default();
@@ -614,7 +617,7 @@ impl ForkStaging {
                 model: model.clone(),
             }),
         )?;
-        let anchor_seq = lineage_frame.seq;
+        let anchor = self.opening_anchor(lineage_frame.seq, native);
         frames.push(lineage_frame);
         if let Some(kit) = &self.meta.kit {
             frames.push(store.append_event(
@@ -634,7 +637,7 @@ impl ForkStaging {
                 }),
             )?);
         }
-        frames.push(store.append_event(
+        frames.push(store.append_record(
             sid,
             &Event::AgentStarted(AgentStarted {
                 agent_id: task::ROOT_AGENT.to_owned(),
@@ -649,6 +652,10 @@ impl ForkStaging {
                 phase_index: None,
                 phase_title: None,
             }),
+            EventDetails {
+                fork_anchor: Some(anchor.clone()),
+                ..EventDetails::default()
+            },
         )?);
         frames.push(store.append_event(
             sid,
@@ -658,87 +665,29 @@ impl ForkStaging {
                 reason: Some("fork awaits its first message".to_owned()),
             }),
         )?);
-        Ok((frames, anchor_seq))
+        Ok((frames, anchor))
     }
 
-    /// The fork root's agent row: the effective binding, fresh
-    /// counters, and the fork's first anchor at the lineage seq, so
-    /// forking the fork before its first own turn resolves to its
-    /// inherited state. A native fork stores the planted id under
-    /// `engine_sessions`, so its first turn execs the engine's ordinary
-    /// resume, and its first anchor carries the planted transcript's
-    /// native extension; a carry fork's anchor is boundary-only. The
-    /// planted conversation holds everything up to the fork, so its engine
-    /// is marked at the lineage seq, where a bridge after a visit to
-    /// another engine starts. A native fork also inherits the anchor's
-    /// usage baseline under the planted id, since the planted prefix
-    /// carries the parent's engine-reported totals.
-    fn root_row(&self, anchor_seq: u64, native: Option<&str>) -> AgentMeta {
-        let engine = self.meta.config.engine.clone();
-        let model = self.meta.config.model.clone().unwrap_or_default();
-        let mut engine_sessions = BTreeMap::new();
-        let mut engine_marks = BTreeMap::new();
-        let mut usage_baselines = BTreeMap::new();
+    fn opening_anchor(&self, seq: u64, native_session: Option<String>) -> ForkAnchor {
         let mut anchor = ForkAnchor {
-            seq: anchor_seq,
-            engine: engine.clone(),
-            model: model.clone(),
-            native_session: None,
+            seq,
+            engine: self.meta.config.engine.clone(),
+            model: self.meta.config.model.clone().unwrap_or_default(),
+            native_session,
             path: None,
             bytes: None,
             sha256: None,
             usage_baseline: None,
         };
-        if let Some(id) = native {
-            engine_sessions.insert(engine.clone(), id.to_owned());
-            engine_marks.insert(engine.clone(), anchor_seq);
-            anchor.native_session = Some(id.to_owned());
+        if anchor.native_session.is_some() {
             anchor.path.clone_from(&self.anchor.path);
             anchor.bytes = self.anchor.bytes;
             anchor.sha256.clone_from(&self.anchor.sha256);
             anchor
                 .usage_baseline
                 .clone_from(&self.anchor.usage_baseline);
-            if let Some(totals) = &self.anchor.usage_baseline {
-                usage_baselines.insert(
-                    engine.clone(),
-                    UsageBaseline {
-                        session: id.to_owned(),
-                        totals: totals.clone(),
-                    },
-                );
-            }
         }
-        AgentMeta {
-            parent_id: None,
-            engine,
-            model,
-            effort: self.effort.clone(),
-            definition: None,
-            tools: None,
-            max_turns: None,
-            system_prompt_extra: None,
-            depth: 0,
-            status: None,
-            handoff_triggered: false,
-            stop_cause: None,
-            engine_sessions,
-            engine_marks,
-            turns_used: 0,
-            spent_usd: 0.0,
-            native: None,
-            anchors: vec![anchor],
-            usage_baselines,
-            queue: Vec::new(),
-            retry: None,
-            rate_waited_s: 0,
-            rate_backoff: 0,
-            overload_waited_s: 0,
-            overload_backoff: 0,
-            input_turn: None,
-            held: 0,
-            unanchored: Vec::new(),
-        }
+        anchor
     }
 
     /// Writes the render-prefix snapshot and, on `copy`, clones the
@@ -782,6 +731,32 @@ impl ForkStaging {
         }
         Ok(degradations)
     }
+}
+
+// The planted transcript includes the inherited history and its usage totals.
+fn fork_root(anchor: ForkAnchor, effort: Option<String>) -> AgentMeta {
+    let mut row = AgentMeta {
+        engine: anchor.engine.clone(),
+        model: anchor.model.clone(),
+        effort,
+        ..AgentMeta::default()
+    };
+    if let Some(session) = &anchor.native_session {
+        row.engine_sessions
+            .insert(anchor.engine.clone(), session.clone());
+        row.engine_marks.insert(anchor.engine.clone(), anchor.seq);
+        if let Some(totals) = &anchor.usage_baseline {
+            row.usage_baselines.insert(
+                anchor.engine.clone(),
+                UsageBaseline {
+                    session: session.clone(),
+                    totals: totals.clone(),
+                },
+            );
+        }
+    }
+    row.anchors.push(anchor);
+    row
 }
 
 pub use ctx_engine::AGENT_TOKEN_ENV;
@@ -1429,6 +1404,7 @@ impl SessionManager {
                 meta,
                 engines,
                 raw_turns: 0,
+                profiles: BTreeMap::new(),
             },
             profile_engines,
             store: Arc::clone(&self.store),
@@ -1588,7 +1564,7 @@ impl SessionManager {
         let reason = reason.to_owned();
         // The claim goes along, so it outlives a caller that stops waiting.
         run_store(move || {
-            let killed = store_kill(store.as_ref(), &hub, &claim.sid, &reason)?;
+            let (killed, _) = store_kill(store.as_ref(), &hub, &claim.sid, &reason)?;
             claim.end();
             Ok(killed)
         })
@@ -1671,14 +1647,14 @@ impl SessionManager {
     ) {
         let event = Event::SessionState(SessionStateChange {
             state: SessionState::Failed,
-            stop_cause: None,
+            stop_cause: Some(StopCause::Error),
             reason: Some(error_chain(error)),
         });
-        let meta = SessionMeta {
+        let mut meta = SessionMeta {
             config: spec.clone(),
             state: SessionState::Failed,
             applied_seq: 0,
-            stop_cause: None,
+            stop_cause: Some(StopCause::Error),
             agents: BTreeMap::new(),
             pins: pins.clone(),
             kit,
@@ -1690,6 +1666,7 @@ impl SessionManager {
         let sid = claim.sid.clone();
         let recorded = run_store(move || {
             let recorded = store.append_event(&claim.sid, &event).and_then(|frame| {
+                meta.applied_seq = frame.seq;
                 store.write_meta(&claim.sid, &meta)?;
                 Ok(frame)
             });
@@ -1781,19 +1758,34 @@ impl SessionManager {
                 sid: sid.to_owned(),
             });
         }
-        let store = Arc::clone(&self.store);
-        let owned = sid.to_owned();
-        let (meta, raw_turns) = run_store(move || {
-            let meta = store.read_meta(&owned)?;
-            let raw_turns = store.raw_turn_count(&owned)?;
-            Ok((meta, raw_turns))
-        })
-        .await?;
+        let (claim, meta) = self.reconcile_claimed(claim).await?;
         if meta.state == SessionState::Killed {
             return Err(SessionError::Killed {
                 sid: sid.to_owned(),
             });
         }
+        let store = Arc::clone(&self.store);
+        let owned = sid.to_owned();
+        let (meta, raw_turns, profiles) = run_store(move || {
+            let mut meta = meta;
+            let raw_turns = store.raw_turn_count(&owned)?;
+            let read = || restore_logged_state(store.as_ref(), &owned);
+            let history = match read() {
+                Err(StoreError::Io { .. }) => read()?,
+                other => other?,
+            };
+            for (id, notice) in history.notices {
+                if let Some(row) = meta.agents.get_mut(&id)
+                    && row.status.is_some()
+                    && row.native.is_none()
+                    && row.notice.is_none()
+                {
+                    row.notice = Some(StoredNotice::Delivered(notice));
+                }
+            }
+            Ok((meta, raw_turns, history.profiles))
+        })
+        .await?;
         let engines = {
             let registered = self.engines_lock();
             let mut engines = HashMap::new();
@@ -1815,6 +1807,7 @@ impl SessionManager {
                 meta,
                 engines,
                 raw_turns,
+                profiles,
             },
             profile_engines,
             store: Arc::clone(&self.store),
@@ -1892,6 +1885,20 @@ impl SessionManager {
         }
     }
 
+    async fn reconcile_claimed(
+        &self,
+        claim: SessionClaim,
+    ) -> Result<(SessionClaim, SessionMeta), SessionError> {
+        let store = Arc::clone(&self.store);
+        let hub = Arc::clone(&self.hub);
+        // The claim must outlive the writes even if the caller stops waiting.
+        run_store(move || {
+            let meta = reconcile_lifecycle(store.as_ref(), &hub, &claim.sid)?;
+            Ok((claim, meta))
+        })
+        .await
+    }
+
     /// Reconciles this deployment's `ctx.session`-labeled containers
     /// (the registry's discovery is scoped by the `ctx.state_dir` label)
     /// against the store: a stored session that was live when its daemon
@@ -1902,33 +1909,68 @@ impl SessionManager {
     ///
     /// # Errors
     ///
-    /// Returns an error when the driver cannot be queried or the store
-    /// cannot record a transition.
+    /// Returns an error when the driver or store cannot list sessions.
     pub async fn reconcile_orphans(
         &self,
         registry: &SandboxRegistry,
     ) -> Result<Vec<String>, SessionError> {
         let mut orphaned = Vec::new();
+        let store = Arc::clone(&self.store);
+        let mut sessions = run_store(move || {
+            let listing = store.list_sessions()?;
+            let mut sessions = listing
+                .sessions
+                .into_iter()
+                .map(|(sid, _)| sid)
+                .collect::<BTreeSet<_>>();
+            for (sid, error) in listing.errors {
+                tracing::warn!(sid, %error, "cannot read session metadata");
+                if !matches!(error, StoreError::NotFound { .. }) {
+                    sessions.insert(sid);
+                }
+            }
+            Ok(sessions)
+        })
+        .await?;
+        let mut discovered = BTreeMap::new();
         for info in registry.discover().await? {
-            let Some(sid) = info.session else {
-                continue;
-            };
-            // A live task owns this session; it is not an orphan.
+            if let Some(sid) = info.session {
+                if !sessions.contains(&sid) {
+                    let store = Arc::clone(&self.store);
+                    let id = sid.clone();
+                    if matches!(
+                        run_store(move || store.read_meta(&id)).await,
+                        Err(SessionError::Store(StoreError::NotFound { .. }))
+                    ) {
+                        continue;
+                    }
+                    sessions.insert(sid.clone());
+                }
+                discovered.insert(sid, info.id);
+            }
+        }
+        for sid in sessions {
             let Some(claim) = self.claim(&sid).await else {
                 continue;
             };
-            let store = Arc::clone(&self.store);
-            let meta = {
-                let sid = sid.clone();
-                match run_store(move || store.read_meta(&sid)).await {
-                    Ok(meta) => meta,
-                    // A container whose session the store does not know
-                    // is not ours to touch.
-                    Err(SessionError::Store(StoreError::NotFound { .. })) => continue,
-                    Err(e) => return Err(e),
+            if claim.creating() {
+                continue;
+            }
+            let survivor = discovered.get(&sid);
+            if let Some(sandbox) = survivor {
+                registry.bind(&sid, sandbox.clone());
+            }
+            let (claim, meta) = match self.reconcile_claimed(claim).await {
+                Ok(reconciled) => reconciled,
+                Err(SessionError::Store(error)) => {
+                    tracing::warn!(sid, %error, "cannot recover session");
+                    continue;
                 }
+                Err(e) => return Err(e),
             };
-            registry.bind(&sid, info.id);
+            if survivor.is_none() {
+                continue;
+            }
             // Suspended sessions had nothing running; finished ones keep
             // their state. Only a session that believed itself live lost
             // anything, a failed root's live child included.
@@ -1939,8 +1981,13 @@ impl SessionManager {
             if !live {
                 continue;
             }
-            self.mark_orphaned(claim, meta).await?;
-            orphaned.push(sid);
+            match self.mark_orphaned(claim, meta).await {
+                Ok(()) => orphaned.push(sid),
+                Err(SessionError::Store(error)) => {
+                    tracing::warn!(sid, %error, "cannot record orphaned session");
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(orphaned)
     }
@@ -1954,13 +2001,15 @@ impl SessionManager {
     ) -> Result<(), SessionError> {
         let event = Event::SessionState(SessionStateChange {
             state: SessionState::Orphaned,
-            stop_cause: None,
+            stop_cause: Some(StopCause::Orphaned),
             reason: Some("daemon restarted while the sandbox lived".to_owned()),
         });
         meta.state = SessionState::Orphaned;
+        meta.stop_cause = Some(StopCause::Orphaned);
         let store = Arc::clone(&self.store);
         let frame = run_store(move || {
-            let frame = store.append_event(&claim.sid, &event)?;
+            let frame = store.append_recovered(&claim.sid, &event)?;
+            meta.applied_seq = frame.seq;
             store.write_meta(&claim.sid, &meta)?;
             Ok(frame)
         })
@@ -3141,12 +3190,611 @@ fn task_gone() -> SessionError {
     }
 }
 
+fn context_handoff(id: &str, triggered: bool, config: &SessionCreate) -> bool {
+    triggered && (id != task::ROOT_AGENT || config.result_schema.is_none())
+}
+
+fn finish_cause(status: AgentStatus, handoff: bool) -> StopCause {
+    match status {
+        AgentStatus::Completed if handoff => StopCause::ContextHandoff,
+        AgentStatus::Completed => StopCause::Completed,
+        AgentStatus::Failed => StopCause::Error,
+        AgentStatus::Killed => StopCause::Interrupted,
+        AgentStatus::CapExceeded => StopCause::CapExceeded,
+        AgentStatus::Orphaned => StopCause::Orphaned,
+    }
+}
+
+fn state_cause(state: SessionState, root: Option<StopCause>) -> Option<StopCause> {
+    match state {
+        SessionState::Completed => Some(root.unwrap_or(StopCause::Completed)),
+        SessionState::Failed => Some(root.unwrap_or(StopCause::Error)),
+        SessionState::Killed => Some(StopCause::Interrupted),
+        SessionState::Orphaned => Some(StopCause::Orphaned),
+        SessionState::Created
+        | SessionState::Running
+        | SessionState::WaitingInput
+        | SessionState::Suspended => None,
+    }
+}
+
+#[derive(Default)]
+struct LoggedState {
+    profiles: BTreeMap<String, String>,
+    notices: HashMap<String, String>,
+}
+
+fn restore_logged_state(store: &dyn Store, sid: &str) -> Result<LoggedState, StoreError> {
+    let mut history = LoggedState::default();
+    store.scan_records(sid, None, &mut |frame, details| {
+        if frame.r#type == "agent.finished"
+            && let Some(id) = frame.data.get("agent_id").and_then(Value::as_str)
+        {
+            if let Some(notice) = details.child_notice {
+                history.notices.insert(id.to_owned(), notice.text);
+            } else {
+                history.notices.remove(id);
+            }
+        }
+        if frame.r#type == "session.profile"
+            && let Ok(Event::SessionProfile(switch)) = Event::decode(&frame.r#type, &frame.data)
+        {
+            history.profiles.insert(switch.engine, switch.profile);
+        }
+        true
+    })?;
+    Ok(history)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootReplay {
+    Active,
+    Reopened,
+    Established,
+    Finished,
+    Result,
+}
+
+struct LifecycleReplay {
+    root: RootReplay,
+    openings: BTreeMap<String, Option<String>>,
+}
+
+impl LifecycleReplay {
+    fn new(meta: &SessionMeta) -> Self {
+        Self {
+            root: Self::root_state(meta),
+            openings: BTreeMap::new(),
+        }
+    }
+
+    fn root_state(meta: &SessionMeta) -> RootReplay {
+        match meta.agents.get(task::ROOT_AGENT) {
+            Some(row)
+                if row.status.is_some()
+                    && row.stop_cause.is_some()
+                    && row.pending != PendingTransition::AwaitingResult =>
+            {
+                RootReplay::Established
+            }
+            _ => RootReplay::Active,
+        }
+    }
+
+    fn outcome(&self, meta: &SessionMeta) -> Option<(SessionState, Option<StopCause>)> {
+        let root = meta.agents.get(task::ROOT_AGENT)?;
+        if meta.state == SessionState::Running
+            && root.live()
+            && root.pending == PendingTransition::Interrupted
+            && !meta.agents.values().any(AgentMeta::active)
+        {
+            return Some((SessionState::WaitingInput, None));
+        }
+        match self.root {
+            RootReplay::Active => return None,
+            RootReplay::Reopened => return Some((SessionState::Running, None)),
+            RootReplay::Established
+                if !matches!(
+                    meta.state,
+                    SessionState::Running | SessionState::WaitingInput | SessionState::Suspended
+                ) =>
+            {
+                return None;
+            }
+            RootReplay::Established | RootReplay::Result | RootReplay::Finished => {}
+        }
+        let status = root.status?;
+        if meta.state == SessionState::Killed
+            || ((self.root == RootReplay::Established || status == AgentStatus::Completed)
+                && meta.agents.values().any(AgentMeta::active))
+        {
+            return None;
+        }
+        let state = match status {
+            AgentStatus::Completed if root.pending != PendingTransition::AwaitingResult => {
+                SessionState::Completed
+            }
+            AgentStatus::Failed | AgentStatus::CapExceeded => SessionState::Failed,
+            _ => return None,
+        };
+        Some((state, root.stop_cause))
+    }
+
+    fn result_finish(
+        &self,
+        meta: &SessionMeta,
+        sid: &str,
+    ) -> Result<Option<AgentFinished>, StoreError> {
+        if self.root != RootReplay::Result {
+            return Ok(None);
+        }
+        let invalid = || StoreError::Corrupt {
+            path: PathBuf::from(sid).join("events.jsonl"),
+            detail: "result without a settled tree".to_owned(),
+        };
+        let root = meta.agents.get(task::ROOT_AGENT).ok_or_else(invalid)?;
+        if meta
+            .agents
+            .iter()
+            .any(|(id, row)| id != task::ROOT_AGENT && row.live())
+        {
+            return Err(invalid());
+        }
+        if root.status.is_some() {
+            return Ok(None);
+        }
+        let handoff = context_handoff(task::ROOT_AGENT, root.handoff_triggered, &meta.config);
+        Ok(Some(AgentFinished {
+            agent_id: task::ROOT_AGENT.to_owned(),
+            status: AgentStatus::Completed,
+            stop_cause: Some(finish_cause(AgentStatus::Completed, handoff)),
+            message: None,
+        }))
+    }
+
+    fn replay_retry(row: &mut AgentMeta, switched: bool, model: &str) {
+        let Some(retry) = row.retry.as_mut() else {
+            return;
+        };
+        let overload = retry.kind == "overload";
+        let escaped = switched || (overload && model != row.model);
+        if !escaped {
+            return;
+        }
+        let waited = if overload {
+            &mut row.overload_waited_s
+        } else {
+            &mut row.rate_waited_s
+        };
+        *waited = waited.saturating_sub(retry.charged_s);
+        if row
+            .queue
+            .iter()
+            .take(retry.undelivered)
+            .any(QueuedInput::is_work)
+        {
+            row.retry = None;
+        } else {
+            retry.due_ms = 0;
+            retry.charged_s = 0;
+            if retry.kind == "failover" {
+                "rate_limit".clone_into(&mut retry.kind);
+            }
+        }
+    }
+
+    fn apply(&mut self, meta: &mut SessionMeta, event: Event, details: EventDetails) {
+        match event {
+            Event::AgentStarted(start) => self.start(meta, start, details),
+            Event::AgentCarry(carry) => {
+                if let Some(row) = meta.agents.get_mut(&carry.agent_id) {
+                    if let Some(session) = details.engine_session {
+                        row.engine_sessions.insert(carry.engine.clone(), session);
+                    }
+                    if let Some(through) = carry.through {
+                        let mark = row.engine_marks.entry(carry.engine).or_default();
+                        *mark = (*mark).max(through);
+                    }
+                }
+            }
+            Event::AgentEngine(change) => {
+                if let Some(row) = meta.agents.get_mut(&change.agent_id) {
+                    let switched = change.engine != row.engine;
+                    Self::replay_retry(row, switched, &change.model);
+                    if switched && !row.engine_sessions.contains_key(&row.engine) {
+                        row.engine_marks.entry(row.engine.clone()).or_insert(0);
+                    }
+                    row.engine = change.engine;
+                    row.model = change.model;
+                    row.effort = change.effort;
+                }
+            }
+            Event::AgentModel(change) => {
+                if let Some(row) = meta.agents.get_mut(&change.agent_id) {
+                    Self::replay_retry(row, false, &change.model);
+                    row.model = change.model;
+                    row.effort = change.effort;
+                }
+            }
+            Event::Usage(usage) => {
+                if let Some(row) = meta.agents.get_mut(&usage.agent_id) {
+                    row.spent_usd += usage.cost_usd.unwrap_or_default();
+                    if let Some((engine, baseline)) = details.usage_baseline {
+                        row.engine_sessions
+                            .insert(engine.clone(), baseline.session.clone());
+                        row.usage_baselines.insert(engine, baseline);
+                    }
+                }
+            }
+            Event::SessionResult(_) => {
+                self.root = RootReplay::Result;
+                if let Some(row) = meta.agents.get_mut(task::ROOT_AGENT) {
+                    row.pending = PendingTransition::None;
+                }
+            }
+            Event::AgentFinished(end) => self.finish(meta, &end, details.child_notice),
+            Event::AgentInput(input) => self.input(meta, input),
+            Event::SessionState(change) => {
+                if let Some(id) = details.revived
+                    && let Some(row) = meta.agents.get_mut(&id)
+                {
+                    reopen(row);
+                }
+                self.root = Self::root_state(meta);
+                meta.state = change.state;
+                let root = meta
+                    .agents
+                    .get(task::ROOT_AGENT)
+                    .and_then(|row| row.stop_cause);
+                meta.stop_cause = change
+                    .stop_cause
+                    .or_else(|| state_cause(change.state, root));
+            }
+            Event::TurnStarted(start) => {
+                self.openings.remove(&start.agent_id);
+                if start.agent_id == task::ROOT_AGENT {
+                    self.root = RootReplay::Active;
+                }
+                if let Some(row) = meta.agents.get_mut(&start.agent_id) {
+                    reopen(row);
+                    row.pending = PendingTransition::None;
+                }
+            }
+            Event::TurnInterrupted(end) => {
+                if let Some(row) = meta.agents.get_mut(&end.agent_id).filter(|row| row.live()) {
+                    row.pending = PendingTransition::Interrupted;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, meta: &mut SessionMeta, start: AgentStarted, details: EventDetails) {
+        if start.agent_id == task::ROOT_AGENT
+            && let Some(anchor) = details.fork_anchor
+        {
+            meta.agents
+                .insert(start.agent_id, fork_root(anchor, start.effort));
+            return;
+        }
+        if start.source == AgentSource::Ctx {
+            if start.parent_id.is_some() {
+                self.openings
+                    .insert(start.agent_id.clone(), details.opening_input);
+            } else if start.agent_id == task::ROOT_AGENT
+                && meta.lineage.is_none()
+                && !meta.config.prompt.is_empty()
+                && meta.agents.get(task::ROOT_AGENT).is_none_or(|row| {
+                    row.queue.is_empty() && row.turns_used == 0 && row.input_turn.is_none()
+                })
+            {
+                self.openings
+                    .insert(start.agent_id.clone(), Some(meta.config.prompt.clone()));
+            }
+        }
+        let def = start
+            .definition
+            .as_ref()
+            .and_then(|name| meta.config.agents.as_ref()?.get(name));
+        meta.agents
+            .entry(start.agent_id)
+            .or_insert_with(|| AgentMeta {
+                parent_id: start.parent_id,
+                engine: start.engine,
+                model: start.model.unwrap_or_default(),
+                effort: start.effort,
+                definition: start.definition,
+                tools: def.and_then(|d| d.tools.clone()),
+                max_turns: def.and_then(|d| d.max_turns),
+                system_prompt_extra: def.and_then(|d| d.system_prompt_extra.clone()),
+                depth: start.depth,
+                native: (start.source == AgentSource::Native).then_some(NativeMeta {
+                    name: start.name,
+                    phase_index: start.phase_index,
+                    phase_title: start.phase_title,
+                }),
+                ..AgentMeta::default()
+            });
+    }
+
+    fn input(&mut self, meta: &mut SessionMeta, input: AgentInput) {
+        if input.injected {
+            return;
+        }
+        self.openings.remove(&input.agent_id);
+        if let Some(text) = input.text.strip_prefix(task::HARNESS_PREFIX)
+            && let Some(notice) = meta
+                .agents
+                .values_mut()
+                .filter(|row| row.parent_id.as_ref() == Some(&input.agent_id))
+                .filter_map(|row| row.notice.as_mut())
+                .find(|notice| matches!(notice, StoredNotice::Pending(payload) if payload == text))
+        {
+            notice.delivered();
+        }
+        let Some(row) = meta
+            .agents
+            .get_mut(&input.agent_id)
+            .filter(|row| accepts_notice(row))
+        else {
+            return;
+        };
+        if row
+            .queue
+            .iter()
+            .any(|entry| entry.seq == Some(meta.applied_seq))
+        {
+            return;
+        }
+        if matches!(meta.state, SessionState::Failed | SessionState::Completed) {
+            self.root = RootReplay::Reopened;
+        }
+        reopen(row);
+        let binding = input
+            .engine
+            .zip(input.model)
+            .map(|(engine, model)| Binding {
+                engine,
+                model,
+                effort: input.effort,
+            });
+        row.queue.push(QueuedInput {
+            text: input.text,
+            seq: Some(meta.applied_seq),
+            binding,
+            ..QueuedInput::default()
+        });
+    }
+
+    fn finish(&mut self, meta: &mut SessionMeta, end: &AgentFinished, notice: Option<ChildNotice>) {
+        self.openings.remove(&end.agent_id);
+        let Some(row) = meta.agents.get_mut(&end.agent_id) else {
+            return;
+        };
+        apply_finish(row, end, &meta.config);
+        if end.agent_id == task::ROOT_AGENT {
+            if self.root != RootReplay::Result {
+                if end.status == AgentStatus::Completed {
+                    row.pending = PendingTransition::AwaitingResult;
+                }
+                self.root = RootReplay::Finished;
+            }
+        } else if let Some(notice) = notice {
+            row.notice = Some(if notice.notify_parent && row.native.is_none() {
+                StoredNotice::Pending(notice.text)
+            } else {
+                StoredNotice::Delivered(notice.text)
+            });
+        }
+    }
+}
+
+fn apply_finish(row: &mut AgentMeta, end: &AgentFinished, config: &SessionCreate) {
+    row.status = Some(end.status);
+    row.pending = PendingTransition::None;
+    row.handoff_triggered |= end.stop_cause == Some(StopCause::ContextHandoff);
+    row.stop_cause = Some(end.stop_cause.unwrap_or_else(|| {
+        finish_cause(
+            end.status,
+            context_handoff(&end.agent_id, row.handoff_triggered, config),
+        )
+    }));
+    row.retry = None;
+    if !matches!(end.status, AgentStatus::Completed | AgentStatus::Failed) {
+        row.queue.clear();
+        row.held = 0;
+    }
+}
+
+fn reopen(row: &mut AgentMeta) {
+    if matches!(
+        row.status,
+        Some(AgentStatus::Completed | AgentStatus::Failed)
+    ) {
+        if row.status == Some(AgentStatus::Failed) {
+            for entry in row.queue.iter_mut().filter(|entry| entry.rest) {
+                entry.binding = None;
+                entry.rest = false;
+            }
+        }
+        row.status = None;
+        row.pending = PendingTransition::None;
+        row.notice = None;
+        row.stop_cause = None;
+        row.handoff_triggered = false;
+    }
+}
+
+fn accepts_notice(row: &AgentMeta) -> bool {
+    row.native.is_none()
+        && matches!(
+            row.status,
+            None | Some(AgentStatus::Completed | AgentStatus::Failed)
+        )
+}
+
+fn replay_lifecycle(
+    store: &dyn Store,
+    sid: &str,
+    meta: &mut SessionMeta,
+) -> Result<LifecycleReplay, StoreError> {
+    let previous = meta.applied_seq;
+    let mut replay = LifecycleReplay::new(meta);
+    let mut error = None;
+    store.scan_records(sid, Some(previous), &mut |frame, details| {
+        meta.applied_seq = frame.seq;
+        if matches!(
+            frame.r#type.as_str(),
+            "agent.started"
+                | "agent.carry"
+                | "agent.finished"
+                | "agent.input"
+                | "agent.model"
+                | "agent.engine"
+                | "turn.interrupted"
+                | "session.result"
+                | "usage"
+                | "session.state"
+                | "turn.started"
+        ) {
+            let Ok(event) = Event::decode(&frame.r#type, &frame.data) else {
+                error = Some(StoreError::Corrupt {
+                    path: PathBuf::from(sid).join("events.jsonl"),
+                    detail: format!("invalid {} at sequence {}", frame.r#type, frame.seq),
+                });
+                return false;
+            };
+            replay.apply(meta, event, details);
+        }
+        true
+    })?;
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(replay)
+}
+
+fn recover_event(
+    store: &dyn Store,
+    hub: &EventHub,
+    sid: &str,
+    meta: &mut SessionMeta,
+    replay: &mut LifecycleReplay,
+    event: Event,
+) -> Result<(), StoreError> {
+    let frame = store.append_recovered(sid, &event)?;
+    meta.applied_seq = frame.seq;
+    replay.apply(meta, event, EventDetails::default());
+    hub.publish(&frame);
+    Ok(())
+}
+
+fn repair_inputs(
+    store: &dyn Store,
+    hub: &EventHub,
+    sid: &str,
+    meta: &mut SessionMeta,
+    replay: &mut LifecycleReplay,
+) -> Result<(), StoreError> {
+    let mut inputs = Vec::new();
+    for (id, text) in &replay.openings {
+        if let Some(text) = text {
+            inputs.push(AgentInput {
+                agent_id: id.clone(),
+                text: text.clone(),
+                ..AgentInput::default()
+            });
+        }
+    }
+    let mut discarded = Vec::new();
+    for (id, row) in &meta.agents {
+        let Some(StoredNotice::Pending(text)) = &row.notice else {
+            continue;
+        };
+        let Some(parent) = row.parent_id.as_ref().filter(|parent| {
+            meta.state != SessionState::Killed
+                && row.native.is_none()
+                && meta.agents.get(*parent).is_some_and(accepts_notice)
+        }) else {
+            discarded.push(id.clone());
+            continue;
+        };
+        let mut message = task::HARNESS_PREFIX.to_owned();
+        message.push_str(text);
+        inputs.push(AgentInput {
+            agent_id: parent.clone(),
+            text: message,
+            ..AgentInput::default()
+        });
+    }
+    for id in discarded {
+        if let Some(notice) = meta.agents.get_mut(&id).and_then(|row| row.notice.as_mut()) {
+            notice.delivered();
+        }
+    }
+    for input in inputs {
+        if meta.state != SessionState::Killed
+            && meta.agents.get(&input.agent_id).is_some_and(accepts_notice)
+        {
+            recover_event(store, hub, sid, meta, replay, Event::AgentInput(input))?;
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_lifecycle(
+    store: &dyn Store,
+    hub: &EventHub,
+    sid: &str,
+) -> Result<SessionMeta, StoreError> {
+    let mut meta = store.read_checkpoint(sid)?;
+    let previous = meta.applied_seq;
+    if meta.ending.is_some() || (meta.state == SessionState::Killed && previous != 0) {
+        return Ok(meta);
+    }
+    let pending = meta
+        .agents
+        .values()
+        .any(|row| matches!(row.notice, Some(StoredNotice::Pending(_))));
+    let mut replay = replay_lifecycle(store, sid, &mut meta)?;
+    repair_inputs(store, hub, sid, &mut meta, &mut replay)?;
+    if let Some(finish) = replay.result_finish(&meta, sid)? {
+        recover_event(
+            store,
+            hub,
+            sid,
+            &mut meta,
+            &mut replay,
+            Event::AgentFinished(finish),
+        )?;
+    }
+    let outcome = replay.outcome(&meta);
+    if let Some((state, stop_cause)) = outcome {
+        recover_event(
+            store,
+            hub,
+            sid,
+            &mut meta,
+            &mut replay,
+            Event::SessionState(SessionStateChange {
+                state,
+                stop_cause,
+                reason: Some("recovered the recorded outcome".to_owned()),
+            }),
+        )?;
+    }
+    if meta.applied_seq != previous || pending {
+        store.write_meta(sid, &meta)?;
+    }
+    Ok(meta)
+}
+
 /// Ends a stored session without a task, as its task would: every live
 /// agent finishes as killed and loses its queue and retry, open native
 /// nodes close orphaned, and the state goes to `killed`. The rows of an
-/// engine without an adapter are ended like any other. Returns false for a
-/// session already killed. A kill that a daemon death cut is finished, with
-/// the reason it had.
+/// engine without an adapter are ended like any other. Returns whether this
+/// call started the kill and the resulting projection. An interrupted kill
+/// keeps its original reason.
 ///
 /// The meta comes first: a session whose log says `killed` never runs
 /// again. Until the log says it too, the meta holds
@@ -3157,41 +3805,109 @@ fn store_kill(
     hub: &EventHub,
     sid: &str,
     reason: &str,
-) -> Result<bool, StoreError> {
-    let mut meta = store.read_meta(sid)?;
+) -> Result<(bool, SessionMeta), StoreError> {
+    // A damaged log can prevent checkpoint initialization. The metadata
+    // alone still suffices to store the kill.
+    let mut meta = store
+        .read_checkpoint(sid)
+        .or_else(|_| store.read_meta(sid))?;
+    if meta.ending.is_none() && meta.state != SessionState::Killed {
+        let mut projected = meta.clone();
+        let projection = replay_lifecycle(store, sid, &mut projected).and_then(|mut replay| {
+            if let Some(finish) = replay.result_finish(&projected, sid)? {
+                replay.finish(&mut projected, &finish, None);
+            }
+            Ok(projected)
+        });
+        match projection {
+            Ok(projected) => meta = projected,
+            Err(error) => tracing::warn!(sid, %error, "cannot replay session before kill"),
+        }
+    }
     let runs = meta.state != SessionState::Killed;
     if runs {
         meta.ending = Some(reason.to_owned());
     }
     let Some(reason) = meta.ending.clone() else {
-        return Ok(false);
+        return Ok((false, meta));
     };
     let mut dropped = BTreeMap::new();
     for (id, agent) in &mut meta.agents {
         agent.retry = None;
-        if agent.status.is_some() {
+        if let Some(notice) = &mut agent.notice {
+            notice.delivered();
+        }
+        if let Some(status) = agent.status {
+            agent.stop_cause.get_or_insert_with(|| {
+                finish_cause(
+                    status,
+                    context_handoff(id, agent.handoff_triggered, &meta.config),
+                )
+            });
             continue;
         }
-        agent.status = Some(if agent.native.is_some() {
+        let status = if agent.native.is_some() {
             AgentStatus::Orphaned
         } else {
             AgentStatus::Killed
-        });
+        };
+        agent.status = Some(status);
+        agent.pending = PendingTransition::None;
+        agent.stop_cause = Some(finish_cause(status, false));
         agent.held = 0;
         let queue = std::mem::take(&mut agent.queue);
         let inputs = queue.iter().filter(|entry| entry.is_work()).count();
         dropped.insert(id.clone(), inputs);
     }
     meta.state = SessionState::Killed;
+    meta.stop_cause = Some(StopCause::Interrupted);
     store.write_meta(sid, &meta)?;
-    let logged = log_kill(store, hub, sid, &meta, &dropped, &reason).and_then(|()| {
+    let logged = log_kill(store, hub, sid, &mut meta, &dropped, &reason).and_then(|()| {
         meta.ending = None;
         store.write_meta(sid, &meta)
     });
     if let Err(e) = logged {
         tracing::warn!(sid, error = %e, "the kill is not on the session's log yet");
     }
-    Ok(runs)
+    Ok((runs, meta))
+}
+
+#[derive(Default)]
+struct KillHistory {
+    finished: HashMap<String, AgentFinished>,
+    killed: bool,
+    result_needs_finish: bool,
+}
+
+impl KillHistory {
+    fn record(&mut self, event: Event, revived: Option<String>) {
+        let reopened = match event {
+            Event::TurnStarted(start) => Some(start.agent_id),
+            Event::AgentInput(input) if !input.injected => Some(input.agent_id),
+            Event::SessionState(change) => {
+                self.killed = change.state == SessionState::Killed;
+                revived
+            }
+            Event::SessionResult(_) => {
+                self.result_needs_finish = !self.finished.contains_key(task::ROOT_AGENT);
+                None
+            }
+            Event::AgentFinished(end) => {
+                if end.agent_id == task::ROOT_AGENT {
+                    self.result_needs_finish = false;
+                }
+                self.finished.insert(end.agent_id.clone(), end);
+                None
+            }
+            _ => None,
+        };
+        if let Some(id) = reopened {
+            self.finished.remove(&id);
+            if id == task::ROOT_AGENT {
+                self.result_needs_finish = false;
+            }
+        }
+    }
 }
 
 /// Appends to the log what it lacks of a killed session's end: each agent
@@ -3201,34 +3917,72 @@ fn log_kill(
     store: &dyn Store,
     hub: &EventHub,
     sid: &str,
-    meta: &SessionMeta,
+    meta: &mut SessionMeta,
     dropped: &BTreeMap<String, usize>,
     reason: &str,
 ) -> Result<(), StoreError> {
-    let mut finished = HashMap::new();
-    let mut killed = false;
-    store.scan_events(sid, &mut |frame| {
-        if matches!(&*frame.r#type, "agent.finished" | "session.state") {
-            match Event::decode(&frame.r#type, &frame.data) {
-                Ok(Event::AgentFinished(end)) => {
-                    finished.insert(end.agent_id, end.status);
-                }
-                Ok(Event::SessionState(change)) => killed = change.state == SessionState::Killed,
-                _ => {}
-            }
+    let mut history = KillHistory::default();
+    let mut replay = LifecycleReplay::new(meta);
+    let previous = meta.applied_seq;
+    let mut last = 0;
+    store.scan_records(sid, None, &mut |frame, details| {
+        last = frame.seq;
+        if matches!(
+            &*frame.r#type,
+            "agent.finished" | "session.state" | "turn.started" | "agent.input" | "session.result"
+        ) && let Ok(event) = Event::decode(&frame.r#type, &frame.data)
+        {
+            history.record(event, details.revived);
+        } else if last > previous
+            && frame.r#type == "usage"
+            && let Ok(event) = Event::decode(&frame.r#type, &frame.data)
+        {
+            replay.apply(meta, event, details);
         }
         true
     })?;
+    if last < previous {
+        return Err(StoreError::Corrupt {
+            path: PathBuf::from(sid).join("events.jsonl"),
+            detail: format!("log ends at {last} before sequence {previous}"),
+        });
+    }
+    let KillHistory {
+        finished,
+        killed,
+        result_needs_finish,
+    } = history;
+    for (id, end) in &finished {
+        if let Some(row) = meta.agents.get_mut(id) {
+            apply_finish(row, end, &meta.config);
+        }
+    }
+    meta.applied_seq = last;
+    if result_needs_finish
+        && let Some(root) = meta.agents.get_mut(task::ROOT_AGENT)
+        && root.status != Some(AgentStatus::Completed)
+    {
+        let handoff = context_handoff(task::ROOT_AGENT, root.handoff_triggered, &meta.config);
+        root.status = Some(AgentStatus::Completed);
+        root.stop_cause = Some(finish_cause(AgentStatus::Completed, handoff));
+        root.pending = PendingTransition::None;
+        // A retry after the finish append sees no outstanding result.
+        store.write_meta(sid, meta)?;
+    }
     let mut events = Vec::new();
     for (id, agent) in &meta.agents {
-        let Some(status @ (AgentStatus::Killed | AgentStatus::Orphaned)) = agent.status else {
+        let Some(status) = agent.status else {
             continue;
         };
-        if finished.get(id) != Some(&status) {
+        let result = id == task::ROOT_AGENT && result_needs_finish;
+        if !result && !matches!(status, AgentStatus::Killed | AgentStatus::Orphaned) {
+            continue;
+        }
+        if !finished.contains_key(id) {
             events.push(Event::AgentFinished(AgentFinished {
                 agent_id: id.clone(),
                 status,
-                stop_cause: None,
+                stop_cause: agent.stop_cause,
                 message: (status == AgentStatus::Killed).then(|| "session killed".to_owned()),
             }));
         }
@@ -3242,12 +3996,14 @@ fn log_kill(
     if !killed {
         events.push(Event::SessionState(SessionStateChange {
             state: SessionState::Killed,
-            stop_cause: None,
+            stop_cause: meta.stop_cause,
             reason: Some(reason.to_owned()),
         }));
     }
     for event in &events {
-        hub.publish(&store.append_event(sid, event)?);
+        let frame = store.append_event(sid, event)?;
+        meta.applied_seq = frame.seq;
+        hub.publish(&frame);
     }
     Ok(())
 }

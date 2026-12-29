@@ -1033,14 +1033,13 @@ impl Ctx {
 
     /// Takes over what an earlier process left in the state directory, to
     /// be called once at start: the sandboxes of its logins and queries are
-    /// removed, and the sessions it was running are marked orphaned, as
-    /// [`SessionManager::reconcile_orphans`] does. Returns the ids of those
-    /// sessions.
+    /// removed. [`SessionManager::reconcile_orphans`] restores recorded
+    /// outcomes before marking sessions orphaned. Returns the ids of the
+    /// sessions marked orphaned.
     ///
     /// # Errors
     ///
-    /// Returns an error when the containers cannot be listed or the store
-    /// cannot record a session's new state.
+    /// Returns an error when the containers or stored sessions cannot be listed.
     pub async fn recover(&self) -> Result<Vec<String>, CtxError> {
         let registry = &self.inner.registry;
         registry.remove_leftovers().await?;

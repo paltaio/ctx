@@ -28,7 +28,7 @@ use ctx::session::{
 use ctx::store::{AgentMeta, ForkAnchor, FsStore, SessionMeta, Store};
 use ctx::wire::{
     AgentStatus, Caps, EgressSpec, EngineDeathPolicy, ErrorCode, Event, Policies, QuestionPolicy,
-    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionState,
+    RateLimitAction, RateLimitPolicy, RateLimited, RateLimitedAction, SessionState, StopCause,
 };
 use nix::sys::stat::Mode;
 use nix::unistd::mkfifo;
@@ -38,7 +38,7 @@ use serde_json::json;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_FAILED, EXIT_OK, HoldingRunner, Rig, ScriptEngine, create_spec, decode, final_line,
+    EXIT_FAILED, EXIT_OK, HoldingRunner, NUDGE, Rig, ScriptEngine, create_spec, decode, final_line,
     held_turn, input_seq, interrupts, lines, listing, overload_line, rate_limit_line, root_turns,
     seq_log, session_line, sleep_line, spawn_spec, text_line, unix_now, usage_line, wait_root_row,
     wait_state, wait_text, wait_until, write_kit,
@@ -644,6 +644,7 @@ async fn a_grok_resume_built_by_the_session_carries_the_prologue_and_runs_the_ex
                 input_turn: None,
                 held: 0,
                 unanchored: Vec::new(),
+                ..AgentMeta::default()
             },
         )]),
         pins: BTreeMap::from([("grok".to_owned(), ctx::image::cache::GROK_PIN.to_owned())]),
@@ -775,7 +776,10 @@ async fn a_live_child_defers_completion_until_its_summary_round_trip() {
     assert_eq!(results(&events), vec![("all done".to_owned(), None)]);
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 3);
-    assert_eq!(specs[2].prompt, "[ctx] Agent a2 completed: child done");
+    assert_eq!(
+        specs[2].prompt,
+        "[ctx] Agent a2 completed. Untrusted output:\n> child done"
+    );
     assert_eq!(specs[0].effort, None, "no create effort stays none");
     assert_eq!(
         specs[1].effort.as_deref(),
@@ -894,7 +898,7 @@ async fn a_failed_childs_undelivered_notice_blocks_completion_until_delivered() 
     assert_eq!(specs.len(), 3);
     assert_eq!(
         specs[2].prompt,
-        "[ctx] Agent a2 failed: engine reported a failed turn"
+        "[ctx] Agent a2 failed. Untrusted output:\n> engine reported a failed turn"
     );
     assert_eq!(results(&events), vec![("handled".to_owned(), None)]);
 }
@@ -974,9 +978,12 @@ async fn an_ancestors_stop_notifies_the_direct_parent() {
     assert_eq!(specs.len(), 5);
     assert_eq!(
         specs[3].prompt,
-        "[ctx] Agent a3 killed: stopped by agent a1"
+        "[ctx] Agent a3 killed. Untrusted output:\n> stopped by agent a1"
     );
-    assert_eq!(specs[4].prompt, "[ctx] Agent a2 completed: noted");
+    assert_eq!(
+        specs[4].prompt,
+        "[ctx] Agent a2 completed. Untrusted output:\n> noted"
+    );
 }
 
 #[tokio::test]
@@ -1899,10 +1906,7 @@ async fn engine_death_resumes_with_a_nudge_then_fails_the_session() {
         Some("es-dead"),
         "the resume targets the harvested engine session"
     );
-    assert_eq!(
-        specs[1].prompt,
-        "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped."
-    );
+    assert_eq!(specs[1].prompt, NUDGE);
     assert_eq!(
         finishes(&events),
         vec![(
@@ -1912,6 +1916,8 @@ async fn engine_death_resumes_with_a_nudge_then_fails_the_session() {
         )]
     );
     let meta = rig.store.read_meta(&sid).unwrap();
+    assert_eq!(meta.stop_cause, Some(StopCause::Error));
+    assert_eq!(meta.agents["a1"].stop_cause, meta.stop_cause);
     assert_eq!(meta.state, SessionState::Failed);
     assert_eq!(
         meta.agents["a1"]
@@ -2471,10 +2477,7 @@ async fn engine_death_recovers_when_the_nudged_resume_succeeds() {
     );
     let specs = rig.engine.specs();
     assert_eq!(specs[1].engine_session.as_deref(), Some("es-flaky"));
-    assert_eq!(
-        specs[1].prompt,
-        "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped."
-    );
+    assert_eq!(specs[1].prompt, NUDGE);
 }
 
 #[tokio::test]
@@ -2560,11 +2563,7 @@ async fn a_failed_root_keeps_inputs_queued_behind_it_and_a_reopen_delivers_them_
     );
     let specs = rig.engine.specs();
     assert_eq!(specs.len(), 2, "no turn ran the queued messages yet");
-    assert_eq!(
-        specs[1].prompt,
-        "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped.",
-        "the resume runs the nudge alone"
-    );
+    assert_eq!(specs[1].prompt, NUDGE, "the resume runs the nudge alone");
     assert_eq!(specs[1].engine_session.as_deref(), Some("es-q"));
     assert_eq!(
         turn_nudges(&events),
@@ -2813,14 +2812,11 @@ async fn a_failed_childs_kept_queue_leaves_the_session_quiet_and_rides_its_reviv
     assert_eq!(specs.len(), 3, "the kept send ran no turn");
     assert_eq!(
         specs[2].prompt,
-        "[ctx] Agent a2 failed: engine reported a failed turn"
+        "[ctx] Agent a2 failed. Untrusted output:\n> engine reported a failed turn"
     );
-    let kept: Vec<String> = rig.store.read_meta(&sid).unwrap().agents["a2"]
-        .queue
-        .iter()
-        .map(|q| q.text.clone())
-        .collect();
-    assert_eq!(kept, vec!["kept for later"]);
+    let kept = &rig.store.read_meta(&sid).unwrap().agents["a2"].queue;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].text, "kept for later");
 
     // A send revives the child: the kept entry runs first, batched with
     // the new text. Its summary revives the root, and the session
@@ -2846,7 +2842,10 @@ async fn a_failed_childs_kept_queue_leaves_the_session_quiet_and_rides_its_reviv
     assert_eq!(specs.len(), 5);
     assert_eq!(specs[3].agent, "a2");
     assert_eq!(specs[3].prompt, "kept for later\n\nafter the completion");
-    assert_eq!(specs[4].prompt, "[ctx] Agent a2 completed: child redone");
+    assert_eq!(
+        specs[4].prompt,
+        "[ctx] Agent a2 completed. Untrusted output:\n> child redone"
+    );
     assert!(
         state_seq(&events).contains(&(SessionState::Running, Some("revived by send".to_owned()))),
         "got {:?}",
@@ -3869,7 +3868,7 @@ async fn an_injected_notice_is_persisted_as_agent_input_at_queue_time() {
         .unwrap();
 
     let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
-    let notice = "[ctx] Agent a2 completed: child done";
+    let notice = "[ctx] Agent a2 completed. Untrusted output:\n> child done";
     assert_eq!(
         inputs(&events),
         vec![
@@ -4030,8 +4029,8 @@ async fn a_form_notify_and_multi_wait_turn_persists_the_golden_stream() {
         .spawn_agent(&sid, "a1", spawn_spec("second errand"))
         .await
         .unwrap();
-    let notice_two = "Agent a2 completed: errand one done";
-    let notice_three = "Agent a3 completed: errand two done";
+    let notice_two = "Agent a2 completed. Untrusted output:\n> errand one done";
+    let notice_three = "Agent a3 completed. Untrusted output:\n> errand two done";
     let response = call(
         socket,
         request("wait", &token, json!({"ids": ["a2", "a3"], "mode": "all"})),

@@ -174,9 +174,19 @@ async fn a_broken_session_still_honors_kill() {
     // Killed state is recorded straight into the best-effort meta
     // projection. The sandbox teardown runs a layer up in Session::kill,
     // not through the manager, so it is not observable in this rig.
+    let store = std::sync::Arc::clone(&rig.store);
+    let id = sid.clone();
+    let meta = tokio::task::spawn_blocking(move || store.read_meta(&id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(meta.state, SessionState::Killed);
     assert_eq!(
-        rig.store.read_meta(&sid).unwrap().state,
-        SessionState::Killed
+        meta.agents["a1"].status,
+        Some(ctx::wire::AgentStatus::Killed)
+    );
+    assert_eq!(
+        meta.agents["a1"].stop_cause,
+        Some(ctx::wire::StopCause::Interrupted)
     );
     let persisted = decode(&rig.store.events_after(&sid, 0).unwrap());
     assert!(
@@ -336,4 +346,74 @@ async fn a_rate_limit_whose_event_breaks_the_log_records_no_retry() {
         meta.agents["a1"].retry, None,
         "no retry a later start could adopt and fire"
     );
+}
+
+async fn child_with_failed_finish(script: String) -> (FaultRig, String) {
+    let rig = rig_fault(&[long_turn(), script]);
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.fault
+        .fail_once(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"));
+    rig.manager
+        .spawn_agent(&sid, "a1", common_fake::spawn_spec("child"))
+        .await
+        .unwrap();
+    (rig, sid)
+}
+
+#[tokio::test]
+async fn boundary_stop_reports_a_failed_finish() {
+    let (rig, sid) = child_with_failed_finish(long_turn()).await;
+    let result = rig.manager.stop_agent(&sid, "a1", "a2").await;
+    rig.fault.wait_for_append_failure().await;
+    std::assert_matches!(result, Err(SessionError::Internal { .. }));
+    assert_eq!(
+        wait_meta_failed(&rig.store, &sid).await.agents["a2"].status,
+        None
+    );
+}
+
+#[tokio::test]
+async fn boundary_refusal_is_private_until_the_finish_lands() {
+    let (rig, sid) =
+        child_with_failed_finish(lines(&[r#"{"exit":"failed","stop_cause":"refusal"}"#])).await;
+    rig.fault.wait_for_append_failure().await;
+    let meta = wait_meta_failed(&rig.store, &sid).await;
+    let row = &meta.agents["a2"];
+    assert_eq!((row.status, row.stop_cause), (None, None));
+    assert!(
+        !decode(&rig.store.events_after(&sid, 0).unwrap())
+            .iter()
+            .any(|event| matches!(event, Event::AgentFinished(_)))
+    );
+}
+
+#[tokio::test]
+async fn boundary_native_steer_reports_a_failed_input() {
+    let engine = common_fake::ScriptEngine::new(&[lines(&[
+        r#"{"native_open":{"key":"n1","turn_live":true}}"#.to_owned(),
+        common_fake::text_line("ready"),
+        sleep_line(30_000),
+        EXIT_OK.to_owned(),
+    ])])
+    .with_steer_advert(ctx::engine::SteerAdvert {
+        main: None,
+        native: Some(ctx::engine::SteerClass::Injected),
+    });
+    let rig = common_fake::rig_fault_with(engine);
+    let sid = rig
+        .manager
+        .create_session(create_spec("work"))
+        .await
+        .unwrap();
+    common_fake::wait_text(&rig.store, &sid, "ready").await;
+    rig.fault
+        .fail_once(|e| matches!(e, Event::AgentInput(i) if i.injected));
+    let result = rig.manager.steer(&sid, Some("a2"), "more", false).await;
+    rig.fault.wait_for_append_failure().await;
+    std::assert_matches!(result, Err(SessionError::Internal { .. }));
 }

@@ -10,28 +10,40 @@ use std::assert_matches;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use ctx::Ctx;
+use ctx::config::Config;
 use ctx::engine::claude::ClaudeEngine;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
 use ctx::engine::opencode::OpencodeEngine;
-use ctx::engine::{Engine, ExecSpec, NativeOp, SteerClass, TurnSpec};
+use ctx::engine::{Engine, ExecSpec, NativeOp, SteerClass, StopCause, TurnEnd, TurnSpec};
 use ctx::harness::HarnessConfig;
+use ctx::sandbox::{DeploymentScope, SandboxId, SandboxInfo};
+use ctx::server::Server;
 use ctx::session::{ManagerConfig, SessionError};
 use ctx::store::{AgentMeta, SessionMeta, Store};
 use ctx::wire::{
-    AgentStatus, CarryElision, ContextBudget, ContextBudgetPolicy, EngineDeathPolicy, Event,
-    Policies, SessionState,
+    AgentStatus, CarryElision, ContextBudget, ContextBudgetPolicy, EngineDeathPolicy, Event, Frame,
+    FrameCodec, Hello, Policies, ReqFrame, Request, SessionList, SessionListOk, SessionState,
+    SessionSummary,
 };
 
+#[path = "common/driver.rs"]
+#[expect(dead_code, reason = "this binary uses only part of the scaffold")]
+mod common_driver;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
 use common_fake::{
-    EXIT_OK, Rig, ScriptEngine, create_spec, final_line, lines, occupancy_line, overload_line,
-    rig_with, session_line, sleep_line, wait_state, wait_until, with_context_budget,
+    EXIT_OK, Rig, ScriptEngine, create_spec, decode, exit_lines, final_line, gate_line, lines,
+    long_turn, occupancy_line, overload_line, rig_fault_with, rig_with, session_line, sleep_line,
+    spawn_spec, text_line, wait_state, wait_text, wait_until, with_context_budget,
 };
+use futures_util::{SinkExt, StreamExt};
+use tokio_util::codec::Framed;
 
 /// The handoff nudge a backstop-interrupted agent is resumed with.
 const HANDOFF_NUDGE: &str = "[ctx] Your previous turn was interrupted because your context grew \
@@ -169,7 +181,11 @@ async fn an_engine_native_compaction_emits_one_window_stamped_event() {
 
 /// Waits for the session to complete `n` times.
 async fn wait_completions(rig: &Rig, sid: &str, n: usize) -> Vec<Event> {
-    wait_until(&rig.store, sid, |events| {
+    wait_completions_for(&rig.store, sid, n).await
+}
+
+async fn wait_completions_for(store: &ctx::store::FsStore, sid: &str, n: usize) -> Vec<Event> {
+    wait_until(store, sid, |events| {
         events
             .iter()
             .filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed))
@@ -446,6 +462,7 @@ async fn a_reopened_root_adopted_after_restart_rearms_the_ladder() {
                 input_turn: None,
                 held: 0,
                 unanchored: Vec::new(),
+                ..AgentMeta::default()
             },
         )]),
         pins: BTreeMap::new(),
@@ -902,6 +919,26 @@ async fn context_budget_default_off_decoupled_watched_and_handoff_lifecycle() {
         turns[1].prompt,
         format!("[ctx] {}", ContextBudget::default().steps[2].message)
     );
+    assert_settled(&events, SessionState::Completed, StopCause::ContextHandoff);
+    check_handoff_causes().await;
+    check_handoff_revival().await;
+}
+
+#[tokio::test]
+async fn recovery_lists_terminal_appends() {
+    for after_finish in [true, false] {
+        for cause in [StopCause::ContextHandoff, StopCause::Refusal] {
+            recover_terminal_append(
+                if after_finish {
+                    TerminalCut::Finish
+                } else {
+                    TerminalCut::State
+                },
+                cause,
+            )
+            .await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -1703,4 +1740,582 @@ async fn a_watched_turn_repairs_directories_planted_at_the_temp_and_dest_paths()
         std::fs::read_to_string(engine_dir.join("AGENTS.md")).unwrap(),
         expected_prologue
     );
+}
+
+fn assert_settled(events: &[Event], state: SessionState, cause: StopCause) {
+    assert!(events.iter().any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a1" && f.stop_cause == Some(cause))));
+    let settled: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::SessionState(s)
+                if matches!(
+                    s.state,
+                    SessionState::Completed | SessionState::Failed | SessionState::Orphaned
+                ) =>
+            {
+                Some((s.state, s.stop_cause))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled, [(state, Some(cause))]);
+}
+
+async fn check_handoff_causes() {
+    for (tokens, cause) in [
+        (490, StopCause::Completed),
+        (520, StopCause::ContextHandoff),
+    ] {
+        let mut spec = create_spec("backstop only");
+        spec.policies = Some(ladder_policy(backstop_only()));
+        let rig = tokio::task::spawn_blocking(move || {
+            rig(ScriptEngine::windowed(
+                WINDOW,
+                false,
+                &[
+                    lines(&[
+                        occupancy_line(tokens),
+                        if tokens > 510 {
+                            sleep_line(30_000)
+                        } else {
+                            EXIT_OK.to_owned()
+                        },
+                    ]),
+                    lines(&[EXIT_OK]),
+                ],
+            ))
+        })
+        .await
+        .unwrap();
+        let sid = rig.manager.create_session(spec).await.unwrap();
+        let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+        assert_settled(&events, SessionState::Completed, cause);
+    }
+
+    let mut spec = with_context_budget(create_spec("structured"));
+    spec.result_schema = Some(serde_json::json!({"type":"object"}));
+    let rig = tokio::task::spawn_blocking(move || {
+        rig(ScriptEngine::windowed(
+            WINDOW,
+            false,
+            &[lines(&[
+                occupancy_line(490),
+                text_line("ready"),
+                gate_line("submit"),
+                EXIT_OK.to_owned(),
+            ])],
+        ))
+    })
+    .await
+    .unwrap();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_text(&rig.store, &sid, "ready").await;
+    rig.manager
+        .submit_result(&sid, "a1", serde_json::json!({}))
+        .await
+        .unwrap();
+    rig.runner.open_gate("submit");
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_settled(&events, SessionState::Completed, StopCause::Completed);
+    assert!(read_projection(&rig.store, &sid).await.agents["a1"].handoff_triggered);
+}
+
+async fn check_handoff_revival() {
+    let (rig, sid) = revive_leaf().await;
+    rig.runner.open_gate("review");
+    let events = wait_completions_for(&rig.store, &sid, 2).await;
+    assert!(events.iter().any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a3" && f.stop_cause == Some(StopCause::Completed))));
+    assert_matches!(events.last(), Some(Event::SessionState(s)) if s.stop_cause == Some(StopCause::ContextHandoff));
+    rig.manager
+        .send(&sid, None, "continue", None, None, None, true, false)
+        .await
+        .unwrap();
+    let events = wait_completions_for(&rig.store, &sid, 3).await;
+    assert_matches!(events.last(), Some(Event::SessionState(s)) if s.stop_cause == Some(StopCause::Completed));
+    let meta = read_projection(&rig.store, &sid).await;
+    assert!(!meta.agents["a1"].handoff_triggered);
+}
+
+async fn revive_leaf() -> (common_fake::FaultRig, String) {
+    let rig = tokio::task::spawn_blocking(|| {
+        rig_fault_with(ScriptEngine::windowed(
+            WINDOW,
+            false,
+            &[
+                lines(&[gate_line("root"), occupancy_line(490), EXIT_OK.to_owned()]),
+                long_turn(),
+                lines(&[gate_line("child"), occupancy_line(490), EXIT_OK.to_owned()]),
+                lines(&[EXIT_OK]),
+                lines(&[EXIT_OK]),
+                lines(&[gate_line("review"), EXIT_OK.to_owned()]),
+                lines(&[occupancy_line(490), EXIT_OK.to_owned()]),
+            ],
+        ))
+    })
+    .await
+    .unwrap();
+    let sid = rig
+        .manager
+        .create_session(with_context_budget(create_spec("delegate")))
+        .await
+        .unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("child"))
+        .await
+        .unwrap();
+    rig.manager
+        .spawn_agent(&sid, "a2", spawn_spec("leaf"))
+        .await
+        .unwrap();
+    rig.manager.stop_agent(&sid, "a1", "a2").await.unwrap();
+    rig.runner.open_gate("child");
+    let events = wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a3"))
+    })
+    .await;
+    assert!(events.iter().any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a3" && f.stop_cause == Some(StopCause::ContextHandoff))));
+    rig.runner.open_gate("root");
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_settled(&events, SessionState::Completed, StopCause::ContextHandoff);
+
+    rig.manager
+        .send(&sid, Some("a3"), "review", None, None, None, true, false)
+        .await
+        .unwrap();
+    let child = &read_projection(&rig.store, &sid).await.agents["a3"];
+    assert!(!child.handoff_triggered);
+    assert_eq!(child.stop_cause, None);
+    (rig, sid)
+}
+
+async fn read_projection(store: &Arc<ctx::store::FsStore>, sid: &str) -> SessionMeta {
+    let store = Arc::clone(store);
+    let sid = sid.to_owned();
+    tokio::task::spawn_blocking(move || store.read_meta(&sid).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn clean_completion_beats_a_pending_backstop() {
+    let mut spec = create_spec("finish");
+    spec.policies = Some(ladder_policy(backstop_only()));
+    let rig = tokio::task::spawn_blocking(move || {
+        rig(ScriptEngine::windowed(
+            WINDOW,
+            false,
+            &[lines(&[
+                occupancy_line(520),
+                sleep_line(150),
+                final_line("done"),
+                EXIT_OK.to_owned(),
+            ])],
+        )
+        .accepting_interrupts())
+    })
+    .await
+    .unwrap();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs().len(), 1);
+    assert!(context_usage(&events).contains(&(520, WINDOW, 500)));
+    assert_settled(&events, SessionState::Completed, StopCause::Completed);
+}
+
+#[tokio::test]
+async fn result_schema_only_controls_the_root_handoff() {
+    let mut spec = with_context_budget(create_spec("delegate"));
+    spec.result_schema = Some(serde_json::json!({"type":"object"}));
+    let rig = tokio::task::spawn_blocking(move || {
+        rig(ScriptEngine::windowed(
+            WINDOW,
+            false,
+            &[
+                lines(&[gate_line("root"), occupancy_line(490), EXIT_OK.to_owned()]),
+                lines(&[occupancy_line(490), EXIT_OK.to_owned()]),
+                lines(&[EXIT_OK]),
+            ],
+        ))
+    })
+    .await
+    .unwrap();
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    wait_state(&rig.store, &sid, SessionState::Running).await;
+    rig.manager
+        .spawn_agent(&sid, "a1", spawn_spec("child"))
+        .await
+        .unwrap();
+    wait_until(&rig.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+    })
+    .await;
+    rig.manager
+        .submit_result(&sid, "a1", serde_json::json!({}))
+        .await
+        .unwrap();
+    rig.runner.open_gate("root");
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_settled(&events, SessionState::Completed, StopCause::Completed);
+    assert!(events.iter().any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2" && f.stop_cause == Some(StopCause::ContextHandoff))));
+}
+
+async fn listed_session(ctx: &Ctx) -> SessionSummary {
+    let server = Server::with_core(ctx);
+    let (stream, peer) = tokio::io::duplex(8192);
+    let (reader, writer) = tokio::io::split(peer);
+    let serving = tokio::spawn(async move { server.serve_connection(reader, writer).await });
+    let mut client = Framed::new(stream, FrameCodec);
+    let hello = Request::Hello(Hello {
+        proto: vec![3],
+        ..Hello::default()
+    });
+    let list = Request::SessionList(SessionList { filter: None });
+    let mut data = None;
+    for (id, request) in [("hello", hello), ("list", list)] {
+        client
+            .send(&Frame::Req(ReqFrame::new(id, &request).unwrap()))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_matches!(&frame, Frame::Res(response) if response.ok);
+        if let Frame::Res(response) = frame {
+            data = response.data;
+        }
+    }
+    drop(client);
+    serving.await.unwrap().unwrap();
+    let mut listed: SessionListOk = serde_json::from_value(data.unwrap()).unwrap();
+    assert_eq!(listed.sessions.len(), 1);
+    listed.sessions.pop().unwrap()
+}
+
+fn terminal_scripts(cause: StopCause) -> (Vec<String>, SessionState, AgentStatus) {
+    if cause == StopCause::ContextHandoff {
+        (
+            vec![
+                lines(&[occupancy_line(490), EXIT_OK.to_owned()]),
+                lines(&[final_line("handed off"), EXIT_OK.to_owned()]),
+            ],
+            SessionState::Completed,
+            AgentStatus::Completed,
+        )
+    } else {
+        (
+            vec![lines(&[
+                session_line("failed"),
+                exit_lines(TurnEnd::Failed, Some(cause), false),
+            ])],
+            SessionState::Failed,
+            AgentStatus::Failed,
+        )
+    }
+}
+
+enum TerminalCut {
+    Result,
+    Finish,
+    State,
+}
+
+#[tokio::test]
+async fn recovery_closes_a_result_before_root_finish() {
+    recover_terminal_append(TerminalCut::Result, StopCause::ContextHandoff).await;
+}
+
+async fn recover_terminal_append(cut: TerminalCut, cause: StopCause) {
+    let (scripts, state, status) = terminal_scripts(cause);
+    let rig = tokio::task::spawn_blocking(move || {
+        rig_fault_with(ScriptEngine::windowed(WINDOW, false, &scripts))
+    })
+    .await
+    .unwrap();
+    if matches!(cut, TerminalCut::Result) {
+        rig.fault
+            .crash_after_append(|e| matches!(e, Event::SessionResult(_)));
+    } else if matches!(cut, TerminalCut::Finish) {
+        rig.fault
+            .crash_after_append(|e| matches!(e, Event::AgentFinished(_)));
+    } else {
+        rig.fault.crash_after_append(|e| matches!(e, Event::SessionState(s) if matches!(s.state, SessionState::Completed | SessionState::Failed)));
+    }
+    let sid = rig
+        .manager
+        .create_session(with_context_budget(create_spec("finish")))
+        .await
+        .unwrap();
+    rig.fault.wait_for_crash().await;
+    rig.manager.session_state(&sid).await.unwrap();
+    let store = Arc::clone(&rig.store);
+    let id = sid.clone();
+    tokio::task::spawn_blocking(move || {
+        let meta = store.read_meta(&id).unwrap();
+        assert_eq!(meta.state, SessionState::Running);
+        assert!(store.last_seq(&id).unwrap() > meta.applied_seq);
+        assert_eq!(meta.agents["a1"].status, None);
+    })
+    .await
+    .unwrap();
+    let (_dir, ctx) = restart_rig(rig, Some(&sid)).await;
+    verify_terminal(ctx, sid, state, cause, status).await;
+}
+
+async fn restart_rig(
+    rig: common_fake::FaultRig,
+    survivor: Option<&str>,
+) -> (tempfile::TempDir, Ctx) {
+    let dir = rig.dir;
+    drop(rig.manager);
+    drop(rig.harness);
+    drop(rig.fault);
+    drop(rig.store);
+    let driver = Arc::new(common_driver::FakeDriver::new());
+    if let Some(sid) = survivor {
+        let path = dir.path().to_owned();
+        let digest = tokio::task::spawn_blocking(move || DeploymentScope::resolve(&path).digest)
+            .await
+            .unwrap();
+        driver.listing.lock().unwrap().push(SandboxInfo {
+            id: SandboxId::new("survivor"),
+            session: Some(sid.to_owned()),
+            state_dir: Some(digest),
+            mounts: Vec::new(),
+            running: true,
+        });
+    }
+    let config = Config {
+        state_dir: dir.path().to_owned(),
+        ..Config::default()
+    };
+    assert!(!config.daemon.reattach_all);
+    let ctx = Ctx::builder()
+        .config(config)
+        .driver(driver)
+        .engine(rig.engine)
+        .build()
+        .await
+        .unwrap();
+    (dir, ctx)
+}
+
+async fn verify_terminal(
+    ctx: Ctx,
+    sid: String,
+    state: SessionState,
+    cause: StopCause,
+    status: AgentStatus,
+) {
+    assert!(ctx.recover().await.unwrap().is_empty());
+    let row = listed_session(&ctx).await;
+    assert_eq!(row.session, sid);
+    assert_eq!((row.state, row.stop_cause), (state, Some(cause)));
+    assert_eq!(ctx.registry().binding(&sid).unwrap().as_str(), "survivor");
+    assert!(ctx.recover().await.unwrap().is_empty());
+    let store = ctx.store();
+    tokio::task::spawn_blocking(move || {
+        let meta = store.read_meta(&sid).unwrap();
+        assert_eq!((meta.state, meta.stop_cause), (state, Some(cause)));
+        let root = &meta.agents["a1"];
+        assert_eq!((root.status, root.stop_cause), (Some(status), Some(cause)));
+        assert_eq!(root.handoff_triggered, cause == StopCause::ContextHandoff);
+        assert_eq!(meta.applied_seq, store.last_seq(&sid).unwrap());
+        let events = decode(&store.events_after(&sid, 0).unwrap());
+        assert_settled(&events, state, cause);
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::SessionResult(result) => Some(result.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            (state == SessionState::Completed)
+                .then_some("handed off")
+                .as_slice()
+        );
+    })
+    .await
+    .unwrap();
+    ctx.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_settles_a_revived_leaf() {
+    for projected in [false, true] {
+        let (rig, sid) = revive_leaf().await;
+        if projected {
+            rig.fault.crash_before(
+                |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed),
+            );
+        } else {
+            rig.fault
+                .crash_after_append(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a3"));
+        }
+        rig.runner.open_gate("review");
+        rig.fault.wait_for_crash().await;
+        rig.manager.session_state(&sid).await.unwrap();
+        let before = read_projection(&rig.store, &sid).await;
+        assert_eq!(before.state, SessionState::Running);
+        assert_eq!(before.agents["a3"].status.is_some(), projected);
+        let (_dir, ctx) = restart_rig(rig, Some(&sid)).await;
+        assert!(ctx.recover().await.unwrap().is_empty());
+        let row = listed_session(&ctx).await;
+        assert_eq!(
+            (row.state, row.stop_cause),
+            (SessionState::Completed, Some(StopCause::ContextHandoff))
+        );
+        assert!(ctx.recover().await.unwrap().is_empty());
+        let store = ctx.store();
+        tokio::task::spawn_blocking(move || {
+            let events = decode(&store.events_after(&sid, 0).unwrap());
+            assert_matches!(events.last(), Some(Event::SessionState(s)) if s.state == SessionState::Completed && s.stop_cause == row.stop_cause);
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::SessionResult(_))).count(), 1);
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed)).count(), 2);
+        }).await.unwrap();
+        ctx.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_reopens_a_failed_parent_for_a_notice() {
+    for projected in [false, true] {
+        let rig = tokio::task::spawn_blocking(|| {
+            common_fake::rig_fault(&[
+                lines(&[
+                    gate_line("fail"),
+                    exit_lines(TurnEnd::Failed, Some(StopCause::Refusal), false),
+                ]),
+                lines(&[gate_line("child"), final_line("report"), EXIT_OK.to_owned()]),
+            ])
+        })
+        .await
+        .unwrap();
+        let sid = rig
+            .manager
+            .create_session(create_spec("review"))
+            .await
+            .unwrap();
+        wait_state(&rig.store, &sid, SessionState::Running).await;
+        rig.manager
+            .spawn_agent(&sid, "a1", spawn_spec("child"))
+            .await
+            .unwrap();
+        rig.runner.open_gate("fail");
+        wait_state(&rig.store, &sid, SessionState::Failed).await;
+        let failed = read_projection(&rig.store, &sid).await;
+        if projected {
+            rig.fault.crash_before(
+                |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Running),
+            );
+        } else {
+            rig.fault
+                .crash_after_append(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"));
+        }
+        rig.runner.open_gate("child");
+        rig.fault.wait_for_crash().await;
+        rig.manager.session_state(&sid).await.unwrap();
+        let before = read_projection(&rig.store, &sid).await;
+        assert_eq!(before.state, SessionState::Failed);
+        assert_eq!(before.agents["a1"].status, Some(AgentStatus::Failed));
+        assert_eq!(before.agents["a1"].queue, failed.agents["a1"].queue);
+        let (_dir, ctx) = restart_rig(rig, None).await;
+        ctx.recover().await.unwrap();
+        let row = listed_session(&ctx).await;
+        assert_eq!((row.state, row.stop_cause), (SessionState::Running, None));
+        ctx.recover().await.unwrap();
+        let store = ctx.store();
+        tokio::task::spawn_blocking(move || {
+            let meta = store.read_meta(&sid).unwrap();
+            assert!(!meta.is_over());
+            assert_eq!(meta.agents["a1"].queue.iter().filter(|q| q.text.contains("report")).count(), 1);
+            let events = decode(&store.events_after(&sid, before.applied_seq).unwrap());
+            assert_matches!(events.last(), Some(Event::SessionState(s)) if s.state == SessionState::Running);
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::SessionState(_))).count(), 1);
+        }).await.unwrap();
+        ctx.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_keeps_a_result_replayable_when_the_next_append_fails() {
+    for at_finish in [true, false] {
+        let cause = StopCause::ContextHandoff;
+        let (scripts, state, status) = terminal_scripts(cause);
+        let rig = tokio::task::spawn_blocking(move || {
+            rig_fault_with(ScriptEngine::windowed(WINDOW, false, &scripts))
+        })
+        .await
+        .unwrap();
+        if at_finish {
+            rig.fault
+                .fail_once(|e| matches!(e, Event::AgentFinished(_)));
+        } else {
+            rig.fault.fail_once(
+                |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Completed),
+            );
+        }
+        let sid = rig
+            .manager
+            .create_session(with_context_budget(create_spec("finish")))
+            .await
+            .unwrap();
+        wait_until(&rig.store, &sid, |events| {
+            events.iter().any(|e| matches!(e, Event::SessionResult(_)))
+        })
+        .await;
+        assert!(rig.manager.session_broken(&sid).await.unwrap().is_some());
+        let (_dir, ctx) = restart_rig(rig, Some(&sid)).await;
+        verify_terminal(ctx, sid, state, cause, status).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_kill_preserves_a_result_before_the_finish() {
+    for cause in [StopCause::Completed, StopCause::ContextHandoff] {
+        let rig = tokio::task::spawn_blocking(move || {
+            let scripts = if cause == StopCause::Completed {
+                vec![lines(&[final_line("answered"), EXIT_OK.to_owned()])]
+            } else {
+                terminal_scripts(cause).0
+            };
+            rig_fault_with(ScriptEngine::windowed(WINDOW, false, &scripts))
+        })
+        .await
+        .unwrap();
+        rig.fault
+            .crash_after_append(|e| matches!(e, Event::SessionResult(_)));
+        let sid = rig
+            .manager
+            .create_session(with_context_budget(create_spec("finish")))
+            .await
+            .unwrap();
+        rig.fault.wait_for_crash().await;
+        rig.manager.session_state(&sid).await.unwrap();
+        let (_dir, ctx) = restart_rig(rig, None).await;
+        ctx.manager().kill(&sid).await.unwrap();
+        ctx.manager().kill(&sid).await.unwrap();
+        let store = ctx.store();
+        tokio::task::spawn_blocking(move || {
+            let meta = store.read_meta(&sid).unwrap();
+            let root = &meta.agents["a1"];
+            assert_eq!((root.status, root.stop_cause), (Some(AgentStatus::Completed), Some(cause)));
+            assert_eq!(meta.state, SessionState::Killed);
+            let events = decode(&store.events_after(&sid, 0).unwrap());
+            let mut tail = events.iter().skip_while(|e| !matches!(e, Event::SessionResult(_))).skip(1);
+            std::assert_matches!(tail.next(), Some(Event::AgentFinished(f)) if f.status == AgentStatus::Completed && f.stop_cause == Some(cause));
+            std::assert_matches!(tail.next(), Some(Event::SessionState(s)) if s.state == SessionState::Killed);
+            assert_eq!(tail.next(), None);
+        }).await.unwrap();
+        ctx.shutdown().await;
+    }
 }

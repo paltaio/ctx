@@ -732,6 +732,7 @@ async fn adoption_orphans_surviving_open_native_nodes() {
         input_turn: None,
         held: 0,
         unanchored: Vec::new(),
+        ..AgentMeta::default()
     };
     let meta = SessionMeta {
         owner: None,

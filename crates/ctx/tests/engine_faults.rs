@@ -19,7 +19,7 @@ use std::time::Duration;
 use ctx::engine::claude::ClaudeParser;
 use ctx::engine::codex::CodexEngine;
 use ctx::engine::grok::GrokEngine;
-use ctx::engine::{Engine, ExecSpec, ProfileAuth, TurnParser};
+use ctx::engine::{Engine, ExecSpec, ProfileAuth, StopCause, TurnEnd, TurnParser};
 use ctx::harness::HarnessConfig;
 use ctx::session::ManagerConfig;
 use ctx::store::Store;
@@ -38,7 +38,11 @@ mod common_fake;
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_turn;
 
-use common_fake::{Rig, ScriptEngine, create_spec, rig_with, wait_state, wait_until};
+use common_fake::{
+    EXIT_FAILED, EXIT_OK, NUDGE, Rig, ScriptEngine, create_spec, exit_lines, final_line, gate_line,
+    interrupts, lines, overload_line, rate_limit_line, rig, rig_with, session_line, text_line,
+    wait_state, wait_text, wait_until,
+};
 
 /// How long a turn may stay silent here: longer than a loaded machine takes
 /// to start one.
@@ -84,9 +88,6 @@ struct Drive {
 /// The engine's id of the conversation the tests resume.
 const THREAD: &str = "01a2ab20-0000-7000-8000-000000000001";
 
-const NUDGE: &str =
-    "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped.";
-
 const BODY: &str = "BODYMARKER";
 const TOKEN: &str = "MARKERTOKEN";
 
@@ -100,6 +101,7 @@ enum End {
     Overloaded,
     /// An engine death, which the session resumes at once.
     Died,
+    Terminal(StopCause),
 }
 
 const CODEX_LIMITS: &[&str] = &[
@@ -152,10 +154,9 @@ const CODEX_DEATHS: &[&str] = &[
 ];
 
 const CLAUDE_LIMITS: &[&str] = &["oauth_rejected", "x429", "x429_direct", "x429_stall"];
-
 const CLAUDE_OVERLOADS: &[&str] = &["x529", "x529_direct", "x529_stall"];
-
 const CLAUDE_DEATHS: &[&str] = &[
+    "silent",
     "x500",
     "x401",
     "x400",
@@ -165,7 +166,6 @@ const CLAUDE_DEATHS: &[&str] = &[
     "refused",
     "nodns",
     "r429_then_500",
-    "silent",
 ];
 
 const GROK_OVERLOADS: &[&str] = &["b_503", "b_529"];
@@ -752,7 +752,8 @@ const DRIVES: &[Drive] = &[
         check_body: check_claude_body,
         engine: claude_engine,
         expected: &[
-            (End::Completed, &["r429", "r529", "cut", "empty"]),
+            (End::Completed, &["r429", "r529", "cut"]),
+            (End::Terminal(StopCause::EmptyReply), &["empty"]),
             (End::Limited, CLAUDE_LIMITS),
             (End::Overloaded, CLAUDE_OVERLOADS),
             (End::Died, CLAUDE_DEATHS),
@@ -990,6 +991,13 @@ fn ends(events: &[Event]) -> Vec<End> {
         Event::RateLimited(_) => Some(End::Limited),
         Event::EngineRetrying(retry) if retry.retry_at.is_some() => Some(End::Overloaded),
         Event::EngineDied(_) => Some(End::Died),
+        Event::AgentFinished(f)
+            if f.agent_id == "a1"
+                && f.status == AgentStatus::Failed
+                && f.stop_cause != Some(StopCause::Error) =>
+        {
+            f.stop_cause.map(End::Terminal)
+        }
         Event::AgentFinished(f) if f.agent_id == "a1" && f.status == AgentStatus::Completed => {
             Some(End::Completed)
         }
@@ -1112,7 +1120,13 @@ async fn proxy_refusal_per_engine() {
             let script = faults[case].script();
             let (_rig, events) =
                 run(drive, &[script], None, |events| !ends(events).is_empty()).await;
-            assert_eq!(ends(&events), [End::Died], "{} {case}", drive.name);
+            let expected = drive
+                .expected
+                .iter()
+                .find(|(_, cases)| cases.contains(&case))
+                .unwrap()
+                .0;
+            assert_eq!(ends(&events), [expected], "{} {case}", drive.name);
             (drive.check_proxy)(case, &events);
         }
     }
@@ -1388,4 +1402,301 @@ async fn lost_session_per_drive() {
             drive.name
         );
     }
+}
+
+async fn interrupt_before_end_report(script: String, expected: SessionState) {
+    let (ready, paused) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some((ready, resume)));
+    let engine = ScriptEngine::new(&[script]).before_finish(move || {
+        // The process has exited. Hold the report until the interrupt lands.
+        if let Some((ready, resume)) = gate.lock().unwrap().take() {
+            tokio::task::block_in_place(|| {
+                ready.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+        }
+    });
+    let rig = tokio::task::spawn_blocking(move || {
+        rig_with(engine, ManagerConfig::default(), HarnessConfig::default())
+    })
+    .await
+    .unwrap();
+    let sid = rig
+        .manager
+        .create_session(create_spec("race"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(12), paused)
+        .await
+        .unwrap()
+        .unwrap();
+    rig.manager.interrupt(&sid, None).await.unwrap();
+    release.send(()).unwrap();
+    let events = wait_state(&rig.store, &sid, expected).await;
+    if expected == SessionState::Completed {
+        assert!(interrupts(&events).is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::SessionResult(r) if r.text == "answer"))
+        );
+    } else {
+        assert_eq!(interrupts(&events), ["a1"]);
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            Event::AgentFinished(_) | Event::EngineDied(_) | Event::SessionResult(_)
+        )));
+    }
+}
+
+async fn submitted_result_after_text(nudge: bool) {
+    let first = lines(&[
+        session_line("root"),
+        gate_line("first"),
+        final_line("earlier text"),
+        EXIT_OK.to_owned(),
+    ]);
+    let second = lines(&[
+        text_line("submit"),
+        gate_line("result"),
+        exit_lines(TurnEnd::Failed, Some(StopCause::EmptyReply), true),
+    ]);
+    let rig = tokio::task::spawn_blocking(move || rig(&[first, second]))
+        .await
+        .unwrap();
+    let mut spec = create_spec("answer");
+    spec.result_schema = Some(serde_json::json!({"type":"object"}));
+    let sid = rig.manager.create_session(spec).await.unwrap();
+    if !nudge {
+        wait_state(&rig.store, &sid, SessionState::Running).await;
+        rig.manager
+            .send(&sid, None, "second", None, None, None, false, false)
+            .await
+            .unwrap();
+    }
+    rig.runner.open_gate("first");
+    wait_text(&rig.store, &sid, "submit").await;
+    rig.manager
+        .submit_result(&sid, "a1", serde_json::json!({}))
+        .await
+        .unwrap();
+    rig.runner.open_gate("result");
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    let expected = if nudge { "earlier text" } else { "" };
+    assert_eq!(rig.engine.specs()[1].prompt.contains("ctx result"), nudge);
+    assert!(events.iter().any(
+        |e| matches!(e, Event::SessionResult(r) if r.text == expected && r.structured.is_some())
+    ));
+    assert_eq!(ends(&events), [End::Completed]);
+}
+
+async fn claude_terminal_exits() {
+    let drive = DRIVES.iter().find(|d| d.name == "claude").unwrap();
+    for (stop, cause) in [
+        ("refusal", StopCause::Refusal),
+        ("max_tokens", StopCause::OutputLimit),
+    ] {
+        let result = serde_json::json!({
+            "type":"result", "subtype":"success", "is_error":true, "num_turns":1,
+            "stop_reason":stop, "terminal_reason":"api_error",
+        });
+        let script = (drive.opened)(&format!("{result}\n#exit 1"));
+        let (_, events) = run(drive, &[script], None, |events| !ends(events).is_empty()).await;
+        assert_eq!(ends(&events), [End::Terminal(cause)]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_terminal_stop_exit1_bypass_interrupt_race_and_last_text() {
+    claude_terminal_exits().await;
+    for cause in [
+        StopCause::Refusal,
+        StopCause::OutputLimit,
+        StopCause::MaxTurns,
+        StopCause::Unknown,
+        StopCause::EmptyReply,
+    ] {
+        let rig = tokio::task::spawn_blocking(move || {
+            rig(&[lines(&[
+                session_line("one"),
+                exit_lines(TurnEnd::Failed, Some(cause), false),
+            ])])
+        })
+        .await
+        .unwrap();
+        let sid = rig
+            .manager
+            .create_session(create_spec("stop"))
+            .await
+            .unwrap();
+        let events = wait_until(&rig.store, &sid, |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::EngineDied(_) | Event::AgentFinished(_)))
+        })
+        .await;
+        assert_eq!(ends(&events), [End::Terminal(cause)]);
+        let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+        assert!(events.iter().any(|e| matches!(e, Event::AgentFinished(f) if f.status == AgentStatus::Failed && f.stop_cause == Some(cause))));
+        assert!(events.iter().any(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed && s.stop_cause == Some(cause))));
+        assert_eq!(rig.engine.specs().len(), 1);
+    }
+    for (signal, expected) in [
+        (rate_limit_line(None, "wait"), End::Limited),
+        (overload_line("busy"), End::Overloaded),
+    ] {
+        let rig = tokio::task::spawn_blocking(move || {
+            rig(&[lines(&[
+                session_line("busy"),
+                signal,
+                exit_lines(TurnEnd::Failed, Some(StopCause::Refusal), false),
+            ])])
+        })
+        .await
+        .unwrap();
+        let sid = rig
+            .manager
+            .create_session(create_spec("retry"))
+            .await
+            .unwrap();
+        let events = wait_until(&rig.store, &sid, |events| !ends(events).is_empty()).await;
+        assert_eq!(ends(&events), [expected]);
+    }
+    interrupt_before_end_report(
+        lines(&[final_line("answer"), EXIT_OK.to_owned()]),
+        SessionState::Completed,
+    )
+    .await;
+    interrupt_before_end_report(
+        lines(&[exit_lines(TurnEnd::Failed, Some(StopCause::Refusal), false)]),
+        SessionState::WaitingInput,
+    )
+    .await;
+    interrupt_before_end_report(
+        lines(&[final_line("answer"), EXIT_OK.to_owned(), "#hang".to_owned()]),
+        SessionState::WaitingInput,
+    )
+    .await;
+    submitted_result_after_text(false).await;
+    submitted_result_after_text(true).await;
+
+    let rig = tokio::task::spawn_blocking(move || {
+        rig(&[
+            lines(&[
+                session_line("retry"),
+                final_line("stale"),
+                EXIT_FAILED.to_owned(),
+            ]),
+            lines(&[EXIT_OK]),
+        ])
+    })
+    .await
+    .unwrap();
+    let sid = rig
+        .manager
+        .create_session(create_spec("resume"))
+        .await
+        .unwrap();
+    let events = wait_state(&rig.store, &sid, SessionState::Completed).await;
+    assert_eq!(rig.engine.specs()[1].prompt, NUDGE);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::SessionResult(r) if r.text.is_empty()))
+    );
+}
+
+#[tokio::test]
+async fn stalled_and_overrunning_claude_results_keep_their_terminal_cause() {
+    let drive = DRIVES.iter().find(|d| d.name == "claude").unwrap();
+    join_all(
+        [
+            ("refusal", StopCause::Refusal, 60),
+            ("max_tokens", StopCause::OutputLimit, 60),
+            ("refusal", StopCause::Refusal, 1),
+            ("max_tokens", StopCause::OutputLimit, 1),
+        ]
+        .into_iter()
+        .map(async |(stop, cause, turn_max_s)| {
+            let result = serde_json::json!({
+                "type":"result","subtype":"success","is_error":true,"num_turns":1,
+                "stop_reason":stop,"terminal_reason":"api_error",
+            });
+            let script = (drive.opened)(&format!("{result}\n#sleep 30000"));
+            let rig = tokio::task::spawn_blocking(move || {
+                rig_with(
+                    (drive.engine)(&[script]),
+                    ManagerConfig {
+                        stall_timeout: STALL,
+                        ..ManagerConfig::default()
+                    },
+                    HarnessConfig::default(),
+                )
+            })
+            .await
+            .unwrap();
+            let mut spec = create_spec("work");
+            spec.policies = Some(Policies {
+                turn_max_s,
+                ..policies()
+            });
+            let sid = rig.manager.create_session(spec).await.unwrap();
+            let events = wait_state(&rig.store, &sid, SessionState::Failed).await;
+            assert_eq!(rig.engine.specs().len(), 1);
+            assert_eq!(ends(&events), [End::Terminal(cause)]);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::EngineDied(_) | Event::EngineResumed(_)))
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::SessionState(s) if s.stop_cause == Some(cause)))
+            );
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn recovery_backstop_keeps_a_parsed_refusal() {
+    let script = lines(&[
+        session_line("refused"),
+        common_fake::usage_line(0.5),
+        serde_json::json!({"exit":"failed","stop_cause":"refusal"}).to_string(),
+        common_fake::occupancy_line(520),
+        common_fake::sleep_line(30_000),
+    ]);
+    let rig = tokio::task::spawn_blocking(move || {
+        rig_with(
+            ScriptEngine::windowed(1000, false, &[script, lines(&[EXIT_OK])]),
+            ManagerConfig::default(),
+            HarnessConfig::default(),
+        )
+    })
+    .await
+    .unwrap();
+    let sid = rig
+        .manager
+        .create_session(common_fake::with_context_budget(create_spec("work")))
+        .await
+        .unwrap();
+    let events = wait_until(&rig.store, &sid, |events| events.iter().any(|e| matches!(e, Event::SessionState(s) if matches!(s.state, SessionState::Failed | SessionState::Completed)))).await;
+    assert_eq!(rig.engine.specs().len(), 1);
+    assert_eq!(ends(&events), [End::Terminal(StopCause::Refusal)]);
+    assert!(!events.iter().any(|e| matches!(e, Event::EngineResumed(_))));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Usage(_)))
+            .count(),
+        1
+    );
+    assert!(
+        events.iter().any(
+            |e| matches!(e, Event::SessionState(s) if s.stop_cause == Some(StopCause::Refusal))
+        )
+    );
 }

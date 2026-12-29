@@ -1,13 +1,12 @@
 //! The session store: directory layout, the `meta.json` projection, and the
 //! append-only event log that backfill and post-mortem read from.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -108,8 +107,8 @@ impl SessionMeta {
     /// Whether nothing of the session runs or goes on by itself any more. A
     /// killed one is over. A completed one is unless a live agent has work
     /// outstanding; one that only waits for a message does not count. A
-    /// root that failed leaves its live children as they are, and the row
-    /// does not say whether a turn of theirs runs, so any live child counts.
+    /// root that failed leaves its children as they are. An interrupted
+    /// child with no outstanding work is idle.
     /// A failed session whose root has not finished is one whose log broke,
     /// which stopped every turn. When the log broke after the root had
     /// finished, the row looks like that of a root that failed, so a live
@@ -121,16 +120,59 @@ impl SessionMeta {
             SessionState::Completed => !agents.any(AgentMeta::outstanding),
             SessionState::Failed => {
                 let root = |agent: &AgentMeta| agent.parent_id.is_none() && agent.live();
-                self.agents.values().any(root) || !agents.any(AgentMeta::live)
+                self.agents.values().any(root) || !agents.any(AgentMeta::active)
             }
             _ => false,
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredNotice {
+    Pending(String),
+    Delivered(String),
+}
+
+impl StoredNotice {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::Pending(text) | Self::Delivered(text) => text,
+        }
+    }
+
+    pub(crate) fn delivered(&mut self) {
+        if let Self::Pending(text) = self {
+            *self = Self::Delivered(std::mem::take(text));
+        }
+    }
+}
+
+/// Work left between two lifecycle events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingTransition {
+    #[default]
+    None,
+    Interrupted,
+    AwaitingResult,
+}
+
+impl Serialize for PendingTransition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        match self {
+            Self::None => {}
+            Self::Interrupted => map.serialize_entry("interrupted", &true)?,
+            Self::AwaitingResult => map.serialize_entry("awaiting_result", &true)?,
+        }
+        map.end()
+    }
+}
+
 /// One agent's row in the meta projection, keyed by agent id.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "AgentMetaCompat")]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "AgentMetaCompat")]
 pub struct AgentMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -159,6 +201,14 @@ pub struct AgentMeta {
     pub handoff_triggered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_cause: Option<StopCause>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "notice_state"
+    )]
+    pub notice: Option<StoredNotice>,
+    #[serde(flatten)]
+    pub pending: PendingTransition,
     /// Engine-native session ids keyed by engine id: each engine the
     /// agent has run on keeps a resumable session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -246,8 +296,12 @@ pub struct AgentMeta {
 
 impl AgentMeta {
     /// Whether the agent is one the daemon runs turns for, and unfinished.
-    fn live(&self) -> bool {
+    pub(crate) fn live(&self) -> bool {
         self.status.is_none() && self.native.is_none()
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.live() && (self.pending != PendingTransition::Interrupted || self.outstanding())
     }
 
     /// Whether the agent is live and has a retry pending or input queued
@@ -306,6 +360,54 @@ pub struct RetryMeta {
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     *value == T::default()
+}
+
+/// The payload of a repeat wait and whether the parent needs a queued copy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChildNotice {
+    pub text: String,
+    pub notify_parent: bool,
+}
+
+/// Recovery data stored beside the public frame.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct EventDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_notice: Option<ChildNotice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_baseline: Option<(String, UsageBaseline)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revived: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_anchor: Option<ForkAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_session: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredEvent {
+    #[serde(flatten)]
+    frame: EventFrame,
+    #[serde(flatten)]
+    details: EventDetails,
+}
+
+impl StoredEvent {
+    fn read(line: &[u8], path: &Path) -> Result<Self, StoreError> {
+        let mut record: Self = serde_json::from_slice(line).map_err(|e| json_err(path, e))?;
+        // Older finish records kept the notice inside the payload.
+        if record.frame.r#type == "agent.finished"
+            && let Some(data) = record.frame.data.as_object_mut()
+            && let Some(notice) = data.remove("child_notice")
+            && record.details.child_notice.is_none()
+        {
+            record.details.child_notice =
+                Some(serde_json::from_value(notice).map_err(|e| json_err(path, e))?);
+        }
+        Ok(record)
+    }
 }
 
 /// One queue entry. Its text is verbatim, any `[ctx] ` harness prefix
@@ -453,6 +555,16 @@ struct AgentMetaCompat {
     handoff_triggered: bool,
     #[serde(default)]
     stop_cause: Option<StopCause>,
+    #[serde(default)]
+    notice_state: Option<StoredNotice>,
+    #[serde(default)]
+    notice: Option<String>,
+    #[serde(default)]
+    pending_notice_delivery: Option<bool>,
+    #[serde(default)]
+    awaiting_result: bool,
+    #[serde(default)]
+    interrupted: bool,
     #[serde(default, alias = "engine_session")]
     engine_sessions: EngineSessionsCompat,
     #[serde(default)]
@@ -489,8 +601,20 @@ struct AgentMetaCompat {
     unanchored: Vec<u64>,
 }
 
-impl From<AgentMetaCompat> for AgentMeta {
-    fn from(raw: AgentMetaCompat) -> Self {
+impl TryFrom<AgentMetaCompat> for AgentMeta {
+    type Error = &'static str;
+
+    fn try_from(raw: AgentMetaCompat) -> Result<Self, Self::Error> {
+        let notice = match (
+            raw.notice_state,
+            raw.notice,
+            raw.pending_notice_delivery.unwrap_or_default(),
+        ) {
+            (None, Some(text), true) => Some(StoredNotice::Pending(text)),
+            (None, Some(text), false) => Some(StoredNotice::Delivered(text)),
+            (state, None, false) => state,
+            _ => return Err("invalid notice state"),
+        };
         let engine_sessions = match raw.engine_sessions {
             EngineSessionsCompat::Map(map) => map,
             EngineSessionsCompat::Scalar(Some(id)) => BTreeMap::from([(raw.engine.clone(), id)]),
@@ -503,7 +627,16 @@ impl From<AgentMetaCompat> for AgentMeta {
                 ..QueuedInput::default()
             });
         }
-        Self {
+        let pending = match raw.status {
+            None if raw.interrupted && raw.native.is_none() => PendingTransition::Interrupted,
+            Some(AgentStatus::Completed)
+                if raw.awaiting_result && raw.parent_id.is_none() && raw.native.is_none() =>
+            {
+                PendingTransition::AwaitingResult
+            }
+            _ => PendingTransition::None,
+        };
+        Ok(Self {
             parent_id: raw.parent_id,
             engine: raw.engine,
             model: raw.model,
@@ -516,6 +649,8 @@ impl From<AgentMetaCompat> for AgentMeta {
             status: raw.status,
             handoff_triggered: raw.handoff_triggered,
             stop_cause: raw.stop_cause,
+            notice,
+            pending,
             engine_sessions,
             engine_marks: raw.engine_marks,
             turns_used: raw.turns_used,
@@ -532,7 +667,7 @@ impl From<AgentMetaCompat> for AgentMeta {
             input_turn: raw.input_turn,
             held: raw.held,
             unanchored: raw.unanchored,
-        }
+        })
     }
 }
 
@@ -606,6 +741,11 @@ pub trait Store: Send + Sync {
     /// Returns [`StoreError::NotFound`] when the session does not exist.
     fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError>;
 
+    /// Establishes a replay boundary while the caller owns the session.
+    fn read_checkpoint(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        self.read_meta(sid)
+    }
+
     /// Rewrites a session's meta projection atomically: a crash never
     /// leaves a torn `meta.json`.
     ///
@@ -622,7 +762,34 @@ pub trait Store: Send + Sync {
     ///
     /// Returns an error if the append did not reach the file; the event
     /// must not be emitted.
-    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError>;
+    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        self.append_record(sid, event, EventDetails::default())
+    }
+
+    /// Stores the optional child notice in the same record as the finish.
+    fn append_with_notice(
+        &self,
+        sid: &str,
+        event: &Event,
+        notice: Option<&ChildNotice>,
+    ) -> Result<EventFrame, StoreError> {
+        self.append_record(
+            sid,
+            event,
+            EventDetails {
+                child_notice: notice.cloned(),
+                ..EventDetails::default()
+            },
+        )
+    }
+
+    /// Appends a frame with its private recovery data.
+    fn append_record(
+        &self,
+        sid: &str,
+        event: &Event,
+        details: EventDetails,
+    ) -> Result<EventFrame, StoreError>;
 
     /// Reads persisted events with `seq > after_seq`, in order.
     ///
@@ -645,7 +812,32 @@ pub trait Store: Send + Sync {
         &self,
         sid: &str,
         visit: &mut dyn FnMut(EventFrame) -> bool,
+    ) -> Result<(), StoreError> {
+        self.scan_records(sid, None, &mut |frame, _| visit(frame))
+    }
+
+    /// Streams validated history or the suffix after a stored sequence.
+    fn scan_records(
+        &self,
+        sid: &str,
+        after: Option<u64>,
+        visit: &mut dyn FnMut(EventFrame, EventDetails) -> bool,
     ) -> Result<(), StoreError>;
+
+    /// Streams the unapplied suffix while the caller owns the session.
+    fn scan_unapplied(
+        &self,
+        sid: &str,
+        after: u64,
+        visit: &mut dyn FnMut(EventFrame) -> bool,
+    ) -> Result<(), StoreError> {
+        self.scan_records(sid, Some(after), &mut |frame, _| visit(frame))
+    }
+
+    /// Appends a recovery event after the caller has checked the log tail.
+    fn append_recovered(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        self.append_event(sid, event)
+    }
 
     /// Reports the seq of the last persisted event, or 0 for an empty log.
     ///
@@ -708,7 +900,7 @@ pub trait Store: Send + Sync {
 #[derive(Debug)]
 pub struct FsStore {
     sessions_dir: PathBuf,
-    logs: Mutex<HashMap<String, EventLog>>,
+    logs: Mutex<HashMap<String, Arc<Mutex<Option<EventLog>>>>>,
 }
 
 impl FsStore {
@@ -743,32 +935,167 @@ impl FsStore {
         }
     }
 
-    fn logs(&self) -> MutexGuard<'_, HashMap<String, EventLog>> {
-        self.logs.lock().unwrap_or_else(PoisonError::into_inner)
+    // Keep the global lock only while looking up or dropping the slot.
+    // A read of an archived session leaves no cached file or lock behind.
+    fn access_log<T>(
+        &self,
+        sid: &str,
+        access: impl FnOnce(&mut Option<EventLog>, &Path) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let dir = self.existing_session_dir(sid)?;
+        let slot = {
+            let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(logs.entry(sid.to_owned()).or_default())
+        };
+        let mut log = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = access(&mut log, &dir);
+        if log.is_none() {
+            let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
+            if Arc::strong_count(&slot) == 2 && logs.get(sid).is_some_and(|s| Arc::ptr_eq(s, &slot))
+            {
+                logs.remove(sid);
+            }
+        }
+        result
     }
 
-    /// Runs `f` against the session's open log, opening (and recovering)
-    /// it first if needed. Appends and backfill reads for one session
-    /// serialize here, so a reader never observes a half-written line.
+    fn inspect_log(&self, sid: &str) -> Result<(PathBuf, File, LogTail), StoreError> {
+        self.access_log(sid, |slot, dir| {
+            let path = dir.join(EVENTS_FILE);
+            let mut file = File::open(&path).map_err(|e| io_err(&path, e))?;
+            let tail = if let Some(log) = slot
+                && log.tail.len == file.metadata().map_err(|e| io_err(&path, e))?.len()
+            {
+                log.tail
+            } else {
+                let tail = scan(&mut file, &path, sid)?;
+                file.rewind().map_err(|e| io_err(&path, e))?;
+                tail
+            };
+            Ok((path, file, tail))
+        })
+    }
+
     fn with_log<T>(
         &self,
         sid: &str,
+        recovery: bool,
         f: impl FnOnce(&mut EventLog, &Path) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.access_log(sid, |slot, dir| {
+            let log = match slot {
+                Some(log) => log,
+                None if recovery => return f(&mut EventLog::open(dir, sid, true)?, dir),
+                None => slot.insert(EventLog::open(dir, sid, false)?),
+            };
+            let result = f(log, dir);
+            if result.is_err() {
+                *slot = None;
+            }
+            result
+        })
+    }
+
+    fn log_snapshot(
+        &self,
+        sid: &str,
+        after: u64,
+    ) -> Result<Option<(PathBuf, File, LogTail)>, StoreError> {
+        self.access_log(sid, |_, dir| {
+            let path = dir.join(EVENTS_FILE);
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if after == 0 {
+                        return Ok(None);
+                    }
+                    return Err(StoreError::Corrupt {
+                        path,
+                        detail: format!("missing log at sequence {after}"),
+                    });
+                }
+                Err(e) => return Err(io_err(&path, e)),
+            };
+            let tail = log_tail(&file, &path, sid)?;
+            Ok(Some((path, file, tail)))
+        })
+    }
+
+    fn load_meta(&self, sid: &str) -> Result<(SessionMeta, PathBuf, Vec<u8>), StoreError> {
         let dir = self.existing_session_dir(sid)?;
-        let mut logs = self.logs();
-        let log = match logs.entry(sid.to_owned()) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(EventLog::open(&dir, sid)?),
+        let path = dir.join(META_FILE);
+        let data = fs::read(&path).map_err(|e| io_err(&path, e))?;
+        let meta = serde_json::from_slice(&data).map_err(|e| json_err(&path, e))?;
+        Ok((meta, path, data))
+    }
+
+    fn scan_suffix(
+        &self,
+        sid: &str,
+        after: u64,
+        visit: &mut dyn FnMut(EventFrame, EventDetails) -> bool,
+    ) -> Result<(), StoreError> {
+        let Some((path, mut file, tail)) = self.log_snapshot(sid, after)? else {
+            return Ok(());
         };
-        let result = f(log, &dir);
-        // A failed operation leaves the handle's file position and seq
-        // counter untrustworthy; drop it so the next use re-opens and
-        // re-runs recovery.
-        if result.is_err() {
-            logs.remove(sid);
+        if tail.seq < after {
+            return Err(StoreError::Corrupt {
+                path,
+                detail: format!("log ends at {} before sequence {after}", tail.seq),
+            });
         }
-        result
+        if tail.seq == after {
+            return Ok(());
+        }
+        let start = if after == 0 {
+            0
+        } else {
+            suffix_start(&file, &path, tail.len, tail.seq - after + 1)?
+        };
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| io_err(&path, e))?;
+        let mut expected = after.saturating_sub(1);
+        for line in BufReader::new(file.take(tail.len - start)).split(b'\n') {
+            let line = line.map_err(|e| io_err(&path, e))?;
+            let StoredEvent { frame, details } = StoredEvent::read(&line, &path)?;
+            expected += 1;
+            if frame.sid != sid || frame.seq != expected {
+                return Err(StoreError::Corrupt {
+                    path,
+                    detail: format!("expected {sid} sequence {expected}"),
+                });
+            }
+            if expected > after && !visit(frame, details) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn append(
+        &self,
+        sid: &str,
+        event: &Event,
+        details: EventDetails,
+        recovery: bool,
+    ) -> Result<EventFrame, StoreError> {
+        self.with_log(sid, recovery, |log, dir| {
+            let path = dir.join(EVENTS_FILE);
+            let frame =
+                EventFrame::new(sid, log.tail.seq + 1, event).map_err(|e| json_err(&path, e))?;
+            let record = StoredEvent { frame, details };
+            let mut line = serde_json::to_vec(&record).map_err(|e| json_err(&path, e))?;
+            line.push(b'\n');
+            log.file.write_all(&line).map_err(|e| io_err(&path, e))?;
+            // sync_data persists the line's bytes and the size change needed
+            // to read them back, so once this returns the record survives a
+            // crash and the event may be emitted live.
+            log.file.sync_data().map_err(|e| io_err(&path, e))?;
+            log.tail.seq = record.frame.seq;
+            log.tail.len += line.len() as u64;
+            log.tail.size = log.tail.len;
+            Ok(record.frame)
+        })
     }
 }
 
@@ -835,9 +1162,29 @@ impl Store for FsStore {
     }
 
     fn read_meta(&self, sid: &str) -> Result<SessionMeta, StoreError> {
-        let path = self.existing_session_dir(sid)?.join(META_FILE);
-        let data = fs::read(&path).map_err(|e| io_err(&path, e))?;
-        serde_json::from_slice(&data).map_err(|e| json_err(&path, e))
+        self.load_meta(sid).map(|(meta, _, _)| meta)
+    }
+
+    fn read_checkpoint(&self, sid: &str) -> Result<SessionMeta, StoreError> {
+        #[derive(Deserialize)]
+        struct Watermark {
+            applied_seq: Option<u64>,
+        }
+        let (mut meta, path, data) = self.load_meta(sid)?;
+        // A snapshot written before watermarks covers the existing history.
+        // Record that boundary before the first new event can be appended.
+        if meta.applied_seq == 0
+            && serde_json::from_slice::<Watermark>(&data)
+                .map_err(|e| json_err(&path, e))?
+                .applied_seq
+                .is_none()
+        {
+            if let Some((_, _, tail)) = self.log_snapshot(sid, 0)? {
+                meta.applied_seq = tail.seq;
+            }
+            self.write_meta(sid, &meta)?;
+        }
+        Ok(meta)
     }
 
     fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
@@ -845,63 +1192,47 @@ impl Store for FsStore {
         write_meta_at(&dir, meta)
     }
 
-    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
-        self.with_log(sid, |log, dir| {
-            let path = dir.join(EVENTS_FILE);
-            let frame =
-                EventFrame::new(sid, log.next_seq, event).map_err(|e| json_err(&path, e))?;
-            let mut line = serde_json::to_vec(&frame).map_err(|e| json_err(&path, e))?;
-            line.push(b'\n');
-            log.file.write_all(&line).map_err(|e| io_err(&path, e))?;
-            // sync_data persists the line's bytes and the size change needed
-            // to read them back, so once this returns the record survives a
-            // crash and the event may be emitted live.
-            log.file.sync_data().map_err(|e| io_err(&path, e))?;
-            log.next_seq += 1;
-            Ok(frame)
-        })
+    fn append_record(
+        &self,
+        sid: &str,
+        event: &Event,
+        details: EventDetails,
+    ) -> Result<EventFrame, StoreError> {
+        self.append(sid, event, details, false)
+    }
+
+    fn append_recovered(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
+        self.append(sid, event, EventDetails::default(), true)
     }
 
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
-        self.with_log(sid, |_log, dir| {
-            let path = dir.join(EVENTS_FILE);
-            let data = fs::read(&path).map_err(|e| io_err(&path, e))?;
-            let mut events = Vec::new();
-            for line in data.split(|&b| b == b'\n') {
-                if line.is_empty() {
-                    continue;
-                }
-                let frame: EventFrame =
-                    serde_json::from_slice(line).map_err(|e| json_err(&path, e))?;
-                if frame.seq > after_seq {
-                    events.push(frame);
-                }
+        let mut events = Vec::new();
+        self.scan_events(sid, &mut |frame| {
+            if frame.seq > after_seq {
+                events.push(frame);
             }
-            Ok(events)
-        })
+            true
+        })?;
+        Ok(events)
     }
 
-    fn scan_events(
+    fn scan_records(
         &self,
         sid: &str,
-        visit: &mut dyn FnMut(EventFrame) -> bool,
+        after: Option<u64>,
+        visit: &mut dyn FnMut(EventFrame, EventDetails) -> bool,
     ) -> Result<(), StoreError> {
-        // Appends write and sync whole lines under the lock, so the
-        // length read under it covers complete lines only.
-        let (path, len) = self.with_log(sid, |log, dir| {
-            let path = dir.join(EVENTS_FILE);
-            let len = log.file.metadata().map_err(|e| io_err(&path, e))?.len();
-            Ok((path, len))
-        })?;
-        let file = File::open(&path).map_err(|e| io_err(&path, e))?;
-        for line in BufReader::new(file.take(len)).split(b'\n') {
+        if let Some(after) = after {
+            return self.scan_suffix(sid, after, visit);
+        }
+        let (path, file, tail) = self.inspect_log(sid)?;
+        for line in BufReader::new(file.take(tail.len)).split(b'\n') {
             let line = line.map_err(|e| io_err(&path, e))?;
             if line.is_empty() {
                 continue;
             }
-            let frame: EventFrame =
-                serde_json::from_slice(&line).map_err(|e| json_err(&path, e))?;
-            if !visit(frame) {
+            let StoredEvent { frame, details } = StoredEvent::read(&line, &path)?;
+            if !visit(frame, details) {
                 break;
             }
         }
@@ -909,7 +1240,7 @@ impl Store for FsStore {
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
-        self.with_log(sid, |log, _dir| Ok(log.next_seq - 1))
+        self.inspect_log(sid).map(|(_, _, tail)| tail.seq)
     }
 
     fn list_sessions(&self) -> Result<SessionListing, StoreError> {
@@ -948,7 +1279,10 @@ impl Store for FsStore {
 
     fn delete_session(&self, sid: &str) -> Result<(), StoreError> {
         let dir = self.session_dir(sid)?;
-        self.logs().remove(sid);
+        self.logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(sid);
         match fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Err(StoreError::NotFound {
@@ -1053,39 +1387,36 @@ fn write_meta_at(dir: &Path, meta: &SessionMeta) -> Result<(), StoreError> {
     fs::rename(&tmp, &path).map_err(|e| io_err(&path, e))
 }
 
-/// A session's open event log: an append handle and the next seq to
-/// allocate.
+/// An append handle and the last synced log position.
 #[derive(Debug)]
 struct EventLog {
     file: File,
-    next_seq: u64,
+    tail: LogTail,
 }
 
 impl EventLog {
     /// Opens (creating if absent) and recovers a session's log: a torn
     /// final record is physically truncated, and seq resumes from the last
     /// complete one.
-    fn open(dir: &Path, sid: &str) -> Result<Self, StoreError> {
+    fn open(dir: &Path, sid: &str, recovery: bool) -> Result<Self, StoreError> {
         let path = dir.join(EVENTS_FILE);
-        let data = match fs::read(&path) {
-            Ok(data) => data,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(io_err(&path, e)),
-        };
-        let (valid_len, last_seq) = scan(&path, sid, &data)?;
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&path)
             .map_err(|e| io_err(&path, e))?;
-        if valid_len < data.len() as u64 {
-            file.set_len(valid_len).map_err(|e| io_err(&path, e))?;
+        let mut tail = if recovery {
+            log_tail(&file, &path, sid)?
+        } else {
+            scan(&mut file, &path, sid)?
+        };
+        if tail.len < tail.size {
+            file.set_len(tail.len).map_err(|e| io_err(&path, e))?;
             file.sync_data().map_err(|e| io_err(&path, e))?;
+            tail.size = tail.len;
         }
-        Ok(Self {
-            file,
-            next_seq: last_seq + 1,
-        })
+        Ok(Self { file, tail })
     }
 }
 
@@ -1095,7 +1426,9 @@ impl EventLog {
 /// newline or is a newline-terminated fragment that no longer parses. Any
 /// earlier damage, a parseable record with the wrong sid, or a seq gap is
 /// corruption and errors.
-fn scan(path: &Path, sid: &str, data: &[u8]) -> Result<(u64, u64), StoreError> {
+fn scan(file: &mut File, path: &Path, sid: &str) -> Result<LogTail, StoreError> {
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(|e| io_err(path, e))?;
     let mut offset = 0usize;
     let mut line_no = 0usize;
     let mut last_seq = 0u64;
@@ -1103,12 +1436,12 @@ fn scan(path: &Path, sid: &str, data: &[u8]) -> Result<(u64, u64), StoreError> {
         line_no += 1;
         let rest = &data[offset..];
         let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
-            return Ok((offset as u64, last_seq));
+            break;
         };
         let end = offset + nl + 1;
         let frame: EventFrame = match serde_json::from_slice(&rest[..nl]) {
             Ok(frame) => frame,
-            Err(_) if end == data.len() => return Ok((offset as u64, last_seq)),
+            Err(_) if end == data.len() => break,
             Err(e) => {
                 return Err(StoreError::Corrupt {
                     path: path.to_owned(),
@@ -1131,5 +1464,95 @@ fn scan(path: &Path, sid: &str, data: &[u8]) -> Result<(u64, u64), StoreError> {
         last_seq = frame.seq;
         offset = end;
     }
-    Ok((offset as u64, last_seq))
+    Ok(LogTail {
+        len: offset as u64,
+        seq: last_seq,
+        size: data.len() as u64,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LogTail {
+    size: u64,
+    len: u64,
+    seq: u64,
+}
+
+// Count line endings backwards, then decode the suffix in append order.
+// The newline at end - 1 belongs to the last line itself.
+fn suffix_start(file: &File, path: &Path, end: u64, mut lines: u64) -> Result<u64, StoreError> {
+    let mut block = [0; 8192];
+    let mut cursor = end.saturating_sub(1);
+    while cursor > 0 {
+        let offset = cursor.saturating_sub(block.len() as u64);
+        let bytes = &mut block[..usize::try_from(cursor - offset).expect("one block")];
+        file.read_exact_at(bytes, offset)
+            .map_err(|e| io_err(path, e))?;
+        for (index, byte) in bytes.iter().enumerate().rev() {
+            if *byte == b'\n' {
+                lines -= 1;
+                if lines == 0 {
+                    return Ok(offset + index as u64 + 1);
+                }
+            }
+        }
+        cursor = offset;
+    }
+    if lines > 1 {
+        return Err(StoreError::Corrupt {
+            path: path.to_owned(),
+            detail: "missing log records".into(),
+        });
+    }
+    Ok(0)
+}
+
+fn log_tail(file: &File, path: &Path, sid: &str) -> Result<LogTail, StoreError> {
+    #[derive(Deserialize)]
+    struct Header {
+        sid: String,
+        seq: u64,
+        #[serde(rename = "type")]
+        _kind: serde::de::IgnoredAny,
+        #[serde(rename = "v")]
+        _version: u32,
+    }
+    let size = file.metadata().map_err(|e| io_err(path, e))?.len();
+    let mut len = size;
+    while len > 0 {
+        let start = suffix_start(file, path, len, 1)?;
+        let mut last = [0];
+        file.read_exact_at(&mut last, len - 1)
+            .map_err(|e| io_err(path, e))?;
+        if last == [b'\n'] && len - start > 1 {
+            let mut reader = file;
+            reader
+                .seek(SeekFrom::Start(start))
+                .map_err(|e| io_err(path, e))?;
+            let line = BufReader::new(reader.take(len - start));
+            match serde_json::from_reader::<_, Header>(line) {
+                Ok(header) if header.sid == sid && header.seq > 0 && header.seq < u64::MAX => {
+                    return Ok(LogTail {
+                        size,
+                        len,
+                        seq: header.seq,
+                    });
+                }
+                Ok(_) => {
+                    return Err(StoreError::Corrupt {
+                        path: path.to_owned(),
+                        detail: "invalid final session or sequence".into(),
+                    });
+                }
+                Err(e) if len != size || e.is_io() => return Err(json_err(path, e)),
+                Err(_) => {}
+            }
+        }
+        len = start;
+    }
+    Ok(LogTail {
+        size,
+        len: 0,
+        seq: 0,
+    })
 }

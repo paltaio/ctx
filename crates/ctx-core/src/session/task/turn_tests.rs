@@ -621,7 +621,7 @@ async fn a_parser_deadline_comes_after_control_messages_and_before_output() {
     turn.token.cancel();
     let ended = turn.ended().await;
     assert_eq!(ended.said, [""; 0]);
-    assert_matches!(ended.end, TurnEnded::Cancelled);
+    assert_matches!(ended.end, TurnEnded::Cancelled { .. });
 
     let mut turn = Turn::start(Script::new(Reached::Handles));
     turn.hold.send(true).unwrap();
@@ -876,7 +876,7 @@ async fn a_full_stdin_queue_holds_up_neither_a_cancel_nor_the_ceiling() {
             }
             let ended = turn.ended().await;
             if cancel {
-                assert_matches!(ended.end, TurnEnded::Cancelled);
+                assert_matches!(ended.end, TurnEnded::Cancelled { .. });
                 assert_eq!(ended.after, SEC * 2);
             } else {
                 assert_matches!(ended.end, TurnEnded::Overran { .. });
@@ -997,7 +997,7 @@ async fn the_own_transcript_is_read_once_more_at_the_end_of_a_turn() {
                 assert_matches!(ended.end, TurnEnded::Finished { outcome, .. } if outcome.end.is_none());
             }
             "clock" => assert_matches!(ended.end, TurnEnded::ParserClock { .. }),
-            "cancel" => assert_matches!(ended.end, TurnEnded::Cancelled),
+            "cancel" => assert_matches!(ended.end, TurnEnded::Cancelled { .. }),
             "stall" => assert_matches!(ended.end, TurnEnded::Stalled { .. }),
             _ => assert_matches!(ended.end, TurnEnded::Overran { .. }),
         }
@@ -1230,7 +1230,7 @@ async fn a_cut_turn_stops_reading_the_files_of_closing_nodes() {
             assert_eq!(ended.closed, 48, "{case}");
             match (gone, cancel) {
                 (true, _) => assert_matches!(ended.end, TurnEnded::Finished { .. }, "{case}"),
-                (_, true) => assert_matches!(ended.end, TurnEnded::Cancelled, "{case}"),
+                (_, true) => assert_matches!(ended.end, TurnEnded::Cancelled { .. }, "{case}"),
                 _ => assert_matches!(ended.end, TurnEnded::Overran { .. }, "{case}"),
             }
         }

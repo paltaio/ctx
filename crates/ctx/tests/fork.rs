@@ -68,7 +68,7 @@ struct Daemon {
     _dir: TempDir,
     state_dir: PathBuf,
     socket: PathBuf,
-    _task: JoinHandle<Result<(), ServeError>>,
+    task: JoinHandle<Result<(), ServeError>>,
 }
 
 fn state() -> (TempDir, PathBuf, Config) {
@@ -100,7 +100,7 @@ async fn serve(ctx: Ctx, dir: TempDir, state_dir: PathBuf, max_sessions: Option<
         _dir: dir,
         state_dir,
         socket,
-        _task: task,
+        task,
     }
 }
 
@@ -131,28 +131,49 @@ async fn daemon_scripted(scripts: &[String]) -> Daemon {
     serve(ctx, dir, state_dir, None).await
 }
 
-/// A daemon over a store that fails every event append outside session
-/// `s1`, so the first fork's staging fails host-side.
-async fn daemon_failing_fork_appends(script: &str) -> Daemon {
-    let (dir, state_dir, config) = state();
-    let store = Arc::new(ForkFailStore {
-        inner: FsStore::open(&state_dir).unwrap(),
-    });
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ForkFault {
+    Append,
+    CrashBeforeProjection,
+}
+
+async fn daemon_with_fork_fault(fault: ForkFault) -> Daemon {
+    let (dir, state_dir, config, store) = tokio::task::spawn_blocking(move || {
+        let (dir, state_dir, config) = state();
+        let store = Arc::new(ForkFailStore {
+            inner: FsStore::open(&state_dir).unwrap(),
+            fault,
+        });
+        (dir, state_dir, config, store)
+    })
+    .await
+    .unwrap();
     let ctx = Ctx::builder()
         .config(config)
         .store(store)
         .driver(Arc::new(FakeDriver::new()) as Arc<dyn SandboxDriver>)
-        .engine(Arc::new(FakeEngine::new(script)))
+        .engine(Arc::new(FakeEngine::new(FAST_SCRIPT)))
         .build()
         .await
         .unwrap();
     serve(ctx, dir, state_dir, None).await
 }
 
-/// Fails `append_event` for every session but `s1`; everything else
-/// delegates to the real filesystem store.
 struct ForkFailStore {
     inner: FsStore,
+    fault: ForkFault,
+}
+
+impl ForkFailStore {
+    fn check(&self, sid: &str, point: ForkFault) -> Result<(), StoreError> {
+        if sid != "s1" && self.fault == point {
+            return Err(StoreError::Io {
+                path: PathBuf::new(),
+                source: std::io::Error::other("injected fork fault"),
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Store for ForkFailStore {
@@ -170,29 +191,31 @@ impl Store for ForkFailStore {
     }
 
     fn write_meta(&self, sid: &str, meta: &SessionMeta) -> Result<(), StoreError> {
+        self.check(sid, ForkFault::CrashBeforeProjection)?;
         self.inner.write_meta(sid, meta)
     }
 
-    fn append_event(&self, sid: &str, event: &Event) -> Result<EventFrame, StoreError> {
-        if sid != "s1" {
-            return Err(StoreError::Io {
-                path: PathBuf::new(),
-                source: std::io::Error::other("injected append fault"),
-            });
-        }
-        self.inner.append_event(sid, event)
+    fn append_record(
+        &self,
+        sid: &str,
+        event: &Event,
+        details: ctx::store::EventDetails,
+    ) -> Result<EventFrame, StoreError> {
+        self.check(sid, ForkFault::Append)?;
+        self.inner.append_record(sid, event, details)
     }
 
     fn events_after(&self, sid: &str, after_seq: u64) -> Result<Vec<EventFrame>, StoreError> {
         self.inner.events_after(sid, after_seq)
     }
 
-    fn scan_events(
+    fn scan_records(
         &self,
         sid: &str,
-        visit: &mut dyn FnMut(EventFrame) -> bool,
+        after: Option<u64>,
+        visit: &mut dyn FnMut(EventFrame, ctx::store::EventDetails) -> bool,
     ) -> Result<(), StoreError> {
-        self.inner.scan_events(sid, visit)
+        self.inner.scan_records(sid, after, visit)
     }
 
     fn last_seq(&self, sid: &str) -> Result<u64, StoreError> {
@@ -204,6 +227,7 @@ impl Store for ForkFailStore {
     }
 
     fn delete_session(&self, sid: &str) -> Result<(), StoreError> {
+        self.check(sid, ForkFault::CrashBeforeProjection)?;
         self.inner.delete_session(sid)
     }
 
@@ -1095,8 +1119,52 @@ async fn an_external_workspace_parent_clones_into_the_forks_own_dir() {
 }
 
 #[tokio::test]
+async fn recovery_after_fork_opening_waits_for_input_without_repeating_the_parent_prompt() {
+    let d = daemon_with_fork_fault(ForkFault::CrashBeforeProjection).await;
+    let mut c = host_client(&d.socket).await;
+    let parent = completed_parent(&d, &mut c).await;
+    let res = request(&mut c, "f", &fork_req(fork_spec(&parent))).await;
+    assert_eq!(error(&res).code, ErrorCode::Internal);
+    drop(c);
+    d.task.abort();
+    assert!(d.task.await.unwrap_err().is_cancelled());
+    let dir = d.state_dir.clone();
+    let store = tokio::task::spawn_blocking(move || {
+        let store = FsStore::open(&dir).unwrap();
+        let meta = store.read_meta("s2").unwrap();
+        assert!(meta.agents.is_empty());
+        assert!(!meta.config.prompt.is_empty());
+        assert_eq!(store.last_seq("s2").unwrap(), 4);
+        store
+    })
+    .await
+    .unwrap();
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir: d.state_dir,
+            ..Config::default()
+        })
+        .driver(Arc::new(FakeDriver::new()))
+        .engine(Arc::new(FakeEngine::new(FAST_SCRIPT)))
+        .build()
+        .await
+        .unwrap();
+    ctx.manager().adopt_session("s2").await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = store.read_meta("s2").unwrap();
+        assert_eq!(meta.state, SessionState::WaitingInput);
+        assert!(meta.agents["a1"].queue.is_empty());
+        assert_eq!(store.last_seq("s2").unwrap(), 4);
+    })
+    .await
+    .unwrap();
+    let next = ctx.fork_session(fork_spec("s2")).await.unwrap();
+    assert_eq!(next.seq, 2);
+}
+
+#[tokio::test]
 async fn a_staging_failure_answers_internal_and_leaves_no_session_behind() {
-    let d = daemon_failing_fork_appends(FAST_SCRIPT).await;
+    let d = daemon_with_fork_fault(ForkFault::Append).await;
     let mut c = host_client(&d.socket).await;
     let parent = completed_parent(&d, &mut c).await;
     assert_eq!(parent, "s1");
@@ -1322,4 +1390,73 @@ async fn lost_newest_anchors_degrade_to_usage_scanned_boundaries() {
     assert_eq!(mid.seq, anchors[1].seq);
     let kept = fork::resolve(&meta, &frames, Some(anchors[0].seq)).unwrap();
     assert_eq!(kept, anchors[0], "the surviving anchor resolves verbatim");
+}
+
+#[tokio::test]
+async fn boundary_native_opening_recovers_the_planted_transcript_and_totals() {
+    let (_dir, state_dir, config) = state();
+    let turn = |cost| {
+        lines(&[
+            session_line("es1"),
+            usage_line(cost),
+            final_line("answer"),
+            EXIT_OK.to_owned(),
+        ])
+    };
+    let engine = ScriptEngine::new(&[turn(0.01), turn(0.03)]).with_reported_totals();
+    let store = Arc::new(ForkFailStore {
+        inner: FsStore::open(&state_dir).unwrap(),
+        fault: ForkFault::CrashBeforeProjection,
+    });
+    let ctx = Ctx::builder()
+        .config(config)
+        .store(store.clone())
+        .driver(Arc::new(FakeDriver::new()))
+        .engine(engine.clone())
+        .build()
+        .await
+        .unwrap();
+    let parent = ctx.create_session(create_spec("start")).await.unwrap();
+    wait_anchors(&store.inner, parent.id(), 1).await;
+    let dir = store
+        .engine_state_dir(parent.id(), "fake")
+        .unwrap()
+        .join("transcripts");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("es1.jsonl"), b"{}\n").unwrap();
+    parent.send("more").await.unwrap();
+    let anchors = wait_anchors(&store.inner, parent.id(), 2).await;
+    let totals = common_fake::usage_totals(0.03);
+    assert_eq!(anchors[1].usage_baseline.as_ref(), Some(&totals));
+    assert!(ctx.fork_session(fork_spec(parent.id())).await.is_err());
+    assert_eq!(store.last_seq("s2").unwrap(), 4);
+    assert!(store.read_meta("s2").unwrap().agents.is_empty());
+    ctx.shutdown().await;
+
+    let ctx = Ctx::builder()
+        .config(Config {
+            state_dir,
+            ..Config::default()
+        })
+        .driver(Arc::new(FakeDriver::new()))
+        .engine(engine)
+        .build()
+        .await
+        .unwrap();
+    ctx.manager().adopt_session("s2").await.unwrap();
+    let meta = store.read_meta("s2").unwrap();
+    let root = &meta.agents["a1"];
+    assert_eq!(
+        root.engine_sessions.get("fake").map(String::as_str),
+        Some("es1")
+    );
+    assert_eq!(root.engine_marks["fake"], 2);
+    assert_eq!(root.usage_baselines["fake"].session, "es1");
+    assert_eq!(root.usage_baselines["fake"].totals, totals);
+    let mut inherited = anchors[1].clone();
+    inherited.seq = 2;
+    assert_eq!(root.anchors, [inherited]);
+    let next = ctx.fork_session(fork_spec("s2")).await.unwrap();
+    assert_eq!(next.mechanism, ctx::wire::ForkMechanism::Native);
+    ctx.shutdown().await;
 }

@@ -254,7 +254,7 @@ async fn a_cap_exceeded_child_notifies_its_parent() {
     assert_eq!(specs.len(), 4);
     let delivery = &specs[3].prompt;
     assert!(
-        delivery.contains("Agent a2 exceeded its cap: turn cap exhausted"),
+        delivery.contains("Agent a2 exceeded its cap. Untrusted output:\n> turn cap exhausted"),
         "got {delivery:?}"
     );
 }
@@ -328,7 +328,7 @@ async fn a_child_recompletion_cascades_revival_to_the_root_and_a_fresh_result_wi
     assert_eq!(specs[3].prompt, "one more fix");
     assert_eq!(specs[3].engine_session.as_deref(), Some("child-1"));
     assert_eq!(
-        specs[4].prompt, "[ctx] Agent a2 completed: child v2",
+        specs[4].prompt, "[ctx] Agent a2 completed. Untrusted output:\n> child v2",
         "the fresh summary revives the root"
     );
     assert_eq!(

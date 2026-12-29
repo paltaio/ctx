@@ -4949,3 +4949,32 @@ fn synthetic_error_clears_root_answered_while_background_agent_live() {
     assert!(!parser.answer_waiting());
     assert!(!parser.background_wait());
 }
+
+#[test]
+fn stop_sequence_preserves_text_and_api_errors() {
+    for stop in ["stop_sequence", "bogus", "pause_turn"] {
+        let result = serde_json::json!({"type":"result","subtype":"success","num_turns":1,
+            "stop_reason":stop,"result":"done"})
+        .to_string();
+        let (_, out) = feed(Box::new(ClaudeParser::default()), &[&result]);
+        if stop == "stop_sequence" {
+            assert_eq!(out.stop_cause, Some(StopCause::Completed));
+            assert_eq!(out.final_text.as_deref(), Some("done"));
+        } else {
+            assert_eq!(
+                (out.end, out.stop_cause),
+                (Some(TurnEnd::Failed), Some(StopCause::Unknown))
+            );
+        }
+    }
+    for status in [429, 529, 500, 401] {
+        let result = serde_json::json!({"type":"result","subtype":"success","num_turns":1,
+            "stop_reason":"stop_sequence","is_error":true,"terminal_reason":"api_error",
+            "api_error_status":status})
+        .to_string();
+        let (_, out) = feed(Box::new(ClaudeParser::default()), &[&result]);
+        assert_eq!(out.stop_cause, Some(StopCause::Error));
+        assert_eq!(out.rate_limit.is_some(), status == 429);
+        assert_eq!(out.overload.is_some(), status == 529);
+    }
+}

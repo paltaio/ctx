@@ -187,6 +187,7 @@ async fn adoption_restores_the_stored_baseline_for_the_next_turn() {
                 input_turn: None,
                 held: 0,
                 unanchored: Vec::new(),
+                ..AgentMeta::default()
             },
         )]),
         pins: BTreeMap::new(),

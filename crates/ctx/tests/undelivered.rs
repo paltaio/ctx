@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ctx::engine::codex::CodexEngine;
-use ctx::engine::{Engine, ExecSpec, SteerAdvert, SteerClass};
+use ctx::engine::{Engine, SteerAdvert, SteerClass};
 use ctx::harness::{HarnessConfig, HarnessServer};
 use ctx::server::EventHub;
 use ctx::session::{
@@ -39,6 +39,9 @@ mod common_events;
 #[path = "common/fake.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_fake;
+#[path = "common/helper.rs"]
+#[expect(dead_code, reason = "only wait requests run here")]
+mod common_helper;
 #[path = "common/release_state.rs"]
 #[expect(dead_code, reason = "this binary uses only part of the scaffold")]
 mod common_release_state;
@@ -46,17 +49,15 @@ mod common_release_state;
 use common_antigravity as agy;
 use common_events::completions;
 use common_fake::{
-    EXIT_FAILED, EXIT_OK, FaultStore, RecordingRunner, ScriptEngine, create_spec, final_line,
-    gate_line, input_seq, lines, listing, overload_line, rate_limit_line, root_turns, seq_log,
-    session_line, sleep_line, spawn_spec, text_line, two_engine_spec, usage_line, wait_root_row,
-    wait_state, wait_text, wait_until,
+    EXIT_FAILED, EXIT_OK, FaultStore, NUDGE, RecordingRunner, ScriptEngine, create_spec,
+    final_line, gate_line, input_seq, lines, listing, overload_line, rate_limit_line, root_turns,
+    seq_log, session_line, sleep_line, spawn_spec, text_line, two_engine_spec, usage_line,
+    wait_root_row, wait_state, wait_text, wait_until,
 };
 use common_release_state::{KEYED, materialize};
 
 const WORK: &str = "do the work";
 const GO_ON: &str = "go on with it here";
-const NUDGE: &str =
-    "[ctx] Your previous turn ended unexpectedly. Continue the task from where it stopped.";
 const RESULT_NUDGE: &str = "[ctx] You have not submitted a result. Submit your final answer now \
     by piping it as JSON through `ctx result` (stdin or --file) so it validates against the \
     session's result schema.";
@@ -173,11 +174,7 @@ impl World {
     }
 
     async fn crashed(&self) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while !self.fault.crashed() {
-            assert!(tokio::time::Instant::now() < deadline, "nothing crashed");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        self.fault.wait_for_crash().await;
     }
 
     /// Waits for the crash, and until the session has done what the event
@@ -1069,6 +1066,10 @@ async fn run_antigravity_undelivered_arms() {
 }
 
 fn opencode_acp_done(sid: &str, text: &str) -> String {
+    opencode_acp_cost(sid, text, 0.01)
+}
+
+fn opencode_acp_cost(sid: &str, text: &str, total: f64) -> String {
     lines(&[
         r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#.to_owned(),
         format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"{sid}"}}}}"#),
@@ -1081,7 +1082,7 @@ fn opencode_acp_done(sid: &str, text: &str) -> String {
             r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{{"type":"text","text":"{text}"}}}}}}}}"#
         ),
         format!(
-            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":20,"size":1047576,"cost":{{"amount":0.01,"currency":"USD"}}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"{sid}","update":{{"sessionUpdate":"usage_update","used":20,"size":1047576,"cost":{{"amount":{total},"currency":"USD"}}}}}}}}"#
         ),
         r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"inputTokens":15,"outputTokens":5,"totalTokens":20}}}"#.to_owned(),
         r#"{"jsonrpc":"2.0","id":100,"result":{"outcome":"promptRequired","reason":"noRunningTurn"}}"#.to_owned(),
@@ -1531,10 +1532,18 @@ async fn a_retry_renders_the_carry_and_the_agents_extra_once() {
     specs.retain(|spec| spec.agent == "a2");
     assert_eq!(specs.len(), 2);
     for spec in &specs {
-        let ExecSpec::Sandbox { stdin, .. } = CodexEngine::new().turn_command(spec) else {
-            panic!("the turn runs in the sandbox");
-        };
-        assert_eq!(stdin.unwrap(), format!("WORKER EXTRA\n\n{WORK}"));
+        assert!(spec.watched);
+        let mut parser = CodexEngine::new().turn_parser(spec);
+        parser.feed_line(r#"{"id":1,"result":{"userAgent":"codex"}}"#);
+        parser.feed_line(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+        let frames = parser.take_stdin();
+        assert_eq!(frames.len(), 1);
+        let frame: serde_json::Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(frame["method"], "turn/start");
+        assert_eq!(
+            frame["params"]["input"][0]["text"],
+            format!("WORKER EXTRA\n\n{WORK}")
+        );
     }
 }
 
@@ -1745,7 +1754,7 @@ async fn a_notice_joined_during_the_wait_leaves_only_the_nudge() {
     world.completed(&sid, 1).await;
     let mut prompts = daemon.prompts();
     prompts.retain(|prompt| prompt != "help out");
-    let notice = "[ctx] Agent a2 completed: child done";
+    let notice = "[ctx] Agent a2 completed. Untrusted output:\n> child done";
     assert_eq!(prompts, ["orchestrate", notice, NUDGE, NUDGE]);
 }
 
@@ -1857,7 +1866,10 @@ async fn a_joined_notice_is_not_sent_again_after_a_restart() {
     world.completed(&sid, 2).await;
     assert_eq!(daemon.prompts(), [NUDGE, WORK]);
     let log = seq_log(&world.store, &sid);
-    let notice = input_seq(&log, "[ctx] Agent a2 completed: child done");
+    let notice = input_seq(
+        &log,
+        "[ctx] Agent a2 completed. Untrusted output:\n> child done",
+    );
     assert_eq!(
         root_turns(&log).last(),
         Some(&listing(&[notice, input_seq(&log, WORK)])),
@@ -1871,7 +1883,7 @@ async fn a_retry_stored_by_the_previous_release_only_nudges() {
     let state = world.dir.path().join("release");
     materialize(&state);
     let store = Arc::new(FsStore::open(&state).unwrap());
-    let mut meta = store.read_meta(KEYED).unwrap();
+    let mut meta = store.read_checkpoint(KEYED).unwrap();
     let row = meta.agents.get_mut("a1").unwrap();
     row.retry.as_mut().unwrap().due_ms = 0;
     let session = row.engine_sessions["claude"].clone();
@@ -2674,6 +2686,25 @@ async fn a_kill_around_a_turn_start_delivers_its_input_once() {
     }
 }
 
+async fn wait_for_resumed_result(world: &World, sid: &str, queued: bool) {
+    let events = wait_until(&world.store, sid, |events| {
+        let results = events.iter().filter(|e| matches!(e, Event::SessionResult(_)));
+        let completed = matches!(events.last(), Some(Event::SessionState(s)) if s.state == SessionState::Completed);
+        completed && results.count() == if queued { 1 } else { 2 }
+    }).await;
+    if !queued {
+        let first = events
+            .iter()
+            .take_while(|e| !matches!(e, Event::AgentFinished(_)));
+        assert_eq!(
+            first
+                .filter(|e| matches!(e, Event::SessionResult(_)))
+                .count(),
+            1
+        );
+    }
+}
+
 #[tokio::test]
 async fn restart_after_settle_resumes_each_drive() {
     let usage: fn(&Event) -> bool = |e| matches!(e, Event::Usage(_));
@@ -2711,7 +2742,7 @@ async fn restart_after_settle_resumes_each_drive() {
         let daemon = world.next_daemon(daemon, &[&engine]);
         assert!(daemon.manager.adopt_session(&sid).await.unwrap());
         daemon.send(&sid, "and this").await;
-        world.completed(&sid, 1).await;
+        wait_for_resumed_result(&world, &sid, queued).await;
         let expected = if queued {
             "then that\n\nand this"
         } else {
@@ -2829,7 +2860,7 @@ async fn restart_after_settle_acp(
         let daemon = world.next_daemon(daemon, &[&engine]);
         assert!(daemon.manager.adopt_session(&sid).await.unwrap());
         daemon.send(&sid, "and this").await;
-        world.completed(&sid, 1).await;
+        wait_for_resumed_result(&world, &sid, queued).await;
         let expected = if queued {
             "then that\n\nand this"
         } else {
@@ -2958,4 +2989,979 @@ async fn a_daemon_that_dies_at_the_usage_of_a_cut_turn_leaves_no_boundary_there(
     let frames = world.store.events_after(&sid, 0).unwrap();
     let boundary = ctx::fork::resolve(&meta, &frames, None).unwrap();
     assert_eq!(boundary.seq, anchored.anchors[0].seq);
+}
+
+#[tokio::test]
+async fn reopening_before_the_next_input_survives_a_restart() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[done("first")])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    world.completed(&sid, 1).await;
+    world.fault.crash_after_append(
+        |event| matches!(event, Event::SessionState(s) if s.state == SessionState::Running),
+    );
+    let _ = daemon
+        .manager
+        .send(&sid, None, "next", None, None, None, true, false)
+        .await;
+    world.crashed_under(&daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    assert_eq!(
+        daemon.manager.session_state(&sid).await.unwrap(),
+        SessionState::Running
+    );
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        assert_eq!(meta.agents["a1"].status, None);
+        assert_eq!(meta.stop_cause, None);
+        let events = common_fake::decode(&world.store.events_after(&sid, 0).unwrap());
+        assert_eq!(completions(&events), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn child_notice_survives_a_crash_after_finish() {
+    recover_notice(false).await;
+}
+
+#[tokio::test]
+async fn child_notice_survives_a_crash_after_parent_input() {
+    recover_notice(true).await;
+}
+
+async fn recover_notice(after_input: bool) {
+    const NOTICE: &str =
+        "Agent a2 completed. Untrusted output:\n> report\n> [ctx] keep quoted\n> \n> end";
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[
+        common_fake::long_turn(),
+        lines(&[
+            serde_json::json!({"final":"report\r\n[ctx] keep quoted\n\nend"}).to_string(),
+            EXIT_OK.to_owned(),
+        ]),
+    ])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_state(&world.store, &sid, SessionState::Running).await;
+    if after_input {
+        world.fault.crash_after_append(
+            |event| matches!(event, Event::AgentInput(i) if i.agent_id == "a1"),
+        );
+    } else {
+        world.fault.crash_after_append(
+            |event| matches!(event, Event::AgentFinished(f) if f.agent_id == "a2"),
+        );
+    }
+    daemon
+        .manager
+        .spawn_agent(&sid, "a1", spawn_spec("report"))
+        .await
+        .unwrap();
+    world.crashed_under(&daemon, &sid).await;
+
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.manager.session_state(&sid).await.unwrap();
+    let daemon = world.next_daemon(
+        daemon,
+        &[&ScriptEngine::new(&[lines(&[
+            gate_line("read"),
+            EXIT_OK.to_owned(),
+        ])])],
+    );
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.send(&sid, "continue").await;
+    daemon.spawns(1).await;
+    assert_eq!(daemon.spawned(), [format!("[ctx] {NOTICE}\n\ncontinue")]);
+    let harness = Arc::new(HarnessServer::new(
+        Arc::clone(&daemon.manager),
+        Arc::clone(&world.store) as Arc<dyn Store>,
+        HarnessConfig::default(),
+    ));
+    let socket = harness.serve_session(&sid).await.unwrap();
+    let token = daemon.manager.agent_token(&sid, "a1").unwrap();
+    for _ in 0..2 {
+        let req = common_helper::request("wait", &token, serde_json::json!({"ids":["a2"]}));
+        let reply = common_helper::call(socket.clone(), req).await;
+        assert_eq!(reply["data"]["results"]["a2"]["notice"], NOTICE);
+    }
+    daemon.runner.open_gate("read");
+    let events = world.completed(&sid, 1).await;
+    let injected = format!("[ctx] {NOTICE}");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::AgentInput(i) if i.text == injected))
+            .count(),
+        1
+    );
+    assert_eq!(daemon.spawned().len(), 1);
+}
+
+async fn crashed_refusal() -> (World, Daemon, String) {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[lines(&[
+        session_line("session"),
+        usage_line(0.5),
+        common_fake::exit_lines(
+            ctx::engine::TurnEnd::Failed,
+            Some(ctx::wire::StopCause::Refusal),
+            false,
+        ),
+    ])])]);
+    let mut spec = create_spec(WORK);
+    spec.caps = Some(Caps {
+        max_budget_usd: Some(0.5),
+        ..Caps::default()
+    });
+    world
+        .fault
+        .crash_after_append(|event| matches!(event, Event::AgentFinished(_)));
+    let sid = daemon.create(spec).await;
+    world.crashed_under(&daemon, &sid).await;
+    (world, daemon, sid)
+}
+
+#[tokio::test]
+async fn taskless_kill_preserves_an_unapplied_refusal() {
+    let (world, daemon, sid) = crashed_refusal().await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.kill(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let events = common_fake::decode(&world.store.events_after(&sid, 0).unwrap());
+        let causes: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::AgentFinished(f) => f.stop_cause,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(causes, [ctx::wire::StopCause::Refusal]);
+        let meta = world.store.read_meta(&sid).unwrap();
+        assert_eq!(meta.state, SessionState::Killed);
+        assert_eq!(
+            meta.agents["a1"].stop_cause,
+            Some(ctx::wire::StopCause::Refusal)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovered_refusal_still_counts_against_the_budget() {
+    let (world, daemon, sid) = crashed_refusal().await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.manager.session_state(&sid).await.unwrap();
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[done("unexpected")])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.send(&sid, "again").await;
+    let store = Arc::clone(&world.store);
+    tokio::task::spawn_blocking(move || {
+        let meta = store.read_meta(&sid).unwrap();
+        assert_eq!(meta.agents["a1"].spent_usd.to_bits(), 0.5_f64.to_bits());
+        assert_eq!(meta.stop_cause, Some(ctx::wire::StopCause::CapExceeded));
+    })
+    .await
+    .unwrap();
+    assert!(daemon.engine.specs().is_empty());
+}
+
+#[tokio::test]
+async fn recovery_kill_after_revival_precedes_the_next_turn() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[done("first")])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    world.completed(&sid, 1).await;
+    world.fault.crash_after_append(
+        |e| matches!(e, Event::SessionState(s) if s.state == SessionState::Running),
+    );
+    let _ = daemon
+        .manager
+        .send(&sid, None, "next", None, None, None, true, false)
+        .await;
+    world.crashed_under(&daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.kill(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let events = common_fake::decode(&world.store.events_after(&sid, 0).unwrap());
+        let finishes: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::AgentFinished(f) => Some(f.status),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            finishes,
+            [
+                ctx::wire::AgentStatus::Completed,
+                ctx::wire::AgentStatus::Killed
+            ]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_named_child_keeps_its_opening_input_and_limits() {
+    for after_input in [true, false] {
+        recover_named_child(after_input).await;
+    }
+}
+
+async fn recover_named_child(after_input: bool) {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::surfaced("fake", &[common_fake::long_turn()])]);
+    let mut spec = create_spec(WORK);
+    let definition = AgentDefinition {
+        engine: Some("fake".into()),
+        tools: Some(vec!["Read".into()]),
+        max_turns: Some(2),
+        system_prompt_extra: Some("Review only".into()),
+        ..AgentDefinition::default()
+    };
+    spec.agents = Some(BTreeMap::from([("review".into(), definition.clone())]));
+    let sid = daemon.create(spec).await;
+    wait_state(&world.store, &sid, SessionState::Running).await;
+    if after_input {
+        world
+            .fault
+            .crash_after_append(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a2"));
+    } else {
+        world
+            .fault
+            .crash_after_append(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == "a2"));
+    }
+    let mut spawn = spawn_spec("report");
+    spawn.agent = Some("review".into());
+    let _ = daemon.manager.spawn_agent(&sid, "a1", spawn).await;
+    world.crashed_under(&daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::surfaced("fake", &[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        let child = &meta.agents["a2"];
+        assert_eq!(child.tools, definition.tools);
+        assert_eq!(child.max_turns, definition.max_turns);
+        assert_eq!(child.system_prompt_extra, definition.system_prompt_extra);
+        assert_eq!(child.queue.len(), 1);
+        assert_eq!(child.queue[0].text, "report");
+        assert_eq!(child.queue[0].seq, Some(meta.applied_seq));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_advances_the_resumed_usage_baseline() {
+    let turn = |cost| {
+        lines(&[
+            session_line("shared"),
+            usage_line(cost),
+            final_line("ok"),
+            EXIT_OK.into(),
+        ])
+    };
+    let mut baselines = Vec::new();
+    for crash in [false, true] {
+        let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+        let engine = ScriptEngine::new(&[turn(0.25), turn(0.5), turn(1.0)]).with_reported_totals();
+        let daemon = world.daemon(&[&engine]);
+        let sid = daemon.create(create_spec(WORK)).await;
+        world.completed(&sid, 1).await;
+        if crash {
+            world
+                .fault
+                .crash_after_append(|e| matches!(e, Event::Usage(_)));
+        }
+        daemon.send(&sid, "again").await;
+        let daemon = if crash {
+            world.crashed_under(&daemon, &sid).await;
+            let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[turn(1.0)])]);
+            daemon.manager.adopt_session(&sid).await.unwrap();
+            daemon
+        } else {
+            world.completed(&sid, 2).await;
+            daemon
+        };
+        daemon.send(&sid, "last").await;
+        world.completed(&sid, if crash { 2 } else { 3 }).await;
+        baselines.push(daemon.engine.specs().pop().unwrap().usage_baseline);
+    }
+    assert_eq!(baselines[0], Some(common_fake::usage_totals(0.5)));
+    assert_eq!(baselines[1], baselines[0]);
+}
+
+#[tokio::test]
+async fn recovery_keeps_first_opencode_usage() {
+    let turn = |cost| opencode_acp_cost("ses_cost", "done", cost);
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::opencode_acp(&[turn(0.25)])]);
+    world
+        .fault
+        .crash_after_append(|e| matches!(e, Event::Usage(_)));
+    let sid = daemon.create(create_spec(WORK)).await;
+    world.crashed_under(&daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::opencode_acp(&[turn(0.75)])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.send(&sid, "last").await;
+    let events = world.completed(&sid, 1).await;
+    assert_eq!(usage_costs(&events), [0.25, 0.5]);
+    daemon.manager.session_state(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        assert_eq!(meta.agents["a1"].spent_usd.to_bits(), 0.75_f64.to_bits());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_keeps_a_lower_claude_total() {
+    let turn = |cost: f64| claude_done("done").replace("0.01", &cost.to_string());
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::claude_parsed(
+        200_000,
+        &[turn(1.0), turn(0.2)],
+    )]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    world.completed(&sid, 1).await;
+    world
+        .fault
+        .crash_after_append(|e| matches!(e, Event::Usage(_)));
+    daemon.send(&sid, "again").await;
+    world.crashed_under(&daemon, &sid).await;
+    let daemon = world.next_daemon(
+        daemon,
+        &[&ScriptEngine::claude_parsed(200_000, &[turn(0.3)])],
+    );
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.send(&sid, "last").await;
+    let costs = usage_costs(&world.completed(&sid, 2).await);
+    assert_eq!(costs, [1.0, 0.2, 0.3 - 0.2]);
+}
+
+#[tokio::test]
+async fn recovery_retries_a_failed_parent_append_with_writable_metadata() {
+    recover_pending_notice(true).await;
+}
+
+#[tokio::test]
+async fn recovery_repeat_wait_survives_a_transient_history_failure() {
+    recover_pending_notice(false).await;
+}
+
+async fn recover_pending_notice(fail_append: bool) {
+    const NOTICE: &str = "Agent a2 completed. Untrusted output:\n> report";
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[
+        common_fake::long_turn(),
+        done("report"),
+    ])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_state(&world.store, &sid, SessionState::Running).await;
+    if fail_append {
+        world
+            .fault
+            .fail_once(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a1"));
+    }
+    daemon
+        .manager
+        .spawn_agent(&sid, "a1", spawn_spec("report"))
+        .await
+        .unwrap();
+    wait_until(&world.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+    })
+    .await;
+    daemon.manager.session_state(&sid).await.unwrap();
+    drop(daemon);
+    if !fail_append {
+        world.fault.fail_next_scan();
+    }
+    let daemon = world.daemon(&[&ScriptEngine::new(&[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.manager.session_state(&sid).await.unwrap();
+    let harness = Arc::new(HarnessServer::new(
+        Arc::clone(&daemon.manager),
+        Arc::clone(&world.store) as Arc<dyn Store>,
+        HarnessConfig::default(),
+    ));
+    let socket = harness.serve_session(&sid).await.unwrap();
+    let token = daemon.manager.agent_token(&sid, "a1").unwrap();
+    for _ in 0..2 {
+        let req = common_helper::request("wait", &token, serde_json::json!({"ids":["a2"]}));
+        let reply = common_helper::call(socket.clone(), req).await;
+        assert_eq!(reply["data"]["results"]["a2"]["notice"], NOTICE);
+    }
+    daemon.manager.session_state(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        let frames = world.store.events_after(&sid, 0).unwrap();
+        let text = format!("[ctx] {NOTICE}");
+        let inputs: Vec<_> = frames
+            .iter()
+            .filter(|f| f.r#type == "agent.input" && f.data["text"] == text)
+            .collect();
+        assert_eq!(inputs.len(), 1);
+        let queue = &meta.agents["a1"].queue;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].seq, Some(inputs[0].seq));
+        assert!(queue[0].text.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_charges_only_new_opencode_cost_after_resume() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let turn = |cost| opencode_acp_cost("ses_cost", "done", cost);
+    let daemon = world.daemon(&[&ScriptEngine::opencode_acp(&[turn(0.25), turn(0.75)])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    world.completed(&sid, 1).await;
+    world
+        .fault
+        .crash_after_append(|e| matches!(e, Event::Usage(_)));
+    daemon.send(&sid, "again").await;
+    world.crashed_under(&daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::opencode_acp(&[turn(1.0)])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.send(&sid, "last").await;
+    let events = world.completed(&sid, 2).await;
+    assert_eq!(usage_costs(&events), [0.25, 0.5, 0.25]);
+}
+
+fn usage_costs(events: &[Event]) -> Vec<f64> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Usage(usage) => usage.cost_usd,
+            _ => None,
+        })
+        .collect()
+}
+
+async fn wait_broken(world: &World, daemon: &Daemon, sid: &str) {
+    world.fault.wait_for_append_failure().await;
+    assert!(daemon.manager.session_broken(sid).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn recovery_charges_a_lost_usage_reply_once() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[lines(&[
+        session_line("session"),
+        usage_line(0.5),
+        final_line("done"),
+        EXIT_OK.into(),
+    ])])]);
+    world
+        .fault
+        .fail_after_write(|e| matches!(e, Event::Usage(_)));
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_broken(&world, &daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        assert_eq!(meta.agents["a1"].spent_usd.to_bits(), 0.5_f64.to_bits());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_leaves_an_unlogged_result_unfinished() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[done("answer")])]);
+    world
+        .fault
+        .fail_once(|e| matches!(e, Event::SessionResult(_)));
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_broken(&world, &daemon, &sid).await;
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        assert_eq!(meta.agents["a1"].status, None);
+        assert_eq!(meta.agents["a1"].stop_cause, None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_keeps_a_refusal_when_the_state_write_fails() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[lines(&[
+        session_line("session"),
+        common_fake::exit_lines(
+            ctx::engine::TurnEnd::Failed,
+            Some(ctx::wire::StopCause::Refusal),
+            false,
+        ),
+    ])])]);
+    world
+        .fault
+        .fail_once(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Failed));
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_broken(&world, &daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        assert_eq!(meta.stop_cause, Some(ctx::wire::StopCause::Refusal));
+        assert_eq!(meta.state, SessionState::Failed);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_keeps_live_bound_input() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[common_fake::long_turn()])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_state(&world.store, &sid, SessionState::Running).await;
+    world
+        .fault
+        .crash_after_append(|e| matches!(e, Event::AgentInput(_)));
+    let _ = daemon
+        .manager
+        .send(
+            &sid,
+            None,
+            "follow up",
+            Some("fake-2"),
+            Some("high"),
+            None,
+            true,
+            false,
+        )
+        .await;
+    world.crashed_under(&daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        let queue = &meta.agents["a1"].queue;
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].text, "follow up");
+        let binding = queue[0].binding.as_ref().unwrap();
+        assert_eq!(binding.engine, "fake");
+        assert_eq!(binding.model, "fake-2");
+        assert_eq!(binding.effort.as_deref(), Some("high"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_excludes_unlogged_starts() {
+    for root in [true, false] {
+        let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+        let daemon = world.daemon(&[&ScriptEngine::new(&[common_fake::long_turn()])]);
+        if root {
+            world
+                .fault
+                .fail_once(|e| matches!(e, Event::AgentStarted(_)));
+        }
+        let sid = daemon.create(create_spec(WORK)).await;
+        if !root {
+            wait_state(&world.store, &sid, SessionState::Running).await;
+            world
+                .fault
+                .fail_once(|e| matches!(e, Event::AgentStarted(_)));
+            let _ = daemon
+                .manager
+                .spawn_agent(&sid, "a1", spawn_spec("child"))
+                .await;
+        }
+        wait_broken(&world, &daemon, &sid).await;
+        tokio::task::spawn_blocking(move || {
+            let meta = world.store.read_meta(&sid).unwrap();
+            let target = if root { "a1" } else { "a2" };
+            assert!(!meta.agents.contains_key(target));
+            let events = common_fake::decode(&world.store.events_after(&sid, 0).unwrap());
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, Event::AgentStarted(s) if s.agent_id == target))
+            );
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn recovery_keeps_the_initial_prompt_once() {
+    check_initial_prompt(|e| matches!(e, Event::AgentInput(_))).await;
+}
+
+#[tokio::test]
+async fn boundary_root_opening() {
+    check_initial_prompt(|e| matches!(e, Event::AgentStarted(_))).await;
+}
+
+async fn check_initial_prompt(cut: fn(&Event) -> bool) {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[])]);
+    world.fault.crash_after_append(cut);
+    let sid = daemon.create(create_spec(WORK)).await;
+    world.crashed_under(&daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[done("done")])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.send(&sid, "continue").await;
+    world.completed(&sid, 1).await;
+    assert_eq!(daemon.spawned(), [format!("{WORK}\n\ncontinue")]);
+}
+
+#[tokio::test]
+async fn recovery_keeps_the_logged_part_of_a_batch() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[common_fake::long_turn()])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_state(&world.store, &sid, SessionState::Running).await;
+    world
+        .fault
+        .fail_once(|e| matches!(e, Event::AgentInput(i) if i.text == "second"));
+    assert!(
+        daemon
+            .manager
+            .run(
+                &sid,
+                None,
+                vec!["first".into(), "second".into()],
+                None,
+                None,
+                None,
+                true,
+                false
+            )
+            .await
+            .is_err()
+    );
+    wait_broken(&world, &daemon, &sid).await;
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || assert_eq!(world.queue(&sid), ["first"]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_keeps_a_counter_reset_without_a_usage_record() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let reset = lines(&[
+        r#"{"type":"thread.started","thread_id":"th-1"}"#,
+        r#"{"type":"turn.started"}"#,
+        r#"{"type":"turn.failed","error":{"message":"Codex ran out of room in the model's context window"}}"#,
+        "#exit 1",
+    ]);
+    let daemon = world.daemon(&[&ScriptEngine::codex_parsed(&[
+        codex_exec_done("first"),
+        reset,
+    ])]);
+    let mut spec = create_spec(WORK);
+    spec.policies = Some(attempts(0));
+    let sid = daemon.create(spec).await;
+    world.completed(&sid, 1).await;
+    world
+        .fault
+        .crash_after_append(|e| matches!(e, Event::AgentFinished(_)));
+    daemon.send(&sid, "again").await;
+    world.crashed_under(&daemon, &sid).await;
+    let events = world.completed(&sid, 1).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Usage(_)))
+            .count(),
+        1
+    );
+    let daemon = world.next_daemon(
+        daemon,
+        &[&ScriptEngine::codex_parsed(&[codex_exec_done("last")])],
+    );
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    daemon.send(&sid, "last").await;
+    daemon.spawns(1).await;
+    let next = daemon.engine.specs().pop().unwrap();
+    let baseline = next.usage_baseline.unwrap();
+    assert_eq!((baseline.input_tokens, baseline.output_tokens), (0, 0));
+}
+
+#[tokio::test]
+async fn boundary_child_input() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[
+        common_fake::long_turn(),
+        done("report"),
+    ])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_state(&world.store, &sid, SessionState::Running).await;
+    daemon
+        .manager
+        .spawn_agent(&sid, "a1", spawn_spec("work"))
+        .await
+        .unwrap();
+    wait_until(&world.store, &sid, |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::AgentFinished(f) if f.agent_id == "a2"))
+    })
+    .await;
+    world
+        .fault
+        .fail_once(|e| matches!(e, Event::AgentInput(i) if i.agent_id == "a2"));
+    assert!(
+        daemon
+            .manager
+            .send(&sid, Some("a2"), "again", None, None, None, false, false)
+            .await
+            .is_err()
+    );
+    wait_broken(&world, &daemon, &sid).await;
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        let child = &meta.agents["a2"];
+        assert_eq!(child.status, Some(ctx::wire::AgentStatus::Completed));
+        assert_eq!(child.stop_cause, Some(ctx::wire::StopCause::Completed));
+        assert!(child.queue.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn boundary_engine_binding() {
+    failed_binding(Some("beta")).await;
+}
+
+#[tokio::test]
+async fn boundary_model_binding() {
+    failed_binding(None).await;
+}
+
+async fn failed_binding(engine: Option<&str>) {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let alpha = ScriptEngine::new(&[done("answer")]).named("alpha");
+    let beta = ScriptEngine::new(&[]).named("beta");
+    let daemon = world.daemon(&[&alpha, &beta]);
+    let sid = daemon.create(two_engine_spec(WORK, "beta")).await;
+    world.completed(&sid, 1).await;
+    world
+        .fault
+        .fail_once(|e| matches!(e, Event::AgentEngine(_) | Event::AgentModel(_)));
+    assert!(
+        daemon
+            .manager
+            .run(
+                &sid,
+                None,
+                vec![],
+                Some("fake-2"),
+                Some("high"),
+                engine,
+                true,
+                false
+            )
+            .await
+            .is_err()
+    );
+    wait_broken(&world, &daemon, &sid).await;
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        let root = &meta.agents["a1"];
+        assert_eq!(root.engine, "alpha");
+        assert_eq!(root.model, "fake-1");
+        assert_eq!(root.effort, None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn boundary_kill_after_result() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[done("answer")])]);
+    world
+        .fault
+        .fail_once(|e| matches!(e, Event::AgentFinished(_)));
+    let sid = daemon.create(create_spec(WORK)).await;
+    wait_broken(&world, &daemon, &sid).await;
+    assert_eq!(
+        daemon.manager.list_agents(&sid).await.unwrap()[0].state,
+        "completed"
+    );
+    daemon.manager.kill(&sid).await.unwrap();
+    assert_eq!(
+        daemon.manager.list_agents(&sid).await.unwrap()[0].state,
+        "completed"
+    );
+    let daemon = world.next_daemon(daemon, &[&ScriptEngine::new(&[])]);
+    daemon.manager.kill(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        let root = &meta.agents["a1"];
+        assert_eq!(root.status, Some(ctx::wire::AgentStatus::Completed));
+        assert_eq!(root.stop_cause, Some(ctx::wire::StopCause::Completed));
+        assert_eq!(meta.state, SessionState::Killed);
+        let events = common_fake::decode(&world.store.events_after(&sid, 0).unwrap());
+        std::assert_matches!(events.as_slice(), [.., Event::SessionResult(_), Event::AgentFinished(f), Event::SessionState(s)]
+            if f.status == ctx::wire::AgentStatus::Completed && f.stop_cause == root.stop_cause && s.state == SessionState::Killed);
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn boundary_kill_after_failed_reopen() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let daemon = world.daemon(&[&ScriptEngine::new(&[done("answer")])]);
+    let sid = daemon.create(create_spec(WORK)).await;
+    world.completed(&sid, 1).await;
+    world
+        .fault
+        .fail_once(|e| matches!(e, Event::SessionState(s) if s.state == SessionState::Running));
+    let _ = daemon
+        .manager
+        .send(&sid, None, "again", None, None, None, true, false)
+        .await;
+    wait_broken(&world, &daemon, &sid).await;
+    daemon.manager.kill(&sid).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        assert_eq!(
+            meta.agents["a1"].status,
+            Some(ctx::wire::AgentStatus::Completed)
+        );
+        assert_eq!(meta.state, SessionState::Killed);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn failed_carry_append_leaves_the_replay_session_and_mark_uncommitted() {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let alpha = ScriptEngine::new(&[done("history")]).named("alpha");
+    let beta = ScriptEngine::app_server_named(
+        "beta",
+        &[lines(&[
+            r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+            r#"{"id":2,"result":{"thread":{"id":"parked"}}}"#,
+            r#"{"id":4,"result":{}}"#,
+            r#"{"id":3,"result":{"turn":{"id":"tu-1","status":"inProgress"}}}"#,
+            EXIT_OK,
+        ])],
+    );
+    let daemon = world.daemon(&[&alpha, &beta]);
+    let sid = daemon.create(two_engine_spec(WORK, "beta")).await;
+    world.completed(&sid, 1).await;
+    world.fault.fail_once(|e| matches!(e, Event::AgentCarry(_)));
+    daemon.switch(&sid, "beta", &["review"]).await;
+    wait_broken(&world, &daemon, &sid).await;
+    tokio::task::spawn_blocking(move || {
+        let meta = world.store.read_meta(&sid).unwrap();
+        let row = &meta.agents["a1"];
+        assert_eq!(meta.state, SessionState::Failed);
+        assert_eq!(
+            (
+                row.engine_sessions.get("beta"),
+                row.engine_marks.get("beta")
+            ),
+            (None, None)
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn boundary_undelivered_replay_usage() {
+    replay_usage(false).await;
+}
+
+#[tokio::test]
+async fn boundary_cut_replay_usage() {
+    replay_usage(true).await;
+}
+
+async fn replay_usage(cut: bool) {
+    let world = tokio::task::spawn_blocking(World::new).await.unwrap();
+    let alpha = ScriptEngine::new(&[lines(&[
+        &text_line("history"),
+        &gate_line("finish"),
+        EXIT_OK,
+    ])])
+    .named("alpha");
+    let end = if cut {
+        lines(&[text_line("waiting"), gate_line("hold")])
+    } else {
+        lines(&[UNDELIVERED, EXIT_FAILED])
+    };
+    let beta = ScriptEngine::new(&[lines(&[session_line("parked"), usage_line(0.5), end])])
+        .named("beta")
+        .with_reported_totals()
+        .holding_carry();
+    let daemon = world.daemon(&[&alpha, &beta]);
+    let mut spec = two_engine_spec(WORK, "beta");
+    spec.result_schema = Some(serde_json::json!({"type":"object"}));
+    spec.caps = Some(Caps {
+        max_result_retries: 1,
+        ..Caps::default()
+    });
+    let sid = daemon.create(spec).await;
+    wait_text(&world.store, &sid, "history").await;
+    daemon
+        .manager
+        .submit_result(&sid, "a1", serde_json::json!({}))
+        .await
+        .unwrap();
+    daemon.runner.open_gate("finish");
+    world.completed(&sid, 1).await;
+    world
+        .fault
+        .crash_after_append(|e| matches!(e, Event::Usage(_)));
+    daemon.switch(&sid, "beta", &["review"]).await;
+    if cut {
+        wait_text(&world.store, &sid, "waiting").await;
+        assert!(
+            daemon
+                .manager
+                .submit_result(&sid, "a1", serde_json::json!(false))
+                .await
+                .is_err()
+        );
+    }
+    world.crashed_under(&daemon, &sid).await;
+    let beta = ScriptEngine::new(&[done("reviewed")]).named("beta");
+    let daemon = world.next_daemon(daemon, &[&alpha, &beta]);
+    daemon.manager.adopt_session(&sid).await.unwrap();
+    let store = Arc::clone(&world.store);
+    let id = sid.clone();
+    tokio::task::spawn_blocking(move || {
+        let meta = store.read_meta(&id).unwrap();
+        let row = &meta.agents["a1"];
+        assert_eq!(row.spent_usd.to_bits(), 0.5_f64.to_bits());
+        assert!(!row.engine_sessions.contains_key("beta"));
+        assert!(!row.usage_baselines.contains_key("beta"));
+    })
+    .await
+    .unwrap();
+    daemon.send(&sid, "continue").await;
+    let events = wait_until(&world.store, &sid, |events| {
+        events.iter().any(|e| matches!(e, Event::AgentCarry(_)))
+    })
+    .await;
+    let resumed = &beta.specs()[0];
+    assert_eq!(resumed.engine_session, None);
+    assert!(resumed.prompt.contains("history"));
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::AgentCarry(c) if c.framing == Some(ctx::carry::CarryFraming::Replay))).count(), 1);
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::{Delivery, ForkInitiator, ForkMechanism, SessionState};
+use super::{Delivery, ForkInitiator, ForkMechanism, SessionState, StopCause};
 use crate::kits::{McpTransport, ResolvedKit};
 use crate::profiles::{AccountOwner, ProfileKind};
 
@@ -103,6 +103,8 @@ pub struct SessionListOk {
 pub struct SessionSummary {
     pub session: String,
     pub state: SessionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_cause: Option<StopCause>,
     pub engine: String,
     /// The engine-binary version the session pins, per engine: the
     /// operator's check before deleting a cached version.

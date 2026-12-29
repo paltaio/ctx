@@ -96,6 +96,7 @@ fn stored_meta(pending: Option<(&str, &str)>) -> SessionMeta {
                 input_turn: None,
                 held: 0,
                 unanchored: Vec::new(),
+                ..AgentMeta::default()
             },
         )]),
         pins: BTreeMap::new(),

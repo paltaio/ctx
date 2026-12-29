@@ -489,6 +489,7 @@ async fn adoption_restores_the_definition_fields_for_later_execs() {
         input_turn: None,
         held: 0,
         unanchored: Vec::new(),
+        ..AgentMeta::default()
     };
     let meta = SessionMeta {
         owner: None,

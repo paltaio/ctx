@@ -201,6 +201,7 @@ fn fake_root(engine_session: &str) -> AgentMeta {
         input_turn: None,
         held: 0,
         unanchored: Vec::new(),
+        ..AgentMeta::default()
     }
 }
 
