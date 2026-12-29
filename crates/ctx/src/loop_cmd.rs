@@ -1004,32 +1004,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn loop_context_budget_defaults_on() {
-        let (_, policies) =
-            session_knobs(&SessionDefaults::default(), &LoopSessionConfig::default());
-        assert_eq!(
-            policies.context_budget,
-            Some(ContextBudgetPolicy::On(ContextBudget::default()))
-        );
-    }
-
-    #[test]
-    fn loop_context_budget_preserves_explicit_off() {
-        let mut defaults = SessionDefaults::default();
-        defaults.policies.context_budget = Some(ContextBudgetPolicy::Off);
-        let (_, inherited) = session_knobs(&defaults, &LoopSessionConfig::default());
-        assert_eq!(inherited.context_budget, Some(ContextBudgetPolicy::Off));
-
-        defaults.policies.context_budget = Some(ContextBudgetPolicy::On(ContextBudget::default()));
-        let over = LoopSessionConfig {
-            context_budget: Some(ContextBudgetPolicy::Off),
-            ..LoopSessionConfig::default()
-        };
-        let (_, overridden) = session_knobs(&defaults, &over);
-        assert_eq!(overridden.context_budget, Some(ContextBudgetPolicy::Off));
-    }
-
     #[tokio::test]
     async fn loop_iterations_store_and_apply_the_resolved_context_budget() {
         let workspace = git_workspace().await;

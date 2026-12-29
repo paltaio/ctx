@@ -971,8 +971,12 @@ fn blank_text_never_arms_an_answer_deadline() {
         assert!(parser.on_ceiling().is_none());
         parser.on_deadline();
         assert!(!parser.turn_over());
-        feed(&mut parser, [ended("end_turn")]);
+        let events = feed(&mut parser, [ended("end_turn")]);
         assert_eq!(finish(parser).stop_cause, Some(StopCause::EmptyReply));
+        assert_eq!(
+            errors(&events),
+            ["antigravity turn failed: ended without a reply"]
+        );
     }
 }
 

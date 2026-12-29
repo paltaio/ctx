@@ -3937,7 +3937,6 @@ fn durable_crash_resume_cap_and_graceful_stop() {
     );
     assert_eq!(attempts(&env, &sid), 0);
     crash_across_rewrites(&env, &sid);
-    a_fourth_crash_within_ten_minutes_fails_the_session();
 }
 
 #[test]
@@ -4098,7 +4097,7 @@ fn a_renamed_repair_needs_directory_sync_on_reopen() {
 }
 
 #[test]
-fn default_store_cap_measures_free_space_after_repair_cleanup() {
+fn abandoned_repair_is_removed_before_store_statvfs() {
     let env = Env::new("");
     let (mut child, mut client) = stdio(&env, Hold::None);
     let idle = client.create(&env, None);

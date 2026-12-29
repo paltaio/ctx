@@ -406,7 +406,9 @@ pub(super) fn store_stale(
 }
 
 pub(crate) fn test_pause(variable: &str) -> io::Result<()> {
-    if let Some(socket) = std::env::var_os(variable) {
+    if cfg!(debug_assertions)
+        && let Some(socket) = std::env::var_os(variable)
+    {
         let mut gate = UnixStream::connect(socket)?;
         gate.set_read_timeout(Some(Duration::from_secs(10)))?;
         gate.read_exact(&mut [0])?;

@@ -925,8 +925,12 @@ impl AntigravityAcpParser {
             } else {
                 StopCause::Error
             };
-            return (cause != StopCause::Completed)
-                .then(|| (cause, "ended without a metered answer".to_owned()));
+            let message = match cause {
+                StopCause::Completed => return None,
+                StopCause::EmptyReply => "ended without a reply",
+                _ => "ended without a metered answer",
+            };
+            return Some((cause, message.to_owned()));
         }
         let reason = codex_text::error_text(stop.unwrap_or("no reason"));
         Some((model_stop(stop), format!("stopped with {reason}")))

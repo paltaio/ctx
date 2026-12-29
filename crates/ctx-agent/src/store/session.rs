@@ -129,15 +129,21 @@ fn write_once(file: &mut File, buf: &[u8]) -> io::Result<()> {
 }
 
 fn boot_id() -> Option<String> {
-    let id = std::env::var("CTX_AGENT_TEST_BOOT_ID")
-        .ok()
-        .or_else(|| fs::read_to_string("/proc/sys/kernel/random/boot_id").ok())?;
+    let id = if cfg!(debug_assertions)
+        && let Ok(id) = std::env::var("CTX_AGENT_TEST_BOOT_ID")
+    {
+        id
+    } else {
+        fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?
+    };
     let id = id.trim();
     (!id.is_empty()).then(|| id.to_owned())
 }
 
 pub(super) fn sync_transcript(file: &File, boundary: &str) -> io::Result<()> {
-    if let Some(path) = std::env::var_os("CTX_AGENT_TEST_SYNC_PAUSE") {
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("CTX_AGENT_TEST_SYNC_PAUSE")
+    {
         let path = Path::new(&path);
         let start = std::time::Instant::now();
         crate::log::debug(format_args!("waiting at {boundary} sync"));
@@ -153,7 +159,8 @@ pub(super) fn sync_transcript(file: &File, boundary: &str) -> io::Result<()> {
 }
 
 pub(super) fn check_sync(boundary: &str) -> io::Result<()> {
-    if std::env::var("CTX_AGENT_TEST_SYNC_EIO").as_deref() == Ok(boundary)
+    if cfg!(debug_assertions)
+        && std::env::var("CTX_AGENT_TEST_SYNC_EIO").as_deref() == Ok(boundary)
         && std::env::var_os("CTX_AGENT_TEST_SYNC_EIO_GATE")
             .is_none_or(|path| Path::new(&path).exists())
     {
@@ -326,7 +333,9 @@ impl Writer {
     }
 
     fn rollback(&mut self, before: u64, record: &Record) -> io::Result<()> {
-        let truncated = if std::env::var_os("CTX_AGENT_TEST_TRUNCATE_READ_ONLY").is_some() {
+        let truncated = if cfg!(debug_assertions)
+            && std::env::var_os("CTX_AGENT_TEST_TRUNCATE_READ_ONLY").is_some()
+        {
             File::open(self.dir.join(TRANSCRIPT)).and_then(|file| file.set_len(before))
         } else {
             self.file.set_len(before)

@@ -2572,7 +2572,7 @@ impl GrokAcpParser {
         }
     }
 
-    /// The `session/prompt` result. Marks `answered = true`, folds the
+    /// The `session/prompt` result. Moves to `AcpPhase::Settling`, folds the
     /// initial prompt usage and occupancy, and settles immediately only
     /// when no children, running commands, owed wakes, pending steers,
     /// or active wake turns remain.

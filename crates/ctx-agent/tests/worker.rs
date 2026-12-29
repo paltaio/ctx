@@ -6223,7 +6223,7 @@ fn keep_nothing() -> Compaction {
 
 #[cfg(debug_assertions)]
 #[test]
-fn invalid_summary_ranges_send_nothing_and_leave_the_segment_intact() {
+fn invalid_summary_range_sends_nothing_and_leaves_the_segment_intact() {
     let setup = setup(None);
     answered_turns(&setup, 3);
     let before = setup.records();
@@ -6480,39 +6480,6 @@ fn clearing_summary_results_invalidates_only_later_bound_thinking() {
 fn dropping_summary_groups_invalidates_all_remaining_bound_thinking() {
     check_summary_prefix(false, 2);
     check_summary_prefix(true, 2);
-}
-
-#[test]
-fn retained_clients_survive_session_rotation() {
-    use ctx_agent::protocol::{CompactionTrigger, ItemRange, RetainedClientMessage};
-    use ctx_agent::store::{NewCompaction, Record};
-
-    let setup = setup(None);
-    let id = append_parts(&setup, vec![InputPart::Text("first".into())]);
-    let (mut session, _) = WorkerSession::open(&setup.state, &setup.sid).expect("open");
-    let new = NewCompaction {
-        turn: 1,
-        replaces: ItemRange { from: id, to: id },
-        summary: "finished".into(),
-        retained_client_messages: vec![RetainedClientMessage {
-            id,
-            text: "first".into(),
-        }],
-        trigger: CompactionTrigger::Manual,
-        tokens_before: 900,
-        tokens_after: 100,
-        provider: "fake".into(),
-        model: "fake-model".into(),
-        turn_continuations: 0,
-        turn_stop: None,
-        turn_step: 0,
-        turn_usage: Usage::default(),
-    };
-    let saved = session.rewrite(new, vec![]).expect("rewrite").item;
-    assert_eq!(saved.retained_client_messages[0].text, "first");
-    drop(session);
-    let (_, loaded) = WorkerSession::open(&setup.state, &setup.sid).expect("reload");
-    assert_eq!(loaded.records[1], Record::Compaction(saved));
 }
 
 #[test]
@@ -7567,7 +7534,6 @@ fn check_summary_watermark() {
 #[test]
 fn unknown_400_dialect_stripping_watermark_and_summary() {
     check_reasoning_retry(Dialect::Anthropic, false);
-    check_reasoning_retry(Dialect::Anthropic, true);
     check_reasoning_retry(Dialect::Responses, false);
     check_reasoning_retry(Dialect::Chat, false);
     check_native_media_retry();

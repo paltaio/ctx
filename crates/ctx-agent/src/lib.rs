@@ -49,6 +49,9 @@ pub(crate) fn spawn(
 
 /// The milliseconds in environment variable `var`, a test hook.
 pub(crate) fn test_ms(var: &str) -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
     let ms = std::env::var(var).ok()?.parse().ok()?;
     Some(Duration::from_millis(ms))
 }

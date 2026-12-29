@@ -845,7 +845,7 @@ fn the_merged_settings_file_carries_the_surface_and_the_hook() {
 }
 
 #[test]
-fn settings_file_omits_auto_compact_window_and_stop_classification() {
+fn settings_file_omits_auto_compact_window() {
     // No ladder + default surface: the file carries the surface alone.
     let file = ClaudeEngine::new()
         .settings_file("a3", None, false)
@@ -877,11 +877,9 @@ fn settings_file_omits_auto_compact_window_and_stop_classification() {
         merged.as_object().unwrap().keys().collect::<Vec<_>>(),
         ["autoCompactWindow", "hooks"]
     );
-    assert_claude_result_causes();
-    assert_claude_retry_causes();
-    assert_claude_reply_frames();
 }
 
+#[test]
 fn assert_claude_result_causes() {
     use TurnEnd::{Completed, Failed, Interrupted};
     use serde_json::json;
@@ -1020,6 +1018,7 @@ fn blank_root_text_with_a_live_task_never_counts_as_an_answer() {
     }
 }
 
+#[test]
 fn assert_claude_retry_causes() {
     use serde_json::json;
 
@@ -1036,6 +1035,7 @@ fn assert_claude_retry_causes() {
     }
 }
 
+#[test]
 fn assert_claude_reply_frames() {
     let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}"#;
     let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"c1","name":"Read"}]}}"#;

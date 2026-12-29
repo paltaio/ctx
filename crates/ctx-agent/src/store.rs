@@ -64,7 +64,9 @@ pub const NOT_STARTED_CALL: &str =
     "[not started: the agent process restarted before this call began.]";
 
 pub(crate) fn test_crash_after(boundary: &str) {
-    if std::env::var("CTX_AGENT_TEST_CRASH_AFTER").as_deref() == Ok(boundary) {
+    if cfg!(debug_assertions)
+        && std::env::var("CTX_AGENT_TEST_CRASH_AFTER").as_deref() == Ok(boundary)
+    {
         crate::log::debug(format_args!("test crash after {boundary}"));
         let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGKILL);
     }
